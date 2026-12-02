@@ -16,7 +16,8 @@ First release: the drive as its own service, for hosts on `mgamadeus/ddd-clouddr
   `Referrer-Policy`, `X-Content-Type-Options`, refusals `Cache-Control: no-store`.
 - **Semantics:** one transaction per change; operation keys (lease 5 min with lease token, kept 7 days, results as
   ids, replays rebuild the answer); gapless `spaceSeq` per space and the global feed cursor `(txid, id)` with an
-  `epoch` (409 `CURSOR_FROM_OTHER_EPOCH`, `app:drive:feed:new-epoch` after a restore in place); the feed event
+  `epoch` `<system identifier>.<timeline>.<restore generation>` (409 `CURSOR_FROM_OTHER_EPOCH`; the WAL timeline makes a
+  failover or point-in-time recovery start the hosts' feeds over, `app:drive:feed:new-epoch` a restore in place); the feed event
   `SPACE_ERASED` (K8); writes into a trashed or transfer-held folder answer 409 `FOLDER_TRASHED` /
   `NODE_LOCKED_BY_TRANSFER`, a completion whose known blob was purged meanwhile 409 `BLOB_PURGED`; store deletes run
   after the outermost commit.

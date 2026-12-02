@@ -62,7 +62,7 @@ ignored by the diff, never dropped.
 | Release | `X-App-Release` on every PHP answer (`APP_RELEASE`, `dev` without one) |
 | Workers | `drive_ingest` (2), `drive_ingest_bulk` (1), `drive_render` (1), `drive_transfer` (1), loop `drive-maintain` every 900 s; `app:workers:check` reads the list |
 | Maintenance | `app:drive:maintain [--dryRun]`: trash, retention, rescans, blob and upload-attempt sweep, multipart aborts, operation keys, contexts, stale transfers |
-| Restore | database restored in place: `app:drive:feed:new-epoch --reason=…` (hosts' cursors answer 409 `CURSOR_FROM_OTHER_EPOCH`, they start over); bucket older than the database: `app:drive:reconcile [--apply]` |
+| Restore | the epoch is `<system identifier>.<timeline>.<restore generation>`: another cluster and a failover change it by themselves; database restored in place: `app:drive:feed:new-epoch --reason=…` (hosts' cursors answer 409 `CURSOR_FROM_OTHER_EPOCH`, they start over); bucket older than the database: `app:drive:reconcile [--apply]` |
 | Secret rotation | `CLOUDDRIVE_SERVER_TOKEN_SECRET=<new>,<old>` (first signs, all verify), after the longest token lifetime `<new>` alone; credentials and `kid`s: add the new entry, remove the old one |
 | Pooler | PgBouncer transaction mode works: no session `SET`, only transaction advisory locks, Doctrine transport without NOTIFY |
 | Rollout | `STOPSIGNAL SIGQUIT`, FPM and nginx drain up to 120 s; preStop sleep 10 s and grace period 150 s (operations sheet) |
@@ -124,7 +124,7 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | 403 `TOKEN_EXPIRED` | the host reused a delivery path; it must call E3 per request |
 | 409 `NODE_LOCKED_BY_TRANSFER` | a PREPARED transfer holds the source: the host finalizes (H4); L1, `/metrics` and `app:drive:maintain` show stale ones |
 | 409 `BLOB_IN_USE` on K16 | a version or a working-copy entry still uses the blob |
-| 409 `CURSOR_FROM_OTHER_EPOCH` | the drive database was restored or moved; the host resets its feed cursor (client README › Restore drill) |
+| 409 `CURSOR_FROM_OTHER_EPOCH` | the drive database was restored, moved, failed over (new timeline) or imported into; the host resets its feed cursor (client README › Restore drill) |
 | schema diff wants `DriveExternal*` or `Accounts` | `excludedTables` missing in the kernel's `database.php` |
 | reads answer 404 after a restore | `app:drive:reconcile` found the object missing (`STORE_OBJECT_MISSING`) |
 | `app:drive:import-0.9` REFUSED "hold … rows that are not this export" | the drive database is not empty: import only into a new database (`--wipeTarget` on development) |

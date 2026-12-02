@@ -58,7 +58,7 @@ JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `Dri
 | `DriveContentStreamsService` | streamed byte answers with ranges, validators, 304 |
 | `DriveContentTokensService` | delivery, upload and working-copy tokens (HMAC, bound to the issuing host) |
 | `DriveChangesService` | the change feed: `spaceSeq` per space, the global cursor `(txid, id)` |
-| `DriveRestoreGenerationsService` | the feed's `epoch` (system identifier + restore generation; `app:drive:feed:new-epoch`) |
+| `DriveRestoreGenerationsService` | the feed's `epoch` (system identifier + WAL timeline + restore generation; `app:drive:feed:new-epoch`) |
 | `DriveOperationsService` | operation keys: claim with lease and lease token, DONE with result ids, replay |
 | `DriveTransactionsService` | runs a caller's method in a transaction (a savepoint when one is open) |
 | `DriveAfterCommitService` | work after the outermost commit (store deletes), queued as `DriveAfterCommitWork` |

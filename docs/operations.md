@@ -132,6 +132,13 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
 
 - Names: e.g. `drive_prod`, `drive_dev_<workspace>`; own role, owner of its database,
   `CONNECT` revoked from PUBLIC.
+- The feed epoch reads `pg_control_system()`, `pg_current_wal_insert_lsn()` and `pg_walfile_name(pg_lsn)`: PUBLIC may
+  execute all three in a stock PostgreSQL (proved for a non-superuser owner on PostgreSQL 18). A provider that revoked
+  them makes every feed call fail with an error naming `GRANT EXECUTE ON FUNCTION … TO <role>`; the service never
+  answers an epoch without the timeline. Run the service against the primary (the WAL functions fail on a standby).
+- After a failover or a point-in-time recovery the timeline in the epoch changes: every host's feed answers 409
+  `CURSOR_FROM_OTHER_EPOCH` once and the host starts over (`app:clouddrive:feed:reset-cursor --to-start` where its
+  consumer halts).
 - `app:drive:schema:apply` (idempotent; `--dryRun` prints and keeps nothing: the ensure statements and the diff run
   in one transaction that is rolled back, so it works on an empty database too): the extensions `pg_trgm` and `unaccent` (both trusted:
   the database owner creates them, **no superuser**; a pre-created extension is left alone), the ICU collation
@@ -220,7 +227,7 @@ proxy and monitoring to port 8080; nothing else.
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive) |
 | `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s (below) |
-| `app:drive:feed:new-epoch [--reason=…]` | after a restore of the drive database in place: starts a new restore generation, so every host's feed cursor from before answers 409 `CURSOR_FROM_OTHER_EPOCH` and the host starts its feed over (docs/api.md 3.4); without `--reason` prints the current epoch. A restore into another cluster changes the epoch by itself (system identifier); a cursor beyond the database's newest transaction is refused in any case |
+| `app:drive:feed:new-epoch [--reason=…]` | after a restore of the drive database in place: starts a new restore generation, so every host's feed cursor from before answers 409 `CURSOR_FROM_OTHER_EPOCH` and the host starts its feed over (docs/api.md 3.4); without `--reason` prints the current epoch. A restore into another cluster (system identifier) and a failover or point-in-time recovery (timeline) change the epoch by themselves; a cursor beyond the database's newest transaction is refused in any case |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
 | `app:drive:backfill-content-types` | one-off type detection of older blobs |

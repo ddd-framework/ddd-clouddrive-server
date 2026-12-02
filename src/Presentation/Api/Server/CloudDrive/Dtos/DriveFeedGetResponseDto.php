@@ -19,7 +19,7 @@ class DriveFeedGetResponseDto extends RestResponseDto
     public ?string $nextCursor = null;
 
     /**
-     * @var string The epoch of the drive database (`"<system identifier>.<restore generation>"`): the host keeps it
+     * @var string The epoch of the drive database (`"<system identifier>.<timeline>.<restore generation>"`): the host keeps it
      * with its cursor and sends it back as `epoch`
      */
     #[Parameter(in: Parameter::RESPONSE, required: true)]

@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\DriveRestoreGenerationsService;
+use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
@@ -82,12 +83,57 @@ class OperationsReadinessTest extends ServerApiTestCase
     {
         $page = static::json($this->callApi('GET', '/api/drive/changes', null, static::systemClaims()));
         $epoch = (string)($page['epoch'] ?? '');
-        $this->assertMatchesRegularExpression('/^\d+\.\d+$/', $epoch, 'system identifier and restore generation');
+        $this->assertMatchesRegularExpression('/^\d+\.\d+\.\d+$/', $epoch, 'system identifier, timeline and restore generation');
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        [$systemIdentifier, $timelineId] = explode('.', $epoch);
+        $this->assertSame((string)$connection->fetchOne('SELECT system_identifier::text FROM pg_control_system()'), $systemIdentifier);
+        $this->assertSame((int)$connection->fetchOne('SELECT timeline_id FROM pg_control_checkpoint()'), (int)$timelineId, 'a cluster without promotion: the WAL timeline is the checkpoint\'s');
+        $withoutTimeline = $systemIdentifier . '.' . substr($epoch, strrpos($epoch, '.') + 1);
+        $this->assertSame(409, $this->callApi('GET', '/api/drive/changes?epoch=' . rawurlencode($withoutTimeline), null, static::systemClaims())->getStatusCode(), 'an epoch without the timeline is another epoch');
         $this->assertSame(200, $this->callApi('GET', '/api/drive/changes?epoch=' . rawurlencode($epoch), null, static::systemClaims())->getStatusCode());
         $foreign = $this->callApi('GET', '/api/drive/changes?after=1:1&epoch=1.0', null, static::systemClaims());
         $this->assertSame(409, $foreign->getStatusCode());
         $this->assertSame('CURSOR_FROM_OTHER_EPOCH', static::json($foreign)['reasonCode'] ?? null);
         $this->assertSame($epoch, static::json($foreign)['epoch'] ?? null, 'the refusal names the current epoch');
+    }
+
+    /**
+     * A failover keeps the system identifier and hands lost xids out again: the timeline in the epoch makes the host
+     * start over. Where a provider revoked the functions the epoch needs, the feed fails with the GRANT to give, it
+     * never answers an epoch without the timeline.
+     */
+    public function testTheEpochNamesTheTimelineAndARevokedFunctionFailsLoudly(): void
+    {
+        $this->assertSame('7714774977187815453.2.5', DriveRestoreGenerationsService::buildEpoch('7714774977187815453', 2, 5));
+        $this->assertSame(1, DriveRestoreGenerationsService::parseTimelineOfWalFileName('00000001000000000000000E'));
+        $this->assertSame(2, DriveRestoreGenerationsService::parseTimelineOfWalFileName('000000020000000A000000FF'));
+        $this->assertSame(16, DriveRestoreGenerationsService::parseTimelineOfWalFileName('000000100000000000000001'));
+        try {
+            DriveRestoreGenerationsService::parseTimelineOfWalFileName('');
+            $this->fail('no WAL file name, no epoch');
+        } catch (InternalErrorException $internalErrorException) {
+            $this->assertStringContainsString('no WAL file name', $internalErrorException->getMessage());
+        }
+
+        // in one rolled-back transaction: a role without EXECUTE on pg_walfile_name
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $roleName = 'drive_epoch_probe_' . bin2hex(random_bytes(4));
+        $connection->beginTransaction();
+        try {
+            $connection->executeStatement('CREATE ROLE ' . $roleName . ' NOLOGIN');
+            $connection->executeStatement('REVOKE EXECUTE ON FUNCTION pg_walfile_name(pg_lsn) FROM PUBLIC');
+            $connection->executeStatement('GRANT SELECT ON ALL TABLES IN SCHEMA public TO ' . $roleName);
+            $connection->executeStatement('SET LOCAL ROLE ' . $roleName);
+            try {
+                $this->getDriveRestoreGenerationsService()->getCurrentEpoch();
+                $this->fail('the epoch must not be built without the timeline');
+            } catch (InternalErrorException $internalErrorException) {
+                $this->assertStringContainsString('GRANT EXECUTE ON FUNCTION', $internalErrorException->getMessage());
+            }
+        } finally {
+            $connection->rollBack();
+        }
+        $this->assertMatchesRegularExpression('/^\d+\.\d+\.\d+$/', $this->getDriveRestoreGenerationsService()->getCurrentEpoch(), 'the rollback restored the grant');
     }
 
     public function testACursorAboveTheCurrentTransactionIsRefused(): void
@@ -107,5 +153,12 @@ class OperationsReadinessTest extends ServerApiTestCase
         $after = (string)static::json($this->callApi('GET', '/api/drive/changes', null, static::systemClaims()))['epoch'];
         $this->assertNotSame($before, $after);
         $this->assertSame(409, $this->callApi('GET', '/api/drive/changes?epoch=' . rawurlencode($before), null, static::systemClaims())->getStatusCode());
+    }
+
+    protected function getDriveRestoreGenerationsService(): DriveRestoreGenerationsService
+    {
+        /** @var DriveRestoreGenerationsService $driveRestoreGenerationsService */
+        $driveRestoreGenerationsService = DDDService::instance()->getService(DriveRestoreGenerationsService::class);
+        return $driveRestoreGenerationsService;
     }
 }

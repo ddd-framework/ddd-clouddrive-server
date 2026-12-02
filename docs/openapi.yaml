@@ -6144,7 +6144,7 @@ components:
           description: <txid>:<id>; absent when nothing newer is final
         epoch:
           type: string
-          description: The epoch of the drive database, "<system identifier>.<restore generation>"; sent back as the query parameter epoch
+          description: The epoch of the drive database, "<system identifier>.<timeline>.<restore generation>" (opaque); sent back as the query parameter epoch
       required:
       - driveChangeEvents
       - epoch

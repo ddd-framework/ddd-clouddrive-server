@@ -451,9 +451,12 @@ handles `PURGED`, `SPACE_ERASED`, `TRANSFER_PREPARED` and ignores the rest.
 | Per space (working copy, I11) | `spaceSeq` integer; `after=0` = from the start | gapless, in commit order (row lock on the space in the writing transaction) |
 | All spaces (feed, J1) | `"<txid>:<id>"`, opaque to the client; absent = from the start | `(txid, id)` ascending; only `txid` below the snapshot's `xmin` is returned, so no later commit falls behind the cursor; a long transaction on the cluster delays, never loses |
 
-**Epoch of the feed.** Every J1 page carries `epoch`, `"<system identifier>.<restore generation>"`: the PostgreSQL
-cluster's system identifier and the restore generation the operator starts after a restore in place
-(`app:drive:feed:new-epoch`; 0 before the first). The host keeps `epoch` with its cursor and sends it back as the query
+**Epoch of the feed.** Every J1 page carries `epoch`, `"<system identifier>.<timeline>.<restore generation>"`: the
+PostgreSQL cluster's system identifier, the timeline of the WAL the database writes now (it changes when a replica is
+promoted or a point-in-time recovery ends: a failover keeps the system identifier and hands the xids of lost
+transactions out again) and the restore generation the operator starts after a restore in place
+(`app:drive:feed:new-epoch`; 0 before the first; an import starts one too). Opaque to the host: it compares it as a
+string. The host keeps `epoch` with its cursor and sends it back as the query
 parameter `epoch`. J1 answers 409 `CURSOR_FROM_OTHER_EPOCH` (body: `error`, `reasonCode`, `epoch` = the current one)
 when the sent `epoch` differs, and, with or without `epoch`, when the cursor's `txid` is not below the database's next
 transaction id (the database was set back). The host then starts its feed over: `after` absent, the new `epoch`,
