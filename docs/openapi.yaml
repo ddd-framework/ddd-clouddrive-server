@@ -5542,7 +5542,7 @@ components:
       - expiresAt
     DriveStagedBlobCompleteRequestDto:
       type: object
-      description: Completion of a staged blob; parts optional (without them the service lists the parts)
+      description: Completion of a staged blob (DriveStagedBlobRequestDto); parts optional, the service lists the uploaded parts itself
       properties:
         parts:
           type: array

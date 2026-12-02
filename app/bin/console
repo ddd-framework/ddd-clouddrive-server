@@ -4,8 +4,8 @@
 declare(strict_types=1);
 
 /**
- * The service's console (image: /app/app/bin/console): app:drive:*, messenger:consume drive_ingest …, the schema
- * diff (app:database:*), app:db:read. Runs as the image's user (uid 10001), never as root.
+ * The service's console (image: /srv/clouddrive/app/bin/console): app:drive:*, messenger:consume drive_ingest …, the schema
+ * diff (app:database:*), app:db:read. Runs as the image's user (www-data), never as root.
  */
 
 use DDD\Modules\CloudDriveServer\Kernel\CloudDriveServerEnvironment;

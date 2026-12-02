@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs and extends mgamadeus/ddd-clouddrive-server, the drive as its own HTTP service: reference kernel and image (nginx, php-fpm, LibreOffice; clamd beside it), excludedTables for the DriveExternal mirror tables, app:drive:schema:apply, workers drive_ingest / drive_ingest_bulk / drive_render / drive_transfer on the Doctrine transport, app:drive:maintain, app:drive:reconcile, credentials NORMAL and READ_ONLY, EdDSA call contexts with kid and cb, operation keys, delivery / upload / working-copy tokens, the change feed, two-step transfers, internal byte routes with credential plus token (host serves downloads by stream or X-Accel-Redirect), log redaction. Use when installing or deploying the drive service, adding a route, a 401 with a CONTEXT_* or CREDENTIAL_* reason, a 409 NODE_LOCKED_BY_TRANSFER or BLOB_IN_USE, the schema diff wants DriveExternal tables, a token expires, a restore left objects missing, or a worker does not drain."
+description: "Installs, runs and extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image ghcr.io/ddd-framework/ddd-clouddrive-server (nginx, php-fpm, LibreOffice; clamd beside), own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest, drive_ingest_bulk, drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, probes, /metrics, X-App-Release, PgBouncer, graceful stop, credentials NORMAL and READ_ONLY, EdDSA contexts (kid, cb), operation keys, tokens and secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, the schema diff wants DriveExternal tables, a restore left objects missing, or a worker does not drain."
 metadata:
   author: mgamadeus
   version: 0.1.0
@@ -9,30 +9,74 @@ metadata:
 
 # DDD CloudDrive Server Specialist
 
-The drive as its own HTTP service. `docs/api.md` is the API (routes, access, tokens, data shapes, semantics; twin
-`docs/openapi.yaml`), `AGENTS.md` the code map, `docs/operations.md` the operations sheet.
+The drive as its own HTTP service: metadata in its own PostgreSQL database, bytes in its own S3-compatible bucket,
+malware scan, Office renditions, SVG sanitising, ingest and maintenance. Hosts reach it through the client
+`mgamadeus/ddd-clouddrive` 0.10 (skill `ddd-module-clouddrive-specialist`). `docs/api.md` is the API (routes, access,
+tokens, data shapes, semantics; twin `docs/openapi.yaml`), `docs/operations.md` the operations sheet, `AGENTS.md` the
+code rules, [references/code-map.md](references/code-map.md) the classes.
 
 ## Installation
 
-1. Build the image from `Dockerfile` (reference kernel `app/`, PHP 8.3). The Doctrine models are generated in the build.
-2. Create an own PostgreSQL database and pooler pool; set the environment of `docs/operations.md` (credentials as
-   SHA-256 hashes, context public keys, token secret, bucket, clamd address, trusted proxies).
-3. **Exclude the mirror tables.** `Base.Repo.database.excludedTables` is read from the application config
-   (`app/config/app/Base/Repo/database.php`, the whole file); a module cannot bring it. The reference kernel lists the
-   entity classes (not table names):
-   `DDD\Domain\CloudDrive\Entities\External\DriveExternalSpace`, `…\DriveExternalItem`, `…\DriveExternalRendition`.
-   The schema diff, ShowEntitySql and CopyToPostgres then skip `DriveExternalSpaces`, `DriveExternalItems`,
-   `DriveExternalRenditions`, and writing through their repos is refused. A kernel of your own must carry the same
-   list; `tests/Kernel/ExcludedTablesTest` proves it for the reference kernel. The same list leaves out the Core
-   tables the service does not use (Roles, LoginTokens, Crons, CronExecutions, Issues, IssueGroups, IssuesJobStates,
-   EncryptionScopes, EncryptionScopePasswords, CacheScopeInvalidations); `Accounts` stays while the client's
-   `DriveSpace::$account` makes Core generate a foreign key to it, `Worker*` stays for the worker monitoring.
-   `app/config/app/Common/Workers.php` points `definitionFile` at the package's `config/system/workers.yaml`.
-4. Run `app:drive:schema:apply` as the pre-rollout job (direct host, schema owner).
-5. Start the consumers and the `app:drive:maintain` loop (operations sheet), clamd beside the image.
-6. Hand each host its credential and register its context public key.
-7. No ingress for the service. A host in `x-accel` mode adds the internal nginx location of `docs/api.md` 1.7 (it sets
-   the credential); the sandbox transfer proxy forwards `/drive-content/workingCopies/*` and sets the credential.
+**As an image (the normal way).** The release workflow builds `ghcr.io/ddd-framework/ddd-clouddrive-server:<version>`
+(tag = package version, `APP_RELEASE` = version) from `Dockerfile`: the reference kernel `app/`, PHP 8.3 with Imagick,
+nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-fpm`, `nginx`, `web` for a local run,
+`php app/bin/console …` for workers and jobs).
+
+1. Create an own PostgreSQL database and role (owner of the database; no superuser needed), a pooler pool where one
+   exists, a bucket, and run clamd beside the service.
+2. Set the environment of `docs/operations.md` › Environment of the service: database (pooled and direct host),
+   `OBJECT_STORAGE_CLOUDDRIVE_*`, `CLOUDDRIVE_SERVER_CREDENTIALS` (SHA-256 hashes), `CLOUDDRIVE_SERVER_CONTEXT_KEYS`
+   (Ed25519 public keys), `CLOUDDRIVE_SERVER_TOKEN_SECRET`, `CLOUDDRIVE_CLAMD_ADDRESS`, `CLOUDDRIVE_TRUSTED_PROXIES`.
+   Formats: operations sheet › Keys and credentials.
+3. Check the bucket once: `php app/bin/console app:drive:store-probe` (exit 1 = a required guarantee is missing).
+4. Per release: `app:drive:schema:apply` as the pre-rollout job (direct host, database owner), then the rollout.
+5. Start the consumers and the `drive-maintain` loop of `config/system/workers.yaml` (fixed replicas).
+6. Hand each host its credential, `hostId` and `kid`; its context public key goes into `CLOUDDRIVE_SERVER_CONTEXT_KEYS`.
+7. No ingress. Network policy admits the host's pods, the sandbox transfer proxy and monitoring to 8080. A host in
+   `x-accel` mode adds the internal nginx location of `docs/api.md` 1.7 (it sets the credential).
+8. Host configuration files (`settings.php`, `spaceKinds.php`, `typePolicies.php`) are mounted read-only into
+   `app/config/app/CloudDrive/Server/`; a mounted file replaces the package file of the same name whole.
+
+**As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client and Core
+3.53). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
+import the package's `config/services.yaml` (client class → server class map; without it `newInstance()` builds the
+client class). Copy from `app/config/`: `app/Base/Repo/database.php` (the whole `excludedTables` list: a module cannot
+bring it), `app/Common/Workers.php` (`definitionFile`), the Messenger transports (`drive-doctrine://`, `use_notify`
+off) and routes of `symfony/default/`. The kernel tests (`ExcludedTablesTest`, `WorkerDefinitionFileTest`) show what
+must hold. PostgreSQL only.
+
+**excludedTables.** The service's schema is its drive tables, `messenger_messages` and `Worker*`. The reference kernel
+leaves out (by entity class) the client's mirror tables (`DriveExternalSpaces`, `DriveExternalItems`,
+`DriveExternalRenditions`), the client's host tables (`DriveOutboxEntries`, `DriveFeedConsumerCursors`) and the Core
+tables it does not use (`Accounts`, `Roles`, `LoginTokens`, `Crons`, `CronExecutions`, `Issues`, `IssueGroups`,
+`IssuesJobStates`, `EncryptionScopes`, `EncryptionScopePasswords`, `CacheScopeInvalidations`). A left-out table is
+ignored by the diff, never dropped.
+
+## Operation
+
+| Topic | Where / what |
+|---|---|
+| Probes | `GET /healthz`, `GET /readyz` (database), JSON through nginx and FPM, no credential |
+| Metrics | `GET /metrics` (L4): Prometheus text, credential without context (READ_ONLY is enough); queues incl. `drive_failed`, scanner up and signature age, stale transfers |
+| Status | `GET /api/drive/system/status` (L1): credential plus SYSTEM context (the host's health section) |
+| Release | `X-App-Release` on every PHP answer (`APP_RELEASE`, `dev` without one) |
+| Workers | `drive_ingest` (2), `drive_ingest_bulk` (1), `drive_render` (1), `drive_transfer` (1), loop `drive-maintain` every 900 s; `app:workers:check` reads the list |
+| Maintenance | `app:drive:maintain [--dryRun]`: trash, retention, rescans, blob and upload-attempt sweep, multipart aborts, operation keys, contexts, stale transfers |
+| Restore | database restored in place: `app:drive:feed:new-epoch --reason=…` (hosts' cursors answer 409 `CURSOR_FROM_OTHER_EPOCH`, they start over); bucket older than the database: `app:drive:reconcile [--apply]` |
+| Secret rotation | `CLOUDDRIVE_SERVER_TOKEN_SECRET=<new>,<old>` (first signs, all verify), after the longest token lifetime `<new>` alone; credentials and `kid`s: add the new entry, remove the old one |
+| Pooler | PgBouncer transaction mode works: no session `SET`, only transaction advisory locks, Doctrine transport without NOTIFY |
+| Rollout | `STOPSIGNAL SIGQUIT`, FPM and nginx drain up to 120 s; preStop sleep 10 s and grace period 150 s (operations sheet) |
+| Logs | JSON on stderr; tokens redacted; errors on Core's `issues` channel (`ISSUES_*`) |
+
+## Relationship to the client
+
+The client `mgamadeus/ddd-clouddrive` 0.10 holds the entity classes and every host-side part (service client, call
+context provider, outbox, feed consumer, mirror tables of connected drives, screens, agent part). This package derives
+each persisted client entity under `Entities\Server\` and binds it to the service's database; no class is shipped by
+both packages (`tests/ModuleNamespacesTest`). A host on client 0.9 upgrades by the client README › "Upgrade from 0.9":
+the drive's tables and bucket move into the service (same table names), then `app:drive:schema:apply` adds the new
+columns; `--allowDestructive` drops the unused `DriveSpaces.accountId` and its foreign key. A fresh service starts with
+an empty database.
 
 ## Request pipeline
 
@@ -40,30 +84,37 @@ The drive as its own HTTP service. `docs/api.md` is the API (routes, access, tok
 (`X-Drive-Context` compact JWS EdDSA, or `X-Drive-Context-Id` after A1 for a header line from 6 KiB; `iss`, `aud`,
 `exp - iat` ≤ 60 s, `cb` = hash of the call) → `#[DriveRoute]` checks (SYSTEM-only, rights) → `X-Drive-Operation-Key`
 on mutating routes (lease 5 min, kept 7 days, results as ids, replay answers `X-Drive-Operation-Replayed: true`).
-Byte routes `/drive-content/*` (`#[DriveByteRoute]`) are internal (bytes always pass the host's
-backend, no ingress): the host's credential (401 without it, even with a valid token; READ_ONLY reads only) plus the
-token of the purpose, no context. Delivery tokens in `?token=` (60 s, then 403 `TOKEN_EXPIRED`; the host gets a fresh
-one per request), upload and working-copy tokens in `X-Drive-Token`; every token is bound to the issuing host; HMAC
-with `CLOUDDRIVE_SERVER_TOKEN_SECRET` (no fallback). Callers: the host's PHP (`stream` mode, uploads), the host's nginx
-(`x-accel` mode, internal location from `docs/api.md` 1.7, it sets the credential) and the runner's transfer proxy
-(it sets the credential).
+Byte routes `/drive-content/*` (`#[DriveByteRoute]`) are internal (bytes always pass the host's backend, no ingress):
+the host's credential (401 without it, even with a valid token; READ_ONLY reads only) plus the token of the purpose,
+no context. Delivery tokens in `?token=` (60 s, then 403 `TOKEN_EXPIRED`; the host gets a fresh one per request),
+upload and working-copy tokens in `X-Drive-Token`; every token is bound to the issuing host; HMAC with
+`CLOUDDRIVE_SERVER_TOKEN_SECRET` (no fallback). Callers: the host's PHP (`stream` mode, uploads), the host's nginx
+(`x-accel` mode) and the sandbox transfer proxy (both set the credential).
 
-## Adding a route
+## Extending
 
-Controller method under `src/Presentation/Api/Server/CloudDrive/`, `#[DriveRoute]` with the right `resultKind`, a
-DTO, a builder in `DriveServerResponses` when replays must rebuild it, a test in `tests/Integration/`, the route in
-`docs/api.md` and `docs/openapi.yaml` first.
+- **A route:** controller method under `src/Presentation/Api/Server/CloudDrive/`, `#[DriveRoute]` with the right
+  `resultKind`, a DTO, a builder in `DriveServerResponses` when replays must rebuild it, a test in
+  `tests/Integration/`; the route in `docs/api.md` and `docs/openapi.yaml` first.
+- **A malware scanner:** implement `DriveMalwareScanner` (optionally `DriveStreamingMalwareScanner`,
+  `DriveSizeLimitedMalwareScanner`) and name it in `CloudDrive.Server.settings` `malwareScanner`.
+- **Space kinds and type policies:** the host's `spaceKinds.php` / `typePolicies.php` mounted into the kernel's
+  `app/config/app/CloudDrive/Server/`.
 
 ## Troubleshooting
 
 | Symptom | Cause |
 |---|---|
 | 401 `CONTEXT_INVALID` | signature, `kid` or `cb` wrong; `CONTEXT_ISSUER_MISMATCH` only after a valid signature |
-| 409 `NODE_LOCKED_BY_TRANSFER` | a PREPARED transfer holds the source: the host finalizes (H4); L1 and app:drive:maintain list stale ones |
-| 409 `BLOB_IN_USE` on K16 | a version still uses the blob |
+| 401 `CREDENTIAL_*` | the credential's SHA-256 (no trailing newline) is not in `CLOUDDRIVE_SERVER_CREDENTIALS` |
 | 401 on `/drive-content/*` with a valid token | the credential is missing: the host's nginx location or the transfer proxy does not set `Authorization` |
-| 403 `TOKEN_INVALID` on a fresh token | it was issued to another host deployment, or the blob is not of the working copy's space |
+| 403 `TOKEN_INVALID` on a fresh token | issued to another host deployment, the blob is not of the working copy's space, or the token secret was replaced without a rotation list |
 | 403 `TOKEN_EXPIRED` | the host reused a delivery path; it must call E3 per request |
-| schema diff wants `DriveExternal*` | excludedTables missing in the kernel's `database.php` |
+| 409 `NODE_LOCKED_BY_TRANSFER` | a PREPARED transfer holds the source: the host finalizes (H4); L1, `/metrics` and `app:drive:maintain` show stale ones |
+| 409 `BLOB_IN_USE` on K16 | a version or a working-copy entry still uses the blob |
+| 409 `CURSOR_FROM_OTHER_EPOCH` | the drive database was restored or moved; the host resets its feed cursor (client README › Restore drill) |
+| schema diff wants `DriveExternal*` or `Accounts` | `excludedTables` missing in the kernel's `database.php` |
 | reads answer 404 after a restore | `app:drive:reconcile` found the object missing (`STORE_OBJECT_MISSING`) |
 | blobs stay `SCAN_FAILED` | clamd unreachable or signatures older than 72 h; maintenance rescans |
+| messages wait, `drive_failed` > 0 | no consumer for the transport, or a job failed three times: `messenger:failed:show` |
+| `app:workers:check` reports `DEFINITION_FILE_MISSING` | an own kernel without `app/Common/Workers.php` `definitionFile` |

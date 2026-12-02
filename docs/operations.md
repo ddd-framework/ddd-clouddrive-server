@@ -123,7 +123,10 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   without a path or HTML (`DockerPhpIniTest`). A synced workspace that keeps its own php.ini needs the same lines.
 - The Doctrine models are committed in the package (`src/Domain/CloudDrive/Repo/DB/Server/**/DB*Model.php`, guarded by
   `ShippedDoctrineModelsTest`); the checkout needs no generation step. The image regenerates them at build.
-- Data: a new deployment starts with an empty database.
+- Data: a new deployment starts with an empty database. A host that ran the drive inside its application (client
+  0.9) moves the drive's tables and bucket into the service as part of its upgrade (client README › "Upgrade from 0.9";
+  the service keeps the table names); the package ships no copy tool. Then `app:drive:schema:apply` adds the columns of
+  this release, and `--allowDestructive` drops the unused `DriveSpaces.accountId` (Database, below).
 
 ## Database
 

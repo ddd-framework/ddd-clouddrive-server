@@ -335,7 +335,7 @@ runner works for. A blob of another space answers 403 `TOKEN_INVALID`; I16–I18
 | I15 | `POST /workingCopies/{driveWorkingCopyId}/pullRequest` | `?consume=true\|false` → `DrivePullRequestResponseDto` | yes | request or consume a pull; `isPullRequested` is a field of I5 |
 | I16 | `PUT /drive-content/workingCopies/blobs/{driveBlobId}/content` (`X-Drive-Token`) | bytes (+ `Content-MD5`) → `DriveUploadBytesResponseDto` | – | single PUT as F3 (an object of its own per PUT, 409 `UPLOAD_COMPLETED` after the completion); on a blob reserved for parts the multipart upload is dropped and the whole object stored |
 | I17 | `PUT /drive-content/workingCopies/blobs/{driveBlobId}/parts/{partNumber}` (`X-Drive-Token`) | bytes (+ `Content-MD5`) → `DriveUploadBytesResponseDto` (`etag`) | – | part PUT |
-| I18 | `POST /drive-content/workingCopies/blobs/{driveBlobId}/complete` (`X-Drive-Token`) | `DriveStagedBlobCompleteRequestDto` → `DriveStagedBlobResponseDto` | – (repeatable: a STAGED blob answers its state) | the ETag list is optional: without it the service lists the parts |
+| I18 | `POST /drive-content/workingCopies/blobs/{driveBlobId}/complete` (`X-Drive-Token`) | `DriveStagedBlobRequestDto` (body `parts` optional) → `DriveStagedBlobResponseDto` | – (repeatable: a STAGED blob answers its state) | the service lists the uploaded parts itself; a `parts` list in the body is not needed |
 | I19 | `GET /drive-content/workingCopies/blobs/{driveBlobId}` (`X-Drive-Token`) | — → bytes | – | the restore read |
 
 Errors: 404 copy, entry, blob; 400 excluded path (`workingCopyExcludedNames`), too many staged changes; 403 token or

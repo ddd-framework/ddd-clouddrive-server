@@ -1,0 +1,124 @@
+# Code map of the drive service
+
+Where each part of the service lives and what it is for. Route ids (A1 … L4) are those of `docs/api.md` › Routes.
+Request and response DTOs are documented with their routes there and in `docs/openapi.yaml`.
+
+## Module and kernel
+
+| Class | What it is |
+|---|---|
+| `CloudDriveServerModule` | the DDD module (`extra.ddd-module`): source path, module config (`config/app`), public service namespaces, controller path, owned namespaces |
+| `CloudDriveServerKernel` | the reference kernel (`app/` is its project directory; the image and the kernel suite boot it). Registers `CloudDriveModule` (client, holds the entity classes) and `CloudDriveServerModule` through `getAdditionalModuleClasses()`, imports the package's `config/services.yaml` (client class → server class map) and passes Core's source directory as `CloudDriveServerKernel::FRAMEWORK_SOURCE_DIRECTORY_PARAMETER` |
+| `CloudDriveServerEnvironment` | copies the process environment into `$_ENV` whatever `variables_order` says (front controller and console) |
+
+## Controllers (`src/Presentation/Api/Server/CloudDrive/`)
+
+| Controller | Routes |
+|---|---|
+| `DriveContextsController` | A1 (register a call context) |
+| `DriveSpacesController` | B1–B4 |
+| `DriveNodesController` | C1–C17 |
+| `DriveVersionsController` | D1–D5 |
+| `DriveContentController` | E1–E3 (grants, the byte URL for the host) |
+| `DriveUploadsController` | F1, F2, F5–F8 (reservations, completion, copies) |
+| `DriveBulkAndTransfersController` | G1–G5 bulk, H1–H4 transfers |
+| `DriveWorkingCopiesController` | I1–I15 |
+| `DriveContentBytesController` | the byte routes below `/drive-content`: E4, F3, F4, I16–I19 (`#[DriveByteRoute]`) |
+| `DriveFeedController` | J1 |
+| `DriveSystemSpacesController` | K1–K5, K8 (SYSTEM only) |
+| `DriveSystemBlobsController` | K6, K7, K9–K17 (SYSTEM only) |
+| `DriveServiceStatusController` | L1 status, L2 settings |
+| `DriveProbesController` | L3 `/healthz`, `/readyz` (no credential) |
+| `DriveMetricsController` | L4 `/metrics` (credential, no context) |
+
+JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `DriveRequestSubscriber` enforces it.
+
+## Security (`…/CloudDrive/Security/`)
+
+| Class | Role |
+|---|---|
+| `DriveServiceCredentials` | `CLOUDDRIVE_SERVER_CREDENTIALS`: SHA-256 hashes of the hosts' credentials, NORMAL or READ_ONLY |
+| `DriveContextVerifier` | verifies the host-signed JWS (EdDSA only, `kid` from `CLOUDDRIVE_SERVER_CONTEXT_KEYS`, lifetime, `cb`) |
+| `DriveCallBinding` | the canonical call (method, decoded path) behind `cb` and the request hash of operation keys |
+| `DriveReleaseHeaderSubscriber` | `X-App-Release` on every answer PHP gives |
+| `DriveTokenLogRedactionProcessor` | redacts tokens, bearer values and `X-Drive-*` headers in every log channel |
+
+## Services (`src/Domain/CloudDrive/Services/Server/`)
+
+| Service | Responsibility |
+|---|---|
+| `DriveCallContextService` | the verified context of the running call or job (`DriveCallClaims`) |
+| `DriveCallContextsService` | registered contexts of A1 (`X-Drive-Context-Id`) |
+| `DriveSpacesService` | spaces, root folder, rights check, quota and counters (atomic statements) |
+| `DriveSpaceScopeKeysService` | scope keys of the spaces, matched against a context's `scopeGrants` |
+| `DriveNodesService` | folders, files, links: lookup by path, listing, rename, move, tags, trash, restore |
+| `DriveVersionsService` | writes (compare and swap on `latestVersionId`), release after ingest, `ingestVersion()` |
+| `DriveBlobsService` | reservations against the quota, single and multipart uploads by attempt, completion, ingest, dedup |
+| `DriveContentGrantsService` | the one gate for content: purpose (DOWNLOAD, INLINE, THUMBNAIL …) under the reader's rights |
+| `DriveContentStreamsService` | streamed byte answers with ranges, validators, 304 |
+| `DriveContentTokensService` | delivery, upload and working-copy tokens (HMAC, bound to the issuing host) |
+| `DriveChangesService` | the change feed: `spaceSeq` per space, the global cursor `(txid, id)` |
+| `DriveRestoreGenerationsService` | the feed's `epoch` (system identifier + restore generation; `app:drive:feed:new-epoch`) |
+| `DriveOperationsService` | operation keys: claim with lease and lease token, DONE with result ids, replay |
+| `DriveTransactionsService` | runs a caller's method in a transaction (a savepoint when one is open) |
+| `DriveAfterCommitService` | work after the outermost commit (store deletes), queued as `DriveAfterCommitWork` |
+| `DriveSpaceTransfersService` | two-step transfers H1–H4 (preview, prepare, finalize) |
+| `DriveTransfersService` | the transfer records (QUEUED → PREPARED → FINALIZED / FAILED) |
+| `DriveWorkingCopiesService` | working copies of a sandbox: staged changes, commit, pull, restore grants |
+| `DriveTextMergeService` | three-way text merge with `git merge-file` |
+| `DriveSearchService` | search over every space the caller reads |
+| `DriveCopyOriginsService` | where a copy came from (internal audience only) |
+| `DriveActivityEventsService` | accesses (`VIEWED`, `DOWNLOADED`), host events, change contexts |
+| `DriveTypePoliciesService` | type policy of a space kind and audience (`typePolicies.php`) |
+| `DriveSvgSanitizerService` | the service's own SVG sanitiser (served only as a picture) |
+| `DriveOfficeRenditionsService` | PDF renditions of Office files with LibreOffice (`officeRenditions`, off by default) |
+| `DriveMalwareScannersService` | picks the scanner `malwareScanner` names; fails closed (only `none` releases unscanned) |
+| `ClamdDriveMalwareScannerService` | the `clamd` scanner: INSTREAM over TCP or a Unix socket, straight from the store |
+| `DriveMaintenanceService` | `app:drive:maintain`: trash and expiry, retention, rescans, blob and upload-attempt sweep, multipart aborts, stale transfers |
+| `DriveReconcileService` | `app:drive:reconcile`: blobs whose object is missing after a restore |
+| `DriveStoreProbeService` | `app:drive:store-probe`: results as `DriveStoreProbeResults` of `DriveStoreProbeResult`, versioned buckets counted as `DriveStoreVersionCount` |
+| `DriveDoctrineTransportFactory` (`…\Server\Messenger\`) | `drive-doctrine://default?queue_name=<transport>`: Messenger's Doctrine transport on the domain connection, no NOTIFY |
+
+**A scanner of your own:** implement `DriveMalwareScanner` (autoconfigured tag; `getScannerName()` is the value of
+`malwareScanner`). `DriveStreamingMalwareScanner` reads the store's chunks (no local copy), `DriveSizeLimitedMalwareScanner`
+declares a size limit and the local room it needs (above the limit a file is blocked with the scan-limit reason and
+rescanned when the limit rises).
+
+## Messages and handlers (`src/Domain/CloudDrive/MessageHandlers/`)
+
+| Message → handler | Transport |
+|---|---|
+| `DriveIngestVersionMessage` → `DriveIngestVersionHandler` | `drive_ingest`; stamped to `drive_ingest_bulk` when `isBulk` |
+| `DriveOfficeRenditionMessage` → `DriveOfficeRenditionHandler` | `drive_render` |
+| `DriveSpaceTransferMessage` → `DriveSpaceTransferHandler` | `drive_transfer` (`CLOUDDRIVE_ASYNC_TRANSFER=1`) |
+
+`DriveJobContextTrait`: a job carries `principalKey`, `onBehalfOfPrincipalKey` and `audience` from the enqueueing call
+and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `drive_failed`.
+
+## Entities and value objects (`src/Domain/CloudDrive/Entities/Server/`)
+
+Every persisted entity of the client has a server class here (e.g. `DriveBlob`, `DriveWorkingCopyEntry`, `DriveFileWrite`)
+that repeats the client class's attributes and binds it to the service's database; `DriveServerEntityTrait` makes it the
+persisted class of its table. `config/services.yaml` maps the client class to it, `ServerEntityParityTest` checks the map.
+
+| Area | Classes |
+|---|---|
+| Call context | `DriveCallClaims`, `DriveScopeGrant`, `DriveScopeGrants` |
+| Tokens | `DriveDeliveryToken`, `DriveUploadToken`, `DriveWorkingCopyToken` |
+| Operation keys | `DriveOperationClaim`, `DriveRunningOperation`, `DriveStoredOperation` |
+| Feed | `DriveFeedCursor`, `DriveRestoreGeneration`, `DriveRestoreGenerations` |
+| Uploads and versions | `DriveUploadObject`, `DriveFileVersionStates`, `DriveTransferSettings` |
+| Spaces and settings | `DriveSpaceEnsureResult` (K1), `DriveSpaceKindSettingsList`, `DriveSystemFolderSettingsList`, `DriveOfficeRenditionSettings` |
+| Transactions | `DriveAfterCommitWork` |
+
+## Exceptions (`src/Modules/CloudDriveServer/Exceptions/`)
+
+`DriveReasonCodes` holds every `reasonCode` of `docs/api.md`. The answer is Core's exception body plus `reasonCode`:
+`DriveServiceBadRequestException` (400), `DriveServiceUnauthorizedException` (401, `CREDENTIAL_*`, `CONTEXT_*`),
+`DriveServiceForbiddenException` (403, READ_ONLY on a write, USER on a SYSTEM route, invalid token, missing right),
+`DriveServiceConflictException` (409; `DriveCursorEpochConflictException` for `CURSOR_FROM_OTHER_EPOCH` with the current
+`epoch`), `DriveServiceUnavailableException` (503, database unreachable).
+
+## Commands (`src/Symfony/Commands/CloudDrive/`)
+
+`DriveSchemaApply` (`app:drive:schema:apply`) and the other `app:drive:*` commands of `docs/operations.md` › Commands.

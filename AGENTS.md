@@ -18,6 +18,7 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
 | `app/` | reference kernel: `config/app/Base/Repo/database.php` (excludedTables), Symfony config, `public/index.php` |
 | `docs/api.md`, `docs/openapi.yaml` | the API: access, tokens, routes, data shapes, semantics |
 | `docs/operations.md` | operations sheet |
+| `.claude/skills/ddd-module-clouddrive-server-specialist/` | installation, operation, troubleshooting; `references/code-map.md` names every class |
 
 ## Rules that bite
 
@@ -30,8 +31,8 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
   other host's credential.
 - **Operation keys** store result ids, never bodies; a replay rebuilds the answer (`DriveServerResponses`). Add a
   `resultKind` when a route answers a new type.
-- **Class map**: `X::newInstance()` resolves the client id to the server class; a static
-  `ClientClass::getRepoClassInstance()` does not. Use the server class (`\DDD\Domain\CloudDrive\Entities\Server\…`).
+- **Class map**: `X::newInstance()` resolves the client id to the server class; a static `getRepoClassInstance()`
+  call on the client class does not. Use the server class (`\DDD\Domain\CloudDrive\Entities\Server\…`).
 - **Body lists** arrive as `stdClass` elements: `DriveServiceController::toArrays()`.
 - **Transactions**: only transaction advisory locks; no session `SET`; Messenger on Doctrine with `use_notify: false`.
 - **Mirror tables** `DriveExternal*` are the host's: excluded in the reference kernel, never written here.
@@ -43,9 +44,24 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
 `DDD_CLOUDDRIVE_SERVER_TEST_DB=1` also the integration suite (`DDD_CLOUDDRIVE_SERVER_TEST_DEBUG=1` surfaces
 exceptions). Plain `php`, never `bin/php`; target PHP 8.3.
 
-## Pending client changes
+## The client
 
-Principal-key fields; `spaceKey`, `spaceSeq`, `txid` on client entities; the new value objects (tokens, restore grant,
-staged blob upload, reservation `uploadUrl`/`uploadToken`, transfer result, `DriveFileWriteFields`,
-`DriveFileVersionState(s)`, settings VOs, blob facts on `DriveWorkingCopyFile`, DTO additions such as `etag`);
-removal of the duplicated MessageHandlers and Commands; `objectType` in set answers names server classes.
+`mgamadeus/ddd-clouddrive` 0.10 holds the entity classes and the host side; no class is shipped by both packages
+(`tests/ModuleNamespacesTest`, its list of pending duplicates is empty and only shrinks). A change of a shared entity
+lands in the client first; the server class repeats the client class's attributes (`ServerEntityParityTest`).
+
+## Contributing: versions and commit messages
+
+- **A pull request never sets a version.** Leave `version` in `composer.json` as it is and add no version heading to
+  `CHANGELOG.md`; write the entry under `## Unreleased`. The maintainer sets the version at release, renews and commits
+  `composer.lock` (`docs/operations.md` › Image and lock) and tags `vX.Y.Z`; the release workflow refuses a tag that
+  differs from `composer.json` and builds the image `ghcr.io/ddd-framework/ddd-clouddrive-server:X.Y.Z`.
+- **Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):** `feat: …`, `fix: …`,
+  `docs: …`, `refactor: …`, `test: …`, `chore: …`, optionally with a scope; a breaking change carries `!` after the
+  type or a `BREAKING CHANGE:` footer, and its changelog entry says what an operator or host must change.
+- **Rebase on the current `main` before the merge,** so that only real code conflicts remain.
+- **A route changes `docs/api.md` and `docs/openapi.yaml` in the same change;** an operational change
+  `docs/operations.md`.
+- **No application terms in the package:** no application's name and no logic only one application has; hosts
+  individualise through configuration files and hooks.
+- **Tags are never moved or deleted.** A mistake in a release is fixed by a new patch version.
