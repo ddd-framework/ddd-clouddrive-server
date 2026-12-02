@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 First release: the drive as its own service, for hosts on `mgamadeus/ddd-clouddrive` 0.10. Needs `mgamadeus/ddd`
 3.53, `mgamadeus/ddd-clouddrive` 0.10.1, PHP 8.3, PostgreSQL 15 or later built with ICU (`NULLS NOT DISTINCT`, the ICU
