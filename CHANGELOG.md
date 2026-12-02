@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - **`app:drive:reconcile` shows its progress:** a line every 100 blobs and every 30 s with the blobs checked of the
   total, the findings so far and, with `--verifyContent`, the bytes read and the rate (`DriveReconcileReport`;
