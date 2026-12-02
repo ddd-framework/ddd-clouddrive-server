@@ -46,7 +46,7 @@ exceptions). Plain `php`, never `bin/php`; target PHP 8.3.
 
 ## The client
 
-`mgamadeus/ddd-clouddrive` 0.10 (floor 0.10.1) holds the entity classes and the host side; no class is shipped by both
+`mgamadeus/ddd-clouddrive` 0.10 (floor 0.10.2) holds the entity classes and the host side; no class is shipped by both
 packages (`tests/ModuleNamespacesTest`, its list of pending duplicates is empty and only shrinks). A change of a shared entity
 lands in the client first; the server class repeats the client class's attributes (`ServerEntityParityTest`).
 

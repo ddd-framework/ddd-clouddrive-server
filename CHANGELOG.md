@@ -14,6 +14,11 @@
   <skipped>, <missing>, <mismatched>, <failed>; M objects copied (K derived), …` instead of one mixed total
   (`DriveObjectImportReport::copiedDerivedObjects`, `countCopiedBlobObjects()`). A script that parsed the old summary
   line adapts to the new form.
+- **Floors `mgamadeus/ddd` 3.53.2 and `mgamadeus/ddd-clouddrive` 0.10.2.** For operators of the image: no more
+  HTMLPurifier "not writable" warning on every sanitising call (its cache now lies in a writable directory, not below
+  the read-only `vendor/`), and no more `scandir()` warnings from `app:drive:schema:apply` and other commands (Core
+  skips the missing `app/src/Domain`). A host's feed worker halted by `CURSOR_FROM_OTHER_EPOCH` stays up until the
+  cursor reset instead of restarting in a loop.
 
 ## 0.1.0
 

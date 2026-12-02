@@ -39,8 +39,8 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
 8. Host configuration files (`settings.php`, `spaceKinds.php`, `typePolicies.php`) are mounted read-only into
    `app/config/app/CloudDrive/Server/`; a mounted file replaces the package file of the same name whole.
 
-**As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client and Core
-3.53). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
+**As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client 0.10.2 and Core
+3.53.2). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
 import the package's `config/services.yaml` (client class → server class map; without it `newInstance()` builds the
 client class). Copy from `app/config/`: `app/Base/Repo/database.php` (the whole `excludedTables` list: a module cannot
 bring it), `app/Common/Workers.php` (`definitionFile`), the Messenger transports (`drive-doctrine://`, `use_notify`
@@ -74,7 +74,7 @@ ignored by the diff, never dropped.
 
 The client `mgamadeus/ddd-clouddrive` 0.10 holds the entity classes and every host-side part (service client, call
 context provider, outbox, feed consumer, mirror tables of connected drives, screens, agent part). This package requires
-0.10.1 or later: the client entity's validation is the service's, and only from 0.10.1 it checks `importSourceName` /
+0.10.2 or later: the client entity's validation is the service's, and only from 0.10.1 it checks `importSourceName` /
 `importProvider` by their form (`DriveFileVersion::IMPORT_NAME_PATTERN`), so a write naming any host file source or
 connection provider passes. This package derives
 each persisted client entity under `Entities\Server\` and binds it to the service's database; no class is shipped by
@@ -147,7 +147,8 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | `app:drive:import-0.9` REFUSED "its space does not exist, and a version … points to" | a row of a deleted 0.9 space is still referenced; unreferenced ones and their history are left out by themselves (column "left out") |
 | `app:drive:import-objects` reports mismatched | the old object differs from the blob's size or sha256: nothing written; check the source prefix, then the old bucket |
 | J1 answers 500 naming `GRANT EXECUTE ON FUNCTION` | the provider revoked `pg_control_system()`, `pg_current_wal_insert_lsn()` or `pg_walfile_name()` from PUBLIC: grant them to the service's role; or the service points at a standby |
-| a host halts with `CURSOR_FROM_OTHER_EPOCH` after an import | expected: the import starts a new epoch; the host runs `app:clouddrive:feed:reset-cursor --to-start` |
+| a host halts with `CURSOR_FROM_OTHER_EPOCH` after an import | expected: the import starts a new epoch; the host runs `app:clouddrive:feed:reset-cursor --to-start` (from client 0.10.2 its feed worker stays up meanwhile and reads on after the reset) |
 | blobs stay `SCAN_FAILED` | clamd unreachable or signatures older than 72 h; maintenance rescans |
 | messages wait, `drive_failed` > 0 | no consumer for the transport, or a job failed three times: `messenger:failed:show` |
+| the log fills with HTMLPurifier "not writable" warnings, or `scandir()` warnings on `app/src/Domain` (e.g. on every `app:drive:schema:apply`) | an image or lock with `mgamadeus/ddd` below 3.53.2: HTMLPurifier's cache lay below the read-only `vendor/`, and `ClassFinder` scanned the missing directory. Update the image or the kernel's lock |
 | `app:workers:check` reports `DEFINITION_FILE_MISSING` | an own kernel without `app/Common/Workers.php` `definitionFile` |

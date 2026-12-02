@@ -22,8 +22,9 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 
 ## Requirements
 
-- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 3.53, `mgamadeus/ddd-clouddrive` 0.10.1 or
-  later (its entity classes check the import origin of a write by its form only)
+- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 3.53.2 or later (no warning floods in an
+  image with a read-only `vendor/`), `mgamadeus/ddd-clouddrive` 0.10.2 or later (its entity classes check the import
+  origin of a write by its form only)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
   superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported
 - an S3-compatible bucket for the service alone (`app:drive:store-probe` checks it)

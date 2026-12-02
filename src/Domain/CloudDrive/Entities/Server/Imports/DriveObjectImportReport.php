@@ -93,7 +93,7 @@ class DriveObjectImportReport extends ValueObject
         );
     }
 
-    /** `progress: 1200 of 3900 blobs, 1.2 GB copied, 9.8 MB/s, 125 s` */
+    /** `progress: 1200 of 3900 blobs, 1.20 GB copied, 9.8 MB/s, 125 s` */
     public function buildProgressLine(float $elapsedSeconds): string
     {
         return sprintf(
