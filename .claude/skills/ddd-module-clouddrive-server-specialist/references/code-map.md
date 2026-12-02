@@ -52,8 +52,8 @@ JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `Dri
 | `DriveSpacesService` | spaces, root folder, rights check, quota and counters (atomic statements) |
 | `DriveSpaceScopeKeysService` | scope keys of the spaces, matched against a context's `scopeGrants` |
 | `DriveNodesService` | folders, files, links: lookup by path, listing, rename, move, tags, trash, restore |
-| `DriveVersionsService` | writes (compare and swap on `latestVersionId`), release after ingest, `ingestVersion()` |
-| `DriveBlobsService` | reservations against the quota, single and multipart uploads by attempt, completion, ingest, dedup |
+| `DriveVersionsService` | writes (compare and swap on `latestVersionId`), release after ingest, `ingestVersion()`, `readVersionContent()` (D4: returns the bytes or throws `CONTENT_TOO_LARGE` / `CONTENT_OBJECT_MISSING`) |
+| `DriveBlobsService` | reservations against the quota, single and multipart uploads by attempt, completion, ingest, dedup; `copyBlobIntoSpace()` (F7, K15, transfers) HEADs the source object before quota and blob row |
 | `DriveContentGrantsService` | the one gate for content: purpose (DOWNLOAD, INLINE, THUMBNAIL …) under the reader's rights |
 | `DriveContentStreamsService` | streamed byte answers with ranges, validators, 304 |
 | `DriveContentTokensService` | delivery, upload and working-copy tokens (HMAC, bound to the issuing host) |

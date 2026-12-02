@@ -298,7 +298,9 @@ versions, history. Three commands of the service and one export of the host, in 
    present; UPLOADING and PURGING are skipped. The derived objects (`.rendition.pdf`, `.rendition.failed`,
    `.sanitized.svg`) come along when the source holds them. Both stores may belong to different providers or
    projects: nothing is copied on the server side. Idempotent; exit 1 when an object is missing, differs or fails. The
-   same copy by an external tool (rclone) is equally valid; `reconcile --verifyContent` checks either.
+   same copy by an external tool (rclone) is equally valid; `reconcile --verifyContent` checks either. Until a blob's
+   object is copied, its file is listed but D4, F7 and K15 answer 404 `CONTENT_OBJECT_MISSING` (F7 and K15 reserve
+   nothing): keep the hosts' write stop until this step and the checks are done.
    - `--dryRun` reads no object: HEAD on target and source, existence and size against the blob; the sha256 is
      compared at the real run (so a dry run takes seconds per thousand blobs, not the transfer time).
    - A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs, <bytes> copied, <rate>/s,
@@ -377,7 +379,7 @@ versioning.
 | Key | Default |
 |---|---|
 | `transfer.partBytes` / `multipartThresholdBytes` | 16 MiB / 64 MiB |
-| `maxBytesRead` (D4) | 16 MiB |
+| `maxBytesRead` (D4; a larger version answers 404 `CONTENT_TOO_LARGE`) | 16 MiB |
 | context `maxLifetimeSeconds` / `clockSkewSeconds` / `registrationThresholdBytes` | 60 s / 5 s / 6 KiB |
 | operation `leaseSeconds` / `retentionDays` | 300 / 7 |
 | delivery token lifetime | 60 s, then 403 `TOKEN_EXPIRED` (the host asks for a fresh one per request) |
@@ -388,7 +390,7 @@ versioning.
 **Image and lock.** The image installs exactly the committed `composer.lock` (`composer install --no-dev`). The lock is
 resolved on the image's own PHP 8.3 and extensions: `docker build --target lock-file --output type=local,dest=. .`
 writes it into the checkout; it is renewed and committed with every release (the Core and client versions it holds
-must be on Packagist).
+must be on Packagist; the client at least 0.10.1, whose entity checks the import origin of a write by its form).
 
 **Host configuration.** The package's defaults live in `config/app/CloudDrive/Server/` (`settings.php`,
 `spaceKinds.php`, `typePolicies.php`). The kernel's `app/config/app/CloudDrive/Server/` is versioned empty (`.gitkeep`)

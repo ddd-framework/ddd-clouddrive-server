@@ -3216,7 +3216,7 @@ paths:
       - System
       x-drive-mode: SYSTEM
       x-drive-operation-key: true
-      description: Server-side copy of a blob of an EXTERNAL space into another space; finished by F5 under the caller's context; Drive to Drive copies
+      description: Server-side copy of a blob of an EXTERNAL space into another space; finished by F5 under the caller's context; 404 CONTENT_OBJECT_MISSING when the source has no object in the store (nothing reserved); Drive to Drive copies
         use F7
       parameters:
       - $ref: '#/components/parameters/driveBlobId'
@@ -3562,7 +3562,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     NotFound:
-      description: '404: not readable or not there'
+      description: '404: not readable or not there; with reasonCode CONTENT_OBJECT_MISSING or CONTENT_TOO_LARGE the file is there, its content cannot be read now'
       content:
         application/json:
           schema:
@@ -4186,6 +4186,8 @@ components:
           type:
           - string
           - 'null'
+          pattern: ^[A-Za-z][A-Za-z0-9_.-]{0,31}$
+          description: The host's name, checked by its form only (DriveFileVersion::IMPORT_NAME_PATTERN of the client)
         importSourceReference:
           type:
           - string
@@ -4199,6 +4201,8 @@ components:
           type:
           - string
           - 'null'
+          pattern: ^[A-Za-z][A-Za-z0-9_.-]{0,31}$
+          description: The host's name, checked by its form only (DriveFileVersion::IMPORT_NAME_PATTERN of the client)
         created:
           type:
           - string
@@ -5170,6 +5174,8 @@ components:
           type:
           - string
           - 'null'
+          pattern: ^[A-Za-z][A-Za-z0-9_.-]{0,31}$
+          description: The host's name, checked by its form only (DriveFileVersion::IMPORT_NAME_PATTERN of the client)
         importSourceReference:
           type:
           - string
@@ -5182,6 +5188,8 @@ components:
           type:
           - string
           - 'null'
+          pattern: ^[A-Za-z][A-Za-z0-9_.-]{0,31}$
+          description: The host's name, checked by its form only (DriveFileVersion::IMPORT_NAME_PATTERN of the client)
     DriveFileVersionState:
       type: object
       description: A version with the facts of its blob (D5)

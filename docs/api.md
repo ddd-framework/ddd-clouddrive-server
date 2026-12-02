@@ -217,7 +217,8 @@ Rights: R / W / M = READ / WRITE / MANAGE on the space (USER only).
 Errors common to every JSON route: 401 (credential, context), 403 `READ_ONLY_CREDENTIAL` on a mutating route, 409
 `OPERATION_KEY_MISMATCH` / `OPERATION_IN_PROGRESS` (4.2), 503 when the database is unreachable. The error body is the
 DDD exception body: `{"error": "<sentence>"}` plus the public fields of the exception (`reasonCode`, `missingSegment`,
-`deepestFolder`, `epoch`, …). Every answer carries `X-App-Release` (the image's release, `dev` without one). An unknown route on any path of the service (`/api/drive/`, `/drive-content/`, the probes or anything else) answers
+`deepestFolder`, `epoch`, …). A 404 with `reasonCode` `CONTENT_OBJECT_MISSING` or `CONTENT_TOO_LARGE` (D4, F7, K15) is
+not "unknown or not readable": the file is listed and readable, its content cannot be read or copied now. Every answer carries `X-App-Release` (the image's release, `dev` without one). An unknown route on any path of the service (`/api/drive/`, `/drive-content/`, the probes or anything else) answers
 404, a known route with another method 405 with `Allow`; both as JSON `{"error": "<sentence>"}`, never an HTML page.
 
 ### A. Contexts (1)

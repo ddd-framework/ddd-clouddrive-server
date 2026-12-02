@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs and extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image (nginx, php-fpm, LibreOffice; clamd beside), own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest, drive_ingest_bulk, drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects (0.9 migration), probes, /metrics, X-App-Release, PgBouncer, graceful stop, credentials NORMAL and READ_ONLY, EdDSA contexts (kid, cb), operation keys, tokens and secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, moving a 0.9 drive in, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, the schema diff wants DriveExternal tables, a restore or failover, objects missing, or a worker does not drain."
+description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image (nginx, php-fpm, LibreOffice), clamd, own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest(_bulk), drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects (0.9 migration), probes, /metrics, X-App-Release, PgBouncer, graceful stop, NORMAL and READ_ONLY credentials, EdDSA contexts, operation keys, tokens, secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, moving a 0.9 drive in, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, schema diff wants DriveExternal tables, a restore or failover, a 404 CONTENT_OBJECT_MISSING, a 400 on importSourceName, or a worker does not drain."
 metadata:
   author: mgamadeus
   version: 0.1.0
@@ -73,7 +73,10 @@ ignored by the diff, never dropped.
 ## Relationship to the client
 
 The client `mgamadeus/ddd-clouddrive` 0.10 holds the entity classes and every host-side part (service client, call
-context provider, outbox, feed consumer, mirror tables of connected drives, screens, agent part). This package derives
+context provider, outbox, feed consumer, mirror tables of connected drives, screens, agent part). This package requires
+0.10.1 or later: the client entity's validation is the service's, and only from 0.10.1 it checks `importSourceName` /
+`importProvider` by their form (`DriveFileVersion::IMPORT_NAME_PATTERN`), so a write naming any host file source or
+connection provider passes. This package derives
 each persisted client entity under `Entities\Server\` and binds it to the service's database; no class is shipped by
 both packages (`tests/ModuleNamespacesTest`). A host on client 0.9 moves its drive into a fresh service with
 the import below (the host's side: client README › "Upgrade from 0.9"). A fresh service starts with an empty database.
@@ -92,7 +95,8 @@ by side; a bucket can be copied ahead, the window copies the difference). `app:d
 every object and exits 1 already on the first finding (one missing or differing object), also without `--apply`.
 Order: empty database + `app:drive:schema:apply` → host write stop and export → `import-0.9 --dryRun`, `import-0.9` →
 `import-objects` (`--dryRun` first) → `import-0.9 --verify` and `reconcile --verifyContent` → the host resets its feed
-cursor (new epoch) and lifts the stop. Exit codes: `import-0.9` 0 for IMPORTED / DRY_RUN / ALREADY_IMPORTED / VERIFIED,
+cursor (new epoch) and lifts the stop. Between `import-0.9` and the end of `import-objects` the files are listed, but
+D4, F7 and K15 answer 404 `CONTENT_OBJECT_MISSING` for every blob whose object is not copied yet. Exit codes: `import-0.9` 0 for IMPORTED / DRY_RUN / ALREADY_IMPORTED / VERIFIED,
 1 REFUSED; `import-objects` 1 when an object is missing, differs or fails, 2 for bad options. Format and options:
 `docs/operations.md` › Import of a 0.9 drive.
 
@@ -132,7 +136,10 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | 409 `BLOB_IN_USE` on K16 | a version or a working-copy entry still uses the blob |
 | 409 `CURSOR_FROM_OTHER_EPOCH` | the drive database was restored, moved, failed over (new timeline) or imported into; the host resets its feed cursor (client README › Restore drill) |
 | schema diff wants `DriveExternal*` or `Accounts` | `excludedTables` missing in the kernel's `database.php` |
-| reads answer 404 after a restore | `app:drive:reconcile` found the object missing (`STORE_OBJECT_MISSING`) |
+| 404 `CONTENT_OBJECT_MISSING` on D4, F7 or K15 | the file is listed but the store has no object for its released blob: after a restore (`app:drive:reconcile` lists them; `--apply` marks the blobs FAILED `STORE_OBJECT_MISSING`), or the object import of a 0.9 drive has not reached it yet (run or finish `app:drive:import-objects`). F7 / K15 reserved nothing |
+| 404 `CONTENT_TOO_LARGE` on D4 | the version is above the read's `maxBytes` (capped by `maxBytesRead`, default 16 MiB): read it through a delivery (E3) instead |
+| reads answer 404 after a restore (no `reasonCode`) | `app:drive:reconcile --apply` marked the blob FAILED (`STORE_OBJECT_MISSING`): no released content any more |
+| copy or import (F5, F7) answers 400 "Request contains invalid data" (`validationErrors`: `importSourceName` / `importProvider` "not a valid choice") | the service runs a client `mgamadeus/ddd-clouddrive` below 0.10.1 (a fixed list instead of the form check): update the image or the kernel's lock to 0.10.1 or later. A 400 on 0.10.1 means the name breaks the form (a letter, then letters, digits, `_`, `.`, `-`, at most 32) |
 | `app:drive:import-0.9` REFUSED "hold … rows that are not this export" | the drive database is not empty: import only into a new database (`--wipeTarget` on development) |
 | `app:drive:import-0.9` REFUSED "its space does not exist, and a version … points to" | a row of a deleted 0.9 space is still referenced; unreferenced ones and their history are left out by themselves (column "left out") |
 | `app:drive:import-objects` reports mismatched | the old object differs from the blob's size or sha256: nothing written; check the source prefix, then the old bucket |

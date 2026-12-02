@@ -3,21 +3,21 @@
 ## Unreleased
 
 First release: the drive as its own service, for hosts on `mgamadeus/ddd-clouddrive` 0.10. Needs `mgamadeus/ddd`
-3.53, PHP 8.3, PostgreSQL 15 or later built with ICU (`NULLS NOT DISTINCT`, the ICU collation `ddd_ci_ai`), an
-S3-compatible bucket and clamd. The feed epoch reads `pg_control_system()`, `pg_current_wal_insert_lsn()` and
-`pg_walfile_name()` on the primary (PUBLIC may execute them in a stock PostgreSQL; where revoked, the feed fails with
-an error naming the `GRANT EXECUTE` it needs).
+3.53, `mgamadeus/ddd-clouddrive` 0.10.1, PHP 8.3, PostgreSQL 15 or later built with ICU (`NULLS NOT DISTINCT`, the ICU
+collation `ddd_ci_ai`), an S3-compatible bucket and clamd. The feed epoch reads `pg_control_system()`,
+`pg_current_wal_insert_lsn()` and `pg_walfile_name()` on the primary (PUBLIC may execute them in a stock PostgreSQL;
+where revoked, the feed fails with an error naming the `GRANT EXECUTE` it needs).
 
-
-- **Fix:** a released file whose object is missing from the store (a restore, an object import still running) answers
-  404 `CONTENT_OBJECT_MISSING` on D4, F7 and K15 instead of "larger than … or not readable" (D4) or a 500 (F7, K15); a
-  version above `maxBytes` answers 404 `CONTENT_TOO_LARGE` with its size. F7 and K15 look at the source object before
-  they reserve quota or write a blob row. Imports keep the host's `importSourceName` and `importProvider` (the
-  validation is the client entity's, by form since `mgamadeus/ddd-clouddrive` with the matching fix: needs that client
-  release; before it every import from a host file source such as a media library was refused with 400).
 - **API** (`docs/api.md`, `docs/openapi.yaml`): 89 routes in 12 groups — contexts, spaces, nodes/lists/search,
   versions, content, uploads, bulk, two-step transfers, working copies, the change feed, the SYSTEM API, status,
   settings, probes and metrics. Unknown routes and wrong methods answer 404 / 405 JSON.
+- **Content that cannot be read:** a released file whose object is missing from the store (after a restore, or while
+  `app:drive:import-objects` has not reached it) answers 404 `CONTENT_OBJECT_MISSING` on D4, F7 and K15; F7 and K15
+  look at the source object before they reserve quota or write a blob row. D4 refuses a version above `maxBytes` with
+  404 `CONTENT_TOO_LARGE` naming its size. Both carry `reasonCode` (`DriveServiceNotFoundException`).
+- **Import origin:** `importSourceName` and `importProvider` of a write (F5, F7) are the host's names, checked by their
+  form only (`DriveFileVersion::IMPORT_NAME_PATTERN` of `mgamadeus/ddd-clouddrive` 0.10.1, this package's floor): an
+  import from any file source or connection provider of the host is accepted.
 - **Access:** service credentials NORMAL / READ_ONLY (`CLOUDDRIVE_SERVER_CREDENTIALS`, SHA-256 hashes; READ_ONLY
   writes nothing), EdDSA call contexts with `kid`, `cb` and registration from 6 KiB (A1), modes USER and SYSTEM.
 - **Bytes through the host:** byte routes `/drive-content/*` are internal (`DriveByteRoute`): the host's credential
