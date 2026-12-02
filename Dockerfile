@@ -10,25 +10,28 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
     APP_ENV=prod \
     APP_DEBUG=0
 
-# nginx; the PHP extensions (pdo_pgsql, intl, zip, opcache, pcntl for workers, imagick: Core's PhotoUtils and
-# RasterImageDecoder use Imagick only, never GD; the drive's own type detection reads magic bytes and needs neither);
+# nginx; the PHP extensions (pdo_pgsql, intl, zip, opcache, pcntl for workers, gd: a requirement of mgamadeus/ddd,
+# apcu: Core's default cache (class lists, reflection, the process-local cache),
+# imagick: Core's PhotoUtils and RasterImageDecoder use Imagick; the drive's own type detection reads magic bytes and needs neither);
 # LibreOffice (writer, calc, impress, no Java) and fonts for the PDF renditions; prlimit (util-linux) caps the
 # converter's address space; file/libmagic for content sniffing; bash for the `web` entrypoint
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        nginx ca-certificates curl unzip git util-linux file bash \
-        libpq-dev libicu-dev libzip-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
+        nginx ca-certificates curl unzip git util-linux procps file bash \
+        libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
         libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
         fonts-dejavu fonts-liberation2 fonts-noto-core fonts-crosextra-carlito fonts-crosextra-caladea \
-    && docker-php-ext-install -j"$(nproc)" pdo_pgsql intl zip opcache pcntl \
-    && pecl install imagick \
-    && docker-php-ext-enable imagick \
+    && docker-php-ext-configure gd --with-jpeg --with-freetype \
+    && docker-php-ext-install -j"$(nproc)" pdo_pgsql intl zip opcache pcntl gd \
+    && pecl install imagick apcu \
+    && docker-php-ext-enable imagick apcu \
     && php -r 'exit(class_exists("Imagick") && Imagick::queryFormats("PNG") !== [] ? 0 : 1);' \
-    && apt-get purge -y --auto-remove libpq-dev libicu-dev libzip-dev libmagickwand-dev \
-    && apt-get install -y --no-install-recommends libpq5 libicu72 libzip4 libmagickwand-6.q16-6 \
+    && apt-get purge -y --auto-remove libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev \
+    && apt-get install -y --no-install-recommends libpq5 libicu72 libzip4 libpng16-16 libjpeg62-turbo libfreetype6 libmagickwand-6.q16-6 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+# Composer 2.8: 2.9 refuses firebase/php-jwt 6.x (an advisory) which mgamadeus/ddd still requires
+COPY --from=composer:2.8 /usr/bin/composer /usr/bin/composer
 COPY docker/php.ini /usr/local/etc/php/conf.d/zz-clouddrive.ini
 # loaded after the base image's zz-docker.conf (alphabetical), whose `listen = 9000` would otherwise win
 COPY docker/php-fpm.conf /usr/local/etc/php-fpm.d/zzz-clouddrive.conf
@@ -42,7 +45,10 @@ WORKDIR /srv/clouddrive
 # writes composer.lock into the checkout; it is committed with every release (the image installs exactly it).
 FROM base AS lock
 COPY composer.json ./
-RUN composer update --no-install --no-interaction --no-scripts --no-plugins
+# ext-amqp / ext-redis: required by Core's AMQP and Redis messenger transports, which the service does not use (its
+# transports are Doctrine); ignored by name, never the whole platform
+RUN composer update --no-install --no-interaction --no-scripts --no-plugins \
+    --ignore-platform-req=ext-amqp --ignore-platform-req=ext-redis
 
 FROM scratch AS lock-file
 COPY --from=lock /srv/clouddrive/composer.lock /composer.lock
@@ -52,7 +58,8 @@ FROM base AS image
 # dependencies first (layer cache): exactly the committed lock; the released client and Core come from Packagist (no
 # path repositories here)
 COPY composer.json composer.lock ./
-RUN composer install --no-dev --no-scripts --no-autoloader --no-interaction --prefer-dist
+RUN composer install --no-dev --no-scripts --no-autoloader --no-interaction --prefer-dist \
+    --ignore-platform-req=ext-amqp --ignore-platform-req=ext-redis
 
 COPY . ./
 # the Doctrine models are shipped (ShippedDoctrineModelsTest); the generator runs once more so the image never
