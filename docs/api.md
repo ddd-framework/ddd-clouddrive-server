@@ -461,7 +461,10 @@ parameter `epoch`. J1 answers 409 `CURSOR_FROM_OTHER_EPOCH` (body: `error`, `rea
 when the sent `epoch` differs, and, with or without `epoch`, when the cursor's `txid` is not below the database's next
 transaction id (the database was set back). The host then starts its feed over: `after` absent, the new `epoch`,
 reconciling what it mirrors (its consumer is idempotent). Without this the host's cursor would lie in the future of a
-restored database and the feed would answer empty pages for good.
+restored database and the feed would answer empty pages for good. The service never answers an epoch without the
+timeline: where a provider revoked `pg_control_system()`, `pg_current_wal_insert_lsn()` or `pg_walfile_name()`, J1
+answers 500 with a message naming the missing `GRANT EXECUTE`; on a standby the WAL functions fail too (the service
+runs on the primary; docs/operations.md › Database).
 
 ## 4. Semantics callers must know
 

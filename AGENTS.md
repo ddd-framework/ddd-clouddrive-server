@@ -12,7 +12,7 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
 | `src/Presentation/Api/Server/CloudDrive/` | the 89 routes (`Drive*Controller`), DTOs, `Security/` (credentials, EdDSA context, operation keys, byte-route attribute, log redaction) |
 | `src/Domain/CloudDrive/Entities/Server/` | server entities and value objects (derived from the client's, `Server` in every layer) |
 | `src/Domain/CloudDrive/Repo/DB/Server/` | repositories and shipped Doctrine models |
-| `src/Domain/CloudDrive/Services/Server/` | the services (spaces, nodes, versions, blobs, working copies, changes/feed, transfers, maintenance, reconcile) |
+| `src/Domain/CloudDrive/Services/Server/` | the services (spaces, nodes, versions, blobs, working copies, changes/feed and its epoch, transfers, maintenance, reconcile, import of a 0.9 drive and its objects) |
 | `src/Symfony/Commands/CloudDrive/` | `app:drive:*` |
 | `config/` | module config (`CloudDrive.Server.settings`) and `services.yaml` (client id → server class map) |
 | `app/` | reference kernel: `config/app/Base/Repo/database.php` (excludedTables), Symfony config, `public/index.php` |

@@ -3,7 +3,10 @@
 ## Unreleased
 
 First release: the drive as its own service, for hosts on `mgamadeus/ddd-clouddrive` 0.10. Needs `mgamadeus/ddd`
-3.53, PHP 8.3, PostgreSQL, an S3-compatible bucket and clamd.
+3.53, PHP 8.3, PostgreSQL 15 or later built with ICU (`NULLS NOT DISTINCT`, the ICU collation `ddd_ci_ai`), an
+S3-compatible bucket and clamd. The feed epoch reads `pg_control_system()`, `pg_current_wal_insert_lsn()` and
+`pg_walfile_name()` on the primary (PUBLIC may execute them in a stock PostgreSQL; where revoked, the feed fails with
+an error naming the `GRANT EXECUTE` it needs).
 
 - **API** (`docs/api.md`, `docs/openapi.yaml`): 89 routes in 12 groups — contexts, spaces, nodes/lists/search,
   versions, content, uploads, bulk, two-step transfers, working copies, the change feed, the SYSTEM API, status,

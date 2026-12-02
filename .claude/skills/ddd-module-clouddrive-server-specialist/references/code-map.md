@@ -124,4 +124,6 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 
 ## Commands (`src/Symfony/Commands/CloudDrive/`)
 
-`DriveSchemaApply` (`app:drive:schema:apply`) and the other `app:drive:*` commands of `docs/operations.md` › Commands.
+`DriveSchemaApply` (`app:drive:schema:apply`), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`
+(`app:drive:import-objects`), `DriveReconcile` (`app:drive:reconcile`, `--verifyContent`) and the other `app:drive:*`
+commands of `docs/operations.md` › Commands.

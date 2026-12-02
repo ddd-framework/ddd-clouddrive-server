@@ -13,12 +13,18 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
   link and no CORS.
 - **Operations:** environment, keys, roles of the image, probes, workers, schema, pooler, monitoring, commands, store
   probe, limits: [docs/operations.md](docs/operations.md).
+- **Moving a 0.9 drive in:** a host that ran the embedded drive (client 0.9) exports it, `app:drive:import-0.9` writes
+  it into the empty database in one transaction and `app:drive:import-objects` copies the bucket, sha256-checked:
+  [docs/operations.md](docs/operations.md) › Import of a 0.9 drive.
+- **Change feed epoch** `<system identifier>.<timeline>.<restore generation>`: a move to another cluster, a failover or
+  point-in-time recovery, a restore in place (`app:drive:feed:new-epoch`) and an import each make the hosts' feeds
+  start over ([docs/api.md](docs/api.md) › 3.4).
 
 ## Requirements
 
 - PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 3.53, `mgamadeus/ddd-clouddrive` 0.10
-- PostgreSQL (the service's own database; the database owner role is enough, no superuser); a transaction pooler such
-  as PgBouncer is supported
+- PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
+  superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported
 - an S3-compatible bucket for the service alone (`app:drive:store-probe` checks it)
 - clamd beside the service (not in the image)
 - for Office renditions: LibreOffice (in the image)

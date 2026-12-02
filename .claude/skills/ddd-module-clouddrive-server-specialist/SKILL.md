@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs and extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image ghcr.io/ddd-framework/ddd-clouddrive-server (nginx, php-fpm, LibreOffice; clamd beside), own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest, drive_ingest_bulk, drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, X-App-Release, PgBouncer, graceful stop, credentials NORMAL and READ_ONLY, EdDSA contexts (kid, cb), operation keys, tokens and secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, the schema diff wants DriveExternal tables, a restore left objects missing, or a worker does not drain."
+description: "Installs, runs and extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image (nginx, php-fpm, LibreOffice; clamd beside), own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest, drive_ingest_bulk, drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects (0.9 migration), probes, /metrics, X-App-Release, PgBouncer, graceful stop, credentials NORMAL and READ_ONLY, EdDSA contexts (kid, cb), operation keys, tokens and secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, moving a 0.9 drive in, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, the schema diff wants DriveExternal tables, a restore or failover, objects missing, or a worker does not drain."
 metadata:
   author: mgamadeus
   version: 0.1.0
@@ -22,8 +22,10 @@ code rules, [references/code-map.md](references/code-map.md) the classes.
 nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-fpm`, `nginx`, `web` for a local run,
 `php app/bin/console …` for workers and jobs).
 
-1. Create an own PostgreSQL database and role (owner of the database; no superuser needed), a pooler pool where one
-   exists, a bucket, and run clamd beside the service.
+1. Create an own PostgreSQL database (15 or later, built with ICU: `NULLS NOT DISTINCT` on the `DriveNodes` name
+   index, the ICU collation `ddd_ci_ai`) and role (owner of the database; no superuser needed; the epoch's
+   `pg_control_system()`, `pg_current_wal_insert_lsn()`, `pg_walfile_name()` executable, as by default), a pooler
+   pool where one exists, a bucket, and run clamd beside the service.
 2. Set the environment of `docs/operations.md` › Environment of the service: database (pooled and direct host),
    `OBJECT_STORAGE_CLOUDDRIVE_*`, `CLOUDDRIVE_SERVER_CREDENTIALS` (SHA-256 hashes), `CLOUDDRIVE_SERVER_CONTEXT_KEYS`
    (Ed25519 public keys), `CLOUDDRIVE_SERVER_TOKEN_SECRET`, `CLOUDDRIVE_CLAMD_ADDRESS`, `CLOUDDRIVE_TRUSTED_PROXIES`.
@@ -43,7 +45,7 @@ import the package's `config/services.yaml` (client class → server class map; 
 client class). Copy from `app/config/`: `app/Base/Repo/database.php` (the whole `excludedTables` list: a module cannot
 bring it), `app/Common/Workers.php` (`definitionFile`), the Messenger transports (`drive-doctrine://`, `use_notify`
 off) and routes of `symfony/default/`. The kernel tests (`ExcludedTablesTest`, `WorkerDefinitionFileTest`) show what
-must hold. PostgreSQL only.
+must hold. PostgreSQL 15 or later only.
 
 **excludedTables.** The service's schema is its drive tables, `messenger_messages` and `Worker*`. The reference kernel
 leaves out (by entity class) the client's mirror tables (`DriveExternalSpaces`, `DriveExternalItems`,
@@ -87,8 +89,12 @@ out and named (`findSkippedRows()`); a version or entry pointing to one refuses 
 `app:drive:import-objects --sourceStore=<name>` (`DriveObjectImportService`) streams the objects from the old bucket,
 sha256-checked (`--dryRun` by HEAD only, a progress line every 100 blobs and 30 s, `--shard=i/n` for processes side
 by side; a bucket can be copied ahead, the window copies the difference). `app:drive:reconcile --verifyContent` checks
-every object and exits 1 already on the first finding (one missing or differing object), also without `--apply`. Format,
-order and options: `docs/operations.md` › Import of a 0.9 drive.
+every object and exits 1 already on the first finding (one missing or differing object), also without `--apply`.
+Order: empty database + `app:drive:schema:apply` → host write stop and export → `import-0.9 --dryRun`, `import-0.9` →
+`import-objects` (`--dryRun` first) → `import-0.9 --verify` and `reconcile --verifyContent` → the host resets its feed
+cursor (new epoch) and lifts the stop. Exit codes: `import-0.9` 0 for IMPORTED / DRY_RUN / ALREADY_IMPORTED / VERIFIED,
+1 REFUSED; `import-objects` 1 when an object is missing, differs or fails, 2 for bad options. Format and options:
+`docs/operations.md` › Import of a 0.9 drive.
 
 ## Request pipeline
 
@@ -130,6 +136,7 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | `app:drive:import-0.9` REFUSED "hold … rows that are not this export" | the drive database is not empty: import only into a new database (`--wipeTarget` on development) |
 | `app:drive:import-0.9` REFUSED "its space does not exist, and a version … points to" | a row of a deleted 0.9 space is still referenced; unreferenced ones and their history are left out by themselves (column "left out") |
 | `app:drive:import-objects` reports mismatched | the old object differs from the blob's size or sha256: nothing written; check the source prefix, then the old bucket |
+| J1 answers 500 naming `GRANT EXECUTE ON FUNCTION` | the provider revoked `pg_control_system()`, `pg_current_wal_insert_lsn()` or `pg_walfile_name()` from PUBLIC: grant them to the service's role; or the service points at a standby |
 | a host halts with `CURSOR_FROM_OTHER_EPOCH` after an import | expected: the import starts a new epoch; the host runs `app:clouddrive:feed:reset-cursor --to-start` |
 | blobs stay `SCAN_FAILED` | clamd unreachable or signatures older than 72 h; maintenance rescans |
 | messages wait, `drive_failed` > 0 | no consumer for the transport, or a job failed three times: `messenger:failed:show` |
