@@ -26,7 +26,6 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceForbiddenException;
 use DDD\Presentation\Base\Dtos\ObjectStorageStreamResponseDto;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
-use Throwable;
 
 /**
  * The byte answers of the service (docs/api.md E4, K12, I19): streamed from the store, never buffered, with ranges,
@@ -210,19 +209,17 @@ class DriveContentStreamsService extends Service
         $response->setPrivate();
     }
 
-    /** VIEWED / DOWNLOADED, once per reader, file, version and kind within `accessEventDedupSeconds`; never fails the fetch */
+    /**
+     * VIEWED / DOWNLOADED, once per reader, file, version and kind within `accessEventDedupSeconds`. Recorded before a
+     * byte is sent: an access that cannot be recorded fails the fetch.
+     */
     protected function recordAccess(DriveNode $driveNode, DriveContentDelivery $driveContentDelivery, DriveDeliveryToken $driveDeliveryToken): void
     {
         $driveContentGrant = new DriveContentGrant();
         $driveContentGrant->purpose = $driveContentDelivery->purpose;
         $driveContentGrant->driveNodeId = $driveContentDelivery->driveNodeId;
         $driveContentGrant->driveFileVersionId = $driveContentDelivery->driveFileVersionId;
-        try {
-            $this->getDriveActivityEventsService()->recordContentAccess($driveNode, $driveContentGrant, $this->getDriveSpacesService()->getCurrentAudience(), $driveDeliveryToken->onBehalfOfPrincipalKey);
-        } catch (Throwable $throwable) {
-            // the access record is a log: a failing record never blocks the download, but it is reported
-            DDDService::instance()->getLogger()->warning('[CloudDriveServer] access record failed', ['reason' => $throwable::class]);
-        }
+        $this->getDriveActivityEventsService()->recordContentAccess($driveNode, $driveContentGrant, $this->getDriveSpacesService()->getCurrentAudience(), $driveDeliveryToken->onBehalfOfPrincipalKey);
     }
 
     /**

@@ -9,6 +9,7 @@ use DDD\Domain\Base\Entities\LazyLoad\LazyLoadRepo;
 use DDD\Domain\Base\Repo\DB\Database\DatabaseColumn;
 use DDD\Domain\Base\Repo\DB\Database\DatabaseIndex;
 use DDD\Domain\CloudDrive\Entities\Activities\DriveActivityEvent as ClientDriveActivityEvent;
+use DDD\Domain\CloudDrive\Services\Server\DriveActivityEventsService;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Activities\DBDriveActivityEvent;
 use DDD\Infrastructure\Traits\Serializer\Attributes\HideProperty;
 use DDD\Presentation\Base\OpenApi\Attributes\Ignore;
@@ -26,6 +27,9 @@ use Symfony\Component\Validator\Constraints\Length;
 class DriveActivityEvent extends ClientDriveActivityEvent
 {
     use DriveServerEntityTrait;
+
+    /** The client names a service it does not ship; without one, `insert()` writes nothing and returns null */
+    public const string SERVICE_NAME = DriveActivityEventsService::class;
 
     /** @var string|null Who acted (principal key) */
     #[Length(max: 191)]

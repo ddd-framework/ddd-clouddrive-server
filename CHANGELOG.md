@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Activity is recorded again: accesses (`VIEWED`, `DOWNLOADED` with `clientIp`), host events (C15) and the context of
+  changes were never written. The server's `DriveActivityEvent` / `DriveActivityEvents` name the server's
+  `DriveActivityEventsService` (`SERVICE_NAME`; the client's names a class it does not ship, so `insert()` answered
+  null), and the per-process check of the table and the `clientIp` column is gone (on PostgreSQL the schema manager
+  lists the mixed-case names quoted, so the check never found them). The activity table is part of the schema: a
+  missing table or column, or a failed write, fails the call (a fetch records its access before the first byte)
+  instead of leaving it unrecorded. `tests/Kernel/EntityServiceResolutionTest.php` checks that every persisted
+  server entity resolves its service.
 - Uploads by attempt: every single PUT (F3, I16) writes an object of its own (`<space>/uploads/<blob id>-<random>`)
   and becomes the content only by a compare and set while the blob is still UPLOADING (else 409 `UPLOAD_COMPLETED`, its object
   deleted); the completion locks the blob row. `app:drive:maintain` deletes attempt objects no row points at (only

@@ -260,7 +260,7 @@ class DriveChangesService extends EntitiesService
     public function findCreationOnBehalfOfPrincipalKeys(array $driveNodeIds): array
     {
         $driveNodeIds = array_values(array_unique(array_filter(array_map('intval', $driveNodeIds))));
-        if ($driveNodeIds === [] || !$this->getDriveActivityEventsService()->isActivityTableAvailable()) {
+        if ($driveNodeIds === []) {
             return [];
         }
         $repoClass = $this->getEntitySetRepoClassInstance();
