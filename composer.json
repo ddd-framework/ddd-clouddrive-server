@@ -18,8 +18,8 @@
         "php": ">=8.3",
         "async-aws/s3": "^2.0 || ^3.0",
         "enshrined/svg-sanitize": "^0.21 || ^1.1",
-        "mgamadeus/ddd": "^3.53.0",
-        "mgamadeus/ddd-clouddrive": "^0.10.1",
+        "mgamadeus/ddd": "^3.53.2",
+        "mgamadeus/ddd-clouddrive": "^0.10.2",
         "symfony/doctrine-messenger": "7.4.*"
     },
     "require-dev": {
