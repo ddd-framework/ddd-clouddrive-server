@@ -21,6 +21,10 @@
         {
             "pattern": "DriveExternalRenditions",
             "reason": "a table name of the client's mirror entities, excluded here"
+        },
+        {
+            "pattern": "app:clouddrive:feed:reset-cursor",
+            "reason": "a console command of the client package mgamadeus/ddd-clouddrive, run on the host"
         }
     ]
 }

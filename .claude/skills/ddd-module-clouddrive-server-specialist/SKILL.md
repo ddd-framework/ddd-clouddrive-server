@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs and extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image ghcr.io/ddd-framework/ddd-clouddrive-server (nginx, php-fpm, LibreOffice; clamd beside), own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest, drive_ingest_bulk, drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, probes, /metrics, X-App-Release, PgBouncer, graceful stop, credentials NORMAL and READ_ONLY, EdDSA contexts (kid, cb), operation keys, tokens and secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, the schema diff wants DriveExternal tables, a restore left objects missing, or a worker does not drain."
+description: "Installs, runs and extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image ghcr.io/ddd-framework/ddd-clouddrive-server (nginx, php-fpm, LibreOffice; clamd beside), own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest, drive_ingest_bulk, drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, X-App-Release, PgBouncer, graceful stop, credentials NORMAL and READ_ONLY, EdDSA contexts (kid, cb), operation keys, tokens and secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, the schema diff wants DriveExternal tables, a restore left objects missing, or a worker does not drain."
 metadata:
   author: mgamadeus
   version: 0.1.0
@@ -73,10 +73,22 @@ ignored by the diff, never dropped.
 The client `mgamadeus/ddd-clouddrive` 0.10 holds the entity classes and every host-side part (service client, call
 context provider, outbox, feed consumer, mirror tables of connected drives, screens, agent part). This package derives
 each persisted client entity under `Entities\Server\` and binds it to the service's database; no class is shipped by
-both packages (`tests/ModuleNamespacesTest`). A host on client 0.9 upgrades by the client README › "Upgrade from 0.9":
-the drive's tables and bucket move into the service (same table names), then `app:drive:schema:apply` adds the new
-columns; `--allowDestructive` drops the unused `DriveSpaces.accountId` and its foreign key. A fresh service starts with
-an empty database.
+both packages (`tests/ModuleNamespacesTest`). A host on client 0.9 moves its drive into a fresh service with
+the import below (the host's side: client README › "Upgrade from 0.9"). A fresh service starts with an empty database.
+
+## Import of a 0.9 drive
+
+A host of the embedded drive (client 0.9) exports its eight drive tables and its anchors (space key, scope keys, owner
+per space) as one file; `app:drive:import-0.9` (`DriveLegacyImportService`) checks it and writes it in one
+transaction into the empty database (ids and storage keys unchanged, account ids to principal keys, `spaceSeq` per
+space, imported history out of the global feed, a new feed epoch as marker, sequences past the highest id; `--dryRun`,
+`--verify`, idempotent by its marker). Rows of a deleted 0.9 space that are history or that nothing points to are left
+out and named (`findSkippedRows()`); a version or entry pointing to one refuses the import.
+`app:drive:import-objects --sourceStore=<name>` (`DriveObjectImportService`) streams the objects from the old bucket,
+sha256-checked (`--dryRun` by HEAD only, a progress line every 100 blobs and 30 s, `--shard=i/n` for processes side
+by side; a bucket can be copied ahead, the window copies the difference). `app:drive:reconcile --verifyContent` checks
+every object and exits 1 already on the first finding (one missing or differing object), also without `--apply`. Format,
+order and options: `docs/operations.md` › Import of a 0.9 drive.
 
 ## Request pipeline
 
@@ -115,6 +127,10 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | 409 `CURSOR_FROM_OTHER_EPOCH` | the drive database was restored or moved; the host resets its feed cursor (client README › Restore drill) |
 | schema diff wants `DriveExternal*` or `Accounts` | `excludedTables` missing in the kernel's `database.php` |
 | reads answer 404 after a restore | `app:drive:reconcile` found the object missing (`STORE_OBJECT_MISSING`) |
+| `app:drive:import-0.9` REFUSED "hold … rows that are not this export" | the drive database is not empty: import only into a new database (`--wipeTarget` on development) |
+| `app:drive:import-0.9` REFUSED "its space does not exist, and a version … points to" | a row of a deleted 0.9 space is still referenced; unreferenced ones and their history are left out by themselves (column "left out") |
+| `app:drive:import-objects` reports mismatched | the old object differs from the blob's size or sha256: nothing written; check the source prefix, then the old bucket |
+| a host halts with `CURSOR_FROM_OTHER_EPOCH` after an import | expected: the import starts a new epoch; the host runs `app:clouddrive:feed:reset-cursor --to-start` |
 | blobs stay `SCAN_FAILED` | clamd unreachable or signatures older than 72 h; maintenance rescans |
 | messages wait, `drive_failed` > 0 | no consumer for the transport, or a job failed three times: `messenger:failed:show` |
 | `app:workers:check` reports `DEFINITION_FILE_MISSING` | an own kernel without `app/Common/Workers.php` `definitionFile` |

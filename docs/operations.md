@@ -124,9 +124,9 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
 - The Doctrine models are committed in the package (`src/Domain/CloudDrive/Repo/DB/Server/**/DB*Model.php`, guarded by
   `ShippedDoctrineModelsTest`); the checkout needs no generation step. The image regenerates them at build.
 - Data: a new deployment starts with an empty database. A host that ran the drive inside its application (client
-  0.9) moves the drive's tables and bucket into the service as part of its upgrade (client README › "Upgrade from 0.9";
-  the service keeps the table names); the package ships no copy tool. Then `app:drive:schema:apply` adds the columns of
-  this release, and `--allowDestructive` drops the unused `DriveSpaces.accountId` (Database, below).
+  0.9) moves its drive into the service with the import below (Import of a 0.9 drive: `app:drive:import-0.9`,
+  `app:drive:import-objects`), into a database the service's schema job has set up; client README › "Upgrade from
+  0.9" is the host's side.
 
 ## Database
 
@@ -217,11 +217,114 @@ proxy and monitoring to port 8080; nothing else.
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release |
 | `app:drive:maintain [--dryRun]` | the maintenance loop: trash and expiry, retention, rescans, blob sweep, upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers |
-| `app:drive:reconcile [--apply] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, reads answer 404). Checks object by object (`HEAD`), never lists the bucket. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
+| `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
+| `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive) |
+| `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s (below) |
 | `app:drive:feed:new-epoch [--reason=…]` | after a restore of the drive database in place: starts a new restore generation, so every host's feed cursor from before answers 409 `CURSOR_FROM_OTHER_EPOCH` and the host starts its feed over (docs/api.md 3.4); without `--reason` prints the current epoch. A restore into another cluster changes the epoch by itself (system identifier); a cursor beyond the database's newest transaction is refused in any case |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
 | `app:drive:backfill-content-types` | one-off type detection of older blobs |
+
+## Import of a 0.9 drive
+
+A host that ran the embedded drive (ddd-clouddrive 0.9: the drive tables in its own database, the objects in its own
+bucket) moves its drive into the service in a short write stop. The data stays as it is: ids, storage keys, names,
+versions, history. Three commands of the service and one export of the host:
+
+1. **Export (host).** The host writes one JSON file, format `ddd-clouddrive-0.9-export` version 1
+   (`DriveLegacyExportBundle`), read in one snapshot (`REPEATABLE READ`, read only):
+   - `tables`: the rows of the eight 0.9 tables `DriveSpaces`, `DriveNodes`, `DriveFileVersions`, `DriveBlobs`,
+     `DriveChangeEvents`, `DriveActivityEvents`, `DriveWorkingCopies`, `DriveWorkingCopyEntries`, each row with exactly
+     the 0.9 columns (`DriveLegacyImportService::LEGACY_TABLE_COLUMNS`; an empty table is `[]`). The mirror tables
+     `DriveExternal*` stay with the host.
+   - `spaceAnchors`: per space the host's `spaceKey`, `scopeKeys` and optionally `ownerPrincipalKey`
+     (`DriveLegacySpaceAnchor`). A space without an anchor gets no key and no scope key (only unrestricted callers
+     reach it).
+   - `accountPrincipalKeyPrefix` (default `account:`): the 0.9 account ids (`accountId`, `createdByAccountId`,
+     `trashedByAccountId`, `authorAccountId`, `onBehalfOfAccountId`, `actorAccountId`) become `<prefix><id>`; a space's
+     owner is the anchor's `ownerPrincipalKey`, else its `accountId`.
+   - `sourceDatabase`, `exportedAt`.
+   The file holds names, paths and tags of the drive: a dump. Keep it `0600`, never in a log, delete it after the
+   cut-over (keep its sha256).
+2. **`app:drive:import-0.9 <file> --dryRun`, then without `--dryRun`** (`DriveLegacyImportService`). Checks before
+   writing: the format, the exact columns, unique ids, the references the service relies on (nodes in their space
+   below a parent of the same space, every space's root, versions on existing nodes and blobs, blobs and working
+   copies in existing spaces, entries on their working copy and staged blob), anchors on existing spaces with unique
+   keys and valid scope keys; with `--expectSourceDatabase` the host database the file names. **Rows of a deleted
+   space** (0.9 had no foreign keys; `driveSpaceId` names no space of the export) are left out and named with count and
+   ids (`DriveLegacyImportService::findSkippedRows()`, column "left out"): change and activity events always (history),
+   blobs that no version and no working copy entry points to, nodes that no space root, version, entry or imported node
+   points to, working copies without entries. A version or working copy entry of such a space, or one that points to
+   such a row, refuses the import. Events of an existing space that name a purged node stay. `--verify`,
+   `import-objects` and `reconcile` see only the imported rows: a left-out blob is neither copied nor missing. Then ONE
+   transaction (`SET LOCAL lock_timeout`, a transaction advisory lock, `LOCK TABLE … IN EXCLUSIVE MODE`: writes of a running
+   service wait, reads go on):
+   - the service's drive tables must be empty, or hold exactly this export (its marker: then nothing is written and the
+     command verifies, outcome `ALREADY_IMPORTED`); anything else is refused;
+   - every row with its id; account ids to principal keys; anchors to `spaceKey`, `ownerPrincipalKey` and
+     `DriveSpaceScopeKeys`; a blob's `multipartUploadId` is dropped (an upload of the old bucket cannot be finished
+     here; UPLOADING blobs are swept when they expire);
+   - the change events get their gapless `spaceSeq` per space in id order and the space its `changeSeq`; a working
+     copy's 0.9 cursor (an event id) becomes the `spaceSeq` of that event; `txid` stays NULL, so the imported history is
+     in the node history but never in the global feed (J1): a host's consumer starts with the first change made in the
+     service;
+   - a new restore generation with the reason `import-0.9 sha256:<sha256 of the file>` (the marker): the feed epoch
+     changes, every host cursor from before answers 409 `CURSOR_FROM_OTHER_EPOCH`;
+   - the identity sequences are set to the highest imported id (the next row gets the next id).
+   A database error rolls everything back. `--dryRun` writes all rows, lets the database check every constraint, and
+   rolls back (sequences and epoch unchanged). Exit 0 for `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 for
+   `REFUSED` (nothing written). The output names ids, keys and counts, never names or paths.
+3. **`app:drive:import-objects --sourceStore=<name> [--dryRun]`** (`DriveObjectImportService`). The old bucket as a
+   named store of its own, configured only by environment: `OBJECT_STORAGE_<NAME>_{DRIVER,ENDPOINT,REGION,BUCKET,
+   PREFIX,ACCESS_KEY,SECRET_KEY,PATH_STYLE,HTTP_VERSION}` (read-only keys suffice; the old store's prefix, e.g. a
+   workspace's). Every blob row by id: an object the drive's store already holds with the blob's size is present
+   (`--verifyExisting`: also its sha256); otherwise the source object is streamed to a temporary file, compared with
+   the blob's size and sha256 and only then written (never over an existing object), then its size read back. States
+   RELEASED, PENDING, STAGED, SCAN_FAILED need their object (missing = reported); BLOCKED and FAILED are copied when
+   present; UPLOADING and PURGING are skipped. The derived objects (`.rendition.pdf`, `.rendition.failed`,
+   `.sanitized.svg`) come along when the source holds them. Both stores may belong to different providers or
+   projects: nothing is copied on the server side. Idempotent; exit 1 when an object is missing, differs or fails. The
+   same copy by an external tool (rclone) is equally valid; `reconcile --verifyContent` checks either.
+   - `--dryRun` reads no object: HEAD on target and source, existence and size against the blob; the sha256 is
+     compared at the real run (so a dry run takes seconds per thousand blobs, not the transfer time).
+   - A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs, <bytes> copied, <rate>/s,
+     <seconds> s`): the output never stays silent long enough for an idle `kubectl exec` to drop. For a long run start
+     it detached anyway (a Job, or `nohup … > file`).
+   - `--shard=<index>/<count>` copies only the blobs whose id modulo count is index: n processes with 0/n … n-1/n run
+     side by side, each an idempotent run of its own part with its own report.
+   - **Copy ahead of the write stop.** A blob's main object never changes under its key (`<spaceId>/<yyyy>/<blobId>-
+     <random>`, written once when the upload completes), and the command skips every object the target holds with the
+     blob's size. So a large bucket can be copied before the stop and the window copies only the difference. The
+     command reads its blob rows from the drive database, which the import fills only in the window: copy ahead with an
+     external tool (`rclone copy` of the old prefix into the drive's prefix, two credential sets), then run
+     `import-objects` in the window. Three limits: objects deleted in the old bucket after the copy ahead (a purge, a
+     deletion on request) stay in the drive's bucket without a blob row, and nothing sweeps them (remove them, e.g.
+     `rclone sync` in the window, or copy ahead not at all when deletions must be honoured at once); a derived
+     `.rendition.failed` copied ahead may be stale if the source retried the conversion meanwhile (the window run does
+     not replace present derived objects); `--verifyExisting` (reads every object) or `reconcile --verifyContent` proves
+     the copied-ahead objects.
+4. **Checks.** `app:drive:import-0.9 <file> --verify` (every exported row with its compared columns, the anchors'
+   scope keys, sequences past the highest id, the marker; read only), `app:drive:reconcile --verifyContent` (every
+   object's size and sha256; exit 1 already on the first finding), the host's own check of its link rows against the
+   service.
+5. **The host** switches its client on, resets its feed consumer (`app:clouddrive:feed:reset-cursor --to-start`, the
+   epoch changed) and lifts its write stop.
+
+`--wipeTarget=<database name>` (development only): empties the drive tables, operation keys, registered contexts,
+transfers and queued messages of the service's database in the same transaction before the import; refused unless the
+name equals `current_database()`. Objects of the emptied rows stay in the bucket (new storage keys never collide: they
+carry a random part). Never on production: production imports into a new, empty database.
+
+Classes (`src/Domain/CloudDrive/Entities/Server/Imports/`): the file is a `DriveLegacyExportBundle` with its
+`DriveLegacyExportTables` (one `DriveLegacyExportTable` per 0.9 table) and `DriveLegacySpaceAnchors`; the import and
+the verification answer a `DriveLegacyImportReport` (outcome, lines, problems, epoch before and after, a
+`DriveLegacyImportTableCounts` set of `DriveLegacyImportTableCount`: exported rows, imported by id, rows in the
+service's table); the object copy answers a `DriveObjectImportReport` (counters and lines);
+`DriveObjectImportService::buildStoredObjectDigest()` gives a `DriveStoredObjectDigest` (size, sha256) of a stored
+object, streamed, also for `reconcile --verifyContent`.
+
+Size: the import holds the file in memory (`memory_limit` 1 GiB): fine for thousands of nodes, not for millions.
+Proved by `tests/Integration/LegacyImportTest.php`, directly and through PgBouncer in transaction mode.
 
 ## Store probe (choosing a bucket provider)
 

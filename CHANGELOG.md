@@ -37,11 +37,22 @@ First release: the drive as its own service, for hosts on `mgamadeus/ddd-clouddr
   shared bucket.
 - **Commands:** `app:drive:schema:apply` (extensions `pg_trgm` and `unaccent` as database owner, collation, functions,
   tables, Messenger table; `--dryRun` in a rolled-back transaction; drops only with `--allowDestructive`),
-  `app:drive:maintain`, `app:drive:reconcile`, `app:drive:store-probe` (checks a bucket's guarantees: conditional
+  `app:drive:maintain`, `app:drive:reconcile` (`--verifyContent` reads every object and compares size and sha256;
+  exit 1 already on the first finding, with or without `--apply`), `app:drive:store-probe` (checks a bucket's guarantees: conditional
   PUT, copy and multipart completion, HEAD, ranged GET, delete, versioning with expiring old versions, no object
   lock), `app:drive:feed:new-epoch`, `app:drive:spaces:create`, `app:drive:backfill-content-types`.
 - **Schema:** `excludedTables` leaves out the client's mirror and host tables (`DriveExternal*`,
   `DriveOutboxEntries`, `DriveFeedConsumerCursors`) and the Core tables the service does not use (`Accounts` included:
-  a space's owner is `ownerPrincipalKey`). A database taken over from a client 0.9 host drops
-  `DriveSpaces.accountId` with `--allowDestructive`. `app/config/app/CloudDrive/Server/` is the mount point of the
-  host's configuration files.
+  a space's owner is `ownerPrincipalKey`). `app/config/app/CloudDrive/Server/` is the mount point of the host's
+  configuration files.
+- **Import of a 0.9 drive** (`docs/operations.md` › Import of a 0.9 drive): a host of the embedded drive exports its
+  eight drive tables and its anchors (format `ddd-clouddrive-0.9-export` 1); `app:drive:import-0.9 <file>` checks the
+  file and writes it in one transaction into the empty drive database — ids and storage keys unchanged, account ids
+  to principal keys, anchors to space keys and scope keys, gapless `spaceSeq` / `changeSeq` per space, working-copy
+  cursors converted, the imported history out of the global feed, a new feed epoch with the export's marker
+  (idempotent: a second run verifies), sequences past the highest id; `--dryRun` (written and rolled back),
+  `--verify`, `--expectSourceDatabase`, `--wipeTarget` (development). Rows of a deleted 0.9 space (no foreign keys in
+  0.9) that are history or that nothing points to are left out and named; a version or working copy entry that points
+  to one refuses the import. `app:drive:import-objects --sourceStore=<name>` streams the blob objects (and their
+  derived objects) from another store, each checked against size and sha256 before the write; `--dryRun` by HEAD
+  only, a progress line every 100 blobs and every 30 s, `--shard=<index>/<count>` for processes side by side.

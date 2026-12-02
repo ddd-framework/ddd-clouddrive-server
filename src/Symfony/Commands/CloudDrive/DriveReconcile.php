@@ -15,7 +15,8 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * After a restore of the database or the bucket: lists the blobs whose object is missing in the store (with their
- * versions and nodes); `--apply` marks them FAILED (`STORE_OBJECT_MISSING`). Runs as SYSTEM.
+ * versions and nodes); `--verifyContent` also reads every present object and compares size and sha256; `--apply` marks
+ * them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`). Runs as SYSTEM. Exit 1 when a blob is missing or differs.
  */
 #[AsCommand(name: 'app:drive:reconcile', description: 'Checks every blob against the store after a restore (report; --apply marks the missing ones)')]
 class DriveReconcile extends Command
@@ -23,6 +24,7 @@ class DriveReconcile extends Command
     protected function configure(): void
     {
         $this->addOption('apply', null, InputOption::VALUE_NONE, 'Mark blobs without their object FAILED (STORE_OBJECT_MISSING)');
+        $this->addOption('verifyContent', null, InputOption::VALUE_NONE, 'Read every present object and compare its size and sha256 with the blob (after an import of objects)');
         $this->addOption('maxBlobs', null, InputOption::VALUE_REQUIRED, 'Stop after this many blobs', '100000');
     }
 
@@ -32,9 +34,11 @@ class DriveReconcile extends Command
         $symfonyStyle = new SymfonyStyle($input, $output);
         /** @var DriveReconcileService $driveReconcileService */
         $driveReconcileService = DDDService::instance()->getService(DriveReconcileService::class);
-        foreach ($driveReconcileService->reconcileBlobObjects((bool)$input->getOption('apply'), max(1, (int)$input->getOption('maxBlobs'))) as $resultLine) {
+        $resultLines = $driveReconcileService->reconcileBlobObjects((bool)$input->getOption('apply'), max(1, (int)$input->getOption('maxBlobs')), (bool)$input->getOption('verifyContent'));
+        foreach ($resultLines as $resultLine) {
             $symfonyStyle->text($resultLine);
         }
-        return Command::SUCCESS;
+        // one line per blob found wrong, then the summary
+        return count($resultLines) > 1 ? Command::FAILURE : Command::SUCCESS;
     }
 }
