@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **`app:drive:reconcile` shows its progress:** a line every 100 blobs and every 30 s with the blobs checked of the
+  total, the findings so far and, with `--verifyContent`, the bytes read and the rate (`DriveReconcileReport`;
+  `DriveReconcileService::reconcileBlobObjects()` takes an optional output). A long `--verifyContent` run no longer
+  stays silent until its end.
+- **`app:drive:import-objects` looks up derived objects in the source first** (rendition, its failure marker, the
+  sanitised SVG copy): an object the source lacks costs one HEAD and the drive's store is not asked; one present in
+  both is counted as already present (`presentDerivedObjects`). A store error on a derived object is counted on its
+  own (`failedDerivedObjects`, exit 1) and no longer counts its blob as failed.
+- **`app:drive:import-objects` summary counts blobs and objects apart:** `N blobs checked: <copied>, <present>,
+  <skipped>, <missing>, <mismatched>, <failed>; M objects copied (K derived), …` instead of one mixed total
+  (`DriveObjectImportReport::copiedDerivedObjects`, `countCopiedBlobObjects()`). A script that parsed the old summary
+  line adapts to the new form.
+
 ## 0.1.0
 
 First release: the drive as its own service, for hosts on `mgamadeus/ddd-clouddrive` 0.10. Needs `mgamadeus/ddd`

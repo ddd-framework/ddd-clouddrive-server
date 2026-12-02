@@ -75,9 +75,9 @@ JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `Dri
 | `DriveMalwareScannersService` | picks the scanner `malwareScanner` names; fails closed (only `none` releases unscanned) |
 | `ClamdDriveMalwareScannerService` | the `clamd` scanner: INSTREAM over TCP or a Unix socket, straight from the store |
 | `DriveMaintenanceService` | `app:drive:maintain`: trash and expiry, retention, rescans, blob and upload-attempt sweep, multipart aborts, stale transfers |
-| `DriveReconcileService` | `app:drive:reconcile`: blobs whose object is missing after a restore; `--verifyContent` also compares size and sha256 |
+| `DriveReconcileService` | `app:drive:reconcile`: blobs whose object is missing after a restore; `--verifyContent` also compares size and sha256; counters, progress and summary line in `DriveReconcileReport` (`Reconciles\`) |
 | `DriveLegacyImportService` | `app:drive:import-0.9`: a host's 0.9 export into the empty database (checks, left-out rows, one transaction, marker epoch, `--verify`) |
-| `DriveObjectImportService` | `app:drive:import-objects`: the blob objects from another store, size and sha256 checked (dry run by HEAD, progress, shards) |
+| `DriveObjectImportService` | `app:drive:import-objects`: the blob objects from another store, size and sha256 checked (dry run by HEAD, progress, shards; derived objects source first, counted apart) |
 | `DriveStoreProbeService` | `app:drive:store-probe`: results as `DriveStoreProbeResults` of `DriveStoreProbeResult`, versioned buckets counted as `DriveStoreVersionCount` |
 | `DriveDoctrineTransportFactory` (`…\Server\Messenger\`) | `drive-doctrine://default?queue_name=<transport>`: Messenger's Doctrine transport on the domain connection, no NOTIFY |
 

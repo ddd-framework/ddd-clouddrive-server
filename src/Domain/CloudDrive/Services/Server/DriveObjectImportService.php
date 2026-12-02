@@ -30,10 +30,11 @@ use Throwable;
  * are compared with the row, and only an equal object is written (never over an existing one). A blob whose state
  * says it has an object (RELEASED, PENDING, STAGED, SCAN_FAILED) and that the source lacks is reported missing; other
  * states are copied when the source holds them (BLOCKED, FAILED) or skipped (UPLOADING, PURGING). The derived
- * objects of a blob (PDF rendition, its failure marker, the sanitised SVG copy) are copied when the source holds them.
- * Idempotent: a second run finds everything present. One failing blob never stops the others.
+ * objects of a blob (PDF rendition, its failure marker, the sanitised SVG copy) are looked up in the source first and
+ * copied when the source holds them and the target does not; they are counted apart from the blob objects.
+ * Idempotent: a second run finds everything present. One failing blob or derived object never stops the others.
  *
- * A dry run reads no object: HEAD on target and source, existence and size against the blob; the sha256 is compared at
+ * A dry run reads no object: HEAD on target and source (a derived object: source first), existence and size against the blob; the sha256 is compared at
  * the real run. With an output a progress line comes every PROGRESS_EVERY_BLOBS blobs and every PROGRESS_EVERY_SECONDS
  * seconds. Shards (`$shardIndex` of `$shardCount`, by blob id modulo) let several processes copy side by side, each its
  * own part; every shard is a complete run of its blobs (idempotent, own report).
@@ -151,12 +152,17 @@ class DriveObjectImportService extends Service
             } else {
                 $this->copyBlobObject($driveBlobId, $storageKey, $blobRow['contentType'] !== null ? (string)$blobRow['contentType'] : null, $expectedSizeBytes, $expectedSha256, $isObjectRequired, $sourceObjectStorage, $targetObjectStorage, $isDryRun, $driveObjectImportReport);
             }
-            foreach ($this->buildDerivedStorageKeys($storageKey) as $derivedStorageKey) {
-                $this->copyDerivedObject($driveBlobId, $derivedStorageKey, $sourceObjectStorage, $targetObjectStorage, $isDryRun, $driveObjectImportReport);
-            }
         } catch (Throwable $throwable) {
             $driveObjectImportReport->failedObjects++;
             $driveObjectImportReport->lines[] = sprintf('blob %d (%s): failed: %s', $driveBlobId, $storageKey, $throwable->getMessage());
+        }
+        foreach ($this->buildDerivedStorageKeys($storageKey) as $derivedStorageKey) {
+            try {
+                $this->copyDerivedObject($driveBlobId, $derivedStorageKey, $sourceObjectStorage, $targetObjectStorage, $isDryRun, $driveObjectImportReport);
+            } catch (Throwable $throwable) {
+                $driveObjectImportReport->failedDerivedObjects++;
+                $driveObjectImportReport->lines[] = sprintf('blob %d: derived object %s failed: %s', $driveBlobId, $derivedStorageKey, $throwable->getMessage());
+            }
         }
     }
 
@@ -217,18 +223,26 @@ class DriveObjectImportService extends Service
         }
     }
 
+    /**
+     * A derived object is looked up in the source first: most blobs have none, so an absent one costs one HEAD and is
+     * never asked of the drive's store. One the source holds is copied unless the drive's store already holds it (never
+     * replaced).
+     */
     protected function copyDerivedObject(int $driveBlobId, string $derivedStorageKey, ObjectStorage $sourceObjectStorage, ObjectStorage $targetObjectStorage, bool $isDryRun, DriveObjectImportReport $driveObjectImportReport): void
     {
+        $sourceObject = $sourceObjectStorage->headObject($derivedStorageKey);
+        if ($sourceObject === null) {
+            return;
+        }
         if ($targetObjectStorage->headObject($derivedStorageKey) !== null) {
+            $driveObjectImportReport->presentDerivedObjects++;
             return;
         }
         if ($isDryRun) {
-            $sourceObject = $sourceObjectStorage->headObject($derivedStorageKey);
-            if ($sourceObject !== null) {
-                $driveObjectImportReport->copiedObjects++;
-                $driveObjectImportReport->transferredBytes += (int)$sourceObject->size;
-                $driveObjectImportReport->lines[] = sprintf('blob %d: derived object %s to copy', $driveBlobId, $derivedStorageKey);
-            }
+            $driveObjectImportReport->copiedObjects++;
+            $driveObjectImportReport->copiedDerivedObjects++;
+            $driveObjectImportReport->transferredBytes += (int)$sourceObject->size;
+            $driveObjectImportReport->lines[] = sprintf('blob %d: derived object %s to copy', $driveBlobId, $derivedStorageKey);
             return;
         }
         $temporaryFilePath = $this->createTemporaryFilePath();
@@ -236,9 +250,11 @@ class DriveObjectImportService extends Service
             if (!$sourceObjectStorage->saveObjectToFile($derivedStorageKey, $temporaryFilePath)) {
                 return;
             }
+            clearstatcache(true, $temporaryFilePath);
             $derivedSizeBytes = (int)filesize($temporaryFilePath);
             $this->writeObjectFromFile($targetObjectStorage, $derivedStorageKey, $temporaryFilePath, null, $derivedSizeBytes);
             $driveObjectImportReport->copiedObjects++;
+            $driveObjectImportReport->copiedDerivedObjects++;
             $driveObjectImportReport->transferredBytes += $derivedSizeBytes;
             $driveObjectImportReport->lines[] = sprintf('blob %d: derived object %s copied', $driveBlobId, $derivedStorageKey);
         } finally {

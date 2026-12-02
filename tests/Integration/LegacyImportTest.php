@@ -148,6 +148,8 @@ class LegacyImportTest extends ServerApiTestCase
         $driveObjectImportService = DDDService::instance()->getService(DriveObjectImportService::class);
         $dryRunReport = $driveObjectImportService->copyBlobObjectsFromStore(static::SOURCE_STORE_NAME, true);
         $this->assertSame(2, $dryRunReport->copiedObjects, implode("\n", $dryRunReport->lines));
+        $this->assertSame(1, $dryRunReport->copiedDerivedObjects, 'the rendition, found in the source first');
+        $this->assertSame(1, $dryRunReport->countCopiedBlobObjects());
         /** @var DriveBlobsService $driveBlobsService */
         $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
         $this->assertFalse($driveBlobsService->getObjectStorage()->objectExists('10/2026/300-aaaa'), 'a dry run writes nothing');
@@ -156,13 +158,26 @@ class LegacyImportTest extends ServerApiTestCase
         $this->assertSame(2, $copyReport->copiedObjects, implode("\n", $copyReport->lines));
         $this->assertSame(1, $copyReport->skippedBlobs, 'the unfinished upload has no object');
         $this->assertSame(1, $copyReport->mismatchedObjects, 'blob 302: the source differs from its sha256');
+        $this->assertSame(1, $copyReport->copiedDerivedObjects);
         $this->assertTrue($copyReport->hasProblems());
+        $this->assertStringContainsString(
+            '3 blobs checked: 1 copied, 0 already present, 1 skipped by state, 0 missing in the source, 1 mismatched, 0 failed; 2 objects copied (1 derived), 0 derived already present, 0 derived failed',
+            (string)end($copyReport->lines)
+        );
         $this->assertSame('%PDF rendition', $driveBlobsService->getObjectStorage()->getObjectContent(DriveOfficeRenditionsService::buildRenditionStorageKey('10/2026/300-aaaa')));
         $this->assertFalse($driveBlobsService->getObjectStorage()->objectExists('10/2026/302-cccc'), 'a differing object is never written');
 
         $againReport = $driveObjectImportService->copyBlobObjectsFromStore(static::SOURCE_STORE_NAME, false, true);
         $this->assertSame(0, $againReport->copiedObjects);
         $this->assertSame(1, $againReport->presentObjects);
+        $this->assertSame(1, $againReport->presentDerivedObjects, 'the rendition is in both stores');
+
+        // a derived object the source lacks is settled by the source alone: the drive's store is not asked, nothing counted
+        $driveBlobsService->getObjectStorage()->putObject(DriveBlobsService::buildSanitizedSvgStorageKey('10/2026/300-aaaa'), '<svg/>');
+        $sourceFirstReport = $driveObjectImportService->copyBlobObjectsFromStore(static::SOURCE_STORE_NAME, true);
+        $this->assertSame(1, $sourceFirstReport->presentDerivedObjects, implode("\n", $sourceFirstReport->lines));
+        $this->assertSame(0, $sourceFirstReport->copiedDerivedObjects);
+        $driveBlobsService->getObjectStorage()->deleteObject(DriveBlobsService::buildSanitizedSvgStorageKey('10/2026/300-aaaa'));
 
         /** @var DriveReconcileService $driveReconcileService */
         $driveReconcileService = DDDService::instance()->getService(DriveReconcileService::class);
@@ -363,7 +378,7 @@ class LegacyImportTest extends ServerApiTestCase
             $this->assertSame(Command::FAILURE, $objectsCommandTester->execute(['--sourceStore' => 'clouddrive']), 'the drive\'s own store is no source');
             $this->assertSame(Command::SUCCESS, $objectsCommandTester->execute(['--sourceStore' => static::SOURCE_STORE_NAME]));
             // the drive's test store lives for the whole process: an earlier test may have copied blob 300 already
-            $this->assertMatchesRegularExpression('/3 blobs checked, \\d+ objects copied, \\d+ already present, 1 skipped by state, 0 missing in the source, 0 mismatched, 0 failed/', $objectsCommandTester->getDisplay());
+            $this->assertMatchesRegularExpression('/3 blobs checked: \\d+ copied, \\d+ already present, 1 skipped by state, 0 missing in the source, 0 mismatched, 0 failed; \\d+ objects copied \\(0 derived\\)/', $objectsCommandTester->getDisplay());
 
             $reconcileCommandTester = new CommandTester(new DriveReconcile());
             $this->assertSame(Command::SUCCESS, $reconcileCommandTester->execute(['--verifyContent' => true]));

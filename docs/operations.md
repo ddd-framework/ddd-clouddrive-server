@@ -228,9 +228,9 @@ proxy and monitoring to port 8080; nothing else.
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release |
 | `app:drive:maintain [--dryRun]` | the maintenance loop: trash and expiry, retention, rescans, blob sweep, upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers |
-| `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
+| `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |
-| `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |
+| `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s; the summary counts blobs and objects apart (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |
 | `app:drive:feed:new-epoch [--reason=…]` | after a restore of the drive database in place: starts a new restore generation, so every host's feed cursor from before answers 409 `CURSOR_FROM_OTHER_EPOCH` and the host starts its feed over (docs/api.md 3.4); without `--reason` prints the current epoch. A restore into another cluster (system identifier) and a failover or point-in-time recovery (timeline) change the epoch by themselves; a cursor beyond the database's newest transaction is refused in any case |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
@@ -296,16 +296,25 @@ versions, history. Three commands of the service and one export of the host, in 
    the blob's size and sha256 and only then written (never over an existing object), then its size read back. States
    RELEASED, PENDING, STAGED, SCAN_FAILED need their object (missing = reported); BLOCKED and FAILED are copied when
    present; UPLOADING and PURGING are skipped. The derived objects (`.rendition.pdf`, `.rendition.failed`,
-   `.sanitized.svg`) come along when the source holds them. Both stores may belong to different providers or
+   `.sanitized.svg`) come along when the source holds them: each is looked up in the source first (most blobs have
+   none, so an absent one costs one HEAD and the drive's store is not asked), then copied unless the drive's store
+   already holds it (never replaced). Both stores may belong to different providers or
    projects: nothing is copied on the server side. Idempotent; exit 1 when an object is missing, differs or fails. The
    same copy by an external tool (rclone) is equally valid; `reconcile --verifyContent` checks either. Until a blob's
    object is copied, its file is listed but D4, F7 and K15 answer 404 `CONTENT_OBJECT_MISSING` (F7 and K15 reserve
    nothing): keep the hosts' write stop until this step and the checks are done.
-   - `--dryRun` reads no object: HEAD on target and source, existence and size against the blob; the sha256 is
+   - `--dryRun` reads no object: HEAD on target and source (a derived object: source first), existence and size
+     against the blob; the sha256 is
      compared at the real run (so a dry run takes seconds per thousand blobs, not the transfer time).
    - A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs, <bytes> copied, <rate>/s,
      <seconds> s`): the output never stays silent long enough for an idle `kubectl exec` to drop. For a long run start
      it detached anyway (a Job, or `nohup … > file`).
+   - The summary counts blobs and objects apart: every checked blob is in exactly one of copied, already present,
+     skipped by state, missing in the source, mismatched, failed; then the objects written with the derived ones among
+     them, the derived objects already present and the derived ones that failed (`import-objects: 3 blobs checked: 1
+     copied, 0 already present, 1 skipped by state, 0 missing in the source, 1 mismatched, 0 failed; 2 objects copied
+     (1 derived), 0 derived already present, 0 derived failed; 28 B copied`). A failed derived object fails the run
+     (exit 1) like a failed blob.
    - `--shard=<index>/<count>` copies only the blobs whose id modulo count is index: n processes with 0/n … n-1/n run
      side by side, each an idempotent run of its own part with its own report.
    - **Copy ahead of the write stop.** A blob's main object never changes under its key (`<spaceId>/<yyyy>/<blobId>-
@@ -335,7 +344,9 @@ Classes (`src/Domain/CloudDrive/Entities/Server/Imports/`): the file is a `Drive
 `DriveLegacyExportTables` (one `DriveLegacyExportTable` per 0.9 table) and `DriveLegacySpaceAnchors`; the import and
 the verification answer a `DriveLegacyImportReport` (outcome, lines, problems, epoch before and after, a
 `DriveLegacyImportTableCounts` set of `DriveLegacyImportTableCount`: exported rows, imported by id, rows in the
-service's table); the object copy answers a `DriveObjectImportReport` (counters and lines);
+service's table); the object copy answers a `DriveObjectImportReport` (counters of blobs and of derived objects,
+lines); the reconcile run counts in a `DriveReconcileReport` (`Entities/Server/Reconciles/`: progress and summary
+line);
 `DriveObjectImportService::buildStoredObjectDigest()` gives a `DriveStoredObjectDigest` (size, sha256) of a stored
 object, streamed, also for `reconcile --verifyContent`.
 

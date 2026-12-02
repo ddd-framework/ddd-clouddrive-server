@@ -91,8 +91,11 @@ space, imported history out of the global feed, a new feed epoch as marker, sequ
 out and named (`findSkippedRows()`); a version or entry pointing to one refuses the import.
 `app:drive:import-objects --sourceStore=<name>` (`DriveObjectImportService`) streams the objects from the old bucket,
 sha256-checked (`--dryRun` by HEAD only, a progress line every 100 blobs and 30 s, `--shard=i/n` for processes side
-by side; a bucket can be copied ahead, the window copies the difference). `app:drive:reconcile --verifyContent` checks
-every object and exits 1 already on the first finding (one missing or differing object), also without `--apply`.
+by side; derived objects looked up in the source first; the summary counts blobs and objects apart, "N blobs checked:
+… ; M objects copied (K derived)"; a bucket can be copied ahead, the window copies the difference).
+`app:drive:reconcile --verifyContent` checks every object (a progress line every 100 blobs and 30 s: checked of total,
+findings so far, bytes read) and exits 1 already on the first finding (one missing or differing object), also without
+`--apply`.
 Order: empty database + `app:drive:schema:apply` → host write stop and export → `import-0.9 --dryRun`, `import-0.9` →
 `import-objects` (`--dryRun` first) → `import-0.9 --verify` and `reconcile --verifyContent` → the host resets its feed
 cursor (new epoch) and lifts the stop. Between `import-0.9` and the end of `import-objects` the files are listed, but

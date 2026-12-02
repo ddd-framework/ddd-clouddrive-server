@@ -16,8 +16,14 @@ class DriveObjectImportReport extends ValueObject
     /** Blobs looked at */
     public int $checkedBlobs = 0;
 
-    /** Objects written (blobs and their derived objects); in a dry run: would be written */
+    /** Objects written, blob objects and derived objects together; in a dry run: would be written */
     public int $copiedObjects = 0;
+
+    /** Of `$copiedObjects` the derived objects (PDF rendition, its failure marker, sanitised SVG copy) */
+    public int $copiedDerivedObjects = 0;
+
+    /** Derived objects the source holds and the drive's store already holds (never replaced) */
+    public int $presentDerivedObjects = 0;
 
     /** Blob objects already in the drive's store with the expected size (and sha256 with --verifyExisting) */
     public int $presentObjects = 0;
@@ -31,8 +37,11 @@ class DriveObjectImportReport extends ValueObject
     /** Source or target objects whose size or sha256 differ from the blob: never written */
     public int $mismatchedObjects = 0;
 
-    /** Store errors */
+    /** Blobs whose object failed with a store error */
     public int $failedObjects = 0;
+
+    /** Derived objects that failed with a store error */
+    public int $failedDerivedObjects = 0;
 
     public bool $isDryRun = false;
 
@@ -47,23 +56,40 @@ class DriveObjectImportReport extends ValueObject
 
     public function hasProblems(): bool
     {
-        return $this->missingObjects > 0 || $this->mismatchedObjects > 0 || $this->failedObjects > 0;
+        return $this->missingObjects > 0 || $this->mismatchedObjects > 0 || $this->failedObjects > 0 || $this->failedDerivedObjects > 0;
     }
 
+    /** Blob objects written (in a dry run: would be written), without the derived objects */
+    public function countCopiedBlobObjects(): int
+    {
+        return $this->copiedObjects - $this->copiedDerivedObjects;
+    }
+
+    /**
+     * Blobs and objects apart: every checked blob falls in exactly one of copied, present, skipped, missing, mismatched,
+     * failed; the objects written count the blob objects and the derived objects
+     * (`import-objects: 3 blobs checked: 1 copied, 0 already present, …; 2 objects copied (1 derived), …`).
+     */
     public function buildSummaryLine(): string
     {
+        $copiedWord = $this->isDryRun ? 'to copy' : 'copied';
         return sprintf(
-            'import-objects%s: %d blobs checked, %d objects %s, %d already present, %d skipped by state, %d missing in the source, %d mismatched, %d failed, %s',
+            'import-objects%s: %d blobs checked: %d %s, %d already present, %d skipped by state, %d missing in the source, %d mismatched, %d failed; %d objects %s (%d derived), %d derived already present, %d derived failed; %s',
             $this->isDryRun ? ' (dry run: existence and size by HEAD, sha256 at the real run)' : '',
             $this->checkedBlobs,
-            $this->copiedObjects,
-            $this->isDryRun ? 'to copy' : 'copied',
+            $this->countCopiedBlobObjects(),
+            $copiedWord,
             $this->presentObjects,
             $this->skippedBlobs,
             $this->missingObjects,
             $this->mismatchedObjects,
             $this->failedObjects,
-            static::formatBytes($this->transferredBytes) . ($this->isDryRun ? ' to copy' : ' copied')
+            $this->copiedObjects,
+            $copiedWord,
+            $this->copiedDerivedObjects,
+            $this->presentDerivedObjects,
+            $this->failedDerivedObjects,
+            static::formatBytes($this->transferredBytes) . ' ' . $copiedWord
         );
     }
 

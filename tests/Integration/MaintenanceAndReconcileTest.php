@@ -10,8 +10,10 @@ use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
 use DDD\Domain\CloudDrive\Services\Server\DriveReconcileService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\ObjectStorage\FilesystemObjectStorage;
+use DDD\Tests\CloudDriveServer\Support\EveryBlobProgressDriveReconcileService;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 /** app:drive:maintain additions (operation keys, contexts, stale transfers) and app:drive:reconcile */
 class MaintenanceAndReconcileTest extends ServerApiTestCase
@@ -47,6 +49,16 @@ class MaintenanceAndReconcileTest extends ServerApiTestCase
         $this->assertCount(2, $report);
         $this->assertStringContainsString('nodes [' . $node['id'] . ']', $report[0]);
         $this->assertStringContainsString('2 blobs checked, 1 without their object', $report[1]);
+
+        // a progress line while it runs: checked of total, findings so far, bytes read
+        $progressOutput = new BufferedOutput();
+        $verifiedLines = (new EveryBlobProgressDriveReconcileService())->reconcileBlobObjects(false, 100000, true, $progressOutput);
+        $this->assertSame($report, array_map(static fn(string $line) => str_replace(', 0 with other content (size, sha256 compared)', '', $line), $verifiedLines));
+        $progressLines = explode("\n", trim($progressOutput->fetch()));
+        $this->assertCount(2, $progressLines);
+        $this->assertMatchesRegularExpression('/^progress: 1 of 2 blobs checked, [01] without their object, 0 with other content, [0-9.]+ [KMG]?B read, /', $progressLines[0]);
+        $this->assertStringStartsWith('progress: 2 of 2 blobs checked, 1 without their object, 0 with other content, 10 B read, ', $progressLines[1]);
+
         $driveReconcileService->reconcileBlobObjects(true);
         $this->assertSame('STORE_OBJECT_MISSING', $connection->fetchOne('SELECT "stateReasonCode" FROM "DriveBlobs" WHERE "storageKey" = ?', [$storageKey]));
         $this->assertSame(404, $this->callApi('GET', '/api/drive/nodes/' . $node['id'] . '/bytes', null, $claims)->getStatusCode(), 'a lost object reads as not found');
