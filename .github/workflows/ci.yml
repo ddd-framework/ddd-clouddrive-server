@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  # unit and kernel suites: no database (the reference kernel compiles, routes and schema render)
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: imagick, intl, pdo_pgsql, sodium, zip, pcntl
+          coverage: none
+          # Composer 2.9 refuses firebase/php-jwt 6.x (an advisory) which mgamadeus/ddd still requires
+          tools: composer:2.8
+      - run: composer install --no-interaction --no-progress --no-scripts
+      - name: Lint
+        run: find src app config tests -name '*.php' -print0 | xargs -0 -n1 php -l > /dev/null
+      - name: Unit tests
+        run: vendor/bin/phpunit --testsuite unit
+      - name: Kernel tests
+        run: vendor/bin/phpunit --testsuite kernel
+
+  # the database and route tests on the throwaway PostgreSQL of tests/Integration/docker-compose.yml, once directly
+  # and once through PgBouncer in transaction mode (docs/operations.md › Pooler)
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: imagick, intl, pdo_pgsql, sodium, zip, pcntl
+          coverage: none
+          tools: composer:2.8
+      - run: composer install --no-interaction --no-progress --no-scripts
+      - name: PostgreSQL and PgBouncer
+        run: docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml --profile pooler up -d --wait
+      - name: Integration tests (direct)
+        run: DDD_CLOUDDRIVE_SERVER_TEST_DB=1 vendor/bin/phpunit --testsuite integration
+      - name: Integration tests (through PgBouncer)
+        run: DDD_CLOUDDRIVE_SERVER_TEST_DB=1 DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT=5437 vendor/bin/phpunit --testsuite integration
+
+  # The knowledge gate: new public symbols are named by the skills / READMEs, every named symbol and link exists
+  # (bin/ddd-knowledge-check of mgamadeus/ddd; README "Knowledge check of packages" there). Red means no tag.
+  knowledge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: imagick, intl, pdo_pgsql, sodium
+          coverage: none
+          tools: composer:2.8
+      # the knowledge names classes of the packages this one requires: they must be in vendor/
+      - run: composer install --no-interaction --no-progress --no-scripts
+      - run: php vendor/bin/ddd-knowledge-check check --dir .

@@ -1,0 +1,85 @@
+name: Release
+
+# Pushing a tag vX.Y.Z (the version in composer.json) releases the package:
+#  - the Composer package (Packagist reads the tag from the repository);
+#  - the image ghcr.io/ddd-framework/ddd-clouddrive-server:X.Y.Z from the Dockerfile, with APP_RELEASE=X.Y.Z (every
+#    answer names it in X-App-Release). The image installs exactly the committed composer.lock; the build checks the
+#    probes through nginx and FPM. The package's visibility is set once in the organisation's package settings.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/ddd-framework/ddd-clouddrive-server
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches composer.json
+        id: version
+        run: |
+          VERSION=$(php -r 'echo json_decode(file_get_contents("composer.json"))->version ?? "";')
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match composer.json version ${VERSION} (expected v${VERSION})" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: The lock is committed
+        run: test -f composer.lock
+
+  php:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: imagick, intl, pdo_pgsql, sodium, zip, pcntl
+          coverage: none
+          tools: composer:2.8
+      - run: composer install --no-interaction --no-progress --no-scripts
+      - run: vendor/bin/phpunit --testsuite unit
+      - run: vendor/bin/phpunit --testsuite kernel
+
+  image:
+    needs: [verify, php]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: image
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            APP_RELEASE=${{ needs.verify.outputs.version }}
+          tags: ${{ env.IMAGE }}:${{ needs.verify.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+            org.opencontainers.image.description=ddd-clouddrive-server (the drive service)
+      - name: Digest
+        run: echo "${{ env.IMAGE }}:${{ needs.verify.outputs.version }}@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"

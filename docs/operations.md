@@ -1,6 +1,7 @@
 # Operations of the drive service
 
-The image `clouddrive-server` (tag = package version) is built from this repository's `Dockerfile`: the reference
+The image `ghcr.io/ddd-framework/ddd-clouddrive-server` (tag = package version, built and pushed by the release
+workflow on every tag `vX.Y.Z`) comes from this repository's `Dockerfile`: the reference
 kernel (`app/`), PHP 8.3 with Imagick, nginx + php-fpm on port 8080, LibreOffice and fonts for the PDF renditions.
 PostgreSQL only. clamd is not in the image; it runs beside it. The service calls nothing but its database, its object
 store and clamd: no host callback (the host pulls `/api/drive/changes`), no internet.
