@@ -1,0 +1,94 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Tests\CloudDriveServer\Integration;
+
+use DDD\Symfony\Commands\CloudDrive\DriveSchemaApply;
+use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
+use PHPUnit\Framework\TestCase;
+use Symfony\Component\Process\Process;
+
+/**
+ * `app:drive:schema:apply --dryRun` on an EMPTY database (the first release of an environment): the diff needs the
+ * collation `ddd_ci_ai` and the `ddd_*` functions, so the dry run creates them inside a transaction it rolls back. It
+ * prints what would be created and leaves the database as empty as it found it. The console runs as its own process
+ * against a database created for this test on the direct (non-pooled) port.
+ */
+class SchemaApplyDryRunTest extends TestCase
+{
+    public const string DATABASE_NAME = 'ddd_clouddrive_server_dry_run_test';
+
+    protected function setUp(): void
+    {
+        if (!ServerTestEnvironment::hasDatabase()) {
+            $this->markTestSkipped('Needs the test PostgreSQL (DDD_CLOUDDRIVE_SERVER_TEST_DB=1).');
+        }
+    }
+
+    public function testTheDryRunOnAnEmptyDatabaseShowsTheSchemaAndCreatesNothing(): void
+    {
+        $serverConnection = $this->createDirectConnection('postgres');
+        $serverConnection->executeStatement('DROP DATABASE IF EXISTS ' . self::DATABASE_NAME);
+        $serverConnection->executeStatement('CREATE DATABASE ' . self::DATABASE_NAME);
+        try {
+            $process = new Process(
+                [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', DriveSchemaApply::COMMAND_NAME, '--dryRun', '--no-ansi'],
+                null,
+                [
+                    'DB_DEFAULT_CONNECTION_HOST' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
+                    'DB_DEFAULT_CONNECTION_HOST_PORT' => $_ENV['DB_DEFAULT_DIRECT_PORT'],
+                    'DB_DEFAULT_CONNECTION_DB_NAME' => self::DATABASE_NAME,
+                ] + $this->getKernelEnvironment(),
+                null,
+                300
+            );
+            $process->run();
+            $output = $process->getOutput() . $process->getErrorOutput();
+            $this->assertSame(0, $process->getExitCode(), $output);
+            $this->assertStringContainsString('CREATE COLLATION', $output);
+            $this->assertStringContainsString('CREATE EXTENSION IF NOT EXISTS "unaccent"', $output);
+            foreach (['DriveSpaces', 'DriveNodes', 'DriveFileVersions', 'DriveBlobs'] as $tableName) {
+                $this->assertStringContainsString('-- ' . $tableName . ': CREATE_TABLE', $output);
+            }
+            $this->assertStringNotContainsString('-- Crons:', $output, 'an excluded Core table is not proposed');
+            $this->assertStringContainsString('Dry run done.', $output);
+
+            $dryRunDatabaseConnection = $this->createDirectConnection(self::DATABASE_NAME);
+            $this->assertSame(0, (int)$dryRunDatabaseConnection->fetchOne("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"));
+            $this->assertSame(0, (int)$dryRunDatabaseConnection->fetchOne("SELECT count(*) FROM pg_collation WHERE collname = 'ddd_ci_ai'"));
+            $this->assertSame(0, (int)$dryRunDatabaseConnection->fetchOne("SELECT count(*) FROM pg_proc WHERE proname LIKE 'ddd\\_%'"));
+            $this->assertSame(0, (int)$dryRunDatabaseConnection->fetchOne("SELECT count(*) FROM pg_extension WHERE extname IN ('pg_trgm', 'unaccent')"));
+            $dryRunDatabaseConnection->close();
+        } finally {
+            $serverConnection->executeStatement('DROP DATABASE IF EXISTS ' . self::DATABASE_NAME . ' WITH (FORCE)');
+            $serverConnection->close();
+        }
+    }
+
+    protected function createDirectConnection(string $databaseName): Connection
+    {
+        return DriverManager::getConnection([
+            'driver' => 'pdo_pgsql',
+            'host' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
+            'port' => (int)$_ENV['DB_DEFAULT_DIRECT_PORT'],
+            'dbname' => $databaseName,
+            'user' => $_ENV['DB_DEFAULT_CONNECTION_USER'],
+            'password' => $_ENV['DB_DEFAULT_CONNECTION_PASSWORD'],
+        ]);
+    }
+
+    /** @return array<string, string> The test kernel's environment (tests/bootstrap.php), handed to the console process */
+    protected function getKernelEnvironment(): array
+    {
+        $kernelEnvironment = [];
+        foreach ($_ENV as $variableName => $value) {
+            if (is_string($value)) {
+                $kernelEnvironment[$variableName] = $value;
+            }
+        }
+        return $kernelEnvironment;
+    }
+}

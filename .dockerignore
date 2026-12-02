@@ -1,0 +1,8 @@
+vendor
+app/var
+.git
+.phpunit.cache
+tests
+composer.dev.json
+composer.dev.lock
+tests/Support/kernel/.env.test

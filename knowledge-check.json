@@ -1,0 +1,13 @@
+{
+    "coverageExceptions": [
+        {"pattern": "*RequestDto", "reason": "request DTOs are documented by their route (docs/api.md, docs/openapi.yaml)"},
+        {"pattern": "*ResponseDto", "reason": "response DTOs are documented by their route (docs/api.md, docs/openapi.yaml)"}
+    ],
+    "consistencyExceptions": [
+        {"pattern": "AlertExceedsMax", "reason": "a clamd configuration directive (clamd.conf), not a class"},
+        {"pattern": "AlertEncrypted", "reason": "a clamd configuration directive (clamd.conf), not a class"},
+        {"pattern": "DriveExternalSpaces", "reason": "a table name of the client's mirror entities, excluded here"},
+        {"pattern": "DriveExternalItems", "reason": "a table name of the client's mirror entities, excluded here"},
+        {"pattern": "DriveExternalRenditions", "reason": "a table name of the client's mirror entities, excluded here"}
+    ]
+}

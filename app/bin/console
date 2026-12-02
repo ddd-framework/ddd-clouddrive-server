@@ -1,0 +1,23 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * The service's console (image: /app/app/bin/console): app:drive:*, messenger:consume drive_ingest …, the schema
+ * diff (app:database:*), app:db:read. Runs as the image's user (uid 10001), never as root.
+ */
+
+use DDD\Modules\CloudDriveServer\Kernel\CloudDriveServerEnvironment;
+use DDD\Modules\CloudDriveServer\Kernel\CloudDriveServerKernel;
+use Symfony\Bundle\FrameworkBundle\Console\Application;
+use Symfony\Component\Console\Input\ArgvInput;
+
+ini_set('memory_limit', '512M');
+require dirname(__DIR__, 2) . '/vendor/autoload.php';
+if (!defined('APP_PREFIX')) {
+    define('APP_PREFIX', 'clouddrive');
+}
+CloudDriveServerEnvironment::load(dirname(__DIR__));
+$kernel = new CloudDriveServerKernel((string)$_SERVER['APP_ENV'], (bool)$_SERVER['APP_DEBUG']);
+exit((new Application($kernel))->run(new ArgvInput()));

@@ -1,0 +1,51 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Modules\CloudDriveServer\Exceptions;
+
+/** The reason codes of docs/api.md (sections 2 and 4) */
+class DriveReasonCodes
+{
+    public const string CREDENTIAL_MISSING = 'CREDENTIAL_MISSING';
+    public const string CREDENTIAL_UNKNOWN = 'CREDENTIAL_UNKNOWN';
+    public const string CONTEXT_MISSING = 'CONTEXT_MISSING';
+    public const string CONTEXT_INVALID = 'CONTEXT_INVALID';
+    public const string CONTEXT_EXPIRED = 'CONTEXT_EXPIRED';
+    public const string CONTEXT_ISSUER_MISMATCH = 'CONTEXT_ISSUER_MISMATCH';
+    public const string CONTEXT_BINDING_MISMATCH = 'CONTEXT_BINDING_MISMATCH';
+    public const string CONTEXT_ID_UNKNOWN = 'CONTEXT_ID_UNKNOWN';
+    public const string READ_ONLY_CREDENTIAL = 'READ_ONLY_CREDENTIAL';
+    public const string SYSTEM_ONLY = 'SYSTEM_ONLY';
+    public const string OPERATION_KEY_REQUIRED = 'OPERATION_KEY_REQUIRED';
+    public const string OPERATION_KEY_INVALID = 'OPERATION_KEY_INVALID';
+    public const string OPERATION_KEY_MISMATCH = 'OPERATION_KEY_MISMATCH';
+    public const string OPERATION_IN_PROGRESS = 'OPERATION_IN_PROGRESS';
+    public const string NODE_LOCKED_BY_TRANSFER = 'NODE_LOCKED_BY_TRANSFER';
+    public const string TRANSFER_NOT_PREPARED = 'TRANSFER_NOT_PREPARED';
+    public const string TOKEN_INVALID = 'TOKEN_INVALID';
+    public const string TOKEN_TOO_LONG = 'TOKEN_TOO_LONG';
+
+    /** A genuine byte token whose 60 s (delivery) or upload lifetime is over: the host asks for a fresh one */
+    public const string TOKEN_EXPIRED = 'TOKEN_EXPIRED';
+    public const string EXTERNAL_SPACE_BLOB = 'EXTERNAL_SPACE_BLOB';
+    public const string NOT_EXTERNAL_SPACE = 'NOT_EXTERNAL_SPACE';
+    public const string UPLOAD_NOT_CANCELLABLE = 'UPLOAD_NOT_CANCELLABLE';
+
+    /** F3, I16: the upload was completed or given up while a single PUT's bytes arrived; that content was discarded */
+    public const string UPLOAD_COMPLETED = 'UPLOAD_COMPLETED';
+    public const string CONTENT_MD5_MISMATCH = 'CONTENT_MD5_MISMATCH';
+    public const string CONTENT_LENGTH_REQUIRED = 'CONTENT_LENGTH_REQUIRED';
+
+    /** K16: a version or a working-copy entry still uses the blob */
+    public const string BLOB_IN_USE = 'BLOB_IN_USE';
+
+    /** C8, C9, C10, G1, F5, F7: the target folder is in the trash */
+    public const string FOLDER_TRASHED = 'FOLDER_TRASHED';
+
+    /** F5, F7, K11: the blob was marked for purge meanwhile (a reused released blob the purge took) */
+    public const string BLOB_PURGED = 'BLOB_PURGED';
+
+    /** J1: the cursor is of another epoch of the drive database (restore, other cluster) or beyond its newest transaction */
+    public const string CURSOR_FROM_OTHER_EPOCH = 'CURSOR_FROM_OTHER_EPOCH';
+}

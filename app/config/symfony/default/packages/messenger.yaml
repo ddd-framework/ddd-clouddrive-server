@@ -1,0 +1,26 @@
+# The service's jobs run on Symfony Messenger's Doctrine transport in the service's own PostgreSQL database: no
+# Valkey, no RabbitMQ. `drive-doctrine://` (DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory)
+# uses the connection of the domain code, so a job is enqueued in the same transaction as the change that dispatches
+# it, and never LISTEN/NOTIFY (`use_notify: false`: session state must not pass the transaction pooler).
+framework:
+  messenger:
+    failure_transport: drive_failed
+    transports:
+      sync: 'sync://'
+      drive_ingest:
+        dsn: 'drive-doctrine://default?queue_name=drive_ingest'
+        retry_strategy: { max_retries: 3, delay: 10000, multiplier: 3 }
+      drive_ingest_bulk:
+        dsn: 'drive-doctrine://default?queue_name=drive_ingest_bulk'
+        retry_strategy: { max_retries: 3, delay: 30000, multiplier: 3 }
+      drive_render:
+        dsn: 'drive-doctrine://default?queue_name=drive_render'
+        retry_strategy: { max_retries: 2, delay: 30000, multiplier: 3 }
+      drive_transfer:
+        dsn: 'drive-doctrine://default?queue_name=drive_transfer'
+        retry_strategy: { max_retries: 3, delay: 10000, multiplier: 3 }
+      drive_failed: 'drive-doctrine://default?queue_name=drive_failed'
+    routing:
+      DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage: drive_ingest
+      DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage: drive_render
+      DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage: drive_transfer

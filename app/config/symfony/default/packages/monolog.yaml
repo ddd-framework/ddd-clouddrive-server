@@ -1,0 +1,9 @@
+# The service logs to stderr (one JSON line per record, collected by the cluster); never a token: the query
+# parameter `token` is redacted by DDD\Presentation\Api\Server\CloudDrive\Security\DriveTokenLogRedactionProcessor.
+monolog:
+    handlers:
+        main:
+            type: stream
+            path: 'php://stderr'
+            level: warning
+            formatter: monolog.formatter.json

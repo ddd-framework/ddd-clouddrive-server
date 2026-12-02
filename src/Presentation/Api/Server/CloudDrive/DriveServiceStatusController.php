@@ -1,0 +1,133 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Presentation\Api\Server\CloudDrive;
+
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSpaceKindSettings;
+use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSpaceKindSettingsList;
+use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSystemFolderSettings;
+use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSystemFolderSettingsList;
+use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveTransferSettings;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
+use DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService;
+use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
+use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTransfersService;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Infrastructure\Libs\Config;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveServiceSettingsResponseDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveServiceStatusResponseDto;
+use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
+use DDD\Presentation\Base\OpenApi\Attributes\Summary;
+use DDD\Presentation\Base\Router\Routes\Get;
+use DDD\Presentation\Base\Router\Routes\Route;
+use Throwable;
+
+/** L. Status and settings (docs/api.md L1, L2) */
+#[Route('/api/drive')]
+class DriveServiceStatusController extends DriveServiceController
+{
+    /** L1: scanner, signature age, ingest backlog, renditions, transfers prepared too long (SYSTEM) */
+    #[Get('/system/status')]
+    #[Summary('DriveService Status')]
+    #[DriveRoute(systemOnly: true)]
+    public function getDriveServiceStatus(
+        DriveMalwareScannersService $driveMalwareScannersService,
+        DriveOfficeRenditionsService $driveOfficeRenditionsService,
+        DriveTransfersService $driveTransfersService
+    ): DriveServiceStatusResponseDto {
+        return static::collectStatus($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService);
+    }
+
+    /** L1's facts, also read by `/metrics` ({@see DriveMetricsController}) */
+    public static function collectStatus(
+        DriveMalwareScannersService $driveMalwareScannersService,
+        DriveOfficeRenditionsService $driveOfficeRenditionsService,
+        DriveTransfersService $driveTransfersService
+    ): DriveServiceStatusResponseDto {
+        $responseDto = new DriveServiceStatusResponseDto();
+        $responseDto->scannerName = $driveMalwareScannersService->findConfiguredScannerName();
+        $driveMalwareScanner = $driveMalwareScannersService->findConfiguredScanner();
+        if ($driveMalwareScanner instanceof ClamdDriveMalwareScannerService) {
+            $responseDto->isScannerReachable = $driveMalwareScanner->isReachable();
+            $versionReply = $responseDto->isScannerReachable ? $driveMalwareScanner->findVersion() : null;
+            $responseDto->signatureAgeHours = static::findSignatureAgeHours($versionReply);
+            $responseDto->scannerProblem = $driveMalwareScanner->findSignatureRefusal();
+        } else {
+            $responseDto->isScannerReachable = $driveMalwareScanner !== null;
+            $responseDto->scannerProblem = $driveMalwareScanner === null ? 'no malware scanner configured' : null;
+        }
+        $responseDto->ingestBacklog = static::countWaitingMessages(DriveIngestVersionHandler::TRANSPORT);
+        $responseDto->bulkIngestBacklog = static::countWaitingMessages(DriveIngestVersionHandler::BULK_TRANSPORT);
+        $responseDto->renditionsEnabled = $driveOfficeRenditionsService->getSettings()->enabled;
+        $responseDto->renditionRoutingProblem = $responseDto->renditionsEnabled ? $driveOfficeRenditionsService->findRenditionRoutingProblem() : null;
+        $warningMinutes = (int)(Config::get('CloudDrive.Server.settings.preparedTransferWarningMinutes') ?? 60);
+        foreach ($driveTransfersService->findTransfersPreparedLongerThan($warningMinutes)->getElements() as $driveTransfer) {
+            $responseDto->staleTransferIds[] = (int)$driveTransfer->id;
+        }
+        return $responseDto;
+    }
+
+    /** L2: what a client must know: part sizes, excluded names, system folders, renditions, space kinds */
+    #[Get('/settings')]
+    #[Summary('DriveService Settings')]
+    #[DriveRoute]
+    public function getDriveServiceSettings(DriveOfficeRenditionsService $driveOfficeRenditionsService): DriveServiceSettingsResponseDto
+    {
+        $driveTransferSettings = DriveTransferSettings::fromConfig();
+        $responseDto = new DriveServiceSettingsResponseDto();
+        $responseDto->partBytes = $driveTransferSettings->partBytes;
+        $responseDto->singlePartMaxBytes = $driveTransferSettings->singlePartMaxBytes;
+        $responseDto->multipartThresholdBytes = (int)(Config::get('CloudDrive.Server.settings.multipartThresholdBytes') ?? 0);
+        $responseDto->workingCopyExcludedNames = array_values(array_map('strval', (array)(Config::get('CloudDrive.Server.settings.workingCopyExcludedNames') ?? [])));
+        $responseDto->systemFolders = new DriveSystemFolderSettingsList();
+        foreach ((array)(Config::get('CloudDrive.Server.settings.systemFolders') ?? []) as $folderName => $folderSettings) {
+            $driveSystemFolderSettings = new DriveSystemFolderSettings();
+            $driveSystemFolderSettings->name = (string)$folderName;
+            $driveSystemFolderSettings->expiryDays = isset($folderSettings['expiryDays']) ? (int)$folderSettings['expiryDays'] : null;
+            $responseDto->systemFolders->add($driveSystemFolderSettings);
+        }
+        $driveOfficeRenditionSettings = $driveOfficeRenditionsService->getSettings();
+        $responseDto->officeRenditionsEnabled = $driveOfficeRenditionSettings->enabled;
+        $responseDto->officeRenditionMaxSourceBytes = $driveOfficeRenditionSettings->maxSourceBytes;
+        $responseDto->spaceKinds = new DriveSpaceKindSettingsList();
+        $spaceKinds = (array)(Config::get('CloudDrive.Server.spaceKinds') ?? []);
+        $defaultKind = (array)($spaceKinds['default'] ?? []);
+        foreach ($spaceKinds as $kindName => $kindSettings) {
+            $kindSettings = array_replace($defaultKind, (array)$kindSettings);
+            $driveSpaceKindSettings = new DriveSpaceKindSettings();
+            $driveSpaceKindSettings->kind = (string)$kindName;
+            $driveSpaceKindSettings->label = isset($kindSettings['label']) ? (string)$kindSettings['label'] : null;
+            foreach (['quotaBytes', 'maxFileSizeBytes', 'keptVersions', 'versionRetentionDays', 'trashRetentionDays'] as $settingName) {
+                $driveSpaceKindSettings->$settingName = isset($kindSettings[$settingName]) ? (int)$kindSettings[$settingName] : null;
+            }
+            $responseDto->spaceKinds->add($driveSpaceKindSettings);
+        }
+        return $responseDto;
+    }
+
+    /** Hours since the signature date of clamd's VERSION answer; null without one */
+    public static function findSignatureAgeHours(?string $versionReply): ?int
+    {
+        $versionParts = explode('/', (string)$versionReply);
+        $signatureDate = count($versionParts) >= 3 ? trim($versionParts[2]) : '';
+        $signatureTime = $signatureDate !== '' ? \DateTimeImmutable::createFromFormat('D M j H:i:s Y', (string)preg_replace('/\s+/', ' ', $signatureDate), new \DateTimeZone('UTC')) : false;
+        return $signatureTime !== false ? intdiv(time() - $signatureTime->getTimestamp(), 3600) : null;
+    }
+
+    /** The messages waiting in a transport's queue (the Messenger table) */
+    public static function countWaitingMessages(string $queueName): int
+    {
+        try {
+            return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+                'SELECT COUNT(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ? AND delivered_at IS NULL',
+                [$queueName]
+            );
+        } catch (Throwable) {
+            // the table is created by app:drive:schema:apply; before that there is no backlog to count
+            return 0;
+        }
+    }
+}

@@ -1,4 +1,6 @@
-vendor/
+/vendor/
 /var/
-.phpunit.result.cache
-composer.lock
+/.phpunit.cache/
+/tests/Support/kernel/.env.test
+composer.dev.json
+composer.dev.lock

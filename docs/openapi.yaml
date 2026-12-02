@@ -1,0 +1,6228 @@
+# The machine-readable twin of docs/api.md (the prose rules there win on any difference).
+openapi: 3.1.0
+info:
+  title: Cloud drive service (mgamadeus/ddd-clouddrive-server)
+  version: 0.1.0
+  description: 'The drive service; twin of docs/api.md (the prose rules win on any difference). JSON routes below
+    /api/drive are reached server to server by the host with its service credential and a signed call context; byte routes below /drive-content are internal too (bytes always pass the host''s backend) and take the service credential plus the token of their purpose: the delivery token in the query
+    parameter `token`, the upload and working-copy tokens in the header X-Drive-Token; callers are the host''s PHP, the host''s nginx (X-Accel-Redirect) and the sandbox
+    runner''s transfer proxy. x-drive-mode names the allowed context modes (USER, SYSTEM, token, none); x-drive-operation-key says whether X-Drive-Operation-Key is
+    required. 88 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (90 operations).'
+servers:
+- url: http://{serviceHost}:8080
+  variables:
+    serviceHost:
+      default: clouddrive-server.example.svc
+  description: The service's internal address; no ingress for /api/drive/* nor /drive-content/*
+tags:
+- name: Contexts
+- name: Spaces
+- name: Nodes
+- name: Versions
+- name: Content
+- name: Upload
+- name: Bulk
+- name: Transfer
+- name: WorkingCopies
+- name: Feed
+- name: System
+- name: Status
+paths:
+  /api/drive/contexts:
+    post:
+      operationId: registerDriveCallContext
+      summary: A1 DriveCallContext Registration
+      tags:
+      - Contexts
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveCallContextRegisterRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveCallContextRegisterResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+      - serviceCredential: []
+  /api/drive/spaces/list:
+    get:
+      operationId: listDriveSpaces
+      summary: B1 DriveSpaces List
+      tags:
+      - Spaces
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpacesGetResponseDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: &id001
+      - serviceCredential: []
+        callContext: []
+      - serviceCredential: []
+        callContextId: []
+  /api/drive/spaces/{driveSpaceId}:
+    get:
+      operationId: getDriveSpace
+      summary: B2 DriveSpace Details
+      tags:
+      - Spaces
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceGetResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/settings:
+    post:
+      operationId: updateDriveSpaceSettings
+      summary: B3 DriveSpace Settings Update
+      tags:
+      - Spaces
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: MANAGE right
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveSpaceSettingsRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/query:
+    post:
+      operationId: queryDriveSpaces
+      summary: B4 DriveSpaces Query
+      tags:
+      - Spaces
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveSpacesQueryRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpacesGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/children:
+    get:
+      operationId: listDriveChildren
+      summary: C1 DriveNodes List
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: folderNodeId
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+        description: Default 100, at most 1000
+      - name: includeSystem
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: recursive
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: query
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: family
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: createdFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: createdTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: createdByMe
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: orderBy
+        in: query
+        required: false
+        schema:
+          type: string
+        description: name, created, size
+      - name: orderDirection
+        in: query
+        required: false
+        schema:
+          type: string
+        description: asc, desc
+      - name: driveNodeIds
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Comma list, at most 500
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/folders:
+    get:
+      operationId: listDriveFolders
+      summary: C2 DriveFolders List
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: includeSystem
+        in: query
+        required: false
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFoldersGetResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+    post:
+      operationId: createDriveFolder
+      summary: C8 DriveFolder Creation
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveFolderCreateRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/search:
+    get:
+      operationId: searchDriveNodes
+      summary: C3 DriveNodes Search
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: query
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+        description: Default 50, at most 200
+      - name: family
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: createdFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: createdTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: createdByMe
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: orderBy
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: orderDirection
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: driveNodeIds
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: modifiedFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: modifiedTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: minSizeBytes
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: maxSizeBytes
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: inFolderId
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: kinds
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: changedSince
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: changedUntil
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: inContent
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: continuation
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/search:
+    get:
+      operationId: searchDriveNodesAcrossSpaces
+      summary: C4 DriveNodes Search Across Spaces
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - name: query
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: kinds
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: changedSince
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: changedUntil
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: minSizeBytes
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: maxSizeBytes
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: inContent
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: continuation
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: spaceIds
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Comma list
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveCrossSpaceSearchGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/trash:
+    get:
+      operationId: listDriveTrash
+      summary: C5 DriveNodes Trash List
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesGetResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/resolve:
+    get:
+      operationId: resolveDriveLocation
+      summary: C6 DriveLocation Resolve
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+        description: A path in the space or drive/<id>; mount paths are resolved by the client
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveLocationResolveResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '404':
+          description: Location not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveLocationNotFoundError'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}:
+    get:
+      operationId: getDriveNode
+      summary: C7 DriveNode Details
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/folderPaths:
+    post:
+      operationId: ensureDriveFolderPath
+      summary: C9 DriveFolderPath Find Or Create
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveFolderPathRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/move:
+    post:
+      operationId: moveDriveNode
+      summary: C10 DriveNode Move
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodeMoveRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/metadata:
+    post:
+      operationId: updateDriveNodeMetadata
+      summary: C11 DriveNode Metadata Update
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodeMetadataRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/trash:
+    post:
+      operationId: trashDriveNode
+      summary: C12 DriveNode Trash
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/restore:
+    post:
+      operationId: restoreDriveNode
+      summary: C13 DriveNode Restore
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/events:
+    get:
+      operationId: listDriveNodeEvents
+      summary: C14 DriveNode History
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+        description: Default 20, at most 200
+      - name: eventTypes
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: eventGroup
+        in: query
+        required: false
+        schema:
+          type: string
+        description: changes, accesses
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveChangeEventsGetResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/hostEvents:
+    post:
+      operationId: recordDriveHostEvent
+      summary: C15 DriveNode Host Event
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveHostEventRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveHostEventResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/cards:
+    post:
+      operationId: findDriveFileCards
+      summary: C16 DriveFile Cards
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveFileCardsRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFileCardsResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{folderNodeId}/freeName:
+    get:
+      operationId: findDriveFreeName
+      summary: C17 DriveFolder Free Name
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/folderNodeId'
+      - name: name
+        in: query
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFreeNameResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/versions:
+    get:
+      operationId: listDriveFileVersions
+      summary: D1 DriveFileVersions List
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFileVersionsGetResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/versions/{driveFileVersionId}/restore:
+    post:
+      operationId: restoreDriveFileVersion
+      summary: D2 DriveFileVersion Restore
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/driveFileVersionId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/versions/{driveFileVersionId}/rescan:
+    post:
+      operationId: rescanDriveFileVersion
+      summary: D3 DriveFileVersion Rescan
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveFileVersionId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveVersionRescanRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveVersionRescanResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/bytes:
+    get:
+      operationId: readDriveNodeBytes
+      summary: D4 DriveNode Bytes
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - name: versionId
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: maxBytes
+        in: query
+        required: true
+        schema:
+          type: integer
+      - name: recordsAgentRead
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: Records READ_BY_AGENT
+      responses:
+        '200':
+          description: The bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/versions/query:
+    post:
+      operationId: queryDriveFileVersions
+      summary: D5 DriveFileVersions By Ids
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: Versions across nodes and spaces by id, each with node id, blob state, reason code and blob createdAt; READ on each version's space (left out otherwise)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveVersionsQueryRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFileVersionStatesResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/content:
+    get:
+      operationId: getDriveNodeContent
+      summary: E1 DriveNode Content
+      tags:
+      - Content
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - name: purpose
+        in: query
+        required: false
+        schema:
+          type: string
+        description: DOWNLOAD, INLINE, THUMBNAIL, RENDITION
+      - name: versionId
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveContentGrantResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/rendition:
+    get:
+      operationId: getDriveNodeRendition
+      summary: E2 DriveNode Rendition
+      tags:
+      - Content
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - name: versionId
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveRenditionResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/deliveries:
+    post:
+      operationId: createDriveContentDelivery
+      summary: E3 DriveContent Delivery
+      tags:
+      - Content
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: Called by the host on every request of its own content URL (each range request too), with the current context of the URL's account; answers the
+        internal delivery path the host streams (stream) or hands to its nginx by X-Accel-Redirect (x-accel)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveContentDeliveryRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveContentDeliveryResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /drive-content/deliveries:
+    get:
+      operationId: getDriveContent
+      summary: E4 DriveContent Stream
+      tags:
+      - Content
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      description: 'Internal (no ingress): called by the host''s PHP (stream) or the host''s nginx (x-accel) with the host''s credential; 401 without it even
+        with a valid token; 403 TOKEN_INVALID for a forged token or one of another host, 403 TOKEN_EXPIRED after 60 s (no redirect)'
+      parameters:
+      - $ref: '#/components/parameters/token'
+      - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: The bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+          headers:
+            Referrer-Policy:
+              schema:
+                type: string
+                const: no-referrer
+            Cache-Control:
+              schema:
+                type: string
+              description: private, with the validators (ETag, Last-Modified)
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '206':
+          description: One range
+        '304':
+          description: Not modified (If-None-Match)
+        '416':
+          description: Range not satisfiable
+      security:
+      - serviceCredential: []
+        deliveryToken: []
+    head:
+      operationId: headDriveContent
+      summary: E4 DriveContent Stream
+      tags:
+      - Content
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      description: 'Internal (no ingress): called by the host''s PHP (stream) or the host''s nginx (x-accel) with the host''s credential; 401 without it even
+        with a valid token; 403 TOKEN_INVALID for a forged token or one of another host, 403 TOKEN_EXPIRED after 60 s (no redirect)'
+      parameters:
+      - $ref: '#/components/parameters/token'
+      - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: The bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+          headers:
+            Referrer-Policy:
+              schema:
+                type: string
+                const: no-referrer
+            Cache-Control:
+              schema:
+                type: string
+              description: private, with the validators (ETag, Last-Modified)
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '206':
+          description: One range
+        '304':
+          description: Not modified (If-None-Match)
+        '416':
+          description: Range not satisfiable
+      security:
+      - serviceCredential: []
+        deliveryToken: []
+  /api/drive/spaces/{driveSpaceId}/uploads:
+    post:
+      operationId: reserveDriveUpload
+      summary: F1 DriveUpload Reservation
+      tags:
+      - Upload
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveUploadReserveRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadReservationResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/uploads/{driveBlobId}/parts:
+    post:
+      operationId: createDriveUploadParts
+      summary: F2 DriveUpload Parts
+      tags:
+      - Upload
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: The reservation again with the parts the service holds and a fresh upload token; a blob of an EXTERNAL space answers 400 EXTERNAL_SPACE_BLOB (SYSTEM
+        uses K17)
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveUploadPartsRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadReservationResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /drive-content/uploads/content:
+    put:
+      operationId: putDriveUploadContent
+      summary: F3 DriveUpload Content
+      tags:
+      - Upload
+      x-drive-mode: token
+      x-drive-operation-key: false
+      description: 'Internal: the host streams the browser''s body here with its credential; READ_ONLY answers 403 READ_ONLY_CREDENTIAL. Every PUT writes an object of its own and becomes the content only while the blob is still UPLOADING; one that ends after the completion answers 409 UPLOAD_COMPLETED (its bytes discarded)'
+      parameters:
+      - $ref: '#/components/parameters/DriveToken'
+      - $ref: '#/components/parameters/ContentLength'
+      - $ref: '#/components/parameters/ContentMd5'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadBytesResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+      - serviceCredential: []
+        uploadToken: []
+  /drive-content/uploads/parts/{partNumber}:
+    put:
+      operationId: putDriveUploadPart
+      summary: F4 DriveUpload Part
+      tags:
+      - Upload
+      x-drive-mode: token
+      x-drive-operation-key: false
+      description: 'Internal: as F3'
+      parameters:
+      - $ref: '#/components/parameters/partNumber'
+      - $ref: '#/components/parameters/DriveToken'
+      - $ref: '#/components/parameters/ContentLength'
+      - $ref: '#/components/parameters/ContentMd5'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadBytesResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+      - serviceCredential: []
+        uploadToken: []
+  /api/drive/uploads/{driveBlobId}/complete:
+    post:
+      operationId: completeDriveUpload
+      summary: F5 DriveUpload Completion
+      tags:
+      - Upload
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: 200 with isConflict when a newer version exists
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveUploadCompleteRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/releasedBlobs/{sha256}:
+    get:
+      operationId: findDriveReleasedBlob
+      summary: F6 DriveBlob Released By Hash
+      tags:
+      - Upload
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/sha256'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveReleasedBlobResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/copies:
+    post:
+      operationId: copyDriveFile
+      summary: F7 DriveFile Copy
+      tags:
+      - Upload
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: 'Server copy Drive to Drive: READ on the source version, WRITE on the target
+        space (the path''s), quota reserved there; writes and ingests the file in one call; 200 with isConflict on a lost compare and set'
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveFileCopyRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodeGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/uploads/{driveBlobId}:
+    delete:
+      operationId: cancelDriveUpload
+      summary: F8 DriveUpload Cancel
+      tags:
+      - Upload
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: WRITE on the blob's space; an UPLOADING blob becomes FAILED, its multipart upload is aborted and its reserved bytes are given back at once; 400 UPLOAD_NOT_CANCELLABLE in any other state; repeatable
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadCancelResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/nodes/move:
+    post:
+      operationId: moveDriveNodes
+      summary: G1 DriveNodes Bulk Move
+      tags:
+      - Bulk
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: WRITE right; at most 200 nodes
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesBulkRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesBulkResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/nodes/trash:
+    post:
+      operationId: trashDriveNodes
+      summary: G2 DriveNodes Bulk Trash
+      tags:
+      - Bulk
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: WRITE right; at most 200 nodes
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesBulkRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesBulkResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/nodes/restore:
+    post:
+      operationId: restoreDriveNodes
+      summary: G3 DriveNodes Bulk Restore
+      tags:
+      - Bulk
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: WRITE right; at most 200 nodes
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesBulkRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesBulkResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/nodes/purge:
+    post:
+      operationId: purgeDriveNodes
+      summary: G4 DriveNodes Purge
+      tags:
+      - Bulk
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: MANAGE right; at most 200 nodes
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesBulkRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesBulkResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/trash/empty:
+    post:
+      operationId: emptyDriveTrash
+      summary: G5 DriveTrash Empty
+      tags:
+      - Bulk
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: MANAGE right; at most 200 per call, hasMore
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesBulkResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/nodes/transfer/preview:
+    post:
+      operationId: previewDriveNodesTransfer
+      summary: H1 DriveNodes Transfer Preview
+      tags:
+      - Transfer
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesTransferRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceTransferPreviewResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/nodes/transfer:
+    post:
+      operationId: prepareDriveNodesTransfer
+      summary: H2 DriveNodes Transfer
+      tags:
+      - Transfer
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: 'Step 1: target written, source locked; PREPARED with the mapping, or QUEUED (asyncTransfer) and later TRANSFER_PREPARED in the feed'
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesTransferRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceTransferResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/transfers/{driveTransferId}:
+    get:
+      operationId: getDriveTransfer
+      summary: H3 DriveTransfer Details
+      tags:
+      - Transfer
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveTransferId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceTransferResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/transfers/{driveTransferId}/finalize:
+    post:
+      operationId: finalizeDriveTransfer
+      summary: H4 DriveTransfer Finalize
+      tags:
+      - Transfer
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: 'Step 2: purges the moved source nodes (no trash); repeatable'
+      parameters:
+      - $ref: '#/components/parameters/driveTransferId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceTransferResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/workingCopies/{workingCopyKey}:
+    put:
+      operationId: ensureDriveWorkingCopy
+      summary: I1 DriveWorkingCopy Find Or Create
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/workingCopyKey'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+    get:
+      operationId: getDriveWorkingCopyByKey
+      summary: I2 DriveWorkingCopy By Key
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/workingCopyKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyGetResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/newestWorkingCopy:
+    get:
+      operationId: getNewestDriveWorkingCopy
+      summary: I3 DriveWorkingCopy Newest
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyGetResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/changeSequence:
+    get:
+      operationId: getDriveChangeSequence
+      summary: I4 DriveSpace Change Sequence
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveChangeSequenceResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}:
+    get:
+      operationId: getDriveWorkingCopy
+      summary: I5 DriveWorkingCopy Details
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyGetResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/baseMap:
+    get:
+      operationId: getDriveWorkingCopyBaseMap
+      summary: I6 DriveWorkingCopy Base Map
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyFilesResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/entries:
+    get:
+      operationId: listDriveWorkingCopyEntries
+      summary: I7 DriveWorkingCopyEntries List
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - name: currentOnly
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyEntriesResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/stage:
+    post:
+      operationId: stageDriveChanges
+      summary: I8 DriveWorkingCopy Stage
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveStageRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveStagedUploadsResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/discard:
+    post:
+      operationId: discardDriveChanges
+      summary: I9 DriveWorkingCopy Discard
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveDiscardRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/commit:
+    post:
+      operationId: commitDriveChanges
+      summary: I10 DriveWorkingCopy Commit
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveCommitRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveCommitResultResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/changes:
+    get:
+      operationId: listDriveWorkingCopyChanges
+      summary: I11 DriveWorkingCopy Changes
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - name: after
+        in: query
+        required: false
+        schema:
+          type: integer
+        description: spaceSeq; omitted = the copy's cursor
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+        description: At most 5000
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyChangesResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/ownChanges:
+    get:
+      operationId: listDriveWorkingCopyOwnChanges
+      summary: I12 DriveWorkingCopy Own Changes
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - name: eventTypes
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveChangeEventsListResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/acknowledge:
+    post:
+      operationId: acknowledgeDriveChanges
+      summary: I13 DriveWorkingCopy Acknowledge
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveAcknowledgeRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveWorkingCopyGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/restoreGrants:
+    post:
+      operationId: createDriveWorkspaceRestoreGrant
+      summary: I14 DriveWorkingCopy Restore Grant
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: grant.url = /drive-content/workingCopies/blobs/{driveBlobId}; grant.workingCopyToken travels as X-Drive-Token to I19 (DriveContentGrant has no
+        token field, its url stays empty)
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveRestoreGrantRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveRestoreGrantResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/pullRequest:
+    post:
+      operationId: markDrivePullRequest
+      summary: I15 DriveWorkingCopy Pull Request
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      - name: consume
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: true = read and clear the mark; false = set it
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DrivePullRequestResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /drive-content/workingCopies/blobs/{driveBlobId}/content:
+    put:
+      operationId: putDriveStagedBlobContent
+      summary: I16 DriveStagedBlob Content
+      tags:
+      - WorkingCopies
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/DriveToken'
+      - $ref: '#/components/parameters/ContentLength'
+      - $ref: '#/components/parameters/ContentMd5'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadBytesResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+      - serviceCredential: []
+        workingCopyToken: []
+      description: 'Internal: the runner sends the token, its transfer proxy adds the host''s credential; a blob of another space answers 403 TOKEN_INVALID;
+        READ_ONLY answers 403 READ_ONLY_CREDENTIAL. A single PUT on a blob reserved for parts aborts its multipart upload first and stores the whole object (the migration,
+        MIG:199-205)'
+  /drive-content/workingCopies/blobs/{driveBlobId}/parts/{partNumber}:
+    put:
+      operationId: putDriveStagedBlobPart
+      summary: I17 DriveStagedBlob Part
+      tags:
+      - WorkingCopies
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/partNumber'
+      - $ref: '#/components/parameters/DriveToken'
+      - $ref: '#/components/parameters/ContentLength'
+      - $ref: '#/components/parameters/ContentMd5'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadBytesResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+      - serviceCredential: []
+        workingCopyToken: []
+      description: 'Internal: the runner sends the token, its transfer proxy adds the host''s credential; a blob of another space answers 403 TOKEN_INVALID;
+        READ_ONLY answers 403 READ_ONLY_CREDENTIAL'
+  /drive-content/workingCopies/blobs/{driveBlobId}/complete:
+    post:
+      operationId: completeDriveStagedBlob
+      summary: I18 DriveStagedBlob Completion
+      tags:
+      - WorkingCopies
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/DriveToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveStagedBlobCompleteRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveStagedBlobResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+      - serviceCredential: []
+        workingCopyToken: []
+      description: 'Internal: the runner sends the token, its transfer proxy adds the host''s credential; a blob of another space answers 403 TOKEN_INVALID;
+        READ_ONLY answers 403 READ_ONLY_CREDENTIAL'
+  /drive-content/workingCopies/blobs/{driveBlobId}:
+    get:
+      operationId: readDriveStagedBlob
+      summary: I19 DriveStagedBlob Restore Read
+      tags:
+      - WorkingCopies
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/DriveToken'
+      - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: The bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+      - serviceCredential: []
+        workingCopyToken: []
+      description: 'Internal: the runner sends the token, its transfer proxy adds the host''s credential; a blob of another space answers 403 TOKEN_INVALID'
+  /api/drive/changes:
+    get:
+      operationId: listDriveFeed
+      summary: J1 DriveChangeEvents Feed
+      tags:
+      - Feed
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      description: Every space; only events with txid below pg_snapshot_xmin(pg_current_snapshot()), read on the primary
+      parameters:
+      - name: after
+        in: query
+        required: false
+        schema:
+          type: string
+        description: '"<txid>:<id>"; omitted = from the start'
+      - name: epoch
+        in: query
+        required: false
+        schema:
+          type: string
+        description: The epoch of the page the cursor came from; another epoch answers 409 CURSOR_FROM_OTHER_EPOCH
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+        description: At most 5000
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFeedGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: CURSOR_FROM_OTHER_EPOCH (the cursor is of another epoch or beyond the newest transaction); the body names the current epoch
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  reasonCode:
+                    type: string
+                    enum:
+                    - CURSOR_FROM_OTHER_EPOCH
+                  epoch:
+                    type: string
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/spaces/keys/{spaceKey}:
+    put:
+      operationId: ensureDriveSpaceByKey
+      summary: K1 DriveSpace Find Or Create By Key
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/spaceKey'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveSpaceEnsureRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+    get:
+      operationId: getDriveSpaceByKey
+      summary: K2 DriveSpace By Key
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/spaceKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceGetResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/spaces/{driveSpaceId}/scopeKeys:
+    put:
+      operationId: setDriveSpaceScopeKeys
+      summary: K3 DriveSpace Scope Keys
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveSpaceScopeKeysRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/spaces/{driveSpaceId}/limits:
+    post:
+      operationId: setDriveSpaceLimits
+      summary: K4 DriveSpace Limits
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveSpaceLimitsRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/spaces/query:
+    post:
+      operationId: queryAllDriveSpaces
+      summary: K5 DriveSpaces System Query
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveSpacesQueryRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpacesGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/nodes/query:
+    post:
+      operationId: queryAllDriveNodes
+      summary: K6 DriveNodes System Query
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesSystemQueryRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/nodes/purge:
+    post:
+      operationId: purgeDriveNodesWithoutTrash
+      summary: K7 DriveNodes System Purge
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesPurgeRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesBulkResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/spaces/{driveSpaceId}/erase:
+    post:
+      operationId: eraseDriveSpace
+      summary: K8 DriveSpace Erase
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveSpaceEraseResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/spaces/{driveSpaceId}/blobs:
+    post:
+      operationId: reserveExternalDriveBlob
+      summary: K9 DriveBlob Reservation
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      description: EXTERNAL spaces only
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveUploadReserveRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadReservationResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/blobs/{driveBlobId}:
+    get:
+      operationId: getDriveBlob
+      summary: K10 DriveBlob Details
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      description: SYSTEM; a USER caller reads blob facts through D5 and the working copy (DriveWorkingCopyFile.blobState)
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveBlobGetResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+    delete:
+      operationId: purgeDriveBlob
+      summary: K16 DriveBlob Purge
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveBlobGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/blobs/{driveBlobId}/ingest:
+    post:
+      operationId: ingestDriveBlob
+      summary: K11 DriveBlob Ingest
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveBlobIngestRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveBlobGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/blobs/{driveBlobId}/content:
+    get:
+      operationId: readDriveBlobContent
+      summary: K12 DriveBlob Content
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: The bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/blobs/{driveBlobId}/deliveries:
+    post:
+      operationId: createDriveBlobDelivery
+      summary: K13 DriveBlob Delivery
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveBlobDeliveryRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveContentDeliveryResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/blobs/{driveBlobId}/rendition:
+    post:
+      operationId: requestDriveBlobRendition
+      summary: K14 DriveBlob Rendition
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveBlobRenditionRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveRenditionResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/blobs/{driveBlobId}/copies:
+    post:
+      operationId: copyDriveBlob
+      summary: K15 DriveBlob Copy
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: true
+      description: Server-side copy of a blob of an EXTERNAL space into another space; finished by F5 under the caller's context; Drive to Drive copies
+        use F7
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveBlobCopyRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadReservationResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/blobs/{driveBlobId}/parts:
+    post:
+      operationId: createExternalDriveBlobParts
+      summary: K17 DriveBlob Parts
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      description: 'The SYSTEM counterpart of F2 for an UPLOADING blob of an EXTERNAL space: the reservation again with a fresh upload token and the parts held'
+      parameters:
+      - $ref: '#/components/parameters/driveBlobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveUploadPartsRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadReservationResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/status:
+    get:
+      operationId: getDriveServiceStatus
+      summary: L1 DriveService Status
+      tags:
+      - Status
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveServiceStatusResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/settings:
+    get:
+      operationId: getDriveServiceSettings
+      summary: L2 DriveService Settings
+      tags:
+      - Status
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveServiceSettingsResponseDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /healthz:
+    get:
+      operationId: getDriveServiceLiveness
+      summary: L3 DriveService Liveness
+      tags:
+      - Status
+      x-drive-mode: none
+      x-drive-operation-key: false
+      description: Probe without a credential; no data in the answer
+      responses:
+        '200':
+          description: OK
+      security: []
+  /readyz:
+    get:
+      operationId: getDriveServiceReadiness
+      summary: L3 DriveService Readiness
+      tags:
+      - Status
+      x-drive-mode: none
+      x-drive-operation-key: false
+      description: Probe without a credential; no data in the answer; 503 when the database is unreachable
+      responses:
+        '200':
+          description: OK
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: []
+  /metrics:
+    get:
+      operationId: getDriveServiceMetrics
+      summary: L4 DriveService Metrics
+      tags:
+      - Status
+      x-drive-mode: none
+      x-drive-operation-key: false
+      description: Prometheus text format (version 0.0.4) with the service credential only (no call context; READ_ONLY suffices)
+      responses:
+        '200':
+          description: OK
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      security: *id001
+components:
+  securitySchemes:
+    serviceCredential:
+      type: http
+      scheme: bearer
+      description: The host deployment's service credential; kind NORMAL or READ_ONLY (writes answer 403 READ_ONLY_CREDENTIAL)
+    callContext:
+      type: apiKey
+      in: header
+      name: X-Drive-Context
+      description: 'Compact JWS, alg EdDSA (Ed25519), kid of the host key, at most 60 s, bound to the call by its cb claim; claims: schema DriveCallContextClaims;
+        a header line from 6 KiB is registered with A1 instead'
+    callContextId:
+      type: apiKey
+      in: header
+      name: X-Drive-Context-Id
+      description: Id of a context registered with A1 (stored in the service database, valid until the JWS expires, bound to its SHA-256 and, by its cb claim, to
+        the call that sends the id)
+    deliveryToken:
+      type: apiKey
+      in: query
+      name: token
+      description: 'Service HMAC token from E3, K13 or K14: issuing host, node, version (or blob), purpose, principalKey, onBehalfOfPrincipalKey, audience, fileName
+        (≤ 255), expiresAt; 60 s, then 403 TOKEN_EXPIRED; valid only with the issuing host''s credential; at most 4096 chars, refused at issue when longer; redacted
+        in logs'
+    uploadToken:
+      type: apiKey
+      in: header
+      name: X-Drive-Token
+      description: 'Service HMAC token from F1, F2, K9 or K17, for the host (never the browser): issuing host, driveBlobId, driveSpaceId, principalKey, sizeBytes,
+        partCount, expiresAt (uploadUrlLifetimeSeconds); at most 4096 chars'
+    workingCopyToken:
+      type: apiKey
+      in: header
+      name: X-Drive-Token
+      description: 'Service HMAC token from I8 or I14: issuing host, driveWorkingCopyId, driveSpaceId, principalKey, operations (PUT_STAGED, READ_RESTORE), expiresAt;
+        no blob id list: the service checks that the blob belongs to the working copy; at most 4096 chars'
+  headers:
+    OperationReplayed:
+      description: true when the answer is a replay of a finished operation (rebuilt from its stored ids)
+      schema:
+        type: boolean
+  parameters:
+    driveSpaceId:
+      name: driveSpaceId
+      in: path
+      required: true
+      description: The drive space
+      schema:
+        type: integer
+    driveNodeId:
+      name: driveNodeId
+      in: path
+      required: true
+      description: The file or folder
+      schema:
+        type: integer
+    folderNodeId:
+      name: folderNodeId
+      in: path
+      required: true
+      description: The folder
+      schema:
+        type: integer
+    driveBlobId:
+      name: driveBlobId
+      in: path
+      required: true
+      description: The upload (blob)
+      schema:
+        type: integer
+    driveFileVersionId:
+      name: driveFileVersionId
+      in: path
+      required: true
+      description: The version
+      schema:
+        type: integer
+    driveWorkingCopyId:
+      name: driveWorkingCopyId
+      in: path
+      required: true
+      description: The working copy
+      schema:
+        type: integer
+    driveTransferId:
+      name: driveTransferId
+      in: path
+      required: true
+      description: The transfer
+      schema:
+        type: integer
+    partNumber:
+      name: partNumber
+      in: path
+      required: true
+      description: The part, 1 to partCount
+      schema:
+        type: integer
+    workingCopyKey:
+      name: workingCopyKey
+      in: path
+      required: true
+      description: The working copy key
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$
+    spaceKey:
+      name: spaceKey
+      in: path
+      required: true
+      description: The host-given unique key of a space (URL-encoded)
+      schema:
+        type: string
+        maxLength: 191
+    sha256:
+      name: sha256
+      in: path
+      required: true
+      description: SHA-256 (hex)
+      schema:
+        type: string
+        pattern: ^[a-f0-9]{64}$
+    token:
+      name: token
+      in: query
+      required: true
+      description: The delivery token (60 s); redacted in the gateway and service logs
+      schema:
+        type: string
+        maxLength: 4096
+    DriveToken:
+      name: X-Drive-Token
+      in: header
+      required: true
+      description: The upload or working-copy token; never in the URL
+      schema:
+        type: string
+        maxLength: 4096
+    OperationKey:
+      name: X-Drive-Operation-Key
+      in: header
+      required: true
+      description: 'Operation key (docs/api.md 4.2): scope = the context''s iss, bound to the request hash, kept 7 days, RUNNING lease 5 min; request hash over the canonical
+        method and path (as cb), the canonical JSON body and the context''s principalKey and mode; a retry returns the answer rebuilt from the stored ids (header
+        X-Drive-Operation-Replayed)'
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9._:-]{1,128}$
+    ContentLength:
+      name: Content-Length
+      in: header
+      required: true
+      schema:
+        type: integer
+    ContentMd5:
+      name: Content-MD5
+      in: header
+      required: false
+      description: base64 MD5 of the bytes; a mismatch answers 400 CONTENT_MD5_MISMATCH
+      schema:
+        type: string
+    Range:
+      name: Range
+      in: header
+      required: false
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: '400: invalid input, quota, type policy, not written'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: '401: credential or call context missing, invalid or expired'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: '403: no right (WRITE/MANAGE), SHARED write lock, SYSTEM_ONLY, READ_ONLY_CREDENTIAL, invalid token'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: '404: not readable or not there'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: '409: OPERATION_KEY_MISMATCH, OPERATION_IN_PROGRESS, NODE_LOCKED_BY_TRANSFER, TRANSFER_NOT_PREPARED'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: With OPERATION_IN_PROGRESS
+    Unavailable:
+      description: '503: database or scanner unreachable'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      description: 'The DDD exception body: the sentence and the public fields of the exception.'
+      properties:
+        error:
+          type: string
+          description: One sentence for people
+        reasonCode:
+          type:
+          - string
+          - 'null'
+          description: Machine code where the route names one (SYSTEM_ONLY, READ_ONLY_CREDENTIAL, CONTEXT_BINDING_MISMATCH, OPERATION_KEY_REQUIRED, OPERATION_KEY_MISMATCH,
+            OPERATION_IN_PROGRESS, NODE_LOCKED_BY_TRANSFER, TRANSFER_NOT_PREPARED, CONTENT_MD5_MISMATCH, UPLOAD_NOT_CANCELLABLE, UPLOAD_COMPLETED, EXTERNAL_SPACE_BLOB, TOKEN_TOO_LONG,
+            a blob stateReasonCode)
+      required:
+      - error
+    DriveLocationNotFoundError:
+      allOf:
+      - $ref: '#/components/schemas/Error'
+      - type: object
+        description: 404 of the resolve route
+        properties:
+          driveSpaceId:
+            type:
+            - integer
+            - 'null'
+          path:
+            type:
+            - string
+            - 'null'
+          missingSegment:
+            type:
+            - string
+            - 'null'
+          deepestFolder:
+            oneOf:
+            - $ref: '#/components/schemas/DriveNodeListItem'
+            - type: 'null'
+    DriveScopeGrant:
+      type: object
+      description: Scope keys and the rights the caller holds on them; a key ending in `:*` matches by prefix
+      properties:
+        scopeKeys:
+          type: array
+          items:
+            type: string
+        rights:
+          type: array
+          items:
+            type: string
+            enum:
+            - READ
+            - WRITE
+            - MANAGE
+      required:
+      - scopeKeys
+      - rights
+    DriveCallContextClaims:
+      type: object
+      description: Claims of the JWS in X-Drive-Context (EdDSA, kid of the host key). Documentation of the header content.
+      properties:
+        iss:
+          type: string
+          description: The host deployment id; equals the credential's host; also the scope of operation keys
+        aud:
+          type: string
+          description: clouddrive-service (the role, not a package name)
+        iat:
+          type: integer
+        exp:
+          type: integer
+          description: exp - iat <= 60
+        jti:
+          type: string
+        mode:
+          type: string
+          description: USER | SYSTEM
+          enum:
+          - USER
+          - SYSTEM
+        principalKey:
+          type: string
+          description: 'account:<id>; SYSTEM: system:<job>'
+        onBehalfOfPrincipalKey:
+          type:
+          - string
+          - 'null'
+          description: The operator behind an agent
+        audience:
+          type: string
+          description: INTERNAL | SHARED
+          enum:
+          - INTERNAL
+          - SHARED
+        unrestrictedRights:
+          type: array
+          items:
+            type: string
+            enum:
+            - READ
+            - WRITE
+            - MANAGE
+          description: Rights the caller holds on every space; empty = none; ignored in SYSTEM
+        scopeGrants:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveScopeGrant'
+        cb:
+          type: string
+          description: 'Call binding: lowercase hex SHA-256 of "<METHOD> <path>": method in upper case, the percent-decoded path from the service root (with /api/drive
+            or /drive-content), no query; of the call that carries this context or its registered id; a mismatch answers 401 CONTEXT_BINDING_MISMATCH'
+      required:
+      - iss
+      - aud
+      - iat
+      - exp
+      - jti
+      - mode
+      - principalKey
+      - audience
+      - unrestrictedRights
+      - scopeGrants
+      - cb
+    DriveCallContextRegisterRequestDto:
+      type: object
+      description: 'A context whose header line would reach 6 KiB (measured over the whole line "X-Drive-Context: <jws>"); stored in the service database, shared
+        by its replicas'
+      properties:
+        context:
+          type: string
+          description: The signed JWS; its cb claim binds the call that will send the id
+      required:
+      - context
+    DriveCallContextRegisterResponseDto:
+      type: object
+      description: The id to send as X-Drive-Context-Id
+      properties:
+        contextId:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - contextId
+      - expiresAt
+    DriveSpace:
+      type: object
+      description: A drive space (entity) with the owner as principal key, spaceKey, changeSeq; scopeKeys only in SYSTEM answers
+      properties:
+        id:
+          type: integer
+        spaceKey:
+          type:
+          - string
+          - 'null'
+          description: Unique key given by the host (agentSpace:7, world:45:files, external:<connectionId>:<rootId>, evalScratch:<key>)
+        ownerPrincipalKey:
+          type:
+          - string
+          - 'null'
+        spaceKind:
+          type: string
+        audience:
+          type: string
+        title:
+          type:
+          - string
+          - 'null'
+        rootNodeId:
+          type:
+          - integer
+          - 'null'
+        quotaBytes:
+          type:
+          - integer
+          - 'null'
+          description: Override; null = the kind's default
+        maxFileSizeBytes:
+          type:
+          - integer
+          - 'null'
+        usedBytes:
+          type: integer
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+        isAudienceWriteLocked:
+          type: boolean
+        changeSeq:
+          type: integer
+          description: The space's change sequence (newest spaceSeq)
+        scopeKeys:
+          type: array
+          items:
+            type: string
+          description: SYSTEM answers only
+        created:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        updated:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - id
+      - spaceKind
+      - audience
+    DriveSpaces:
+      type: array
+      items:
+        $ref: '#/components/schemas/DriveSpace'
+    DriveSpaceQuota:
+      type: object
+      description: Quota and use of a space
+      properties:
+        usedBytes:
+          type: integer
+        quotaBytes:
+          type: integer
+        effectiveQuotaBytes:
+          type: integer
+        currentVersionBytes:
+          type: integer
+        olderVersionBytes:
+          type: integer
+        trashedBytes:
+          type: integer
+        pendingBytes:
+          type: integer
+        maxFileSizeBytes:
+          type: integer
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+        trashRetentionDays:
+          type: integer
+        keptVersionCount:
+          type: integer
+        versionRetentionDays:
+          type: integer
+    DriveSpaceListItem:
+      type: object
+      description: A space as a picker draws it; displayName/groupLabel/displayGroup are the service defaults, the client replaces them
+      properties:
+        id:
+          type: integer
+        title:
+          type:
+          - string
+          - 'null'
+        displayName:
+          type: string
+        groupLabel:
+          type:
+          - string
+          - 'null'
+        displayGroup:
+          type:
+          - string
+          - 'null'
+        spaceKind:
+          type:
+          - string
+          - 'null'
+        audience:
+          type:
+          - string
+          - 'null'
+        rootNodeId:
+          type:
+          - integer
+          - 'null'
+        quota:
+          $ref: '#/components/schemas/DriveSpaceQuota'
+        canWrite:
+          type: boolean
+        canManage:
+          type: boolean
+    DriveSpaceListItems:
+      type: array
+      items:
+        $ref: '#/components/schemas/DriveSpaceListItem'
+    DriveNode:
+      type: object
+      description: A file, folder or link (entity) with creator and trasher as principal keys, lockedByDriveTransferId
+      properties:
+        id:
+          type: integer
+        driveSpaceId:
+          type: integer
+        parentNodeId:
+          type:
+          - integer
+          - 'null'
+        nodeType:
+          type: string
+          enum:
+          - FOLDER
+          - FILE
+          - LINK
+        name:
+          type: string
+        linkTargetNodeId:
+          type:
+          - integer
+          - 'null'
+        currentVersionId:
+          type:
+          - integer
+          - 'null'
+        latestVersionId:
+          type:
+          - integer
+          - 'null'
+        versionNumber:
+          type:
+          - integer
+          - 'null'
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        sha256:
+          type:
+          - string
+          - 'null'
+        tags:
+          type:
+          - string
+          - 'null'
+          description: Stored tags (comma list)
+        description:
+          type:
+          - string
+          - 'null'
+        isSystem:
+          type: boolean
+        isContentUntrusted:
+          type: boolean
+        origin:
+          type: string
+          enum:
+          - UPLOAD
+          - AGENT
+          - COPY
+          - MIGRATED
+          - IMPORT
+        copiedFromNodeId:
+          type:
+          - integer
+          - 'null'
+        copiedFromVersionId:
+          type:
+          - integer
+          - 'null'
+        childCount:
+          type: integer
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        trashedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        trashedByPrincipalKey:
+          type:
+          - string
+          - 'null'
+        trashedWithNodeId:
+          type:
+          - integer
+          - 'null'
+        createdByPrincipalKey:
+          type:
+          - string
+          - 'null'
+        lockedByDriveTransferId:
+          type:
+          - integer
+          - 'null'
+        created:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        updated:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - id
+      - driveSpaceId
+      - nodeType
+      - name
+    DriveNodes:
+      type: array
+      items:
+        $ref: '#/components/schemas/DriveNode'
+    DriveNodeListItem:
+      type: object
+      description: A node as a file manager draws it. Principal keys; …Name and thumbnailUrl null from the service, filled by the client
+      properties:
+        id:
+          type: integer
+        driveSpaceId:
+          type: integer
+        parentNodeId:
+          type:
+          - integer
+          - 'null'
+        nodeType:
+          type: string
+        name:
+          type: string
+        extension:
+          type: string
+        family:
+          type:
+          - string
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        versionNumber:
+          type:
+          - integer
+          - 'null'
+        childCount:
+          type:
+          - integer
+          - 'null'
+        description:
+          type:
+          - string
+          - 'null'
+        tags:
+          type: array
+          items:
+            type: string
+        scanStatus:
+          type:
+          - string
+          - 'null'
+        hasPendingVersion:
+          type: boolean
+        latestVersionNumber:
+          type:
+          - integer
+          - 'null'
+        latestVersionScanStatus:
+          type:
+          - string
+          - 'null'
+        latestVersionStateReason:
+          type:
+          - string
+          - 'null'
+        hasWorkingCopyChanges:
+          type: boolean
+        isContentUntrusted:
+          type: boolean
+        isSystem:
+          type: boolean
+        thumbnailUrl:
+          type:
+          - string
+          - 'null'
+        hasPdfRendition:
+          type: boolean
+        hasSanitizedImage:
+          type: boolean
+        createdByPrincipalKey:
+          type:
+          - string
+          - 'null'
+        createdByName:
+          type:
+          - string
+          - 'null'
+        createdOnBehalfOfPrincipalKey:
+          type:
+          - string
+          - 'null'
+        createdOnBehalfOfName:
+          type:
+          - string
+          - 'null'
+        createdAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        updatedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        trashedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        trashedByPrincipalKey:
+          type:
+          - string
+          - 'null'
+        trashedByName:
+          type:
+          - string
+          - 'null'
+        purgeAfter:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        copySourceName:
+          type:
+          - string
+          - 'null'
+        copyProvider:
+          type:
+          - string
+          - 'null'
+    DriveNodeListItems:
+      type: array
+      items:
+        $ref: '#/components/schemas/DriveNodeListItem'
+    DriveFileVersion:
+      type: object
+      description: A version of a file (entity) with author and on-behalf as principal keys
+      properties:
+        id:
+          type: integer
+        driveSpaceId:
+          type: integer
+        driveNodeId:
+          type: integer
+        versionNumber:
+          type: integer
+        driveBlobId:
+          type:
+          - integer
+          - 'null'
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        sha256:
+          type:
+          - string
+          - 'null'
+        comment:
+          type:
+          - string
+          - 'null'
+        origin:
+          type: string
+        isContentUntrusted:
+          type: boolean
+        authorPrincipalKey:
+          type:
+          - string
+          - 'null'
+        onBehalfOfPrincipalKey:
+          type:
+          - string
+          - 'null'
+        conversationKey:
+          type:
+          - string
+          - 'null'
+        copiedFromVersionId:
+          type:
+          - integer
+          - 'null'
+        importSourceName:
+          type:
+          - string
+          - 'null'
+        importSourceReference:
+          type:
+          - string
+          - 'null'
+        importAgentConnectionId:
+          type:
+          - integer
+          - 'null'
+          description: A host id the service only stores
+        importProvider:
+          type:
+          - string
+          - 'null'
+        created:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    DriveFileVersions:
+      type: array
+      items:
+        $ref: '#/components/schemas/DriveFileVersion'
+    DriveFileVersionCommentParameters:
+      type: object
+      description: Parameters of a system comment
+      properties:
+        versionNumber:
+          type:
+          - integer
+          - 'null'
+        sourceSpaceDisplayName:
+          type:
+          - string
+          - 'null'
+        sourcePath:
+          type:
+          - string
+          - 'null'
+    DriveFileVersionListItem:
+      type: object
+      description: A version as the history draws it; names filled by the client
+      properties:
+        id:
+          type: integer
+        driveNodeId:
+          type: integer
+        versionNumber:
+          type: integer
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        comment:
+          type:
+          - string
+          - 'null'
+        commentCode:
+          type:
+          - string
+          - 'null'
+        commentParameters:
+          oneOf:
+          - $ref: '#/components/schemas/DriveFileVersionCommentParameters'
+          - type: 'null'
+        origin:
+          type:
+          - string
+          - 'null'
+        authorPrincipalKey:
+          type:
+          - string
+          - 'null'
+        authorName:
+          type:
+          - string
+          - 'null'
+        onBehalfOfPrincipalKey:
+          type:
+          - string
+          - 'null'
+        onBehalfOfName:
+          type:
+          - string
+          - 'null'
+        createdAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        scanStatus:
+          type:
+          - string
+          - 'null'
+        scanDetail:
+          type:
+          - string
+          - 'null'
+        isCurrent:
+          type: boolean
+        isLatest:
+          type: boolean
+        isRestorable:
+          type: boolean
+    DriveFileCopyOrigin:
+      type: object
+      description: 'Where a copy came from: the service answers the version snapshot, the client completes connection facts'
+      properties:
+        driveNodeId:
+          type: integer
+        sourceName:
+          type: string
+        provider:
+          type:
+          - string
+          - 'null'
+        driveFileVersionId:
+          type: integer
+        versionNumber:
+          type:
+          - integer
+          - 'null'
+        copiedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        copiedByPrincipalKey:
+          type:
+          - string
+          - 'null'
+        isConnectionReachable:
+          type: boolean
+        agentConnectionId:
+          type:
+          - integer
+          - 'null'
+        connectionName:
+          type:
+          - string
+          - 'null'
+        accountLabel:
+          type:
+          - string
+          - 'null'
+        originalName:
+          type:
+          - string
+          - 'null'
+        originalPath:
+          type:
+          - string
+          - 'null'
+        webViewLink:
+          type:
+          - string
+          - 'null'
+    DriveBlob:
+      type: object
+      description: Stored bytes of a version (entity)
+      properties:
+        id:
+          type: integer
+        driveSpaceId:
+          type: integer
+        state:
+          type: string
+          enum:
+          - UPLOADING
+          - STAGED
+          - PENDING
+          - RELEASED
+          - BLOCKED
+          - SCAN_FAILED
+          - FAILED
+          - PURGING
+        sizeBytes:
+          type: integer
+        sha256:
+          type:
+          - string
+          - 'null'
+        contentMd5:
+          type:
+          - string
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        stateReason:
+          type:
+          - string
+          - 'null'
+        stateReasonCode:
+          type:
+          - string
+          - 'null'
+        scanLimitBytes:
+          type:
+          - integer
+          - 'null'
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        ingestDispatchedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        ingestHandledAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    DriveChangeEventPayload:
+      type: object
+      description: Payload of TRANSFER_PREPARED and SPACE_ERASED
+      properties:
+        driveTransferId:
+          type:
+          - integer
+          - 'null'
+        sourceDriveSpaceId:
+          type:
+          - integer
+          - 'null'
+        targetDriveSpaceId:
+          type:
+          - integer
+          - 'null'
+        transferredNodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveTransferredNode'
+        spaceKey:
+          type:
+          - string
+          - 'null'
+        driveSpaceId:
+          type:
+          - integer
+          - 'null'
+        driveNodeIds:
+          type: array
+          items:
+            type: integer
+    DriveChangeEvent:
+      type: object
+      description: One change (entity) with actor as principal key, spaceSeq, txid, payload
+      properties:
+        id:
+          type: integer
+        driveSpaceId:
+          type: integer
+        driveNodeId:
+          type:
+          - integer
+          - 'null'
+        eventType:
+          type: string
+          enum:
+          - CREATED
+          - VERSIONED
+          - RELEASED
+          - BLOCKED
+          - MOVED
+          - RENAMED
+          - METADATA
+          - TRASHED
+          - RESTORED
+          - PURGED
+          - COPIED_IN
+          - READ_BY_AGENT
+          - TRANSFER_PREPARED
+          - SPACE_ERASED
+        driveFileVersionId:
+          type:
+          - integer
+          - 'null'
+        path:
+          type:
+          - string
+          - 'null'
+        previousPath:
+          type:
+          - string
+          - 'null'
+        actorPrincipalKey:
+          type:
+          - string
+          - 'null'
+        workingCopyKey:
+          type:
+          - string
+          - 'null'
+        spaceSeq:
+          type: integer
+        txid:
+          type: string
+          description: xid8 of the writing transaction
+        payload:
+          oneOf:
+          - $ref: '#/components/schemas/DriveChangeEventPayload'
+          - type: 'null'
+        created:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - id
+      - driveSpaceId
+      - eventType
+      - spaceSeq
+      - txid
+    DriveChangeEvents:
+      type: array
+      items:
+        $ref: '#/components/schemas/DriveChangeEvent'
+    DriveChangeEventListItem:
+      type: object
+      description: A history entry (change, access or host event); names filled by the client
+      properties:
+        id:
+          type: integer
+        eventSource:
+          type: string
+        eventType:
+          type: string
+        occurredAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        actorPrincipalKey:
+          type:
+          - string
+          - 'null'
+        actorName:
+          type:
+          - string
+          - 'null'
+        onBehalfOfPrincipalKey:
+          type:
+          - string
+          - 'null'
+        onBehalfOfName:
+          type:
+          - string
+          - 'null'
+        audience:
+          type:
+          - string
+          - 'null'
+        contentVariant:
+          type:
+          - string
+          - 'null'
+        detail:
+          type:
+          - string
+          - 'null'
+        clientIp:
+          type:
+          - string
+          - 'null'
+        path:
+          type:
+          - string
+          - 'null'
+        previousPath:
+          type:
+          - string
+          - 'null'
+        driveFileVersionId:
+          type:
+          - integer
+          - 'null'
+        isFromWorkingCopy:
+          type: boolean
+    DriveContentGrant:
+      type: object
+      description: Facts of a content grant; url empty in the service answer (the client mints the host URL)
+      properties:
+        purpose:
+          type: string
+          enum:
+          - DOWNLOAD
+          - INLINE
+          - THUMBNAIL
+          - RENDITION
+          - WORKSPACE_RESTORE
+        url:
+          type: string
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        fileName:
+          type: string
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        sha256:
+          type:
+          - string
+          - 'null'
+        driveNodeId:
+          type:
+          - integer
+          - 'null'
+        driveFileVersionId:
+          type:
+          - integer
+          - 'null'
+        isInline:
+          type: boolean
+    DriveFileCard:
+      type: object
+      description: A file card; URLs empty in the service answer
+      properties:
+        reference:
+          type: string
+        driveSpaceId:
+          type: integer
+        name:
+          type: string
+        path:
+          type: string
+        isFolder:
+          type: boolean
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        modifiedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        versionNumber:
+          type:
+          - integer
+          - 'null'
+        childCount:
+          type:
+          - integer
+          - 'null'
+        state:
+          type:
+          - string
+          - 'null'
+        inlineUrl:
+          type:
+          - string
+          - 'null'
+        downloadUrl:
+          type:
+          - string
+          - 'null'
+        thumbnailUrl:
+          type:
+          - string
+          - 'null'
+        urlsExpireAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        hasPdfRendition:
+          type: boolean
+        hasSanitizedImage:
+          type: boolean
+        adminLink:
+          type:
+          - string
+          - 'null'
+    DriveUploadReservation:
+      type: object
+      description: An upload with uploadUrl / partUploadUrlPrefix, which carry the upload token
+      properties:
+        driveBlobId:
+          type: integer
+        sizeBytes:
+          type: integer
+        isMultipart:
+          type: boolean
+        partSizeBytes:
+          type: integer
+        partCount:
+          type: integer
+        uploadedPartNumbers:
+          type: array
+          items:
+            type: integer
+        isContentKnown:
+          type: boolean
+          description: 'The space holds these bytes already: complete without sending them'
+        uploadUrl:
+          type:
+          - string
+          - 'null'
+          description: /drive-content/uploads/content for a single PUT (no token in the URL)
+        partUploadUrlPrefix:
+          type:
+          - string
+          - 'null'
+          description: /drive-content/uploads/parts/ ; append {partNumber}
+        uploadToken:
+          type:
+          - string
+          - 'null'
+          description: Sent as header X-Drive-Token with every PUT
+          maxLength: 4096
+        uploadUrlExpiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+      required:
+      - driveBlobId
+      - sizeBytes
+      - isMultipart
+    DriveNodeBulkSkip:
+      type: object
+      description: A node left out with its reason
+      properties:
+        driveNodeId:
+          type: integer
+        reason:
+          type: string
+    DriveNodeBulkResult:
+      type: object
+      description: Counts and skips of a bulk action
+      properties:
+        processedCount:
+          type: integer
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+        skipped:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveNodeBulkSkip'
+        hasMore:
+          type: boolean
+    DriveTransferLostLink:
+      type: object
+      description: A host link lost by a transfer (added by the host)
+      properties:
+        driveNodeId:
+          type: integer
+        linkKind:
+          type: string
+        linkKey:
+          type: string
+        label:
+          type:
+          - string
+          - 'null'
+    DriveSpaceTransferPreview:
+      type: object
+      description: What a transfer would do; lostLinks empty from the service
+      properties:
+        sourceDriveSpaceId:
+          type: integer
+        targetDriveSpaceId:
+          type: integer
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+        totalBytes:
+          type: integer
+        targetFreeBytes:
+          type: integer
+        fitsTargetQuota:
+          type: boolean
+        nameConflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveNodeBulkSkip'
+        refused:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveNodeBulkSkip'
+        lostLinks:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveTransferLostLink'
+        isTransferable:
+          type: boolean
+    DriveTransferredNode:
+      type: object
+      description: Source node → target node
+      properties:
+        sourceDriveNodeId:
+          type: integer
+        targetDriveNodeId:
+          type: integer
+    DriveSpaceTransferResult:
+      type: object
+      description: A transfer with driveTransferId and state
+      properties:
+        driveTransferId:
+          type: integer
+        state:
+          type: string
+          enum:
+          - QUEUED
+          - PREPARED
+          - FINALIZED
+          - FAILED
+        isQueued:
+          type: boolean
+        processedCount:
+          type: integer
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+        transferredNodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveTransferredNode'
+        skipped:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveNodeBulkSkip'
+      required:
+      - driveTransferId
+      - state
+    DriveWorkingCopy:
+      type: object
+      description: A working copy (entity) with changeCursor (a spaceSeq), isPullRequested, pullRequestedAt
+      properties:
+        id:
+          type: integer
+        driveSpaceId:
+          type: integer
+        workingCopyKey:
+          type: string
+        changeCursor:
+          type: integer
+        isPullRequested:
+          type: boolean
+        pullRequestedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    DriveWorkingCopyFile:
+      type: object
+      description: A file of a working copy (base map, changes, commit result)
+      properties:
+        path:
+          type: string
+        previousPath:
+          type:
+          - string
+          - 'null'
+        driveNodeId:
+          type:
+          - integer
+          - 'null'
+        versionId:
+          type:
+          - integer
+          - 'null'
+        versionNumber:
+          type:
+          - integer
+          - 'null'
+        previousVersionId:
+          type:
+          - integer
+          - 'null'
+        conversationKey:
+          type:
+          - string
+          - 'null'
+        sha256:
+          type:
+          - string
+          - 'null'
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        driveBlobId:
+          type:
+          - integer
+          - 'null'
+        changeKind:
+          type:
+          - string
+          - 'null'
+        stagedDriveBlobId:
+          type:
+          - integer
+          - 'null'
+        blobState:
+          type:
+          - string
+          - 'null'
+          description: state of the staged blob, else of driveBlobId
+        blobStateReasonCode:
+          type:
+          - string
+          - 'null'
+        blobCreatedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: for the stuck-scan rule
+        conflictReason:
+          type:
+          - string
+          - 'null'
+        conflictVersionId:
+          type:
+          - integer
+          - 'null'
+        isRemoved:
+          type: boolean
+        isSystem:
+          type: boolean
+    DriveWorkingCopyEntry:
+      type: object
+      description: A saved, uncommitted change (entity)
+      properties:
+        id:
+          type: integer
+        driveWorkingCopyId:
+          type: integer
+        driveSpaceId:
+          type: integer
+        path:
+          type: string
+        changeKind:
+          type: string
+          enum:
+          - ADDED
+          - MODIFIED
+          - DELETED
+          - MOVED
+        previousPath:
+          type:
+          - string
+          - 'null'
+        driveNodeId:
+          type:
+          - integer
+          - 'null'
+        baseVersionId:
+          type:
+          - integer
+          - 'null'
+        stagedDriveBlobId:
+          type:
+          - integer
+          - 'null'
+        conflictReason:
+          type:
+          - string
+          - 'null'
+        conflictVersionId:
+          type:
+          - integer
+          - 'null'
+        conversationKey:
+          type:
+          - string
+          - 'null'
+    DriveStagedChange:
+      type: object
+      description: A change to stage
+      properties:
+        path:
+          type: string
+        changeKind:
+          type: string
+        previousPath:
+          type:
+          - string
+          - 'null'
+        baseVersionId:
+          type:
+          - integer
+          - 'null'
+        sha256:
+          type:
+          - string
+          - 'null'
+        contentMd5:
+          type:
+          - string
+          - 'null'
+        sizeBytes:
+          type: integer
+        contentType:
+          type:
+          - string
+          - 'null'
+        conversationKey:
+          type:
+          - string
+          - 'null'
+      required:
+      - path
+      - changeKind
+    DriveStagedBlobUpload:
+      type: object
+      description: 'How the runner sends the bytes of a staged path: I16 / I17, completed by I18, with the working-copy token as X-Drive-Token'
+      properties:
+        driveBlobId:
+          type: integer
+        sizeBytes:
+          type: integer
+        isMultipart:
+          type: boolean
+        partSizeBytes:
+          type: integer
+        partCount:
+          type: integer
+        uploadedPartNumbers:
+          type: array
+          items:
+            type: integer
+        isContentKnown:
+          type: boolean
+          description: 'The space holds these bytes already: nothing to send'
+        contentUrl:
+          type:
+          - string
+          - 'null'
+          description: /drive-content/workingCopies/blobs/{driveBlobId}/content (I16)
+        partUrlPrefix:
+          type:
+          - string
+          - 'null'
+          description: /drive-content/workingCopies/blobs/{driveBlobId}/parts/ ; append {partNumber} (I17)
+        completeUrl:
+          type: string
+          description: /drive-content/workingCopies/blobs/{driveBlobId}/complete (I18)
+        workingCopyToken:
+          type: string
+          maxLength: 4096
+        tokenExpiresAt:
+          type: string
+          format: date-time
+      required:
+      - driveBlobId
+      - sizeBytes
+      - isMultipart
+      - completeUrl
+      - workingCopyToken
+      - tokenExpiresAt
+    DriveStagedUpload:
+      type: object
+      description: A staged path whose bytes must be sent. stagedBlob carries the upload
+      properties:
+        path:
+          type: string
+        stagedBlob:
+          oneOf:
+          - $ref: '#/components/schemas/DriveStagedBlobUpload'
+          - type: 'null'
+    DriveCommitResolution:
+      type: object
+      description: How a conflict is resolved
+      properties:
+        path:
+          type: string
+        resolution:
+          type: string
+          enum:
+          - mine
+          - theirs
+          - both
+        bothName:
+          type:
+          - string
+          - 'null'
+      required:
+      - path
+      - resolution
+    DriveCommitResult:
+      type: object
+      description: The result of a commit
+      properties:
+        committedFiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveWorkingCopyFile'
+        conflictedFiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveWorkingCopyFile'
+        refusedLines:
+          type: array
+          items:
+            type: string
+    DriveWorkingCopyChanges:
+      type: object
+      description: Changes others made since a cursor
+      properties:
+        fromCursor:
+          type: integer
+        toCursor:
+          type: integer
+        hasMore:
+          type: boolean
+        changedFiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveWorkingCopyFile'
+    DriveFileWriteFields:
+      type: object
+      description: Write fields a caller may set on a completion or a copy; author and on-behalf come from the context
+      properties:
+        origin:
+          type:
+          - string
+          - 'null'
+        isContentUntrusted:
+          type:
+          - boolean
+          - 'null'
+        conversationKey:
+          type:
+          - string
+          - 'null'
+        copiedFromNodeId:
+          type:
+          - integer
+          - 'null'
+          description: Honoured only on F5 in SYSTEM; ignored on F5 in USER and on F7 (F7 sets the origin from its source)
+        copiedFromVersionId:
+          type:
+          - integer
+          - 'null'
+          description: As copiedFromNodeId
+        workingCopyKey:
+          type:
+          - string
+          - 'null'
+          description: 'The writing working copy: its own changes (I12) find the write by it'
+        ignoresExpectedVersion:
+          type:
+          - boolean
+          - 'null'
+          description: Write without compare and set (DriveFileWrite::$ignoresExpectedVersion)
+        isBulk:
+          type:
+          - boolean
+          - 'null'
+          description: Ingest on the bulk transport (drive_ingest_bulk), as the browser sink does
+        importSourceName:
+          type:
+          - string
+          - 'null'
+        importSourceReference:
+          type:
+          - string
+          - 'null'
+        importAgentConnectionId:
+          type:
+          - integer
+          - 'null'
+        importProvider:
+          type:
+          - string
+          - 'null'
+    DriveFileVersionState:
+      type: object
+      description: A version with the facts of its blob (D5)
+      properties:
+        driveFileVersion:
+          $ref: '#/components/schemas/DriveFileVersion'
+        driveNodeId:
+          type: integer
+        blobState:
+          type:
+          - string
+          - 'null'
+        blobStateReasonCode:
+          type:
+          - string
+          - 'null'
+        blobCreatedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+    DriveSpaceSettingsRequestDto:
+      type: object
+      description: Settings a manager changes; null keeps, 0 returns to the kind's default
+      properties:
+        isAudienceWriteLocked:
+          type:
+          - boolean
+          - 'null'
+        quotaBytes:
+          type:
+          - integer
+          - 'null'
+        maxFileSizeBytes:
+          type:
+          - integer
+          - 'null'
+    DriveSpacesQueryRequestDto:
+      type: object
+      description: 'Spaces by ids, keys or kind (USER: readable only; SYSTEM: all)'
+      properties:
+        driveSpaceIds:
+          type: array
+          items:
+            type: integer
+          description: At most 5000
+        spaceKeys:
+          type: array
+          items:
+            type: string
+        spaceKind:
+          type:
+          - string
+          - 'null'
+          description: 'USER: the readable spaces of the kind (mount resolver: libraries); SYSTEM: all'
+        withUsage:
+          type: boolean
+    DriveFolderCreateRequestDto:
+      type: object
+      description: A new folder
+      properties:
+        parentNodeId:
+          type:
+          - integer
+          - 'null'
+        name:
+          type: string
+      required:
+      - name
+    DriveFolderPathRequestDto:
+      type: object
+      description: A folder path to find or create
+      properties:
+        path:
+          type: string
+      required:
+      - path
+    DriveNodeMoveRequestDto:
+      type: object
+      description: Move and/or rename
+      properties:
+        targetFolderNodeId:
+          type:
+          - integer
+          - 'null'
+        name:
+          type:
+          - string
+          - 'null'
+    DriveNodeMetadataRequestDto:
+      type: object
+      description: Tags and description
+      properties:
+        tags:
+          type: array
+          items:
+            type: string
+          description: null keeps, [] removes all
+        description:
+          type:
+          - string
+          - 'null'
+          description: '"" removes it'
+    DriveHostEventRequestDto:
+      type: object
+      description: A host event on a node
+      properties:
+        eventType:
+          type: string
+          description: Never one of the drive's own types
+        detail:
+          type:
+          - string
+          - 'null'
+      required:
+      - eventType
+    DriveHostEventResponseDto:
+      type: object
+      description: The recorded entry
+      properties:
+        item:
+          $ref: '#/components/schemas/DriveChangeEventListItem'
+    DriveFileCardsRequestDto:
+      type: object
+      description: References drive/<id>
+      properties:
+        references:
+          type: array
+          items:
+            type: string
+          description: At most 100
+      required:
+      - references
+    DriveContentDeliveryRequestDto:
+      type: object
+      description: 'A delivery for the host''s fetch (the token is bound to the calling host)'
+      properties:
+        driveNodeId:
+          type: integer
+        versionId:
+          type:
+          - integer
+          - 'null'
+        purpose:
+          type: string
+      required:
+      - driveNodeId
+      - purpose
+    DriveUploadReserveRequestDto:
+      type: object
+      description: An upload to reserve
+      properties:
+        sizeBytes:
+          type: integer
+        contentType:
+          type:
+          - string
+          - 'null'
+        contentMd5:
+          type:
+          - string
+          - 'null'
+        sha256:
+          type:
+          - string
+          - 'null'
+        fileName:
+          type:
+          - string
+          - 'null'
+        idempotencyKey:
+          type:
+          - string
+          - 'null'
+      required:
+      - sizeBytes
+    DriveUploadPartsRequestDto:
+      type: object
+      description: Resume state; partNumbers ignored
+      properties:
+        partNumbers:
+          type: array
+          items:
+            type: integer
+    DriveUploadCompleteRequestDto:
+      type: object
+      description: Completes an upload into a file. write fields, folderPath, expiresAt, scanWaitSeconds; agentConversationId is a host field
+      properties:
+        folderNodeId:
+          type:
+          - integer
+          - 'null'
+        folderPath:
+          type:
+          - string
+          - 'null'
+          description: Created when missing; ignored beside folderNodeId
+        name:
+          type: string
+        comment:
+          type:
+          - string
+          - 'null'
+        expectedLatestVersionId:
+          type:
+          - integer
+          - 'null'
+        replaceExisting:
+          type:
+          - boolean
+          - 'null'
+        fileWrite:
+          oneOf:
+          - $ref: '#/components/schemas/DriveFileWriteFields'
+          - type: 'null'
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        scanWaitSeconds:
+          type:
+          - number
+          - 'null'
+          description: Wait up to this long for the scan before answering
+      required:
+      - name
+    DriveNodesBulkRequestDto:
+      type: object
+      description: Bulk action
+      properties:
+        driveNodeIds:
+          type: array
+          items:
+            type: integer
+          description: At most 200
+        targetFolderNodeId:
+          type:
+          - integer
+          - 'null'
+          description: Move only
+      required:
+      - driveNodeIds
+    DriveNodesTransferRequestDto:
+      type: object
+      description: Transfer into another space
+      properties:
+        driveNodeIds:
+          type: array
+          items:
+            type: integer
+        targetDriveSpaceId:
+          type: integer
+        targetFolderNodeId:
+          type:
+          - integer
+          - 'null'
+      required:
+      - driveNodeIds
+      - targetDriveSpaceId
+    DriveStageRequestDto:
+      type: object
+      description: Changes to stage (≤ 1000)
+      properties:
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveStagedChange'
+      required:
+      - changes
+    DriveDiscardRequestDto:
+      type: object
+      description: Paths to discard
+      properties:
+        paths:
+          type: array
+          items:
+            type: string
+      required:
+      - paths
+    DriveCommitRequestDto:
+      type: object
+      description: A commit
+      properties:
+        message:
+          type: string
+        paths:
+          type: array
+          items:
+            type: string
+        resolutions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveCommitResolution'
+        conversationKey:
+          type:
+          - string
+          - 'null'
+        origin:
+          type:
+          - string
+          - 'null'
+      required:
+      - message
+    DriveAcknowledgeRequestDto:
+      type: object
+      description: The cursor applied
+      properties:
+        toCursor:
+          type: integer
+      required:
+      - toCursor
+    DriveRestoreGrantRequestDto:
+      type: object
+      description: A restore read of a blob of this working copy
+      properties:
+        driveBlobId:
+          type: integer
+        fileName:
+          type: string
+          maxLength: 255
+      required:
+      - driveBlobId
+      - fileName
+    DriveRestoreGrant:
+      type: object
+      description: 'A restore read for the runner (I14 → I19): the path and the working-copy token it sends as X-Drive-Token'
+      properties:
+        driveBlobId:
+          type: integer
+        fileName:
+          type: string
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        sha256:
+          type:
+          - string
+          - 'null'
+        url:
+          type: string
+          description: /drive-content/workingCopies/blobs/{driveBlobId}
+        workingCopyToken:
+          type: string
+          maxLength: 4096
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+      - driveBlobId
+      - fileName
+      - url
+      - workingCopyToken
+      - expiresAt
+    DriveStagedBlobCompleteRequestDto:
+      type: object
+      description: Completion of a staged blob; parts optional (without them the service lists the parts)
+      properties:
+        parts:
+          type: array
+          items:
+            type: object
+            description: A part
+            properties:
+              partNumber:
+                type: integer
+              etag:
+                type: string
+            required:
+            - partNumber
+            - etag
+    DriveStagedBlobResponseDto:
+      type: object
+      description: The staged blob
+      properties:
+        driveBlob:
+          $ref: '#/components/schemas/DriveBlob'
+    DriveSpaceEnsureRequestDto:
+      type: object
+      description: Find or create a space by key
+      properties:
+        spaceKind:
+          type: string
+        audience:
+          type: string
+        title:
+          type:
+          - string
+          - 'null'
+        ownerPrincipalKey:
+          type:
+          - string
+          - 'null'
+        scopeKeys:
+          type: array
+          items:
+            type: string
+        quotaBytes:
+          type:
+          - integer
+          - 'null'
+        maxFileSizeBytes:
+          type:
+          - integer
+          - 'null'
+        isAudienceWriteLocked:
+          type:
+          - boolean
+          - 'null'
+      required:
+      - spaceKind
+      - audience
+    DriveSpaceScopeKeysRequestDto:
+      type: object
+      description: The full set of scope keys
+      properties:
+        scopeKeys:
+          type: array
+          items:
+            type: string
+      required:
+      - scopeKeys
+    DriveSpaceLimitsRequestDto:
+      type: object
+      description: Limits a host sets
+      properties:
+        quotaBytes:
+          type:
+          - integer
+          - 'null'
+        maxFileSizeBytes:
+          type:
+          - integer
+          - 'null'
+        isAudienceWriteLocked:
+          type:
+          - boolean
+          - 'null'
+        title:
+          type:
+          - string
+          - 'null'
+    DriveNodesSystemQueryRequestDto:
+      type: object
+      description: Nodes over all spaces
+      properties:
+        expiresBefore:
+          type: string
+          format: date-time
+        limit:
+          type:
+          - integer
+          - 'null'
+          description: At most 1000
+      required:
+      - expiresBefore
+    DriveNodesPurgeRequestDto:
+      type: object
+      description: Nodes to purge without trash
+      properties:
+        driveNodeIds:
+          type: array
+          items:
+            type: integer
+          description: At most 200
+      required:
+      - driveNodeIds
+    DriveSpaceEraseResponseDto:
+      type: object
+      description: What was erased
+      properties:
+        driveSpaceId:
+          type: integer
+        spaceKey:
+          type:
+          - string
+          - 'null'
+        driveNodeIds:
+          type: array
+          items:
+            type: integer
+        resultLines:
+          type: array
+          items:
+            type: string
+    DriveBlobIngestRequestDto:
+      type: object
+      description: Complete and scan a blob of an EXTERNAL space
+      properties:
+        fileName:
+          type:
+          - string
+          - 'null'
+        scanWaitSeconds:
+          type:
+          - number
+          - 'null'
+    DriveBlobDeliveryRequestDto:
+      type: object
+      description: A delivery of a blob the host checked at the provider
+      properties:
+        purpose:
+          type: string
+        fileName:
+          type: string
+          maxLength: 255
+        contentType:
+          type:
+          - string
+          - 'null'
+        isOfficeRendition:
+          type: boolean
+      required:
+      - purpose
+      - fileName
+    DriveBlobRenditionRequestDto:
+      type: object
+      description: The PDF rendition of a blob
+      properties:
+        fileName:
+          type: string
+          maxLength: 255
+      required:
+      - fileName
+    DriveBlobCopyRequestDto:
+      type: object
+      description: Copy a blob into another space
+      properties:
+        targetDriveSpaceId:
+          type: integer
+      required:
+      - targetDriveSpaceId
+    DriveVersionRescanRequestDto:
+      type: object
+      description: No body fields
+      properties: {}
+    DriveSpaceKindSettings:
+      type: object
+      description: Defaults of one space kind (CloudDrive.Server.spaceKinds; `default` is a kind too); null = the default kind's value
+      properties:
+        kind:
+          type: string
+        label:
+          type:
+          - string
+          - 'null'
+          description: Group of a space picker, e.g. agentSpace → Agent drives
+        quotaBytes:
+          type:
+          - integer
+          - 'null'
+        maxFileSizeBytes:
+          type:
+          - integer
+          - 'null'
+        keptVersions:
+          type:
+          - integer
+          - 'null'
+        versionRetentionDays:
+          type:
+          - integer
+          - 'null'
+        trashRetentionDays:
+          type:
+          - integer
+          - 'null'
+      required:
+      - kind
+    DriveSystemFolderSettings:
+      type: object
+      description: A system folder (CloudDrive.Server systemFolders, e.g. work → 7 days)
+      properties:
+        name:
+          type: string
+        expiryDays:
+          type:
+          - integer
+          - 'null'
+      required:
+      - name
+    DriveVersionsQueryRequestDto:
+      type: object
+      description: 'Versions by id (D5); USER: only versions of readable spaces, others are left out'
+      properties:
+        driveFileVersionIds:
+          type: array
+          items:
+            type: integer
+          description: At most 500
+        driveSpaceId:
+          type:
+          - integer
+          - 'null'
+          description: When set, versions of other spaces are left out
+      required:
+      - driveFileVersionIds
+    DriveFileCopyRequestDto:
+      type: object
+      description: 'Copy a file version Drive to Drive (F7): READ on the source, WRITE on the target; one call writes the file'
+      properties:
+        sourceDriveNodeId:
+          type: integer
+        sourceDriveFileVersionId:
+          type:
+          - integer
+          - 'null'
+          description: 'Default: the current released version'
+        targetFolderNodeId:
+          type:
+          - integer
+          - 'null'
+        targetFolderPath:
+          type:
+          - string
+          - 'null'
+          description: Created when missing
+        name:
+          type: string
+        comment:
+          type:
+          - string
+          - 'null'
+        expectedLatestVersionId:
+          type:
+          - integer
+          - 'null'
+          description: Compare and set on the target node
+        fileWrite:
+          oneOf:
+          - $ref: '#/components/schemas/DriveFileWriteFields'
+          - type: 'null'
+        scanWaitSeconds:
+          type:
+          - number
+          - 'null'
+      required:
+      - sourceDriveNodeId
+      - name
+    DriveSpacesGetResponseDto:
+      type: object
+      description: The spaces
+      properties:
+        driveSpaces:
+          $ref: '#/components/schemas/DriveSpaces'
+        items:
+          $ref: '#/components/schemas/DriveSpaceListItems'
+    DriveSpaceGetResponseDto:
+      type: object
+      description: One space
+      properties:
+        driveSpace:
+          $ref: '#/components/schemas/DriveSpace'
+        item:
+          oneOf:
+          - $ref: '#/components/schemas/DriveSpaceListItem'
+          - type: 'null'
+    DriveNodesGetResponseDto:
+      type: object
+      description: Nodes of a list or search
+      properties:
+        driveNodes:
+          $ref: '#/components/schemas/DriveNodes'
+        items:
+          $ref: '#/components/schemas/DriveNodeListItems'
+        nextCursor:
+          type:
+          - string
+          - 'null'
+        approximateTotalCount:
+          type:
+          - integer
+          - 'null'
+        supportedSearchFilters:
+          type: array
+          items:
+            type: string
+        nextContinuation:
+          type:
+          - string
+          - 'null'
+        unsupportedFilters:
+          type: array
+          items:
+            type: string
+        isCut:
+          type: boolean
+    DriveFoldersGetResponseDto:
+      type: object
+      description: The folder tree
+      properties:
+        items:
+          $ref: '#/components/schemas/DriveNodeListItems'
+        isTruncated:
+          type: boolean
+    DriveCrossSpaceSearchGetResponseDto:
+      type: object
+      description: Hits over the readable spaces
+      properties:
+        items:
+          $ref: '#/components/schemas/DriveNodeListItems'
+        nextContinuation:
+          type:
+          - string
+          - 'null'
+        supportedSearchFilters:
+          type: array
+          items:
+            type: string
+        unsupportedFilters:
+          type: array
+          items:
+            type: string
+        isCut:
+          type: boolean
+    DriveLocationResolveResponseDto:
+      type: object
+      description: Where a location points
+      properties:
+        driveSpaceId:
+          type: integer
+        item:
+          oneOf:
+          - $ref: '#/components/schemas/DriveNodeListItem'
+          - type: 'null'
+        ancestors:
+          $ref: '#/components/schemas/DriveNodeListItems'
+        path:
+          type: string
+        adminLink:
+          type:
+          - string
+          - 'null'
+          description: null from the service; the client fills it
+    DriveNodeGetResponseDto:
+      type: object
+      description: One node
+      properties:
+        driveNode:
+          $ref: '#/components/schemas/DriveNode'
+        item:
+          oneOf:
+          - $ref: '#/components/schemas/DriveNodeListItem'
+          - type: 'null'
+        path:
+          type: string
+        ancestors:
+          $ref: '#/components/schemas/DriveNodes'
+        driveFileVersions:
+          $ref: '#/components/schemas/DriveFileVersions'
+        copyOrigin:
+          oneOf:
+          - $ref: '#/components/schemas/DriveFileCopyOrigin'
+          - type: 'null'
+        isConflict:
+          type:
+          - boolean
+          - 'null'
+        conflictReason:
+          type:
+          - string
+          - 'null'
+    DriveChangeEventsGetResponseDto:
+      type: object
+      description: History entries
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveChangeEventListItem'
+    DriveFileCardsResponseDto:
+      type: object
+      description: Cards the viewer may read
+      properties:
+        cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveFileCard'
+    DriveFreeNameResponseDto:
+      type: object
+      description: A free name in a folder
+      properties:
+        name:
+          type: string
+    DriveFileVersionsGetResponseDto:
+      type: object
+      description: Versions
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveFileVersionListItem'
+    DriveVersionRescanResponseDto:
+      type: object
+      description: The blob state after the rescan was started
+      properties:
+        state:
+          type: string
+    DriveContentGrantResponseDto:
+      type: object
+      description: A grant
+      properties:
+        grant:
+          $ref: '#/components/schemas/DriveContentGrant'
+    DriveRestoreGrantResponseDto:
+      type: object
+      description: A restore read
+      properties:
+        grant:
+          $ref: '#/components/schemas/DriveRestoreGrant'
+    DriveRenditionResponseDto:
+      type: object
+      description: A rendition state
+      properties:
+        state:
+          type: string
+        reason:
+          type:
+          - string
+          - 'null'
+        grant:
+          oneOf:
+          - $ref: '#/components/schemas/DriveContentGrant'
+          - type: 'null'
+    DriveContentDeliveryResponseDto:
+      type: object
+      description: An internal delivery path of the service (60 s, for the calling host only)
+      properties:
+        url:
+          type: string
+          description: /drive-content/deliveries?token=…; the host streams it with its credential or maps it to its X-Accel-Redirect location
+        expiresAt:
+          type: string
+          format: date-time
+    DriveUploadReservationResponseDto:
+      type: object
+      description: An upload
+      properties:
+        reservation:
+          $ref: '#/components/schemas/DriveUploadReservation'
+    DriveUploadBytesResponseDto:
+      type: object
+      description: Bytes stored
+      properties:
+        driveBlobId:
+          type: integer
+        partNumber:
+          type:
+          - integer
+          - 'null'
+        sizeBytes:
+          type: integer
+        etag:
+          type:
+          - string
+          - 'null'
+          description: Of a part
+    DriveReleasedBlobResponseDto:
+      type: object
+      description: A released blob of the space with these bytes
+      properties:
+        driveBlob:
+          $ref: '#/components/schemas/DriveBlob'
+        items:
+          $ref: '#/components/schemas/DriveNodeListItems'
+    DriveNodesBulkResponseDto:
+      type: object
+      description: A bulk result
+      properties:
+        result:
+          $ref: '#/components/schemas/DriveNodeBulkResult'
+    DriveSpaceTransferPreviewResponseDto:
+      type: object
+      description: A preview
+      properties:
+        preview:
+          $ref: '#/components/schemas/DriveSpaceTransferPreview'
+    DriveSpaceTransferResponseDto:
+      type: object
+      description: A transfer
+      properties:
+        result:
+          $ref: '#/components/schemas/DriveSpaceTransferResult'
+    DriveWorkingCopyGetResponseDto:
+      type: object
+      description: A working copy
+      properties:
+        driveWorkingCopy:
+          $ref: '#/components/schemas/DriveWorkingCopy'
+    DriveChangeSequenceResponseDto:
+      type: object
+      description: The newest spaceSeq of a space
+      properties:
+        spaceSeq:
+          type: integer
+    DriveWorkingCopyFilesResponseDto:
+      type: object
+      description: The base map
+      properties:
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveWorkingCopyFile'
+    DriveWorkingCopyEntriesResponseDto:
+      type: object
+      description: Saved changes
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveWorkingCopyEntry'
+    DriveStagedUploadsResponseDto:
+      type: object
+      description: Uploads of staged changes
+      properties:
+        stagedUploads:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveStagedUpload'
+    DriveCommitResultResponseDto:
+      type: object
+      description: The commit result
+      properties:
+        result:
+          $ref: '#/components/schemas/DriveCommitResult'
+    DriveWorkingCopyChangesResponseDto:
+      type: object
+      description: Changes since the cursor
+      properties:
+        changes:
+          $ref: '#/components/schemas/DriveWorkingCopyChanges'
+    DriveChangeEventsListResponseDto:
+      type: object
+      description: Change events
+      properties:
+        driveChangeEvents:
+          $ref: '#/components/schemas/DriveChangeEvents'
+    DrivePullRequestResponseDto:
+      type: object
+      description: The pull mark
+      properties:
+        isPullRequested:
+          type: boolean
+        wasConsumed:
+          type: boolean
+    DriveFeedGetResponseDto:
+      type: object
+      description: Feed page
+      properties:
+        driveChangeEvents:
+          $ref: '#/components/schemas/DriveChangeEvents'
+        nextCursor:
+          type:
+          - string
+          - 'null'
+          description: <txid>:<id>; absent when nothing newer is final
+        epoch:
+          type: string
+          description: The epoch of the drive database, "<system identifier>.<restore generation>"; sent back as the query parameter epoch
+      required:
+      - driveChangeEvents
+      - epoch
+    DriveBlobGetResponseDto:
+      type: object
+      description: A blob
+      properties:
+        driveBlob:
+          $ref: '#/components/schemas/DriveBlob'
+    DriveFileVersionStatesResponseDto:
+      type: object
+      description: Versions with blob facts
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveFileVersionState'
+    DriveUploadCancelResponseDto:
+      type: object
+      description: A cancelled upload
+      properties:
+        driveBlobId:
+          type: integer
+        state:
+          type: string
+          description: FAILED
+        releasedBytes:
+          type: integer
+          description: Reserved bytes given back at once
+    DriveServiceStatusResponseDto:
+      type: object
+      description: Service status
+      properties:
+        scannerName:
+          type: string
+        isScannerReachable:
+          type: boolean
+        signatureAgeHours:
+          type:
+          - integer
+          - 'null'
+        ingestBacklog:
+          type: integer
+        bulkIngestBacklog:
+          type: integer
+        renditionsEnabled:
+          type: boolean
+        renditionRoutingProblem:
+          type:
+          - string
+          - 'null'
+        staleTransferIds:
+          type: array
+          items:
+            type: integer
+    DriveServiceSettingsResponseDto:
+      type: object
+      description: Settings a client must know
+      properties:
+        partBytes:
+          type: integer
+        singlePartMaxBytes:
+          type: integer
+        multipartThresholdBytes:
+          type: integer
+        workingCopyExcludedNames:
+          type: array
+          items:
+            type: string
+        systemFolders:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveSystemFolderSettings'
+        officeRenditionsEnabled:
+          type: boolean
+        officeRenditionMaxSourceBytes:
+          type: integer
+        spaceKinds:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveSpaceKindSettings'

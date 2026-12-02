@@ -1,0 +1,20 @@
+framework:
+    secret: '%env(APP_SECRET)%'
+    http_method_override: false
+    handle_all_throwables: true
+    property_info: { with_constructor_extractor: true }
+    php_errors:
+        log: true
+    validation:
+        email_validation_mode: html5
+    # the routes come from config/symfony/default/routes.yaml through DDDKernel::configureRoutes()
+    router:
+        utf8: true
+    # the service records the client IP the host forwards (X-Forwarded-For of its nginx or PHP client);
+    # the in-cluster proxies in front of the service are named in CLOUDDRIVE_TRUSTED_PROXIES (CIDRs; docs/operations.md)
+    trusted_proxies: '%env(default::CLOUDDRIVE_TRUSTED_PROXIES)%'
+    trusted_headers: ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port']
+
+when@test:
+    framework:
+        test: true

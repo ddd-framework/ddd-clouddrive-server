@@ -1,0 +1,167 @@
+# The server's container map: every persisted entity and set of the client resolves to the server's
+# derived class bound to its database, every drive service of the client to the server's. Imported by
+# CloudDriveServerKernel; ServerEntityParityTest reads the entity lines. One line pair per class.
+services:
+  DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace:
+    class: DDD\Domain\CloudDrive\Entities\Server\Spaces\DriveSpace
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces:
+    class: DDD\Domain\CloudDrive\Entities\Server\Spaces\DriveSpaces
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Nodes\DriveNode:
+    class: DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes:
+    class: DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodes
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion:
+    class: DDD\Domain\CloudDrive\Entities\Server\Versions\DriveFileVersion
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersions:
+    class: DDD\Domain\CloudDrive\Entities\Server\Versions\DriveFileVersions
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob:
+    class: DDD\Domain\CloudDrive\Entities\Server\Blobs\DriveBlob
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Blobs\DriveBlobs:
+    class: DDD\Domain\CloudDrive\Entities\Server\Blobs\DriveBlobs
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent:
+    class: DDD\Domain\CloudDrive\Entities\Server\Changes\DriveChangeEvent
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvents:
+    class: DDD\Domain\CloudDrive\Entities\Server\Changes\DriveChangeEvents
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Activities\DriveActivityEvent:
+    class: DDD\Domain\CloudDrive\Entities\Server\Activities\DriveActivityEvent
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\Activities\DriveActivityEvents:
+    class: DDD\Domain\CloudDrive\Entities\Server\Activities\DriveActivityEvents
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveWorkingCopy:
+    class: DDD\Domain\CloudDrive\Entities\Server\WorkingCopies\DriveWorkingCopy
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveWorkingCopies:
+    class: DDD\Domain\CloudDrive\Entities\Server\WorkingCopies\DriveWorkingCopies
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveWorkingCopyEntry:
+    class: DDD\Domain\CloudDrive\Entities\Server\WorkingCopies\DriveWorkingCopyEntry
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveWorkingCopyEntries:
+    class: DDD\Domain\CloudDrive\Entities\Server\WorkingCopies\DriveWorkingCopyEntries
+    autowire: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveActivityEventsService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveActivityEventsService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveBlobsService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveBlobsService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveChangesService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveChangesService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveContentGrantsService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveContentGrantsService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveContentStreamsService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveContentStreamsService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveContentTokensService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveContentTokensService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveCopyOriginsService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveCopyOriginsService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveMaintenanceService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveMalwareScannersService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveNodesService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveNodesService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveOfficeRenditionsService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveSearchService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveSearchService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveSpacesService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveSpacesService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveSpaceTransfersService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveSpaceTransfersService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveTextMergeService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveTextMergeService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveTypePoliciesService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveTypePoliciesService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveVersionsService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveVersionsService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\DriveWorkingCopiesService:
+    class: DDD\Domain\CloudDrive\Services\Server\DriveWorkingCopiesService
+    autowire: true
+    autoconfigure: true
+    public: true
+  DDD\Domain\CloudDrive\Services\ClamdDriveMalwareScannerService:
+    class: DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService
+    autowire: true
+    autoconfigure: true
+    public: true
+
+  # the jobs of the service travel in its own database, inside the change's transaction (docs/api.md 4.1)
+  DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory:
+    tags: ['messenger.transport_factory']

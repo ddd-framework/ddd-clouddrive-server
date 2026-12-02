@@ -1,0 +1,58 @@
+# Throwaway PostgreSQL for the server's database tests (tests/Integration, base class
+# DDD\Tests\CloudDriveServer\Support\DatabaseTestCase). tmpfs data directory: nothing survives a restart, no real data.
+#
+#   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml up -d --wait
+#   DDD_CLOUDDRIVE_SERVER_TEST_DB=1 php vendor/bin/phpunit --testsuite integration
+#   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml down
+#
+# Port: DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT (default 5436), beside the framework's (5433) and ddd-agents' (5434).
+#
+# Transaction pooler (PgBouncer 1.24) on 5437, to run the whole suite through it:
+#   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml --profile pooler up -d --wait
+#   DDD_CLOUDDRIVE_SERVER_TEST_DB=1 DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT=5437 php vendor/bin/phpunit --testsuite integration
+#
+# S3 store (SeaweedFS) on 9215 for the store probe (StoreProbeTest); the test makes its own bucket:
+#   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml --profile store up -d --wait
+#   DDD_CLOUDDRIVE_SERVER_TEST_S3=1 php vendor/bin/phpunit --filter StoreProbeTest
+services:
+  postgres:
+    # PostgreSQL 18 with the extensions the framework's schema needs (pg_trgm, unaccent, postgis, pgvector)
+    image: timescale/timescaledb-ha:pg18
+    environment:
+      POSTGRES_PASSWORD: ddd-clouddrive-server-test
+      POSTGRES_DB: ddd_clouddrive_server_test
+      POSTGRES_USER: postgres
+    ports:
+      - "127.0.0.1:${DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT:-5436}:5432"
+    tmpfs:
+      - /home/postgres/pgdata:uid=1000,gid=1000,mode=0755
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ddd_clouddrive_server_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  pgbouncer:
+    profiles: ["pooler"]
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.24.1
+    entrypoint: ["sh", "-c", "sed \"s/\\$${MAX_PREPARED_STATEMENTS}/$${MAX_PREPARED_STATEMENTS:-200}/\" /config/pgbouncer.ini > /tmp/pgbouncer.ini && exec pgbouncer /tmp/pgbouncer.ini"]
+    environment:
+      MAX_PREPARED_STATEMENTS: "${DDD_CLOUDDRIVE_SERVER_TEST_PGBOUNCER_PREPARED:-200}"
+    volumes:
+      - ./pgbouncer/pgbouncer.ini:/config/pgbouncer.ini:ro
+      - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    ports:
+      - "127.0.0.1:5437:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+  seaweedfs:
+    # S3-compatible store (signature V4, path style) for the store probe; MinIO no longer publishes pullable images
+    profiles: ["store"]
+    image: chrislusf/seaweedfs:4.50
+    command: server -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -dir=/data -volume.max=100 -master.volumeSizeLimitMB=16
+    volumes:
+      - ./seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    ports:
+      - "127.0.0.1:${DDD_CLOUDDRIVE_SERVER_TEST_S3_PORT:-9215}:8333"
+    tmpfs:
+      - /data

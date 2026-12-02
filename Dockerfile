@@ -1,0 +1,79 @@
+# The image of the drive service (`clouddrive-server`, tag = version), built from the reference kernel of
+# this repository. One image for every role (docs/operations.md › Roles):
+# - web, two containers of this image in one pod (the application's pattern): `php-fpm` and `nginx`; each dies on its
+#   own and the kubelet restarts it; `web` runs both in one container for a local run (it exits when either exits);
+# - workers and crons: `php app/bin/console …`.
+# clamd is not in the image: it runs beside it (CLOUDDRIVE_CLAMD_ADDRESS). PHP 8.3, PostgreSQL only.
+FROM php:8.3-fpm-bookworm AS base
+
+ENV COMPOSER_ALLOW_SUPERUSER=1 \
+    APP_ENV=prod \
+    APP_DEBUG=0
+
+# nginx; the PHP extensions (pdo_pgsql, intl, zip, opcache, pcntl for workers, imagick: Core's PhotoUtils and
+# RasterImageDecoder use Imagick only, never GD; the drive's own type detection reads magic bytes and needs neither);
+# LibreOffice (writer, calc, impress, no Java) and fonts for the PDF renditions; prlimit (util-linux) caps the
+# converter's address space; file/libmagic for content sniffing; bash for the `web` entrypoint
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        nginx ca-certificates curl unzip git util-linux file bash \
+        libpq-dev libicu-dev libzip-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
+        libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
+        fonts-dejavu fonts-liberation2 fonts-noto-core fonts-crosextra-carlito fonts-crosextra-caladea \
+    && docker-php-ext-install -j"$(nproc)" pdo_pgsql intl zip opcache pcntl \
+    && pecl install imagick \
+    && docker-php-ext-enable imagick \
+    && php -r 'exit(class_exists("Imagick") && Imagick::queryFormats("PNG") !== [] ? 0 : 1);' \
+    && apt-get purge -y --auto-remove libpq-dev libicu-dev libzip-dev libmagickwand-dev \
+    && apt-get install -y --no-install-recommends libpq5 libicu72 libzip4 libmagickwand-6.q16-6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+COPY docker/php.ini /usr/local/etc/php/conf.d/zz-clouddrive.ini
+# loaded after the base image's zz-docker.conf (alphabetical), whose `listen = 9000` would otherwise win
+COPY docker/php-fpm.conf /usr/local/etc/php-fpm.d/zzz-clouddrive.conf
+COPY docker/nginx.conf /etc/nginx/nginx.conf
+COPY docker/entrypoint.sh /usr/local/bin/clouddrive-entrypoint
+
+WORKDIR /srv/clouddrive
+
+# The lock of the image, resolved on the image's own PHP and extensions (docs/operations.md › Image):
+#   docker build --target lock-file --output type=local,dest=. .
+# writes composer.lock into the checkout; it is committed with every release (the image installs exactly it).
+FROM base AS lock
+COPY composer.json ./
+RUN composer update --no-install --no-interaction --no-scripts --no-plugins
+
+FROM scratch AS lock-file
+COPY --from=lock /srv/clouddrive/composer.lock /composer.lock
+
+FROM base AS image
+
+# dependencies first (layer cache): exactly the committed lock; the released client and Core come from Packagist (no
+# path repositories here)
+COPY composer.json composer.lock ./
+RUN composer install --no-dev --no-scripts --no-autoloader --no-interaction --prefer-dist
+
+COPY . ./
+# the Doctrine models are shipped (ShippedDoctrineModelsTest); the generator runs once more so the image never
+# serves a model that drifted from its entity (models generated after install, also in prod)
+RUN composer dump-autoload --no-dev --classmap-authoritative \
+    && php -d memory_limit=1G app/bin/console app:generate-doctrine-models-for-entities --no-interaction \
+    && php app/bin/console cache:warmup --no-interaction \
+    && chmod +x /usr/local/bin/clouddrive-entrypoint \
+    && CLOUDDRIVE_SERVER_TOKEN_SECRET=build-probe-only-not-a-secret-0123456789 docker/probe-check.sh \
+    && rm -rf app/var/cache/* \
+    && chown -R www-data:www-data app/var
+
+# the release of the image (e.g. its tag): every answer carries it as X-App-Release; without one "dev". Late in the
+# file, so a new release reuses every layer above.
+ARG APP_RELEASE=dev
+ENV APP_RELEASE=${APP_RELEASE}
+
+USER www-data
+EXPOSE 8080
+# graceful in every role: FPM and nginx finish running requests (process_control_timeout, worker_shutdown_timeout),
+# Messenger workers finish their message; SIGTERM would make FPM and nginx drop them
+STOPSIGNAL SIGQUIT
+ENTRYPOINT ["clouddrive-entrypoint"]
+CMD ["web"]

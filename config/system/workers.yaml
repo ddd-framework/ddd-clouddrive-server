@@ -1,0 +1,27 @@
+# The drive service's background workers: the one list for production and development workspaces, in the schema of
+# Core's config/system/workers.yaml (app:workers:check). Every entry becomes its own Deployment of the service's
+# image (dev: the synced checkout on the workspace image), labels `app: clouddrive-server, role: worker`, with the
+# service's environment (drive-env), never the application's.
+#
+# consumers — `php app/bin/console messenger:consume <transport> --no-debug --limit=<limit> --time-limit=3600
+#   --memory-limit=<memoryLimit>` in a loop. The transports are Doctrine transports in the service's database
+#   (app/config/symfony/default/packages/messenger.yaml, polling, no NOTIFY): there is no queue-length scaler, so the
+#   replicas are fixed (at least 1 per transport, no scale to zero); `min`/`max` are not given.
+#   drive_ingest_bulk has no routing line in messenger.yaml: a bulk ingest is stamped at dispatch
+#   (DriveIngestVersionMessage::buildDispatchStamps(), TransportNamesStamp, setting `bulkIngestTransport`, on by default).
+#   drive_render needs LibreOffice (in the image) and is used only with `officeRenditions.enabled`; its scratchDir is
+#   TMPDIR of the converter (profile and files).
+# loops — console commands in a loop, one replica, never two at once.
+consumers:
+  # ingest of uploads and writes: scan (clamd), type detection; a person waits for the release
+  - {transport: drive_ingest, replicas: 2, limit: 50, memoryLimit: 512M, memory: 768Mi, sleep: 0.2, terminationGracePeriodSeconds: 600}
+  # bulk ingest (imports, transfers, sink writes marked isBulk): never delays drive_ingest
+  - {transport: drive_ingest_bulk, replicas: 1, limit: 50, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}
+  # Office → PDF renditions (LibreOffice, prlimit-capped)
+  - {transport: drive_render, replicas: 1, limit: 20, memoryLimit: 1024M, memory: 1536Mi, scratchDir: /tmp/drive-render, ephemeralStorage: 2Gi, terminationGracePeriodSeconds: 600}
+  # asynchronous transfers (CLOUDDRIVE_ASYNC_TRANSFER=1; idle otherwise)
+  - {transport: drive_transfer, replicas: 1, limit: 20, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}
+loops:
+  # trash and expiry, retention, rescans, blob sweep, multipart aborts (below the store prefix only), access events,
+  # operation keys (7 d), registered contexts, report of transfers PREPARED too long
+  - {name: drive-maintain, args: [app:drive:maintain, --no-debug], sleepSeconds: 900, terminationGracePeriodSeconds: 600}

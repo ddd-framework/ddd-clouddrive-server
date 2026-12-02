@@ -1,0 +1,403 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Presentation\Api\Server\CloudDrive;
+
+use DDD\Infrastructure\Base\DateTime\Date;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
+use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
+use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveChangesService;
+use DDD\Domain\CloudDrive\Services\Server\DriveContentGrantsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
+use DDD\Domain\CloudDrive\Services\Server\DriveSearchService;
+use DDD\Domain\CloudDrive\Services\Server\DriveSpacesService;
+use DDD\Infrastructure\Exceptions\BadRequestException;
+use DDD\Infrastructure\Exceptions\NotFoundException;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveChangeEventsGetResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveChildrenGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveCrossSpaceSearchGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveCrossSpaceSearchGetResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFileCardsRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFileCardsResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFolderCreateRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFoldersGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFoldersGetResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveLocationResolveRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveLocationResolveResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeEventsGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeGetResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeMetadataRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeMoveRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodesGetResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveSearchGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveTrashGetRequestDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFolderPathRequestDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFreeNameGetRequestDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFreeNameResponseDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveHostEventRequestDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveHostEventResponseDto;
+use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
+use DDD\Presentation\Base\OpenApi\Attributes\Summary;
+use DDD\Presentation\Base\Router\Routes\Get;
+use DDD\Presentation\Base\Router\Routes\Post;
+use DDD\Presentation\Base\Router\Routes\Route;
+
+/** C. Nodes (docs/api.md C1-C17); URLs and display names in the answers are the client's */
+#[Route('/api/drive')]
+class DriveNodesController extends DriveServiceController
+{
+    /** C1: one page of a folder, or with filters / `recursive` one page of the matching nodes */
+    #[Get('/spaces/{driveSpaceId}/children')]
+    #[Summary('DriveNodes List')]
+    #[DriveRoute]
+    public function listDriveChildren(DriveChildrenGetRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodesService $driveNodesService): DriveNodesGetResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
+        $driveNodeListQuery = static::buildDriveNodeListQuery($requestDto, max(1, min(DriveNodesService::MAX_LIST_LIMIT, $requestDto->limit ?? 100)));
+        $driveNodeListQuery->folderNodeId = $requestDto->folderNodeId;
+        $driveNodeListQuery->isRecursive = (bool)$requestDto->recursive;
+        $driveNodeListQuery->nameQuery = $requestDto->query !== null && trim($requestDto->query) !== '' ? trim($requestDto->query) : null;
+        $driveNodeListQuery->includeSystem = (bool)$requestDto->includeSystem || $driveSpacesService->hasRightOnSpace($driveSpace, DBDriveSpace::RIGHT_MANAGE);
+        return static::buildDriveNodesListResponse($driveSpace, $driveNodeListQuery, $requestDto->cursor, $driveNodesService);
+    }
+
+    /** C2: every live folder of a space, flat (a folder tree in one call) */
+    #[Get('/spaces/{driveSpaceId}/folders')]
+    #[Summary('DriveFolders List')]
+    #[DriveRoute]
+    public function listDriveFolders(DriveFoldersGetRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodesService $driveNodesService): DriveFoldersGetResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
+        $includeSystem = (bool)$requestDto->includeSystem || $driveSpacesService->hasRightOnSpace($driveSpace, DBDriveSpace::RIGHT_MANAGE);
+        $folderNodes = $driveNodesService->findFoldersOfSpace($driveSpace, DriveNodesService::MAX_FOLDER_TREE_SIZE, $includeSystem);
+        $responseDto = new DriveFoldersGetResponseDto();
+        $responseDto->isTruncated = $folderNodes->count() > DriveNodesService::MAX_FOLDER_TREE_SIZE;
+        $keptFolderNodes = new DriveNodes();
+        foreach (array_slice($folderNodes->getElements(), 0, DriveNodesService::MAX_FOLDER_TREE_SIZE) as $folderNode) {
+            $keptFolderNodes->add($folderNode);
+        }
+        $responseDto->items = $driveNodesService->buildListItems($keptFolderNodes, $driveSpace);
+        return $responseDto;
+    }
+
+    /** C3: the nodes of a space whose name contains the query; with filters or an order, one page of them */
+    #[Get('/spaces/{driveSpaceId}/search')]
+    #[Summary('DriveNodes Search')]
+    #[DriveRoute]
+    public function searchDriveNodes(DriveSearchGetRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodesService $driveNodesService, DriveSearchService $driveSearchService): DriveNodesGetResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
+        $driveSearchRequest = $requestDto->buildSearchRequest();
+        $driveNodeListQuery = static::buildDriveNodeListQuery($requestDto, max(1, min(200, $requestDto->limit ?? 50)));
+        $driveNodeListQuery->modifiedFrom = $driveSearchRequest->changedSince;
+        $driveNodeListQuery->modifiedTo = $driveSearchRequest->changedUntil;
+        if ($driveSearchRequest->kinds !== []) {
+            $driveNodeListQuery->kinds = $driveSearchRequest->kinds;
+            $driveNodeListQuery->family = null;
+        }
+        $supportedSearchFilters = array_values(array_unique([...DriveNodeListQuery::SEARCH_FILTERS, ...DriveSearchRequest::OWN_SPACE_FILTERS]));
+        if ($driveNodeListQuery->isPlainFolderListing()) {
+            $responseDto = new DriveNodesGetResponseDto();
+            $responseDto->driveNodes = $driveNodesService->searchNodesByName([(int)$driveSpace->id], $requestDto->query, $requestDto->limit ?? 50);
+            $responseDto->items = $driveNodesService->buildListItems($responseDto->driveNodes, $driveSpace);
+            $responseDto->supportedSearchFilters = $supportedSearchFilters;
+            $responseDto->unsupportedFilters = $driveSearchService->findUnsupportedFilters($driveSearchRequest);
+            return $responseDto;
+        }
+        $driveNodeListQuery->isRecursive = true;
+        $driveNodeListQuery->nameQuery = $requestDto->query !== '' ? $requestDto->query : null;
+        $responseDto = static::buildDriveNodesListResponse($driveSpace, $driveNodeListQuery, $driveSearchRequest->continuation, $driveNodesService);
+        $responseDto->nextContinuation = $responseDto->nextCursor;
+        $responseDto->supportedSearchFilters = $supportedSearchFilters;
+        $responseDto->unsupportedFilters = $driveSearchService->findUnsupportedFilters($driveSearchRequest);
+        return $responseDto;
+    }
+
+    /** C4: one search over every readable space (or those of `spaceIds`), files first; at most 500 spaces (`isCut`) */
+    #[Get('/search')]
+    #[Summary('DriveNodes Search Across Spaces')]
+    #[DriveRoute]
+    public function searchDriveNodesAcrossSpaces(DriveCrossSpaceSearchGetRequestDto $requestDto, DriveSearchService $driveSearchService): DriveCrossSpaceSearchGetResponseDto
+    {
+        $driveSearchResult = $driveSearchService->searchReadableSpaces($requestDto->buildSearchRequest(), $requestDto->getSpaceIds());
+        $responseDto = new DriveCrossSpaceSearchGetResponseDto();
+        $responseDto->items = $driveSearchResult->items;
+        $responseDto->nextContinuation = $driveSearchResult->nextContinuation;
+        $responseDto->supportedSearchFilters = $driveSearchResult->supportedSearchFilters;
+        $responseDto->unsupportedFilters = $driveSearchResult->unsupportedFilters;
+        $responseDto->isCut = $driveSearchResult->isCut;
+        return $responseDto;
+    }
+
+    /** C5: one page of a space's trash, most recently trashed first */
+    #[Get('/spaces/{driveSpaceId}/trash')]
+    #[Summary('DriveNodes Trash List')]
+    #[DriveRoute]
+    public function listDriveTrash(DriveTrashGetRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodesService $driveNodesService): DriveNodesGetResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
+        $limit = max(1, min(DriveNodesService::MAX_LIST_LIMIT, $requestDto->limit ?? 100));
+        $offset = DriveNodesService::parseOffsetCursor($requestDto->cursor) ?? 0;
+        $responseDto = new DriveNodesGetResponseDto();
+        $responseDto->driveNodes = $driveNodesService->findTrashedNodes($driveSpace, $offset, $limit);
+        $responseDto->items = $driveNodesService->buildListItems($responseDto->driveNodes, $driveSpace);
+        $responseDto->nextCursor = $responseDto->driveNodes->count() >= $limit ? DriveNodesService::buildOffsetCursor($offset + $limit) : null;
+        return $responseDto;
+    }
+
+    /** C6: where a pasted location points; `adminLink` stays empty (the client builds it) */
+    #[Get('/spaces/{driveSpaceId}/resolve')]
+    #[Summary('DriveLocation Resolve')]
+    #[DriveRoute]
+    public function resolveDriveLocation(DriveLocationResolveRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodesService $driveNodesService): DriveLocationResolveResponseDto
+    {
+        $requestedDriveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
+        $driveLocationResolution = $driveNodesService->resolveLocation($requestedDriveSpace, $requestDto->path);
+        $driveSpace = $driveLocationResolution->driveSpace ?? $requestedDriveSpace;
+        $driveNode = $driveLocationResolution->driveNode;
+        $responseDto = new DriveLocationResolveResponseDto();
+        $responseDto->driveSpaceId = (int)$driveSpace->id;
+        $responseDto->path = $driveLocationResolution->path;
+        if ($driveNode !== null) {
+            $responseDto->item = $driveNodesService->buildListItemOfNode($driveNode, $driveSpace);
+            $responseDto->ancestors = $driveNodesService->buildListItems($driveNodesService->findAncestors($driveNode), $driveSpace);
+        }
+        return $responseDto;
+    }
+
+    /** C7: one node with its path, ancestors and versions */
+    #[Get('/nodes/{driveNodeId}')]
+    #[Summary('DriveNode Details')]
+    #[DriveRoute]
+    public function getDriveNode(DriveNodeGetRequestDto $requestDto, DriveNodesService $driveNodesService): DriveNodeGetResponseDto
+    {
+        return DriveServerResponses::buildNodeResponse($this->requireDriveNode($requestDto->driveNodeId, $driveNodesService));
+    }
+
+    /** C8: a new folder */
+    #[Post('/spaces/{driveSpaceId}/folders')]
+    #[Summary('DriveFolder Creation')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_NODE)]
+    public function createDriveFolder(DriveFolderCreateRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodesService $driveNodesService): DriveNodeGetResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
+        $parentNode = $requestDto->parentNodeId !== null
+            ? $driveNodesService->findNodeOfSpace($driveSpace, $requestDto->parentNodeId)
+            : $driveNodesService->findRootNode($driveSpace);
+        if ($parentNode === null || !$parentNode->isFolder()) {
+            throw new NotFoundException('Parent folder not found.');
+        }
+        return DriveServerResponses::buildNodeResponse($driveNodesService->createFolder($driveSpace, $parentNode, trim($requestDto->name)));
+    }
+
+    /** C9: a folder path found or created with every missing parent (400 deeper than 64) */
+    #[Post('/spaces/{driveSpaceId}/folderPaths')]
+    #[Summary('DriveFolderPath Find Or Create')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_NODE)]
+    public function findOrCreateDriveFolderPath(DriveFolderPathRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodesService $driveNodesService): DriveNodeGetResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
+        $path = trim($requestDto->path, " \t\n\r\0\x0B/");
+        if (count(array_filter(explode('/', $path), 'strlen')) > DriveNodesService::MAX_PATH_DEPTH) {
+            throw new BadRequestException(sprintf('A folder path is at most %d folders deep.', DriveNodesService::MAX_PATH_DEPTH));
+        }
+        return DriveServerResponses::buildNodeResponse($driveNodesService->findOrCreateFolderPath($driveSpace, $path));
+    }
+
+    /** C10: moves and/or renames a node inside its space */
+    #[Post('/nodes/{driveNodeId}/move')]
+    #[Summary('DriveNode Move')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_NODE)]
+    public function moveDriveNode(DriveNodeMoveRequestDto $requestDto, DriveNodesService $driveNodesService): DriveNodeGetResponseDto
+    {
+        $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
+        $targetFolderNode = $requestDto->targetFolderNodeId !== null ? $this->requireDriveNode($requestDto->targetFolderNodeId, $driveNodesService) : null;
+        return DriveServerResponses::buildNodeResponse($driveNodesService->moveNode($driveNode, $targetFolderNode, $requestDto->name !== null ? trim($requestDto->name) : null));
+    }
+
+    /** C11: replaces tags and/or the description */
+    #[Post('/nodes/{driveNodeId}/metadata')]
+    #[Summary('DriveNode Metadata Update')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_NODE)]
+    public function updateDriveNodeMetadata(DriveNodeMetadataRequestDto $requestDto, DriveNodesService $driveNodesService): DriveNodeGetResponseDto
+    {
+        $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
+        return DriveServerResponses::buildNodeResponse($driveNodesService->updateMetadata($driveNode, $requestDto->tags !== null ? array_map('strval', $requestDto->tags) : null, $requestDto->description));
+    }
+
+    /** C12: moves a node to the trash (409 `NODE_LOCKED_BY_TRANSFER` while a transfer holds it) */
+    #[Post('/nodes/{driveNodeId}/trash')]
+    #[Summary('DriveNode Trash')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_NODE)]
+    public function trashDriveNode(DriveNodeGetRequestDto $requestDto, DriveNodesService $driveNodesService): DriveNodeGetResponseDto
+    {
+        return DriveServerResponses::buildNodeResponse($driveNodesService->trashNode($this->requireDriveNode($requestDto->driveNodeId, $driveNodesService)));
+    }
+
+    /** C13: restores a trashed node */
+    #[Post('/nodes/{driveNodeId}/restore')]
+    #[Summary('DriveNode Restore')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_NODE)]
+    public function restoreDriveNode(DriveNodeGetRequestDto $requestDto, DriveNodesService $driveNodesService): DriveNodeGetResponseDto
+    {
+        return DriveServerResponses::buildNodeResponse($driveNodesService->restoreNode($this->requireDriveNode($requestDto->driveNodeId, $driveNodesService)));
+    }
+
+    /** C14: the newest history entries; principal keys only (the client fills the names) */
+    #[Get('/nodes/{driveNodeId}/events')]
+    #[Summary('DriveNode History')]
+    #[DriveRoute]
+    public function listDriveNodeEvents(DriveNodeEventsGetRequestDto $requestDto, DriveNodesService $driveNodesService, DriveChangesService $driveChangesService): DriveChangeEventsGetResponseDto
+    {
+        $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
+        $eventTypes = null;
+        if ($requestDto->eventTypes !== null && trim($requestDto->eventTypes) !== '') {
+            $eventTypes = array_values(array_filter(array_map('trim', explode(',', strtoupper($requestDto->eventTypes))), 'strlen'));
+        }
+        $eventGroup = $requestDto->eventGroup !== null && trim($requestDto->eventGroup) !== '' ? strtolower(trim($requestDto->eventGroup)) : null;
+        $responseDto = new DriveChangeEventsGetResponseDto();
+        $responseDto->items = $driveChangesService->buildNodeHistory($driveNode, $requestDto->limit ?? DriveChangesService::DEFAULT_NODE_HISTORY_LIMIT, $eventTypes, $eventGroup);
+        return $responseDto;
+    }
+
+    /** C15: an event of the application on a readable node (400 when the type is one of the drive's) */
+    #[Post('/nodes/{driveNodeId}/hostEvents')]
+    #[Summary('DriveNode Host Event')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
+    public function recordDriveHostEvent(DriveHostEventRequestDto $requestDto, DriveNodesService $driveNodesService, DriveChangesService $driveChangesService): DriveHostEventResponseDto
+    {
+        $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
+        $eventType = strtoupper(trim($requestDto->eventType));
+        $responseDto = new DriveHostEventResponseDto();
+        if ($driveChangesService->recordHostEvent($driveNode, $eventType, $requestDto->detail) !== null) {
+            $responseDto->item = $driveChangesService->buildNodeHistory($driveNode, 1, [$eventType])->first();
+        }
+        return $responseDto;
+    }
+
+    /** C16: file cards for references (`drive/<id>`); URLs and the admin link stay empty, the client mints them */
+    #[Post('/cards')]
+    #[Summary('DriveFile Cards')]
+    #[DriveRoute]
+    public function findDriveFileCards(DriveFileCardsRequestDto $requestDto, DriveContentGrantsService $driveContentGrantsService): DriveFileCardsResponseDto
+    {
+        if (count($requestDto->references) > 100) {
+            throw new BadRequestException('At most 100 references.');
+        }
+        $responseDto = new DriveFileCardsResponseDto();
+        $responseDto->cards = $driveContentGrantsService->findFileCards(array_map('strval', $requestDto->references));
+        return $responseDto;
+    }
+
+    /** C17: the name, or `name (2).ext` … when it is taken in the folder */
+    #[Get('/nodes/{folderNodeId}/freeName')]
+    #[Summary('DriveFolder Free Name')]
+    #[DriveRoute]
+    public function findDriveFreeName(DriveFreeNameGetRequestDto $requestDto, DriveNodesService $driveNodesService): DriveFreeNameResponseDto
+    {
+        $folderNode = $this->requireDriveNode($requestDto->folderNodeId, $driveNodesService);
+        if (!$folderNode->isFolder()) {
+            throw new BadRequestException('The node is no folder.');
+        }
+        $invalidNameReason = DriveNode::findInvalidNameReason(trim($requestDto->name));
+        if ($invalidNameReason !== null) {
+            throw new BadRequestException(sprintf('"%s": %s.', $requestDto->name, $invalidNameReason));
+        }
+        $responseDto = new DriveFreeNameResponseDto();
+        $responseDto->name = $driveNodesService->findFreeName($folderNode, trim($requestDto->name));
+        return $responseDto;
+    }
+
+    /**
+     * The list query of a request's filters; `createdByMe` = the context's principal
+     *
+     * @throws BadRequestException
+     */
+    public static function buildDriveNodeListQuery(DriveChildrenGetRequestDto|DriveSearchGetRequestDto $requestDto, int $limit): DriveNodeListQuery
+    {
+        $driveNodeListQuery = new DriveNodeListQuery();
+        $driveNodeListQuery->limit = $limit;
+        $driveNodeListQuery->family = $requestDto->family !== null && $requestDto->family !== '' ? strtoupper($requestDto->family) : null;
+        $driveNodeListQuery->createdFrom = static::parseDriveListDate($requestDto->createdFrom, 'createdFrom');
+        $driveNodeListQuery->createdTo = static::parseDriveListDate($requestDto->createdTo, 'createdTo');
+        if ($requestDto->createdByMe) {
+            $driveNodeListQuery->createdByPrincipalKey = DriveCallContextService::instance()->getClaims()->principalKey ?? '';
+        }
+        if ($requestDto->orderBy !== null && $requestDto->orderBy !== '') {
+            $driveNodeListQuery->orderBy = strtolower($requestDto->orderBy);
+        }
+        if ($requestDto->driveNodeIds !== null && trim($requestDto->driveNodeIds) !== '') {
+            $driveNodeIds = [];
+            foreach (explode(',', $requestDto->driveNodeIds) as $driveNodeIdText) {
+                if (!ctype_digit(trim($driveNodeIdText))) {
+                    throw new BadRequestException('driveNodeIds are node ids separated by commas.');
+                }
+                $driveNodeIds[] = (int)trim($driveNodeIdText);
+            }
+            if (count($driveNodeIds) > DriveNodeListQuery::MAX_NODE_IDS) {
+                throw new BadRequestException(sprintf('At most %d driveNodeIds.', DriveNodeListQuery::MAX_NODE_IDS));
+            }
+            $driveNodeListQuery->driveNodeIds = array_values(array_unique($driveNodeIds));
+        }
+        if ($requestDto instanceof DriveSearchGetRequestDto) {
+            $driveNodeListQuery->modifiedFrom = static::parseDriveListDate($requestDto->modifiedFrom, 'modifiedFrom');
+            $driveNodeListQuery->modifiedTo = static::parseDriveListDate($requestDto->modifiedTo, 'modifiedTo');
+            $driveNodeListQuery->minSizeBytes = $requestDto->minSizeBytes;
+            $driveNodeListQuery->maxSizeBytes = $requestDto->maxSizeBytes;
+            $driveNodeListQuery->belowFolderNodeId = $requestDto->inFolderId;
+        }
+        if ($requestDto->orderDirection !== null && $requestDto->orderDirection !== '') {
+            $orderDirection = strtolower($requestDto->orderDirection);
+            if (!in_array($orderDirection, [DriveNodeListQuery::DIRECTION_ASC, DriveNodeListQuery::DIRECTION_DESC], true)) {
+                throw new BadRequestException('orderDirection is asc or desc.');
+            }
+            $driveNodeListQuery->orderDirection = $orderDirection;
+        }
+        return $driveNodeListQuery;
+    }
+
+    /**
+     * @throws BadRequestException
+     */
+    public static function parseDriveListDate(?string $dateString, string $parameterName): ?Date
+    {
+        if ($dateString === null || trim($dateString) === '') {
+            return null;
+        }
+        $date = preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($dateString)) === 1 ? Date::fromString(trim($dateString)) : false;
+        if (!$date instanceof Date) {
+            throw new BadRequestException(sprintf('%s is a day as Y-m-d.', $parameterName));
+        }
+        return $date;
+    }
+
+    /**
+     * @throws BadRequestException
+     * @throws NotFoundException
+     */
+    public static function buildDriveNodesListResponse(DriveSpace $driveSpace, DriveNodeListQuery $driveNodeListQuery, ?string $cursor, DriveNodesService $driveNodesService): DriveNodesGetResponseDto
+    {
+        $responseDto = new DriveNodesGetResponseDto();
+        $responseDto->driveNodes = $driveNodesService->findNodesByListQuery($driveSpace, $driveNodeListQuery, $cursor);
+        $responseDto->items = $driveNodesService->buildListItems($responseDto->driveNodes, $driveSpace);
+        $responseDto->approximateTotalCount = $driveNodesService->findApproximateTotalCount($driveSpace, $driveNodeListQuery);
+        $pageSize = $responseDto->driveNodes->count();
+        if ($pageSize < $driveNodeListQuery->limit) {
+            return $responseDto;
+        }
+        if ($driveNodeListQuery->isPlainFolderListing()) {
+            $lastNode = array_values($responseDto->driveNodes->getElements())[$pageSize - 1];
+            $responseDto->nextCursor = DriveNodesService::buildListCursor($lastNode);
+        } else {
+            $responseDto->nextCursor = DriveNodesService::buildOffsetCursor((DriveNodesService::parseOffsetCursor($cursor) ?? $driveNodeListQuery->offset) + $pageSize);
+        }
+        return $responseDto;
+    }
+}

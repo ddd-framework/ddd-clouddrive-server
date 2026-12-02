@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  php vendor/bin/phpunit [-testsuite unit|kernel|integration]
+  - unit: no kernel state, no database;
+  - kernel: the reference kernel (container, routes, schema rendering) without a database;
+  - integration: the database tests and the route tests against docs/api.md, on the throwaway PostgreSQL of
+    tests/Integration/docker-compose.yml (DDD_CLOUDDRIVE_SERVER_TEST_DB=1; without it they skip themselves).
+-->
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="tests/bootstrap.php"
+         colors="true"
+         cacheDirectory=".phpunit.cache">
+    <php>
+        <server name="APP_ENV" value="test" force="true"/>
+    </php>
+    <testsuites>
+        <testsuite name="unit">
+            <directory>tests/Unit</directory>
+            <file>tests/ShippedDoctrineModelsTest.php</file>
+            <file>tests/ModuleNamespacesTest.php</file>
+            <file>tests/UntrustedSinkScanTest.php</file>
+        </testsuite>
+        <testsuite name="kernel">
+            <directory>tests/Kernel</directory>
+        </testsuite>
+        <testsuite name="integration">
+            <directory>tests/Integration</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>

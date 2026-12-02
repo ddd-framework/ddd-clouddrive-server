@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "ddd-clouddrive-test",
+      "credentials": [{"accessKey": "ddd-clouddrive-test", "secretKey": "ddd-clouddrive-test-secret"}],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# The routes of the service (docs/api.md 2): the JSON API below /api/drive, the byte routes below /drive-content,
+# the probes /healthz and /readyz. The controllers carry their own prefixes.
+clouddrive_server:
+    resource: '../../../../src/Presentation/Api/Server/CloudDrive'
+    type: attribute

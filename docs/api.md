@@ -1,0 +1,536 @@
+# Drive service API
+
+The drive service of `mgamadeus/ddd-clouddrive-server`: who may call it, its routes, the shapes of its answers and the
+semantics a caller relies on. Two roles appear: the **service** (this package) and the **client** (the package
+`mgamadeus/ddd-clouddrive` in the host application). The machine-readable twin is [`openapi.yaml`](openapi.yaml); the
+prose here wins on any difference. Operation of the image: [`operations.md`](operations.md).
+
+## Summary
+
+- **89 routes in 12 groups** (see "Routes"): contexts 1, spaces 4, nodes/lists/search 17, versions 5, content 4,
+  upload 8, bulk 5, transfer 4, working copies 19, change feed 1, system API 17, status, settings, probes and metrics 4.
+- **Two credentials on every JSON call:** the host's service credential (`Authorization: Bearer`, normal or read-only)
+  and a call context the host signs (`X-Drive-Context`, EdDSA JWS, at most 60 s, bound to the call, modes USER and
+  SYSTEM). Three token kinds of the service carry bytes: delivery (60 s, in the query of the internal path), upload and
+  working copy (header `X-Drive-Token`).
+- **Bytes always pass the host's backend:** the byte routes `/drive-content/*` are internal, without an ingress; every
+  byte call carries the host's credential and the token of its purpose. A download is streamed by the host's PHP
+  (`stream`, the client's default) or handed to the host's nginx by `X-Accel-Redirect` (`x-accel`); an upload is
+  streamed by the host. The service has no public link, no redirect and no CORS.
+- **Semantics:** one transaction per mutation; an operation key on every mutating call (`X-Drive-Operation-Key`, bound
+  to a request hash and the host's `iss`, kept 7 days, a replay rebuilds the answer from stored ids); "not found" vs
+  "forbidden", keyset vs offset paging and the limits below. Asynchronous jobs run with the rights checked at enqueue.
+
+## 1. Parties and access
+
+### 1.1 Parties
+
+| Party | Reaches | With |
+|---|---|---|
+| Host application (PHP, with the client) | JSON API `/api/drive/*` server to server | service credential + call context |
+| Host application (PHP or its nginx) | byte routes `/drive-content/*` on the service's internal address: PHP streams downloads (`stream`) and every upload; nginx serves a download by `X-Accel-Redirect` (`x-accel`, 1.7) and adds the credential | service credential + token of the purpose |
+| Browser of a person | only the host: its content URL and its upload routes; never the service | the host's session or the host's own content token |
+| Sandbox runner | byte routes `/drive-content/workingCopies/*` through its transfer proxy; the proxy adds the host's credential, the runner never holds it | working-copy token (runner) + service credential (proxy) |
+| Service | nothing outside itself; never the host | its own database, bucket, clamd |
+
+### 1.2 Service credential
+
+| Item | Rule |
+|---|---|
+| Header | `Authorization: Bearer <credential>`; one credential per host deployment (e.g. `example` in production, one per development workspace) |
+| Kinds | `NORMAL`; `READ_ONLY` for a development workspace on production data: every mutating route answers 403 `READ_ONLY_CREDENTIAL`; reads never write derived objects (rendition, sanitised SVG): a stored one is served, else the rendition answers `FAILED` |
+| Routes | every JSON route and every byte route `/drive-content/*`. A byte call without a valid credential answers 401 even with a valid token; a READ_ONLY credential reads bytes (E4, I19) and writes none (F3, F4, I16–I18 answer 403 `READ_ONLY_CREDENTIAL`) |
+| Missing or unknown | 401 |
+| Storage | a secret of the host; the service holds a SHA-256 hash per credential in its environment (`CLOUDDRIVE_SERVER_CREDENTIALS`, operations.md) |
+
+### 1.3 Call context (`X-Drive-Context`)
+
+A compact JWS (RFC 7515/7519), built for every call: never reused across an account switch or the next message of a
+worker.
+
+| Part | Value |
+|---|---|
+| `alg` | `EdDSA` (Ed25519). The host holds the private key, the service only the public key per `kid`: a leak of the service cannot forge a context. `HS256` is refused |
+| `kid` | key id of the host's signing key, `[A-Za-z0-9._-]{1,64}` (e.g. `example-prod-2026-12`; rotation: two keys valid at once) |
+| `iss` | the host deployment's id, equal to the credential's host (`example`); mismatch → 401 |
+| `aud` | `clouddrive-service` |
+| `iat`, `exp` | `exp - iat <= 60`; clock skew accepted 5 s |
+| `jti` | random 128 bit; not stored (a replay inside 60 s is harmless: the credential is needed too) |
+| `mode` | `USER` \| `SYSTEM` |
+| `principalKey` | `account:<id>`; SYSTEM: the acting job, `system:<job>` (e.g. `system:sandbox`) |
+| `onBehalfOfPrincipalKey` | the operator behind an agent, else absent |
+| `audience` | `INTERNAL` \| `SHARED` (a mount shared with outside users) |
+| `unrestrictedRights` | the rights the caller holds on **every** space: a subset of `[READ, WRITE, MANAGE]`, empty = none; ignored in SYSTEM |
+| `scopeGrants` | `[{scopeKeys: [...], rights: [READ, WRITE, MANAGE]}]`; a key ending in `:*` matches by prefix |
+| `cb` | call binding: lowercase hex SHA-256 of `"<METHOD> <path>"` in canonical form — method in upper case, the percent-decoded path from the service's root (with `/api/drive` or `/drive-content`), no query — of the call that carries the context; mismatch → 401 `CONTEXT_BINDING_MISMATCH`. A context taken from one call cannot be replayed on another route inside its 60 s |
+
+Registration of a large context: a context whose header line (`X-Drive-Context: <jws>`, measured whole) reaches
+**6 KiB** is posted to `POST /api/drive/contexts` (body: the JWS); the proxies in front of the service allow 8 KiB per
+header. The service stores registered contexts in its database (shared by every replica). The answer is a `contextId`
+valid until the JWS's `exp` and bound to the SHA-256 of the JWS; the call then sends `X-Drive-Context-Id` instead of
+`X-Drive-Context`. The JWS's `cb` names the call that will send the id (not A1), and the service compares it on that
+call. A second registration of the same JWS answers the same id. Unknown or expired id → 401.
+
+### 1.4 What SYSTEM may and USER never may
+
+| Only SYSTEM | Routes |
+|---|---|
+| Create or find a space by `spaceKey` | K1, K2 |
+| Set scope keys and the limits of a space beyond the USER settings | K3, K4 |
+| Read the change feed of all spaces | J1 |
+| Reach a space of kind `externalDrive` (EXTERNAL) and its blobs | K9–K17 |
+| Query over all spaces, rights ignored | K5, K6 |
+| Purge live nodes without trash | K7 |
+| Erase a space | K8 |
+| Service status | L1 |
+
+The byte routes (E4, F3, F4, I16–I19) take the credential but no call context and no mode: the token was issued under
+a context (E3, F1/F2, I8, I14, K9, K13, K17) and carries its principal; the service runs the use as that principal.
+
+USER calls on these answer 403 `SYSTEM_ONLY`. A `scopeKeys` field in a USER request body is dropped. Every other route
+takes both modes; in SYSTEM the space rights are not applied, the audience rules (`SHARED`, write lock) are.
+
+### 1.5 Token kinds of the service
+
+All three are the service's HMAC-SHA256 over a JSON payload (`<base64url payload>.<base64url mac>`) with a key only the
+service holds (`CLOUDDRIVE_SERVER_TOKEN_SECRET`). Every token names the **host it was issued to** (the credential's host
+of the issuing call): it is valid only together with that host's credential on an internal byte route; with another
+host's credential it answers 403 `TOKEN_INVALID` like a forged one.
+
+| Token | Issued by | Payload | Lifetime | Checked at use |
+|---|---|---|---|---|
+| Delivery | E3 `POST /deliveries`, K13 (blob of an EXTERNAL space), K14 (READY rendition) | host, `driveNodeId`, `driveFileVersionId`, `purpose`, `principalKey`, `onBehalfOfPrincipalKey`, `audience`, `expiresAt`; K13/K14: `driveBlobId`, `fileName`, `contentType`, `isOfficeRendition` instead of node and version | 60 s | credential (401), host, mac, expiry (403 `TOKEN_EXPIRED`); the version's blob still RELEASED, the node not trashed, the variant rule of the purpose (inline allow-list, sanitised SVG, rendition) — the rights were checked at issue; records VIEWED / DOWNLOADED with the dedup of `accessEventDedupSeconds` |
+| Upload | F1 reservation, F2, K9, K17 | host, `driveBlobId`, `driveSpaceId`, `principalKey`, `sizeBytes`, `partCount`, `expiresAt` | `uploadUrlLifetimeSeconds` (3600) | credential (401; READ_ONLY 403), host, mac, expiry; blob still UPLOADING; part number within `partCount`; `Content-Length` present and within the part; `Content-MD5` when sent |
+| Working copy | I14 restore grant, I8 stage (inside each staged upload) | host, `driveWorkingCopyId`, `driveSpaceId`, `driveBlobId` (one token per blob), `principalKey`, `operations` (`PUT_STAGED`, `READ_RESTORE`), `expiresAt` | `uploadUrlLifetimeSeconds` for uploads, `transfer.tokenLifetimeSeconds` for a restore grant | credential (401; READ_ONLY 403 on I16–I18), host, mac, expiry; the blob of the path is the token's `driveBlobId` (403 `TOKEN_INVALID` otherwise) and still belongs to the token's working copy: PUT_STAGED only while it is the `stagedDriveBlobId` of an entry of exactly this copy, READ_RESTORE only while it is staged in this copy or the blob of a version of the copy's space (403 `TOKEN_INVALID` otherwise); READ_RESTORE also serves STAGED, PENDING and SCAN_FAILED blobs of that copy, which E4 refuses |
+
+**Where a token travels.** The delivery token in the query of the internal path (`?token=`), because the host's
+`X-Accel-Redirect` target carries a path and nothing else; the upload token and the working-copy token in the header
+`X-Drive-Token`. The credential always in `Authorization`, set by the host's PHP, the host's nginx (from its own
+configuration, never from the browser's request) or the runner's transfer proxy. No token reaches a browser: the host's
+content URL carries the host's own token, the upload goes to the host's routes.
+
+Rules of the byte answers:
+
+| Rule | Value |
+|---|---|
+| Expired delivery token | 403 `TOKEN_EXPIRED`; no redirect. The host asks E3 for a fresh token on **every** request of its content URL, so a range request after a minute (video seek, PDF viewer, resumed download) starts at the host again, which checks the rights again |
+| Referrer | `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff` on **every** answer of a byte route, refusals included: after an `X-Accel-Redirect` only the service's headers reach the browser. In `stream` mode the host passes them on |
+| Caching | the service sets `Cache-Control`: bytes (200/206) and 304 `private` with the validators `ETag` and `Last-Modified`, every refusal or error `no-store`. In `x-accel` mode the host sets **no** `Cache-Control` on its `X-Accel-Redirect` answer (both would reach the browser). In `stream` mode the host passes the service's value; its own answers without bytes are `private, no-store` |
+| Cookies | the host's content URL is stateless (its own token in the path); a `Set-Cookie` on its answer would reach the browser through `X-Accel-Redirect`: the content route sets none |
+| Ranges | `Range`, `If-Range`, `If-None-Match`, `If-Modified-Since` are forwarded by the host; 206 / 304 / 416 and `Content-Range`, `ETag`, `Accept-Ranges`, `Content-Disposition`, `Content-Type`, `Content-Length` come back unchanged |
+| Logs | the query parameter `token` and the `Authorization` / `X-Drive-Token` values are redacted in the host's nginx, the service's nginx and the service log. The host's nginx logs `$request_uri` plus `$uri` (the internal location without `$args`), and its internal location logs errors at `crit` only (an upstream error line would quote the upstream URL with `?token=`) |
+| Client address | the host's nginx sends `X-Forwarded-For $proxy_add_x_forwarded_for`; the service takes the first address outside `CLOUDDRIVE_TRUSTED_PROXIES` |
+| Token length | `fileName` ≤ 255, a whole token ≤ 4096 characters; a longer token is refused when it would be issued (400 `TOKEN_TOO_LONG`), never cut |
+
+The host's own content URL is the host's token, not the service's: the client mints it, and on each fetch the host
+builds the current context, calls E3 and then, by its delivery mode (1.7), either streams E4 itself or answers with
+`X-Accel-Redirect` to its internal location.
+
+### 1.6 The call context provider of the client
+
+The client builds every context through one port, `DriveCallContextProvider`, and ships a default:
+
+| Caller | Default context |
+|---|---|
+| Account with an admin role | `unrestrictedRights: [READ, WRITE, MANAGE]` |
+| Any other account | the own-drive grant: `agentDrive:account:<accountId>` with READ, WRITE |
+| No account | no grants |
+
+A host overrides the provider to map its own roles to grants. `DriveCallContextProviderContractTestCase` (client) checks
+a provider per right: an account without rights gets no grant matching the space's scope keys; WRITE implies READ and
+not the reverse; MANAGE implies WRITE and not the reverse; `unrestrictedRights` is a closed subset; a USER context never
+carries the scope keys of SYSTEM-only actions; the own-drive key of the default resolver matches the default grant.
+
+### 1.7 Host configuration: how a download reaches the browser
+
+The client carries the mode; the service is the same in both.
+
+| Key (client config `CloudDrive.content`) | Value |
+|---|---|
+| `deliveryMode` | `stream` (default) \| `x-accel` |
+| `accelInternalPrefix` | the internal location of the host's nginx for `x-accel`, e.g. `/internal/drive`; it maps 1:1 to the service's `/drive-content` |
+| `serviceUrl`, credential | the service's internal address and the host's credential (the nginx block reads the same secret) |
+
+Environment the client reads (formats in operations.md › Keys and credentials):
+
+| Variable | Value |
+|---|---|
+| `CLOUDDRIVE_SERVER_BASE_URL` | the service's internal address, e.g. `http://clouddrive-server.<namespace>.svc.cluster.local:8080` |
+| `CLOUDDRIVE_SERVER_CREDENTIAL` | the host's credential (43 characters base64url); the host's nginx reads the same variable |
+| `CLOUDDRIVE_HOST_ID` | e.g. `example` (the `iss` of every context and the `<hostId>` of the service's lists) |
+| `CLOUDDRIVE_CONTEXT_KEY_ID` | the `kid`, `[A-Za-z0-9._-]{1,64}` |
+| `CLOUDDRIVE_CONTEXT_SIGNING_KEY` | the Ed25519 seed: raw 32 bytes in standard base64; the service holds the matching public key, raw 32 bytes in standard base64 |
+| `CLOUDDRIVE_DELIVERY_MODE`, `CLOUDDRIVE_ACCEL_INTERNAL_PREFIX` | override `deliveryMode` and `accelInternalPrefix` |
+
+| Mode | Download | Upload |
+|---|---|---|
+| `stream` | the host checks the rights, calls E3, then calls E4 itself with credential + token, copying `Range`, `If-Range`, `If-None-Match`, `If-Modified-Since`, and streams the answer to the browser (status 200/206/304/416 and the headers of 1.5 unchanged, the body in chunks, never buffered whole) | the host's upload routes take the browser's bytes and stream them to F3/F4 with credential + `X-Drive-Token` (F1/F2 hand the upload token to the host, not to the browser) |
+| `x-accel` | the host checks the rights, calls E3 and answers `X-Accel-Redirect: <accelInternalPrefix>/deliveries?token=<delivery token>` with an empty body and **no** `Cache-Control`, `Referrer-Policy` or `Set-Cookie` of its own; the host's nginx proxies the internal location to the service, adds the credential and passes the range headers. Every range request comes to the host again and gets a fresh token. A refusal before E3 is the host's own answer: `private, no-store`, `no-referrer` | as `stream` (nginx does not proxy uploads; PHP streams them) |
+
+The nginx block a host adds for `x-accel` (credential from the host's secret through an env-substituted include, never
+from the request):
+
+```nginx
+# http {} level, once: the original URL ($request_uri: the host's content URL, never the delivery token) and the
+# internal location ($uri, without $args)
+log_format drive_redacted '$remote_addr "$request_method $request_uri" internal=$uri $status $body_bytes_sent $request_time';
+
+# internal: only X-Accel-Redirect reaches it, a browser request to /internal/drive/ answers 404
+location /internal/drive/ {
+    internal;
+    proxy_pass http://clouddrive-server.<namespace>.svc.cluster.local:8080/drive-content/;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host clouddrive-server;
+    proxy_set_header Authorization "Bearer ${CLOUDDRIVE_SERVER_CREDENTIAL}";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # the browser's conditional and range headers pass unchanged (nginx forwards request headers by default);
+    # cookies and the browser's own Authorization never reach the service
+    proxy_set_header Cookie "";
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 900s;
+    proxy_intercept_errors off;
+    # Cache-Control, Referrer-Policy, X-Content-Type-Options, ETag, Content-* and Content-Range come from the
+    # service (1.5); the host's answer carries none of them, so nothing is added or hidden here
+    access_log /dev/stdout drive_redacted;
+    # an upstream error line would quote the upstream URL with ?token=
+    error_log /dev/stderr crit;
+}
+```
+
+The `X-Accel-Redirect` value keeps the query (`?token=…`); nginx passes it to `proxy_pass`. The service is reached only
+inside the cluster (no ingress rule for `/drive-content`), so the credential header is the only way in. Behaviour of
+this block in nginx 1.29: `Range` passes; the browser's `Authorization` is replaced and `Cookie` is empty at the
+service; a direct request to `/internal/drive/…` answers 404; `HEAD` stays `HEAD`, a `POST` to the content URL becomes
+`GET`; of the host's answer only `Set-Cookie` and `Cache-Control` come through (hence the rules of 1.5). nginx resolves
+the host name in `proxy_pass` at start: the service's Kubernetes Service must exist before the host's nginx starts.
+
+## 2. Routes
+
+Prefix of the JSON API: `/api/drive`. Prefix of the byte routes: `/drive-content` (internal like the JSON API, no
+ingress; reached with the host's credential). Mode: U = USER, S = SYSTEM, U/S = both. Op = operation key required.
+Rights: R / W / M = READ / WRITE / MANAGE on the space (USER only).
+
+Errors common to every JSON route: 401 (credential, context), 403 `READ_ONLY_CREDENTIAL` on a mutating route, 409
+`OPERATION_KEY_MISMATCH` / `OPERATION_IN_PROGRESS` (4.2), 503 when the database is unreachable. The error body is the
+DDD exception body: `{"error": "<sentence>"}` plus the public fields of the exception (`reasonCode`, `missingSegment`,
+`deepestFolder`, `epoch`, …). Every answer carries `X-App-Release` (the image's release, `dev` without one). An unknown route on any path of the service (`/api/drive/`, `/drive-content/`, the probes or anything else) answers
+404, a known route with another method 405 with `Allow`; both as JSON `{"error": "<sentence>"}`, never an HTML page.
+
+### A. Contexts (1)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| A1 | `POST /contexts` | U/S | `DriveCallContextRegisterRequestDto` → `DriveCallContextRegisterResponseDto` | no (idempotent by hash) | 400 invalid JWS; 401 signature |
+
+### B. Spaces (4)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| B1 | `GET /spaces/list` | U/S | — → `DriveSpacesGetResponseDto` | – | at most 500; items carry the service's default `displayName` / `groupLabel` / `displayGroup`, the client replaces them (host hooks) and sorts |
+| B2 | `GET /spaces/{driveSpaceId}` | U/S | `DriveSpaceGetRequestDto` → `DriveSpaceGetResponseDto` | – | 404 not readable |
+| B3 | `POST /spaces/{driveSpaceId}/settings` | U/S, M | `DriveSpaceSettingsRequestDto` → `DriveSpaceGetResponseDto` | yes | 403 no MANAGE; 400 out of range |
+| B4 | `POST /spaces/query` | U/S | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | readable spaces by `driveSpaceIds` (≤ 5000), `spaceKeys` or `spaceKind`, with usage |
+
+### C. Nodes, lists, search (17)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| C1 | `GET /spaces/{driveSpaceId}/children` | U/S, R | `DriveChildrenGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 bad date/order; `createdByMe` reads the context's principal |
+| C2 | `GET /spaces/{driveSpaceId}/folders` | U/S, R | `DriveFoldersGetRequestDto` → `DriveFoldersGetResponseDto` | – | 404; ≤ 5000 + `isTruncated` |
+| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 |
+| C4 | `GET /search` | U/S | `DriveCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`) |
+| C5 | `GET /spaces/{driveSpaceId}/trash` | U/S, R | `DriveTrashGetRequestDto` → `DriveNodesGetResponseDto` | – | 404 |
+| C6 | `GET /spaces/{driveSpaceId}/resolve` | U/S, R | `DriveLocationResolveRequestDto` → `DriveLocationResolveResponseDto` | – | 404 `DriveLocationNotFoundException` (`missingSegment`, `path`, `deepestFolder`); a mount path is resolved to a space by the client first; `adminLink` filled by the client |
+| C7 | `GET /nodes/{driveNodeId}` | U/S, R | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | – | 404; `copyOrigin` is the version snapshot, the client completes it |
+| C8 | `POST /spaces/{driveSpaceId}/folders` | U/S, W | `DriveFolderCreateRequestDto` → `DriveNodeGetResponseDto` | yes | 404 parent; 400 name taken/invalid; 403; 409 `FOLDER_TRASHED` / `NODE_LOCKED_BY_TRANSFER` (parent) |
+| C9 | `POST /spaces/{driveSpaceId}/folderPaths` | U/S, W | `DriveFolderPathRequestDto` → `DriveNodeGetResponseDto` | yes | find or create a folder path; 400 depth > 64; 409 `NODE_LOCKED_BY_TRANSFER` when a folder to create into is held |
+| C10 | `POST /nodes/{driveNodeId}/move` | U/S, W | `DriveNodeMoveRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400; 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (node or target folder held) |
+| C11 | `POST /nodes/{driveNodeId}/metadata` | U/S, W | `DriveNodeMetadataRequestDto` → `DriveNodeGetResponseDto` | yes | 404 |
+| C12 | `POST /nodes/{driveNodeId}/trash` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 root; 409 `NODE_LOCKED_BY_TRANSFER` |
+| C13 | `POST /nodes/{driveNodeId}/restore` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 name taken |
+| C14 | `GET /nodes/{driveNodeId}/events` | U/S, R | `DriveNodeEventsGetRequestDto` → `DriveChangeEventsGetResponseDto` | – | `actorName` / `onBehalfOfName` empty, the client fills them |
+| C15 | `POST /nodes/{driveNodeId}/hostEvents` | U/S, R | `DriveHostEventRequestDto` → `DriveHostEventResponseDto` | yes | 400 type is a drive type (`DRIVE_EVENT_TYPES`) |
+| C16 | `POST /cards` | U/S | `DriveFileCardsRequestDto` → `DriveFileCardsResponseDto` | – | ≤ 100 references; `inlineUrl`, `downloadUrl`, `thumbnailUrl`, `adminLink` empty: the client mints host URLs |
+| C17 | `GET /nodes/{folderNodeId}/freeName` | U/S, R | `DriveFreeNameGetRequestDto` → `DriveFreeNameResponseDto` | – | a free name in a folder |
+
+### D. Versions (5)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| D1 | `GET /nodes/{driveNodeId}/versions` | U/S, R | `DriveNodeGetRequestDto` → `DriveFileVersionsGetResponseDto` | – | ≤ 500; names filled by the client |
+| D2 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/restore` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 not restorable (blocked, pending) |
+| D3 | `POST /versions/{driveFileVersionId}/rescan` | U/S, W | `DriveVersionRescanRequestDto` → `DriveVersionRescanResponseDto` | yes | |
+| D4 | `GET /nodes/{driveNodeId}/bytes` | U/S, R | `DriveNodeBytesGetRequestDto` → `application/octet-stream` | – | released current or named version, at most `maxBytes`; 404 not released; records READ_BY_AGENT when `recordsAgentRead`, never under a READ_ONLY credential (it writes nothing) |
+| D5 | `POST /versions/query` | U/S, R | `DriveVersionsQueryRequestDto` → `DriveFileVersionStatesResponseDto` | – | versions by id (≤ 500) across nodes and spaces, each with `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt`; versions of spaces the caller cannot read are left out; optional `driveSpaceId` narrows |
+
+### E. Content (4)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| E1 | `GET /nodes/{driveNodeId}/content` | U/S, R | `DriveContentGetRequestDto` → `DriveContentGrantResponseDto` | – | 404 not released / no rendition; 400 purpose; `grant.url` empty (the client mints the host URL) |
+| E2 | `GET /nodes/{driveNodeId}/rendition` | U/S, R | `DriveRenditionGetRequestDto` → `DriveRenditionResponseDto` | – | 400 not an Office file; `grant.url` empty |
+| E3 | `POST /deliveries` | U/S, R | `DriveContentDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: same checks as E1 under the current context; answers the internal path `/drive-content/deliveries?token=…` (60 s, bound to the calling host), which the host streams or hands to its nginx (1.7); 403 / 404 as E1 |
+| E4 | `GET`/`HEAD /drive-content/deliveries?token=` | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only) |
+
+### F. Upload (8)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| F1 | `POST /spaces/{driveSpaceId}/uploads` | U/S, W | `DriveUploadReserveRequestDto` → `DriveUploadReservationResponseDto` | yes | 400 quota, type policy, size; 403; `idempotencyKey`; the reservation carries `uploadUrl` (single PUT) or `partUploadUrlPrefix` with the upload token, for the host (it streams the browser's bytes there), never for the browser |
+| F2 | `POST /uploads/{driveBlobId}/parts` | U/S, W | `DriveUploadPartsRequestDto` → `DriveUploadReservationResponseDto` | – | 404; resume state with a fresh upload token; a blob of an EXTERNAL space answers 400 `EXTERNAL_SPACE_BLOB` (SYSTEM uses K17) |
+| F3 | `PUT /drive-content/uploads/content` (`X-Drive-Token`) | credential + token (READ_ONLY 403) | bytes → `DriveUploadBytesResponseDto` | – (a second PUT replaces) | 400 no `Content-Length`, MD5 mismatch; 403 token; 409 `UPLOAD_COMPLETED`: the upload was completed or given up while the bytes arrived, they were discarded. Every PUT writes an object of its own (`<space>/uploads/<blob>-<random>`) and only then points the blob at it, while the blob is still UPLOADING; every completion holds the blob row, so bytes that land after it never become the content. A PUT on a blob reserved for parts drops the multipart upload (as I16) |
+| F4 | `PUT /drive-content/uploads/parts/{partNumber}` (`X-Drive-Token`) | credential + token (READ_ONLY 403) | bytes → `DriveUploadBytesResponseDto` | – | as F3; answers `etag` |
+| F5 | `POST /uploads/{driveBlobId}/complete` | U/S, W | `DriveUploadCompleteRequestDto` → `DriveNodeGetResponseDto` | yes | 404 folder/upload; 400 not written; 200 + `isConflict` when a newer version exists; 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (target folder or file held), `BLOB_PURGED` (the content-known blob was purged meanwhile: reserve again); write fields `DriveFileWriteFields` (`origin`, `isContentUntrusted`, `conversationKey`, `workingCopyKey`, `ignoresExpectedVersion`, `isBulk` → `drive_ingest_bulk`, `copiedFrom*` honoured only in SYSTEM, the import fields) |
+| F6 | `GET /spaces/{driveSpaceId}/releasedBlobs/{sha256}` | U/S, R | `DriveReleasedBlobGetRequestDto` → `DriveReleasedBlobResponseDto` | – | 404 |
+| F7 | `POST /spaces/{driveSpaceId}/copies` | U/S, R on the source, W on the target space | `DriveFileCopyRequestDto` → `DriveNodeGetResponseDto` | yes | 409 as F5; server copy Drive → Drive in one call: source version (default the current released one), target folder (id or path, created when missing), name, CAS `expectedLatestVersionId`, `DriveFileWriteFields` (`copiedFrom*` always set by the service from the source), `scanWaitSeconds`; quota reserved in the target; 404 source not readable; 400 quota, type policy, size; 200 + `isConflict` on a lost CAS |
+| F8 | `DELETE /uploads/{driveBlobId}` | U/S, W | — → `DriveUploadCancelResponseDto` | yes | an UPLOADING blob becomes FAILED, its multipart upload is aborted, its reserved bytes are given back at once; 400 `UPLOAD_NOT_CANCELLABLE` in any other state; repeatable |
+
+### G. Bulk (5)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| G1 | `POST /spaces/{driveSpaceId}/nodes/move` | U/S, W | `DriveNodesBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200; skips with reason |
+| G2 | `POST /spaces/{driveSpaceId}/nodes/trash` | U/S, W | same | yes | |
+| G3 | `POST /spaces/{driveSpaceId}/nodes/restore` | U/S, W | same | yes | |
+| G4 | `POST /spaces/{driveSpaceId}/nodes/purge` | U/S, M | same | yes | trashed nodes only; a trashed folder that holds a live node (moved in after the trash) or a node held by a transfer is skipped with its reason |
+| G5 | `POST /spaces/{driveSpaceId}/trash/empty` | U/S, M | `DriveSpaceGetRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 per call, `hasMore`; skips as G4 |
+
+### H. Transfer in two steps (4)
+
+| # | Route | Mode | Request → Response | Op | Errors, notes |
+|---|---|---|---|---|---|
+| H1 | `POST /spaces/{driveSpaceId}/nodes/transfer/preview` | U/S, W both | `DriveNodesTransferRequestDto` → `DriveSpaceTransferPreviewResponseDto` | – | `lostLinks` empty: the host adds them from its own link tables |
+| H2 | `POST /spaces/{driveSpaceId}/nodes/transfer` | U/S, W both | `DriveNodesTransferRequestDto` → `DriveSpaceTransferResponseDto` | yes | step 1: target written, source untouched and locked; synchronous: `state PREPARED` with the id mapping; `asyncTransfer`: `state QUEUED`, later `TRANSFER_PREPARED` in the feed; ≤ 200 nodes, ≤ 2000 files |
+| H3 | `GET /transfers/{driveTransferId}` | U/S | `DriveTransferGetRequestDto` → `DriveSpaceTransferResponseDto` | – | 404 |
+| H4 | `POST /transfers/{driveTransferId}/finalize` | U/S | `DriveTransferGetRequestDto` → `DriveSpaceTransferResponseDto` | yes | step 2: purges the moved source nodes at once (no trash); repeatable; 409 `TRANSFER_NOT_PREPARED` |
+
+### I. Working copies (19)
+
+JSON routes U/S (a sandbox store runs as the operator or as SYSTEM); W on the space. Byte routes I16–I19: the host's
+credential + the working-copy token, no context (1.2, 1.5). The runner sends the token; its transfer proxy forwards
+only to the service's `/drive-content/workingCopies/*` and sets `Authorization` with the credential of the host the
+runner works for. A blob of another space answers 403 `TOKEN_INVALID`; I16–I18 with a READ_ONLY credential 403
+`READ_ONLY_CREDENTIAL`.
+
+| # | Route | Request → Response | Op | Notes |
+|---|---|---|---|---|
+| I1 | `PUT /spaces/{driveSpaceId}/workingCopies/{workingCopyKey}` | — → `DriveWorkingCopyGetResponseDto` | yes | find or create |
+| I2 | `GET /spaces/{driveSpaceId}/workingCopies/{workingCopyKey}` | — → `DriveWorkingCopyGetResponseDto` (404) | – | |
+| I3 | `GET /spaces/{driveSpaceId}/newestWorkingCopy` | — → `DriveWorkingCopyGetResponseDto` (404) | – | |
+| I4 | `GET /spaces/{driveSpaceId}/changeSequence` | — → `DriveChangeSequenceResponseDto` | – | answers `spaceSeq` |
+| I5 | `GET /workingCopies/{driveWorkingCopyId}` | — → `DriveWorkingCopyGetResponseDto` | – | |
+| I6 | `GET /workingCopies/{driveWorkingCopyId}/baseMap` | — → `DriveWorkingCopyFilesResponseDto` | – | ≤ 50 000 |
+| I7 | `GET /workingCopies/{driveWorkingCopyId}/entries` | `?currentOnly&path` → `DriveWorkingCopyEntriesResponseDto` | – | |
+| I8 | `POST /workingCopies/{driveWorkingCopyId}/stage` | `DriveStageRequestDto` → `DriveStagedUploadsResponseDto` | yes | ≤ 1000; each upload carries a `DriveStagedBlobUpload` (I16/I17/I18 URLs, part facts, the working-copy token of its blob for `X-Drive-Token`); the operation record keeps paths and blob ids only, a replay mints fresh tokens |
+| I9 | `POST /workingCopies/{driveWorkingCopyId}/discard` | `DriveDiscardRequestDto` → `DriveWorkingCopyGetResponseDto` | yes | |
+| I10 | `POST /workingCopies/{driveWorkingCopyId}/commit` | `DriveCommitRequestDto` → `DriveCommitResultResponseDto` | yes | a repeat with the same key returns the stored result, not CAS conflicts |
+| I11 | `GET /workingCopies/{driveWorkingCopyId}/changes` | `?after=<spaceSeq>&limit` → `DriveWorkingCopyChangesResponseDto` | – | cursor = `spaceSeq` |
+| I12 | `GET /workingCopies/{driveWorkingCopyId}/ownChanges` | `?eventTypes&limit` → `DriveChangeEventsListResponseDto` | – | |
+| I13 | `POST /workingCopies/{driveWorkingCopyId}/acknowledge` | `DriveAcknowledgeRequestDto` → `DriveWorkingCopyGetResponseDto` | yes | |
+| I14 | `POST /workingCopies/{driveWorkingCopyId}/restoreGrants` | `DriveRestoreGrantRequestDto` → `DriveRestoreGrantResponseDto` | – | `DriveRestoreGrant` with `url` (I19 path) and `workingCopyToken` (sent as `X-Drive-Token`, bound to the blob); 404 for a blob neither staged in this copy nor the blob of a version of its space |
+| I15 | `POST /workingCopies/{driveWorkingCopyId}/pullRequest` | `?consume=true\|false` → `DrivePullRequestResponseDto` | yes | request or consume a pull; `isPullRequested` is a field of I5 |
+| I16 | `PUT /drive-content/workingCopies/blobs/{driveBlobId}/content` (`X-Drive-Token`) | bytes (+ `Content-MD5`) → `DriveUploadBytesResponseDto` | – | single PUT as F3 (an object of its own per PUT, 409 `UPLOAD_COMPLETED` after the completion); on a blob reserved for parts the multipart upload is dropped and the whole object stored |
+| I17 | `PUT /drive-content/workingCopies/blobs/{driveBlobId}/parts/{partNumber}` (`X-Drive-Token`) | bytes (+ `Content-MD5`) → `DriveUploadBytesResponseDto` (`etag`) | – | part PUT |
+| I18 | `POST /drive-content/workingCopies/blobs/{driveBlobId}/complete` (`X-Drive-Token`) | `DriveStagedBlobCompleteRequestDto` → `DriveStagedBlobResponseDto` | – (repeatable: a STAGED blob answers its state) | the ETag list is optional: without it the service lists the parts |
+| I19 | `GET /drive-content/workingCopies/blobs/{driveBlobId}` (`X-Drive-Token`) | — → bytes | – | the restore read |
+
+Errors: 404 copy, entry, blob; 400 excluded path (`workingCopyExcludedNames`), too many staged changes; 403 token or
+right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
+
+### J. Change feed (1)
+
+| # | Route | Mode | Request → Response | Op | Notes |
+|---|---|---|---|---|---|
+| J1 | `GET /changes` | S | `?after=<txid>:<id>&epoch&limit` (≤ 5000) → `DriveFeedGetResponseDto` (`driveChangeEvents`, `nextCursor`, `epoch`) | – | every space; only events with `txid < pg_snapshot_xmin(pg_current_snapshot())`, read on the primary; 409 `CURSOR_FROM_OTHER_EPOCH` (3.4) |
+
+### K. System API (17)
+
+| # | Route | Request → Response | Op | Notes |
+|---|---|---|---|---|
+| K1 | `PUT /system/spaces/keys/{spaceKey}` | `DriveSpaceEnsureRequestDto` → `DriveSpaceGetResponseDto` | yes | find or create; unique `spaceKey` with `ON CONFLICT`; kind, audience, title, owner, scope keys, limits |
+| K2 | `GET /system/spaces/keys/{spaceKey}` | — → `DriveSpaceGetResponseDto` (404) | – | |
+| K3 | `PUT /system/spaces/{driveSpaceId}/scopeKeys` | `DriveSpaceScopeKeysRequestDto` → `DriveSpaceGetResponseDto` | yes | replaces the set |
+| K4 | `POST /system/spaces/{driveSpaceId}/limits` | `DriveSpaceLimitsRequestDto` → `DriveSpaceGetResponseDto` | yes | quota, largest file, audience write lock, title |
+| K5 | `POST /system/spaces/query` | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | over all spaces by ids, keys, `spaceKind`, with usage |
+| K6 | `POST /system/nodes/query` | `DriveNodesSystemQueryRequestDto` → `DriveNodesGetResponseDto` | – | `expiresBefore` over all spaces, oldest first, ≤ 1000 |
+| K7 | `POST /system/nodes/purge` | `DriveNodesPurgeRequestDto` → `DriveNodesBulkResponseDto` | yes | live or trashed nodes, no trash; ≤ 200; a trashed folder holding a live node and nodes held by a transfer are skipped (as G4) |
+| K8 | `POST /system/spaces/{driveSpaceId}/erase` | — → `DriveSpaceEraseResponseDto` | yes | all rows and objects; writes `SPACE_ERASED` (kept after the rows are gone) |
+| K9 | `POST /system/spaces/{driveSpaceId}/blobs` | `DriveUploadReserveRequestDto` → `DriveUploadReservationResponseDto` | yes | EXTERNAL space only (400 otherwise); upload token as F1 |
+| K10 | `GET /system/blobs/{driveBlobId}` | — → `DriveBlobGetResponseDto` | – | state, reason code, size, hashes; a USER caller reads blob facts through D5 and the working copy (I7) |
+| K11 | `POST /system/blobs/{driveBlobId}/ingest` | `DriveBlobIngestRequestDto` → `DriveBlobGetResponseDto` | yes | complete + scan + type policy of the space, waits up to `scanWaitSeconds` |
+| K12 | `GET /system/blobs/{driveBlobId}/content` | — → bytes | – | RELEASED only; Range |
+| K13 | `POST /system/blobs/{driveBlobId}/deliveries` | `DriveBlobDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | delivery token for a blob the host checked at the provider, bound to the calling host; the host streams it or hands it to its nginx (1.7) |
+| K14 | `POST /system/blobs/{driveBlobId}/rendition` | `DriveBlobRenditionRequestDto` → `DriveRenditionResponseDto` | – | READY answers an internal delivery path (as K13) |
+| K15 | `POST /system/blobs/{driveBlobId}/copies` | `DriveBlobCopyRequestDto` → `DriveUploadReservationResponseDto` | yes | server-side copy of a blob of an EXTERNAL space into another space, quota reserved there; finished by F5 under the caller's context. Not merged with F7: K15's source is reached only in SYSTEM, F7's source is checked for READ under the caller's context |
+| K16 | `DELETE /system/blobs/{driveBlobId}` | — → `DriveBlobGetResponseDto` | yes | purge; 409 `BLOB_IN_USE` while a version or a working-copy entry (staged or base blob) refers to it, checked with the purge mark in one locked step; the object is deleted after the commit |
+| K17 | `POST /system/blobs/{driveBlobId}/parts` | `DriveUploadPartsRequestDto` → `DriveUploadReservationResponseDto` | – | the SYSTEM counterpart of F2 for an UPLOADING blob of an EXTERNAL space: the reservation again with a fresh upload token and the parts held; 400 not EXTERNAL |
+
+### L. Status, settings, probes and metrics (4)
+
+| # | Route | Mode | Response | Notes |
+|---|---|---|---|---|
+| L1 | `GET /system/status` | S | `DriveServiceStatusResponseDto` | scanner name and reachability, signature age, ingest backlog per transport, renditions enabled and routed, transfers PREPARED for longer than one hour |
+| L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults |
+| L3 | `GET /healthz`, `GET /readyz` (outside `/api/drive`) | none | 200 / 503 (JSON) | probes without a credential: alive = the process answers; ready = the database is reachable. No data in the answer |
+| L4 | `GET /metrics` (outside `/api/drive`) | credential, no context | Prometheus text 0.0.4 | the monitoring's scrape (READ_ONLY suffices): `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` (waiting messages of every queue, `drive_failed` included, 0 when empty), `drive_scanner_up`, `drive_scanner_signature_age_hours` (absent without a date), `drive_scanner_problem`, `drive_transfers_stale` (PREPARED longer than `preparedTransferWarningMinutes`), `drive_renditions_problem` |
+
+## 3. Data shapes
+
+### 3.1 Entities and value objects as result types
+
+The answers carry the client's classes (entity classes live once, in the client; the service derives one class per
+persisted entity and set and binds its database repository there). What the service's answers carry:
+
+| Class | Shape |
+|---|---|
+| `DriveSpace` | `ownerPrincipalKey`; `spaceKey` (unique, ≤ 191 chars), `changeSeq` (int, the space's sequence); answers to SYSTEM carry `scopeKeys` (string[]), USER never |
+| `DriveSpaceScopeKey` (service table `DriveSpaceScopeKeys`) | `driveSpaceId`, `scopeKey` |
+| `DriveNode` | `createdByPrincipalKey`, `trashedByPrincipalKey`; `lockedByDriveTransferId` (null unless a PREPARED transfer holds it) |
+| `DriveFileVersion` | `authorPrincipalKey`, `onBehalfOfPrincipalKey`; `importAgentConnectionId` is a host id the service only stores |
+| `DriveChangeEvent` | `actorPrincipalKey`; `spaceSeq` (int), `txid` (string of an `xid8`), `payload` (`DriveChangeEventPayload`, only on `TRANSFER_PREPARED` and `SPACE_ERASED`) |
+| `DriveActivityEvent` | `actorPrincipalKey`, `onBehalfOfPrincipalKey` |
+| `DriveWorkingCopy` | `changeCursor` holds a `spaceSeq`; `isPullRequested`, `pullRequestedAt` |
+| `DriveWorkingCopyFile` (value object) | `blobState`, `blobStateReasonCode`, `blobCreatedAt` (of the staged blob, else of `driveBlobId`) |
+| `DriveStagedUpload` (I8) | `stagedBlob` of the type `DriveStagedBlobUpload` (I16/I17/I18 URLs, part facts, `workingCopyToken`) |
+| `DriveRestoreGrant` (I14) | `driveBlobId`, `fileName`, size, type, hash, `url` (I19 path), `workingCopyToken`, `expiresAt` |
+| `DriveSpaceKindSettings`, `DriveSystemFolderSettings` (L2) | typed sets: `kind`, `label`, `quotaBytes`, `maxFileSizeBytes`, `keptVersions`, `versionRetentionDays`, `trashRetentionDays`; `name`, `expiryDays` |
+| `DriveFileVersionState` (value object, D5) | `driveFileVersion`, `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt` |
+| `DriveFileWriteFields` (request part of F5, F7) | the caller-settable write fields plus `isBulk`; blob from the path, author from the context; `copiedFromNodeId` / `copiedFromVersionId` honoured only on F5 in SYSTEM |
+| `DriveNodeListItem`, `DriveChangeEventListItem`, `DriveFileVersionListItem`, `DriveFileCopyOrigin`, `DriveNodeListQuery` | principal keys (`…PrincipalKey`); every `…Name` beside them is null in the service's answer and filled by the client |
+| `DriveContentGrant`, `DriveFileCard`, `DriveNodeListItem.thumbnailUrl` | `url` / `…Url` empty in the service's answer; the client mints host URLs |
+| `DriveUploadReservation` | `uploadUrl`, `partUploadUrlPrefix`, `uploadUrlExpiresAt` (no presigned store request) |
+| `DriveSpaceTransferResult` | `driveTransferId`, `state` (`QUEUED`, `PREPARED`, `FINALIZED`, `FAILED`); `isQueued` (= `state QUEUED`) |
+| `DriveOperation` (service only) | `operationKey`, `hostId` (the context's `iss`), `requestHash`, `state` (`RUNNING`, `DONE`), `leaseExpiresAt`, `responseStatus`, `resultIds` (ids and per-item results, never entity images), `expiresAt` (4.2) |
+| `DriveCallContext` (service only) | `contextId`, `jwsSha256`, `claims`, `expiresAt`: the registered contexts (A1), shared by every replica |
+| `DriveTransfer` (service only) | id, source and target space, target folder, node ids, `state`, `transferredNodes`, `createdAt`, `finalizedAt` |
+
+Tables of the service: `DriveSpaces`, `DriveSpaceScopeKeys`, `DriveNodes`, `DriveFileVersions`, `DriveBlobs`,
+`DriveChangeEvents`, `DriveActivityEvents`, `DriveWorkingCopies`, `DriveWorkingCopyEntries`, `DriveOperations`,
+`DriveTransfers`, `DriveCallContexts` (registered contexts), the Messenger table. The three `DriveExternal*` mirror
+tables stay on the host side (3.2).
+
+States the caller sees: blob `UPLOADING`, `STAGED`, `PENDING`, `RELEASED`, `BLOCKED`, `SCAN_FAILED`, `FAILED`,
+`PURGING`, with `stateReasonCode` (`SCAN_INFECTED`, `SCAN_TOO_LARGE`, `SCAN_NO_LOCAL_ROOM`, `SCAN_FAILED`,
+`SCAN_TIME_LIMIT`, `TYPE_POLICY`, `STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`); list `scanStatus` `UPLOADING`, `PENDING`,
+`CLEAN`, `INFECTED`, `FAILED`, `PURGING`, `BLOCKED`; rendition `READY`, `PENDING`, `FAILED`; node types `FOLDER`,
+`FILE`, `LINK`; origins `UPLOAD`, `AGENT`, `COPY`, `MIGRATED`, `IMPORT`.
+
+### 3.2 The host's mirror tables of connected drives
+
+`DriveExternalSpace`, `DriveExternalItem` and `DriveExternalRendition` (a connected external drive mirrored into a
+space of kind `externalDrive`) live in the host's database, not in the service's:
+
+| Topic | Rule |
+|---|---|
+| Relation to the space | `driveSpaceId` is a plain value: the relation is `#[LazyLoad(repoType: LazyLoadRepo::REMOTE)]`, the id column stays, no foreign key |
+| Where the tables live | the client ships their Doctrine models; the service leaves them out by `Base.Repo.database.excludedTables` (operations.md › Database) |
+| Creation | K1 with `spaceKey` `external:<agentConnectionId>:<externalRootItemId>` (idempotent by key), then the binding row in the host's own transaction; a crash between the two repeats K1 and finds the space |
+| Title of a root | K4 `title` |
+| Revoke | the host deletes its mirror rows in its own transaction and calls K8 (operation key, retried) |
+| Rendition bytes | the mirror row keeps `driveBlobId` and reads the bytes by K12 |
+
+### 3.3 Events of the feed
+
+| Type | Written when | `payload` |
+|---|---|---|
+| `CREATED`, `VERSIONED`, `RELEASED`, `BLOCKED`, `MOVED`, `RENAMED`, `METADATA`, `TRASHED`, `RESTORED`, `PURGED`, `COPIED_IN`, `READ_BY_AGENT` | `DriveChangeEvent::EVENT_*` | none; `driveNodeId`, `driveFileVersionId`, `path`, `previousPath`, `workingCopyKey` |
+| `TRANSFER_PREPARED` | an asynchronous transfer finished step 1 | `driveTransferId`, `sourceDriveSpaceId`, `targetDriveSpaceId`, `transferredNodes` [`{sourceDriveNodeId, targetDriveNodeId}`] |
+| `SPACE_ERASED` | K8; kept after the space's rows are gone | `spaceKey`, `driveSpaceId`, `driveNodeIds` |
+
+Accesses (`VIEWED`, `DOWNLOADED`) and host events stay in `DriveActivityEvents`, outside the feed. A host consumer
+handles `PURGED`, `SPACE_ERASED`, `TRANSFER_PREPARED` and ignores the rest.
+
+### 3.4 Cursors
+
+| Cursor | Form | Order guarantee |
+|---|---|---|
+| Per space (working copy, I11) | `spaceSeq` integer; `after=0` = from the start | gapless, in commit order (row lock on the space in the writing transaction) |
+| All spaces (feed, J1) | `"<txid>:<id>"`, opaque to the client; absent = from the start | `(txid, id)` ascending; only `txid` below the snapshot's `xmin` is returned, so no later commit falls behind the cursor; a long transaction on the cluster delays, never loses |
+
+**Epoch of the feed.** Every J1 page carries `epoch`, `"<system identifier>.<restore generation>"`: the PostgreSQL
+cluster's system identifier and the restore generation the operator starts after a restore in place
+(`app:drive:feed:new-epoch`; 0 before the first). The host keeps `epoch` with its cursor and sends it back as the query
+parameter `epoch`. J1 answers 409 `CURSOR_FROM_OTHER_EPOCH` (body: `error`, `reasonCode`, `epoch` = the current one)
+when the sent `epoch` differs, and, with or without `epoch`, when the cursor's `txid` is not below the database's next
+transaction id (the database was set back). The host then starts its feed over: `after` absent, the new `epoch`,
+reconciling what it mirrors (its consumer is idempotent). Without this the host's cursor would lie in the future of a
+restored database and the feed would answer empty pages for good.
+
+## 4. Semantics callers must know
+
+### 4.1 One transaction per change
+
+Every mutating route commits its rows, counters, change events and the jobs it dispatches (Doctrine transport in the
+same database) in one transaction. A 5xx after the commit is answered from the operation record at the retry.
+
+### 4.2 Operation keys
+
+| Rule | Value |
+|---|---|
+| Header | `X-Drive-Operation-Key`, 1–128 chars `[A-Za-z0-9._:-]`; required where the route table says "yes": missing → 400 `OPERATION_KEY_REQUIRED` |
+| Scope | unique per host deployment (the context's `iss`), not per credential: a rotated credential keeps its keys |
+| Request hash | SHA-256 of the canonical method and path (the rule of `cb`, 1.3), the canonical JSON body (keys sorted) and the context's `principalKey` and `mode` |
+| Stored result | ids and per-item results (`resultIds`), never entity images; a replay rebuilds the answer from the current state of those ids, header `X-Drive-Operation-Replayed: true` |
+| Same key, same hash, done | the rebuilt answer with the stored status |
+| Same key, same hash, still running | 409 `OPERATION_IN_PROGRESS` with `Retry-After: 1`. A RUNNING record holds a **lease of 5 minutes** and a lease token; long operations (H2, K8, I10, F5/F7/K11 with `scanWaitSeconds`) extend it between their steps. After the lease a retry takes the operation over with a new token; the old run can then neither complete nor release the key (its transaction rolls back) |
+| Same key, other hash | 409 `OPERATION_KEY_MISMATCH`; nothing is done |
+| Kept | 7 days, then the maintenance deletes the record |
+| Host outbox | retries a call with the same key; gives up after 24 h and reports the operation |
+| Asynchronous operations | H2 answers `QUEUED` with its `driveTransferId`; H3 asks again |
+
+### 4.3 Compare and set
+
+| Where | Answer |
+|---|---|
+| F5 with `expectedLatestVersionId` | 200, `isConflict` true and the current node when a newer version exists; 400 "Not written: …" when there is no node |
+| D2 version restore | 400 "Not restored: …" |
+| I10 commit | per path: committed, conflicted (`conflictReason`, `conflictVersionId`) or a refused line; never an overwrite |
+| Quota, blob states, write head | inside the service's transaction; a lost race is a 400 with the reason |
+| Nodes held by a PREPARED transfer | 409 `NODE_LOCKED_BY_TRANSFER` on move, trash, metadata, new version, and on writing into a held folder (C8, C9, C10 target, F5, F7) |
+| Folders in the trash | 409 `FOLDER_TRASHED` on writing into them (C8, C10 target, F5, F7); trashing a folder marks its whole subtree in one statement |
+| Store objects of a purge, erase or cancel | deleted only after the outermost commit; a rolled back change leaves every object in place |
+
+### 4.4 Rights answer
+
+404 when the caller cannot read the space or the node, 403 when it reads but lacks WRITE / MANAGE, or the audience is
+SHARED and the space is write-locked or the action is a manage action. A node of another space than the path's: 404.
+
+### 4.5 Paging
+
+| Route | Kind |
+|---|---|
+| C1 plain folder listing (no filter, order by name) | keyset cursor of the last node |
+| C1 filtered / recursive / other order, C3, C5 | offset cursor; C3 also `nextContinuation` |
+| C4 | offset continuation |
+| C14 history, D1 versions | `limit` only (≤ 200, ≤ 500) |
+| C2 folders | one call, ≤ 5000, `isTruncated` |
+| I11, J1 | cursors of 3.4, ≤ 5000 per page |
+
+### 4.6 Limits
+
+| Limit | Value |
+|---|---|
+| List page | default 100, ≤ 1000 |
+| Search page | default 50, ≤ 200; ≤ 500 spaces per cross search |
+| `driveNodeIds` filter | ≤ 500 |
+| Bulk, purge, empty trash | ≤ 200 per call |
+| Transfer | ≤ 200 nodes, ≤ 2000 files |
+| File cards | ≤ 100 references |
+| Folder tree | ≤ 5000 |
+| History | default 20, ≤ 200 |
+| Changes page | ≤ 5000 |
+| Staged changes per call, base map | ≤ 1000, ≤ 50 000 |
+| Upload parts | part 16 MiB (≥ 5 MiB), single PUT ≤ 16 MiB, ≤ 10 000 parts |
+| Path depth, name | ≤ 64, ≤ 255 chars |
+| Quota, largest file, versions, trash | per space kind (`CloudDrive.Server.spaceKinds`), per-space override |
+
+### 4.7 Asynchronous jobs (transfer, ingest, rendition)
+
+The rights are checked when the job is enqueued, under the call's context. The job stores `principalKey`,
+`onBehalfOfPrincipalKey` and `audience` (for the events it writes) and runs without a further space-rights check: a
+right withdrawn between enqueue and run does not stop an enqueued job. Nodes are read as they are at run time (trashed
+ones skipped).

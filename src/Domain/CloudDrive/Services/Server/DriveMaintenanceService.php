@@ -1,0 +1,1100 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Domain\CloudDrive\Services\Server;
+
+use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEventPayload;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlobs;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveContentTypeBackfillResult;
+use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeBulkResult;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeCounts;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
+use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
+use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlob;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Changes\DBDriveChangeEvent;
+use DDD\Domain\CloudDrive\Repo\DB\Server\WorkingCopies\DBDriveWorkingCopy;
+use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
+use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersions;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobs;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNode;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodes;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersion;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersions;
+use DDD\Domain\CloudDrive\Repo\DB\Server\WorkingCopies\DBDriveWorkingCopyEntry;
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
+use DDD\Infrastructure\Cache\Cache;
+use DDD\Infrastructure\Base\DateTime\DateTime;
+use DDD\Infrastructure\Exceptions\BadRequestException;
+use DDD\Infrastructure\Exceptions\ForbiddenException;
+use DDD\Infrastructure\Exceptions\NotFoundException;
+use DDD\Infrastructure\Libs\Config;
+use DDD\Infrastructure\ObjectStorage\StreamingObjectStorage;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Infrastructure\Services\Service;
+use Throwable;
+use DDD\Infrastructure\ObjectStorage\ObjectStorage;
+
+/**
+ * Housekeeping without rights (a cron or an operator runs it): the trash past its retention, versions beyond the
+ * kept ones and their retention, expired system-folder files (`work/`), and the blob sweep — unfinished uploads,
+ * unreferenced staged blobs and blobs marked for purge. Scans never run here: failed scans and lost ingests are
+ * dispatched to the `drive_ingest` worker, so the maintenance cron needs no scanner and little memory. Every method answers lines of what it did (or would do with
+ * `$isDryRun`).
+ */
+class DriveMaintenanceService extends Service
+{
+    public const int BATCH_SIZE = 500;
+
+    /** @var string Cache lock of a version whose ingest the maintenance dispatched (+ the version id) */
+    public const string INGEST_DISPATCH_LOCK_PREFIX = 'clouddrive.maintain.ingest-dispatched.';
+
+    /** @var int Batches of BATCH_SIZE access events one maintenance run deletes at most, per table */
+    public const int MAX_ACCESS_EVENT_PURGE_BATCHES = 20;
+
+    /** @var int Open multipart uploads of the store one maintenance run looks at */
+    public const int MAX_MULTIPART_UPLOADS_PER_SWEEP = 1000;
+
+    /** @var int Pages of 1000 attempt objects an erase deletes below the space's attempt prefix at most */
+    public const int MAX_ATTEMPT_LISTING_ROUNDS = 100;
+
+    /** @var int Trashed nodes one empty-trash call purges at most */
+    public const int MAX_NODES_PER_EMPTY_TRASH = 200;
+
+    /**
+     * @return string[]
+     */
+    public function runMaintenance(bool $isDryRun = false): array
+    {
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            return [
+                ...$this->expireSystemFolderFiles($isDryRun),
+                ...$this->purgeExpiredTrash($isDryRun),
+                ...$this->purgeVersionsBeyondRetention($isDryRun),
+                ...$this->repairScanFailuresStoredAsBlocked($isDryRun),
+                ...$this->rescanBlobsBlockedByScanLimit($isDryRun),
+                ...$this->rescanFailedScans($isDryRun),
+                ...$this->reingestStaleVersions($isDryRun),
+                ...$this->sweepBlobs($isDryRun),
+                ...$this->sweepUploadAttempts($isDryRun),
+                ...$this->abortUnfinishedMultipartUploads($isDryRun),
+                ...$this->purgeAccessEventsBeyondRetention($isDryRun),
+                ...$this->deleteExpiredOperationsAndContexts($isDryRun),
+                ...$this->reportStalePreparedTransfers(),
+            ];
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+    }
+
+    /**
+     * Operation keys past their retention (`operations.retentionDays`, 7) and registered call contexts past their
+     * expiry are deleted (docs/api.md 4.2, A1).
+     *
+     * @return string[]
+     */
+    public function deleteExpiredOperationsAndContexts(bool $isDryRun): array
+    {
+        if ($isDryRun) {
+            return ['operation keys and registered contexts past their time: deleted on a real run'];
+        }
+        /** @var DriveOperationsService $driveOperationsService */
+        $driveOperationsService = DDDService::instance()->getService(DriveOperationsService::class);
+        /** @var DriveCallContextsService $driveCallContextsService */
+        $driveCallContextsService = DDDService::instance()->getService(DriveCallContextsService::class);
+        $resultLines = [];
+        $deletedOperationCount = $driveOperationsService->deleteExpiredOperations();
+        if ($deletedOperationCount > 0) {
+            $resultLines[] = sprintf('operation keys: %d past their retention deleted', $deletedOperationCount);
+        }
+        $deletedContextCount = $driveCallContextsService->deleteExpiredContexts();
+        if ($deletedContextCount > 0) {
+            $resultLines[] = sprintf('registered call contexts: %d expired deleted', $deletedContextCount);
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Transfers PREPARED for longer than `preparedTransferWarningMinutes`: their source stays locked until the host
+     * finalizes them (H4). Reported, never finalized by the service (the host decides, docs/api.md 3.4).
+     *
+     * @return string[]
+     */
+    public function reportStalePreparedTransfers(): array
+    {
+        /** @var DriveTransfersService $driveTransfersService */
+        $driveTransfersService = DDDService::instance()->getService(DriveTransfersService::class);
+        $warningMinutes = (int)(Config::get('CloudDrive.Server.settings.preparedTransferWarningMinutes') ?? 60);
+        $resultLines = [];
+        foreach ($driveTransfersService->findTransfersPreparedLongerThan($warningMinutes)->getElements() as $driveTransfer) {
+            $resultLines[] = sprintf('transfer %d: PREPARED for more than %d minutes, its source nodes stay locked until the host finalizes it', (int)$driveTransfer->id, $warningMinutes);
+        }
+        return $resultLines;
+    }
+
+    /**
+     * The retention of access events in days from `CloudDrive.Server.settings.accessEventRetentionDays`; null = unlimited
+     * (0, null, a negative or non-numeric value).
+     */
+    public static function resolveAccessEventRetentionDays(mixed $configuredRetentionDays): ?int
+    {
+        if (!is_numeric($configuredRetentionDays) || (int)$configuredRetentionDays <= 0) {
+            return null;
+        }
+        return (int)$configuredRetentionDays;
+    }
+
+    /** The configured retention of access events in days; null = unlimited */
+    public function getAccessEventRetentionDays(): ?int
+    {
+        return static::resolveAccessEventRetentionDays(Config::get('CloudDrive.Server.settings.accessEventRetentionDays'));
+    }
+
+    /**
+     * Deletes access events (VIEWED, DOWNLOADED, READ_BY_AGENT) older than `accessEventRetentionDays`, where each is
+     * stored: `READ_BY_AGENT` in the change table (with its context rows), the others in the activity table (skipped
+     * without it). Changes of other types are never deleted by age. Unlimited (the default 0): nothing is deleted.
+     * At most MAX_ACCESS_EVENT_PURGE_BATCHES × BATCH_SIZE rows per table and run; the next run continues.
+     *
+     * @return string[]
+     */
+    public function purgeAccessEventsBeyondRetention(bool $isDryRun): array
+    {
+        $retentionDays = $this->getAccessEventRetentionDays();
+        if ($retentionDays === null) {
+            return ['access events: kept without a time limit (accessEventRetentionDays not set), skipped'];
+        }
+        $createdBefore = DateTime::fromTimestamp(time() - $retentionDays * 86400);
+        $driveChangesService = $this->getDriveChangesService();
+        $driveActivityEventsService = $this->getDriveActivityEventsService();
+        if ($isDryRun) {
+            $changeTableCount = $driveChangesService->countAccessEventsCreatedBefore($createdBefore);
+            $activityTableCount = $driveActivityEventsService->countAccessEventsCreatedBefore($createdBefore);
+            if ($changeTableCount + $activityTableCount === 0) {
+                return [];
+            }
+            return [sprintf(
+                'would delete %d access event(s) older than %d days (%d in the change feed, %d in the activity table; at most %d per table and run)',
+                $changeTableCount + $activityTableCount, $retentionDays, $changeTableCount, $activityTableCount,
+                static::MAX_ACCESS_EVENT_PURGE_BATCHES * static::BATCH_SIZE
+            )];
+        }
+        $deletedChangeEventCount = 0;
+        $deletedActivityEventCount = 0;
+        for ($batchIndex = 0; $batchIndex < static::MAX_ACCESS_EVENT_PURGE_BATCHES; $batchIndex++) {
+            $driveChangeEventIds = $driveChangesService->findAccessEventIdsCreatedBefore($createdBefore, static::BATCH_SIZE);
+            if ($driveChangeEventIds === []) {
+                break;
+            }
+            $driveActivityEventsService->deleteContextsOfChangeEvents($driveChangeEventIds);
+            $deletedChangeEventCount += $driveChangesService->deleteAccessEventsByIds($driveChangeEventIds);
+        }
+        for ($batchIndex = 0; $batchIndex < static::MAX_ACCESS_EVENT_PURGE_BATCHES; $batchIndex++) {
+            $driveActivityEventIds = $driveActivityEventsService->findAccessEventIdsCreatedBefore($createdBefore, static::BATCH_SIZE);
+            if ($driveActivityEventIds === []) {
+                break;
+            }
+            $deletedActivityEventCount += $driveActivityEventsService->deleteAccessEventsByIds($driveActivityEventIds);
+        }
+        if ($deletedChangeEventCount + $deletedActivityEventCount === 0) {
+            return [];
+        }
+        return [sprintf(
+            'deleted %d access event(s) older than %d days (%d in the change feed, %d in the activity table)',
+            $deletedChangeEventCount + $deletedActivityEventCount, $retentionDays, $deletedChangeEventCount, $deletedActivityEventCount
+        )];
+    }
+
+    /**
+     * Trashes files of system folders (`work/`) unchanged for longer than the folder's expiry.
+     *
+     * @return string[]
+     */
+    public function expireSystemFolderFiles(bool $isDryRun): array
+    {
+        $systemFolders = Config::get('CloudDrive.Server.settings.systemFolders');
+        $expiryDays = 7;
+        foreach (is_array($systemFolders) ? $systemFolders : [] as $systemFolderSettings) {
+            $expiryDays = (int)($systemFolderSettings['expiryDays'] ?? $expiryDays);
+        }
+        $repoClass = new DBDriveNodes();
+        $queryBuilder = $repoClass::createQueryBuilder(true);
+        $alias = $repoClass::getBaseModelAlias();
+        $queryBuilder->andWhere("{$alias}.isSystem = :isSystem")
+            ->andWhere("{$alias}.nodeType = :nodeType")
+            ->andWhere("{$alias}.trashedAt IS NULL")
+            ->andWhere("COALESCE({$alias}.updated, {$alias}.created) < :expiredBefore")
+            ->setParameter('isSystem', true)
+            ->setParameter('nodeType', DriveNode::NODE_TYPE_FILE)
+            ->setParameter('expiredBefore', DateTime::fromTimestamp(time() - $expiryDays * 86400)->format('Y-m-d H:i:s'))
+            ->setMaxResults(self::BATCH_SIZE);
+        $expiredNodes = $repoClass->find($queryBuilder, false);
+        $resultLines = [];
+        foreach (($expiredNodes instanceof DriveNodes ? $expiredNodes->getElements() : []) as $expiredNode) {
+            $resultLines[] = sprintf('%s system file %d of space %d (unchanged for %d days)', $isDryRun ? 'would trash' : 'trashed', (int)$expiredNode->id, (int)$expiredNode->driveSpaceId, $expiryDays);
+            if (!$isDryRun) {
+                $this->getDriveNodesService()->trashNode($expiredNode);
+            }
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Deletes trashed nodes past their space's trash retention, with their versions.
+     *
+     * @return string[]
+     */
+    public function purgeExpiredTrash(bool $isDryRun): array
+    {
+        $resultLines = [];
+        foreach ($this->findSpaces()->getElements() as $driveSpace) {
+            $repoClass = new DBDriveNodes();
+            $queryBuilder = $repoClass::createQueryBuilder(true);
+            $alias = $repoClass::getBaseModelAlias();
+            $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
+                ->andWhere("{$alias}.trashedAt < :trashedBefore")
+                ->setParameter('driveSpaceId', (int)$driveSpace->id)
+                ->setParameter('trashedBefore', DateTime::fromTimestamp(time() - $driveSpace->getTrashRetentionDays() * 86400)->format('Y-m-d H:i:s'))
+                ->setMaxResults(self::BATCH_SIZE);
+            $trashedNodes = $repoClass->find($queryBuilder, false);
+            foreach (($trashedNodes instanceof DriveNodes ? $trashedNodes->getElements() : []) as $trashedNode) {
+                $resultLines[] = sprintf('%s trashed node %d of space %d', $isDryRun ? 'would purge' : 'purged', (int)$trashedNode->id, (int)$driveSpace->id);
+                if (!$isDryRun) {
+                    $purgedCounts = new DriveNodeCounts();
+                    $this->purgeNode($trashedNode, $purgedCounts);
+                }
+            }
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Deletes versions that are neither among the newest kept ones nor younger than the retention, never the current
+     * or the newest version of a file.
+     *
+     * @return string[]
+     */
+    public function purgeVersionsBeyondRetention(bool $isDryRun): array
+    {
+        $resultLines = [];
+        foreach ($this->findSpaces()->getElements() as $driveSpace) {
+            $repoClass = new DBDriveFileVersions();
+            $queryBuilder = $repoClass::createQueryBuilder(true);
+            $alias = $repoClass::getBaseModelAlias();
+            $nodeModel = DBDriveNode::BASE_ORM_MODEL;
+            $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
+                ->andWhere("{$alias}.created < :createdBefore")
+                ->andWhere("{$alias}.versionNumber + :keptVersions <= (SELECT MAX(retentionNode.versionNumber) FROM {$nodeModel} retentionNode WHERE retentionNode.id = {$alias}.driveNodeId)")
+                ->andWhere("{$alias}.id NOT IN (SELECT COALESCE(currentNode.currentVersionId, 0) FROM {$nodeModel} currentNode WHERE currentNode.id = {$alias}.driveNodeId)")
+                ->setParameter('driveSpaceId', (int)$driveSpace->id)
+                ->setParameter('createdBefore', DateTime::fromTimestamp(time() - $driveSpace->getVersionRetentionDays() * 86400)->format('Y-m-d H:i:s'))
+                ->setParameter('keptVersions', max(1, $driveSpace->getKeptVersionCount()))
+                ->setMaxResults(self::BATCH_SIZE);
+            $expiredVersions = $repoClass->find($queryBuilder, false);
+            foreach (($expiredVersions instanceof DriveFileVersions ? $expiredVersions->getElements() : []) as $expiredVersion) {
+                $resultLines[] = sprintf('%s version %d of node %d', $isDryRun ? 'would purge' : 'purged', (int)$expiredVersion->id, (int)$expiredVersion->driveNodeId);
+                if (!$isDryRun) {
+                    $this->purgeVersion($expiredVersion);
+                }
+            }
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Puts blobs that were stored BLOCKED although their scan only failed (rc.1) back on the retry path, so the next
+     * step ({@see rescanFailedScans()}) scans them again and releases their versions when clean. Idempotent: once
+     * repaired, nothing matches any more. Answers one line per blob and a count.
+     *
+     * @return string[]
+     */
+    public function repairScanFailuresStoredAsBlocked(bool $isDryRun): array
+    {
+        $resultLines = [];
+        $repairedCount = 0;
+        foreach ($this->getDriveBlobsService()->findBlobsBlockedByFailedScan(self::BATCH_SIZE)->getElements() as $blockedBlob) {
+            if ($isDryRun) {
+                $resultLines[] = sprintf('would put blob %d of space %d back to the scan (stored BLOCKED, but its scan failed)', (int)$blockedBlob->id, (int)$blockedBlob->driveSpaceId);
+                $repairedCount++;
+                continue;
+            }
+            if ($this->getDriveBlobsService()->markBlockedScanFailureForRescan($blockedBlob)) {
+                $resultLines[] = sprintf('put blob %d of space %d back to the scan (stored BLOCKED, but its scan failed)', (int)$blockedBlob->id, (int)$blockedBlob->driveSpaceId);
+                $repairedCount++;
+            }
+        }
+        if ($repairedCount > 0) {
+            $resultLines[] = sprintf('%s %d blob(s) stored BLOCKED after a failed scan', $isDryRun ? 'would repair' : 'repaired', $repairedCount);
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Puts blobs that were blocked only because they were above the scanner's limit back on the scan path once the
+     * limit allows them (`stateReasonCode` SCAN_TOO_LARGE, size at most the current limit, `scanLimitBytes` lower or
+     * unknown: an unknown limit counts as raised). The next step ({@see rescanFailedScans()}) scans them; a finding
+     * (SCAN_INFECTED) never matches. Answers one line per blob and a count.
+     *
+     * @return string[]
+     */
+    public function rescanBlobsBlockedByScanLimit(bool $isDryRun): array
+    {
+        $maxScannableBytes = $this->getDriveBlobsService()->getDriveMalwareScannersService()->findMaxScannableFileBytes();
+        if ($maxScannableBytes === null) {
+            return [];
+        }
+        $resultLines = [];
+        $movedCount = 0;
+        // the query already keeps only blobs the current limit allows and whose limit was lower or unknown
+        foreach ($this->getDriveBlobsService()->findBlobsBlockedByScanLimit($maxScannableBytes, self::BATCH_SIZE)->getElements() as $blockedBlob) {
+            $limitWhenBlocked = $blockedBlob->scanLimitBytes ?? null;
+            $line = sprintf(
+                'blob %d of space %d back to the scan (%d bytes, blocked above the scan limit %s, the limit is now %d)',
+                (int)$blockedBlob->id,
+                (int)$blockedBlob->driveSpaceId,
+                (int)$blockedBlob->sizeBytes,
+                $limitWhenBlocked !== null ? (string)$limitWhenBlocked : 'unknown',
+                $maxScannableBytes
+            );
+            if ($isDryRun) {
+                $resultLines[] = 'would put ' . $line;
+                $movedCount++;
+                continue;
+            }
+            if ($this->getDriveBlobsService()->markScanLimitBlockForRescan($blockedBlob)) {
+                $resultLines[] = 'put ' . $line;
+                $movedCount++;
+            }
+        }
+        if ($movedCount > 0) {
+            $resultLines[] = sprintf('%s %d blob(s) blocked above the scan limit back to the scan', $isDryRun ? 'would put' : 'put', $movedCount);
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Scans blobs again whose scan failed (scanner missing, no signatures): one ingest message per version of such a
+     * blob to the transport `drive_ingest` ({@see dispatchIngestOfVersions()}); the worker scans and releases (or
+     * blocks). No scan runs in the maintenance process. A failed blob without a version is left to the blob sweep.
+     *
+     * @return string[]
+     */
+    public function rescanFailedScans(bool $isDryRun): array
+    {
+        $failedBlobs = $this->getDriveBlobsService()->findBlobsWithFailedScan(self::BATCH_SIZE);
+        $versionsToRescan = new DriveFileVersions();
+        $resultLines = [];
+        $nowTimestamp = time();
+        $lostMessageHours = DriveBlobsService::findIngestLostMessageHours();
+        foreach ($failedBlobs->getElements() as $failedBlob) {
+            // the query leaves them out already; kept here for blobs read before their message was dispatched
+            if ($failedBlob->hasPendingIngestMessage($nowTimestamp, $lostMessageHours)) {
+                continue;
+            }
+            $versionsOfBlob = $this->getDriveVersionsService()->findVersionsOfBlob($failedBlob);
+            if ($versionsOfBlob->count() === 0) {
+                $resultLines[] = sprintf('blob %d of space %d failed its scan and has no version: left to the blob sweep', (int)$failedBlob->id, (int)$failedBlob->driveSpaceId);
+                continue;
+            }
+            foreach ($versionsOfBlob->getElements() as $versionOfBlob) {
+                $versionsToRescan->add($versionOfBlob);
+            }
+        }
+        return [...$resultLines, ...$this->dispatchIngestOfVersions($versionsToRescan, 'scan again (its scan failed)', $isDryRun)];
+    }
+
+    /**
+     * Redoes the ingest of versions whose blob still waits (PENDING or STAGED) longer than `staleIngestMinutes`: a worker
+     * run that was lost (retries exhausted, a crash). One ingest message per version to the transport `drive_ingest`
+     * ({@see dispatchIngestOfVersions()}), never the ingest in this process. The age is the blob's last change, or its
+     * creation when no change was stamped (partial writes leave `updated` empty); a second ingest is harmless. A blob
+     * whose last ingest message was not handled yet is left out until `ingestLostMessageHours` (lost message).
+     *
+     * @return string[]
+     */
+    public function reingestStaleVersions(bool $isDryRun): array
+    {
+        $staleMinutes = max(1, (int)(Config::get('CloudDrive.Server.settings.staleIngestMinutes') ?? 15));
+        $repoClass = new DBDriveFileVersions();
+        $queryBuilder = $repoClass::createQueryBuilder(true);
+        $alias = $repoClass::getBaseModelAlias();
+        $blobModel = DBDriveBlob::BASE_ORM_MODEL;
+        // a blob whose last ingest message still waits is not sent again (DriveBlob::hasPendingIngestMessage()): a backlog
+        // longer than the dispatch lock would otherwise grow by one message per version and maintenance run
+        $queryBuilder->andWhere("{$alias}.driveBlobId IN (SELECT staleBlob.id FROM {$blobModel} staleBlob WHERE staleBlob.state IN (:waitingStates) AND COALESCE(staleBlob.updated, staleBlob.created) < :staleBefore AND (staleBlob.ingestDispatchedAt IS NULL OR staleBlob.ingestHandledAt >= staleBlob.ingestDispatchedAt OR staleBlob.ingestDispatchedAt < :ingestLostBefore))")
+            ->setParameter('waitingStates', [DriveBlob::STATE_PENDING, DriveBlob::STATE_STAGED])
+            ->setParameter('staleBefore', DateTime::fromTimestamp(time() - $staleMinutes * 60)->format('Y-m-d H:i:s'))
+            ->setParameter('ingestLostBefore', DateTime::fromTimestamp(time() - DriveBlobsService::findIngestLostMessageHours() * 3600)->format('Y-m-d H:i:s'))
+            ->orderBy("{$alias}.id", 'ASC')
+            ->setMaxResults(self::BATCH_SIZE);
+        $staleVersions = $repoClass->find($queryBuilder, false);
+        return $this->dispatchIngestOfVersions(
+            $staleVersions instanceof DriveFileVersions ? $staleVersions : new DriveFileVersions(),
+            sprintf('ingest again (waiting over %d minutes)', $staleMinutes),
+            $isDryRun
+        );
+    }
+
+    /**
+     * Dispatches one {@see DriveIngestVersionMessage} per version to the transport `drive_ingest` (hash, scan, dedup,
+     * release run in its worker), as a bulk ingest: with `bulkIngestTransport` on it waits on `drive_ingest_bulk`, never in
+     * front of a person's upload. A version dispatched by an earlier run within `ingestDispatchLockMinutes` (default 60)
+     * is not dispatched again (a cache lock per version that expires on its own: a lost message is dispatched again
+     * after it); a cache without locks dispatches every time (a second ingest is harmless). A failing dispatch is
+     * reported, releases its lock and does not stop the batch. A host that routes the message synchronously runs the
+     * ingest here, in this process (correct, but the scan's memory then counts against the maintenance process).
+     * Answers one line per version and a count.
+     *
+     * @return string[]
+     */
+    public function dispatchIngestOfVersions(DriveFileVersions $driveFileVersions, string $reason, bool $isDryRun): array
+    {
+        $lockSeconds = 60 * max(1, (int)(Config::get('CloudDrive.Server.settings.ingestDispatchLockMinutes') ?? 60));
+        $resultLines = [];
+        $dispatchedCount = 0;
+        $alreadyQueuedCount = 0;
+        $failedCount = 0;
+        foreach ($driveFileVersions->getElements() as $driveFileVersion) {
+            $versionId = (int)$driveFileVersion->id;
+            if ($isDryRun) {
+                $resultLines[] = sprintf('would dispatch the ingest of version %d of node %d: %s', $versionId, (int)$driveFileVersion->driveNodeId, $reason);
+                $dispatchedCount++;
+                continue;
+            }
+            $lockToken = $this->acquireIngestDispatchLock($versionId, $lockSeconds);
+            if ($lockToken === false) {
+                $alreadyQueuedCount++;
+                continue;
+            }
+            try {
+                $driveNode = $this->getDriveNodesService()->find((int)$driveFileVersion->driveNodeId, false);
+                $this->getDriveVersionsService()->ingestVersion($driveFileVersion, !($driveNode instanceof DriveNode && $driveNode->isSystem), null, true, true);
+                $resultLines[] = sprintf('dispatched the ingest of version %d of node %d: %s', $versionId, (int)$driveFileVersion->driveNodeId, $reason);
+                $dispatchedCount++;
+            } catch (Throwable $throwable) {
+                $this->releaseIngestDispatchLock($versionId, $lockToken);
+                $resultLines[] = sprintf('the ingest of version %d could not be dispatched: %s', $versionId, $throwable->getMessage());
+                $failedCount++;
+            }
+        }
+        if ($dispatchedCount + $alreadyQueuedCount + $failedCount > 0) {
+            $resultLines[] = sprintf(
+                '%s %d ingest message(s) to %s (%s), %d already queued, %d failed',
+                $isDryRun ? 'would dispatch' : 'dispatched',
+                $dispatchedCount,
+                DriveIngestVersionMessage::findBulkTransportName() ?? DriveIngestVersionHandler::TRANSPORT,
+                $reason,
+                $alreadyQueuedCount,
+                $failedCount
+            );
+        }
+        return $resultLines;
+    }
+
+    /**
+     * The dispatch lock of one version's ingest: its token, null when the cache has no locks (dispatch anyway), false
+     * when an earlier run dispatched it within the lock's lifetime.
+     */
+    protected function acquireIngestDispatchLock(int $driveFileVersionId, int $lockSeconds): string|false|null
+    {
+        try {
+            return Cache::instance()->acquireLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockSeconds) ?? false;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    protected function releaseIngestDispatchLock(int $driveFileVersionId, ?string $lockToken): void
+    {
+        if ($lockToken === null) {
+            return;
+        }
+        try {
+            Cache::instance()->releaseLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockToken);
+        } catch (Throwable) {
+        }
+    }
+
+    /**
+     * Removes blobs nothing needs: unfinished uploads and staged blobs past their expiry that no entry and no version
+     * references, and blobs marked for purge; of one space when `$driveSpaceId` is given.
+     *
+     * @return string[]
+     */
+    public function sweepBlobs(bool $isDryRun, ?int $driveSpaceId = null): array
+    {
+        $repoClass = new DBDriveBlobs();
+        $queryBuilder = $repoClass::createQueryBuilder(true);
+        $alias = $repoClass::getBaseModelAlias();
+        if ($driveSpaceId !== null) {
+            $queryBuilder->andWhere("{$alias}.driveSpaceId = :sweptDriveSpaceId")->setParameter('sweptDriveSpaceId', $driveSpaceId);
+        }
+        $versionModel = DBDriveFileVersion::BASE_ORM_MODEL;
+        $entryModel = DBDriveWorkingCopyEntry::BASE_ORM_MODEL;
+        $queryBuilder->andWhere("({$alias}.state = :purgingState OR ({$alias}.state IN (:expiringStates) AND {$alias}.expiresAt < :now))")
+            ->andWhere("{$alias}.id NOT IN (SELECT COALESCE(sweepVersion.driveBlobId, 0) FROM {$versionModel} sweepVersion WHERE sweepVersion.driveBlobId = {$alias}.id)")
+            ->andWhere("{$alias}.id NOT IN (SELECT COALESCE(sweepEntry.stagedDriveBlobId, 0) FROM {$entryModel} sweepEntry WHERE sweepEntry.stagedDriveBlobId = {$alias}.id)")
+            ->setParameter('purgingState', DriveBlob::STATE_PURGING)
+            ->setParameter('expiringStates', [DriveBlob::STATE_UPLOADING, DriveBlob::STATE_STAGED, DriveBlob::STATE_FAILED])
+            ->setParameter('now', DateTime::fromTimestamp(time())->format('Y-m-d H:i:s'))
+            ->setMaxResults(self::BATCH_SIZE);
+        $sweptBlobs = $repoClass->find($queryBuilder, false);
+        $resultLines = [];
+        foreach (($sweptBlobs instanceof DriveBlobs ? $sweptBlobs->getElements() : []) as $sweptBlob) {
+            $resultLines[] = sprintf('%s blob %d (%s, %d bytes) of space %d', $isDryRun ? 'would sweep' : 'swept', (int)$sweptBlob->id, (string)$sweptBlob->state, (int)$sweptBlob->sizeBytes, (int)$sweptBlob->driveSpaceId);
+            if (!$isDryRun) {
+                try {
+                    $this->getDriveBlobsService()->purgeBlob($sweptBlob);
+                } catch (Throwable $throwable) {
+                    $resultLines[] = sprintf('blob %d could not be swept: %s', (int)$sweptBlob->id, $throwable->getMessage());
+                }
+            }
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Deletes the single-PUT attempt objects no row points at ({@see DriveBlobsService::writeUploadContent()}): for each
+     * blob whose `uploadAttemptsSweepAfter` passed (at least `unfinishedUploadExpiryHours` after its last attempt began)
+     * and that is no longer UPLOADING (no attempt can start any more), the objects below its attempt prefix
+     * `<space>/uploads/<blob id>-` except its own key and what is derived from it; then the mark is cleared. Lists only
+     * those prefixes, never the bucket.
+     *
+     * @return string[]
+     */
+    public function sweepUploadAttempts(bool $isDryRun): array
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $tableName = DBDriveBlobModel::getTableName();
+        $rows = $connection->fetchAllAssociative(
+            'SELECT "id", "driveSpaceId", "storageKey" FROM "' . $tableName . '"
+             WHERE "uploadAttemptsSweepAfter" < NOW() AND "state" <> ? ORDER BY "id" LIMIT ' . self::BATCH_SIZE,
+            [DriveBlob::STATE_UPLOADING]
+        );
+        $resultLines = [];
+        foreach ($rows as $row) {
+            try {
+                $deletedKeys = $this->getDriveBlobsService()->deleteUploadAttemptObjects((int)$row['driveSpaceId'], (int)$row['id'], (string)$row['storageKey'], $isDryRun);
+                foreach ($deletedKeys as $deletedKey) {
+                    $resultLines[] = sprintf('%s upload attempt %s of blob %d', $isDryRun ? 'would delete' : 'deleted', $deletedKey, (int)$row['id']);
+                }
+                if (!$isDryRun) {
+                    $connection->executeStatement(
+                        'UPDATE "' . $tableName . '" SET "uploadAttemptsSweepAfter" = NULL WHERE "id" = ? AND "uploadAttemptsSweepAfter" < NOW() AND "state" <> ?',
+                        [(int)$row['id'], DriveBlob::STATE_UPLOADING]
+                    );
+                }
+            } catch (Throwable $throwable) {
+                // one blob never blocks the batch
+                $resultLines[] = sprintf('upload attempts of blob %d could not be swept: %s', (int)$row['id'], $throwable->getMessage());
+            }
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Aborts the multipart uploads of the drive's store that were started more than `unfinishedUploadExpiryHours` ago
+     * and never completed (a client that gave up, a blob swept before): their parts cost storage until they are
+     * aborted. With this sweep a host needs no lifecycle rule on the bucket.
+     *
+     * @return string[]
+     */
+    public function abortUnfinishedMultipartUploads(bool $isDryRun, ?int $now = null): array
+    {
+        $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+        if (!$objectStorage instanceof StreamingObjectStorage) {
+            return [];
+        }
+        $expiryHours = $this->getDriveBlobsService()->getUnfinishedUploadExpiryHours();
+        $abortBefore = ($now ?? time()) - 3600 * $expiryHours;
+        $resultLines = [];
+        foreach ($objectStorage->listMultipartUploads('', self::MAX_MULTIPART_UPLOADS_PER_SWEEP)->getElements() as $multipartUpload) {
+            if ($multipartUpload->initiatedAt === null || $multipartUpload->initiatedAt->getTimestamp() >= $abortBefore) {
+                continue;
+            }
+            $resultLines[] = sprintf('%s unfinished multipart upload of %s (started %s)', $isDryRun ? 'would abort' : 'aborted', $multipartUpload->key !== '' ? $multipartUpload->key : $multipartUpload->uploadId, $multipartUpload->initiatedAt->format('Y-m-d H:i'));
+            if (!$isDryRun) {
+                try {
+                    $objectStorage->abortMultipartUpload($multipartUpload->key !== '' ? $multipartUpload->key : 'unknown', $multipartUpload->uploadId);
+                } catch (Throwable $throwable) {
+                    $resultLines[] = sprintf('multipart upload %s could not be aborted: %s', $multipartUpload->uploadId, $throwable->getMessage());
+                }
+            }
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Erases a space with everything in it: nodes, versions, blobs (objects deleted from the store), the feed, the
+     * working copies and the space row. Without rights (an operator or a harness decided it).
+     *
+     * @return string[]
+     */
+    public function eraseSpace(DriveSpace $driveSpace): array
+    {
+        $driveSpaceId = (int)$driveSpace->id;
+        DriveOperationsService::extendLeaseOfCurrentOperation();
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            $erasedNodeIds = array_values(array_map('intval', DBDriveNode::createQueryBuilder()
+                ->select('erasedNode.id')->from(DBDriveNode::BASE_ORM_MODEL, 'erasedNode')
+                ->where('erasedNode.driveSpaceId = :driveSpaceId')->setParameter('driveSpaceId', $driveSpaceId)
+                ->getQuery()->getSingleColumnResult()));
+            $blobRepoClass = new DBDriveBlobs();
+            $queryBuilder = $blobRepoClass::createQueryBuilder(true);
+            $alias = $blobRepoClass::getBaseModelAlias();
+            $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")->setParameter('driveSpaceId', $driveSpaceId);
+            $driveBlobs = $blobRepoClass->find($queryBuilder, false);
+            $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+            $storageKeys = [];
+            $multipartUploads = [];
+            foreach (($driveBlobs instanceof DriveBlobs ? $driveBlobs->getElements() : []) as $driveBlob) {
+                if ($driveBlob->multipartUploadId !== null) {
+                    $multipartUploads[(string)$driveBlob->storageKey] = (string)$driveBlob->multipartUploadId;
+                }
+                $storageKeys[] = (string)$driveBlob->storageKey;
+            }
+            $lastChangeSeq = (int)($driveSpace->changeSeq ?? 0);
+            // the rows, the scope keys and the SPACE_ERASED event in one transaction; the event stays after the rows
+            /** @var DriveTransactionsService $driveTransactionsService */
+            $driveTransactionsService = DDDService::instance()->getService(DriveTransactionsService::class);
+            $driveTransactionsService->runInTransaction($this->deleteRowsOfSpace(...), $driveSpace, $erasedNodeIds, $lastChangeSeq);
+            DriveOperationsService::extendLeaseOfCurrentOperation();
+            // the objects after the outermost commit (values taken now): a rolled back transaction leaves every object
+            $this->getDriveBlobsService()->getDriveAfterCommitService()->runAfterCommit(static::deleteObjectsOfErasedSpace(...), $objectStorage, $multipartUploads, $storageKeys, $driveSpaceId);
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+        return [sprintf('erased drive space %d (%d objects)', $driveSpaceId, count($storageKeys ?? []))];
+    }
+
+    /**
+     * {@see eraseSpace()}'s transaction: every row of the space, its scope keys and activity, then SPACE_ERASED
+     *
+     * @param int[] $erasedNodeIds
+     */
+    protected function deleteRowsOfSpace(DriveSpace $driveSpace, array $erasedNodeIds, int $lastChangeSeq): void
+    {
+        $driveSpaceId = (int)$driveSpace->id;
+        foreach ([
+            DBDriveWorkingCopyEntry::BASE_ORM_MODEL,
+            DBDriveWorkingCopy::BASE_ORM_MODEL,
+            DBDriveChangeEvent::BASE_ORM_MODEL,
+            DBDriveFileVersion::BASE_ORM_MODEL,
+            DBDriveBlob::BASE_ORM_MODEL,
+        ] as $modelClass) {
+            DBDriveNode::createQueryBuilder()->delete($modelClass, 'row')->where('row.driveSpaceId = :driveSpaceId')
+                ->setParameter('driveSpaceId', $driveSpaceId)->getQuery()->execute();
+        }
+        // children before parents: a folder's foreign key holds no node, so one statement removes them all
+        DBDriveNode::createQueryBuilder()->delete(DBDriveNode::BASE_ORM_MODEL, 'node')->where('node.driveSpaceId = :driveSpaceId')
+            ->setParameter('driveSpaceId', $driveSpaceId)->getQuery()->execute();
+        $this->getDriveSpaceScopeKeysService()->replaceScopeKeys($driveSpaceId, []);
+        /** @var DriveSpacesService $driveSpacesService */
+        $driveSpacesService = DDDService::instance()->getService(DriveSpacesService::class);
+        DBDriveNode::createQueryBuilder()->delete($driveSpacesService->getSpaceModelClass(), 'space')->where('space.id = :driveSpaceId')
+            ->setParameter('driveSpaceId', $driveSpaceId)->getQuery()->execute();
+        /** @var DriveActivityEventsService $driveActivityEventsService */
+        $driveActivityEventsService = DDDService::instance()->getService(DriveActivityEventsService::class);
+        $driveActivityEventsService->deleteActivityOfSpace($driveSpaceId);
+        $driveChangeEventPayload = new DriveChangeEventPayload();
+        $driveChangeEventPayload->spaceKey = $driveSpace->spaceKey ?? null;
+        $driveChangeEventPayload->driveSpaceId = $driveSpaceId;
+        $driveChangeEventPayload->driveNodeIds = $erasedNodeIds;
+        /** @var DriveChangesService $driveChangesService */
+        $driveChangesService = DDDService::instance()->getService(DriveChangesService::class);
+        $driveChangesService->recordSpaceEvent($driveSpaceId, DriveChangesService::EVENT_SPACE_ERASED, $driveChangeEventPayload, $lastChangeSeq);
+    }
+
+    /**
+     * After the commit of an erase: the open multipart uploads aborted, the objects deleted, then whatever is left below
+     * the space's attempt prefix (`<space>/uploads/`: attempts no row pointed at any more)
+     *
+     * @param array<string, string> $multipartUploads storage key => upload id
+     * @param string[] $storageKeys
+     */
+    protected static function deleteObjectsOfErasedSpace(ObjectStorage $objectStorage, array $multipartUploads, array $storageKeys, int $driveSpaceId): void
+    {
+        foreach ($multipartUploads as $storageKey => $multipartUploadId) {
+            $objectStorage->abortMultipartUpload((string)$storageKey, $multipartUploadId);
+        }
+        $objectStorage->deleteObjects($storageKeys);
+        $attemptPrefix = DriveBlobsService::buildUploadAttemptSpacePrefix($driveSpaceId);
+        // pages of 1000; bounded, so a store that keeps refusing a delete never holds the call
+        for ($round = 0; $round < self::MAX_ATTEMPT_LISTING_ROUNDS; $round++) {
+            $leftKeys = [];
+            foreach ($objectStorage->listObjects($attemptPrefix)->getElements() as $objectStorageObject) {
+                $leftKeys[] = $objectStorageObject->key;
+            }
+            if ($leftKeys === []) {
+                return;
+            }
+            $objectStorage->deleteObjects($leftKeys);
+        }
+    }
+
+    /**
+     * Deletes trashed nodes of a space for good, now: each with its subtree and versions, a PURGED change each; then
+     * the space's blobs nothing references any more are deleted from the store and their bytes given back to the
+     * quota. Needs the manage right on the space. A node that is not in the trash, or was trashed with its folder, is
+     * skipped with its reason.
+     *
+     * @param int[] $driveNodeIds
+     * @throws BadRequestException
+     * @throws ForbiddenException
+     * @throws NotFoundException
+     */
+    public function purgeTrashedNodes(DriveSpace $driveSpace, array $driveNodeIds): DriveNodeBulkResult
+    {
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_MANAGE);
+        $driveNodeIds = DriveNodesService::normalizeBulkNodeIds($driveNodeIds);
+        $driveNodeBulkResult = new DriveNodeBulkResult();
+        $trashedNodes = new DriveNodes();
+        foreach ($driveNodeIds as $driveNodeId) {
+            $driveNode = $this->getDriveNodesService()->findNodeOfSpace($driveSpace, $driveNodeId);
+            $skipReason = match (true) {
+                $driveNode === null => 'not found in this space',
+                !$driveNode->isTrashed() => 'not in the trash',
+                $driveNode->trashedWithNodeId !== null => 'trashed with its folder: purge the folder',
+                default => $this->findPurgeBlockReason($driveNode),
+            };
+            if ($skipReason !== null) {
+                $driveNodeBulkResult->addSkip($driveNodeId, $skipReason);
+                continue;
+            }
+            $trashedNodes->add($driveNode);
+        }
+        $this->purgeNodesOfSpace($driveSpace, $trashedNodes, $driveNodeBulkResult);
+        return $driveNodeBulkResult;
+    }
+
+    /**
+     * Empties a space's trash for good (see {@see purgeTrashedNodes()}); at most {@see MAX_NODES_PER_EMPTY_TRASH}
+     * trashed nodes per call — `hasMore` asks for another call.
+     *
+     * @throws ForbiddenException
+     * @throws NotFoundException
+     */
+    public function emptyTrash(DriveSpace $driveSpace): DriveNodeBulkResult
+    {
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_MANAGE);
+        $driveNodeBulkResult = new DriveNodeBulkResult();
+        $trashedNodes = $this->getDriveNodesService()->findTrashedNodes($driveSpace, 0, self::MAX_NODES_PER_EMPTY_TRASH + 1);
+        $trashedNodesToPurge = new DriveNodes();
+        foreach ($trashedNodes->getElements() as $trashedNode) {
+            if ($trashedNodesToPurge->count() >= self::MAX_NODES_PER_EMPTY_TRASH) {
+                $driveNodeBulkResult->hasMore = true;
+                break;
+            }
+            $purgeBlockReason = $this->findPurgeBlockReason($trashedNode);
+            if ($purgeBlockReason !== null) {
+                $driveNodeBulkResult->addSkip((int)$trashedNode->id, $purgeBlockReason);
+                continue;
+            }
+            $trashedNodesToPurge->add($trashedNode);
+        }
+        $this->purgeNodesOfSpace($driveSpace, $trashedNodesToPurge, $driveNodeBulkResult);
+        return $driveNodeBulkResult;
+    }
+
+    /**
+     * Purges the given trashed nodes in one transaction, then sweeps the space's unreferenced blobs (store deletes
+     * are no part of a transaction; a sweep that fails is redone by the maintenance).
+     */
+    /**
+     * K7 (SYSTEM): deletes live or trashed nodes for good, without the trash (at most 200, over any spaces). A live
+     * node's counters (its folder's child count, its space's file and folder counts) are given back; a node trashed
+     * with its folder goes with the folder. One transaction per space; then the space's unreferenced blobs are swept.
+     *
+     * @param int[] $driveNodeIds
+     * @throws BadRequestException
+     */
+    public function purgeNodesBySystem(array $driveNodeIds): DriveNodeBulkResult
+    {
+        $driveNodeBulkResult = new DriveNodeBulkResult();
+        $nodesBySpaceId = [];
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            foreach (DriveNodesService::normalizeBulkNodeIds($driveNodeIds) as $driveNodeId) {
+                $driveNode = $this->getDriveNodesService()->find($driveNodeId, false);
+                $skipReason = match (true) {
+                    !$driveNode instanceof DriveNode => 'not found',
+                    $driveNode->isRoot() => 'the root folder of a space is erased with its space',
+                    $driveNode->trashedWithNodeId !== null => 'trashed with its folder: purge the folder',
+                    default => $this->findPurgeBlockReason($driveNode),
+                };
+                if ($skipReason !== null) {
+                    $driveNodeBulkResult->addSkip($driveNodeId, $skipReason);
+                    continue;
+                }
+                $nodesBySpaceId[(int)$driveNode->driveSpaceId][] = $driveNode;
+            }
+            $connection = EntityManagerFactory::getInstance()->getConnection();
+            foreach ($nodesBySpaceId as $driveSpaceId => $driveNodesOfSpace) {
+                $connection->beginTransaction();
+                try {
+                    foreach ($driveNodesOfSpace as $driveNode) {
+                        $isLive = !$driveNode->isTrashed();
+                        $purgedCounts = new DriveNodeCounts();
+                        $this->purgeNode($driveNode, $purgedCounts);
+                        if ($isLive) {
+                            $this->getDriveNodesService()->adjustChildCount((int)$driveNode->parentNodeId, -1);
+                            $this->getDriveSpacesService()->adjustCounters((int)$driveSpaceId, -$purgedCounts->fileCount, -$purgedCounts->folderCount);
+                        }
+                        $driveNodeBulkResult->processedCount++;
+                        $driveNodeBulkResult->fileCount += $purgedCounts->fileCount;
+                        $driveNodeBulkResult->folderCount += $purgedCounts->folderCount;
+                    }
+                    $connection->commit();
+                } catch (Throwable $throwable) {
+                    if ($connection->isTransactionActive()) {
+                        $connection->rollBack();
+                    }
+                    throw $throwable;
+                }
+                $this->sweepBlobs(false, (int)$driveSpaceId);
+            }
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+        return $driveNodeBulkResult;
+    }
+
+    protected function purgeNodesOfSpace(DriveSpace $driveSpace, DriveNodes $trashedNodes, DriveNodeBulkResult $driveNodeBulkResult): void
+    {
+        if ($trashedNodes->count() === 0) {
+            return;
+        }
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->beginTransaction();
+        $purgedNodeIds = [];
+        try {
+            foreach ($trashedNodes->getElements() as $trashedNode) {
+                $purgedCounts = new DriveNodeCounts();
+                $this->purgeNode($trashedNode, $purgedCounts);
+                $driveNodeBulkResult->processedCount++;
+                $driveNodeBulkResult->fileCount += $purgedCounts->fileCount;
+                $driveNodeBulkResult->folderCount += $purgedCounts->folderCount;
+                array_push($purgedNodeIds, ...$purgedCounts->driveNodeIds);
+            }
+            $connection->commit();
+        } catch (Throwable $throwable) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $throwable;
+        }
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            $this->sweepBlobs(false, (int)$driveSpace->id);
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+    }
+
+    /**
+     * Why a node may not be purged with its subtree now (null: it may): a trashed folder that holds a live node (it
+     * would go with the folder), or a node of the subtree held by a transfer other than `$ownDriveTransferId`.
+     */
+    public function findPurgeBlockReason(DriveNode $driveNode, ?int $ownDriveTransferId = null): ?string
+    {
+        $tableName = DBDriveNodeModel::getTableName();
+        $row = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+            'WITH RECURSIVE "subtree" AS (
+                 SELECT "id", "trashedAt", "lockedByDriveTransferId", 0 AS "depth" FROM "' . $tableName . '" WHERE "id" = :rootNodeId
+                 UNION ALL
+                 SELECT "child"."id", "child"."trashedAt", "child"."lockedByDriveTransferId", "subtree"."depth" + 1
+                 FROM "' . $tableName . '" "child" JOIN "subtree" ON "child"."parentNodeId" = "subtree"."id"
+             )
+             SELECT COALESCE(bool_or("trashedAt" IS NULL AND "depth" > 0), false) AS "hasLiveNode",
+                    COALESCE(bool_or("lockedByDriveTransferId" IS NOT NULL AND "lockedByDriveTransferId" <> :ownTransferId), false) AS "hasForeignLock"
+             FROM "subtree"',
+            ['rootNodeId' => (int)$driveNode->id, 'ownTransferId' => $ownDriveTransferId ?? 0]
+        );
+        if ($row === false) {
+            return null;
+        }
+        if ($driveNode->isTrashed() && $row['hasLiveNode']) {
+            return 'holds a live node that is not in the trash: move it out first';
+        }
+        return $row['hasForeignLock'] ? 'held by a transfer until it is finalized' : null;
+    }
+
+    /** Deletes a node (a folder with everything below it) and its versions; their blobs are swept when unreferenced */
+    public function purgeNode(DriveNode $driveNode, ?DriveNodeCounts $purgedCounts = null): void
+    {
+        if ($purgedCounts !== null) {
+            $driveNode->isFolder() ? $purgedCounts->folderCount++ : $purgedCounts->fileCount++;
+            $purgedCounts->driveNodeIds[] = (int)$driveNode->id;
+        }
+        if ($driveNode->isFolder()) {
+            $repoClass = new DBDriveNodes();
+            $queryBuilder = $repoClass::createQueryBuilder(true);
+            $alias = $repoClass::getBaseModelAlias();
+            $queryBuilder->andWhere("{$alias}.parentNodeId = :parentNodeId")->setParameter('parentNodeId', (int)$driveNode->id);
+            $childNodes = $repoClass->find($queryBuilder, false);
+            foreach (($childNodes instanceof DriveNodes ? $childNodes->getElements() : []) as $childNode) {
+                $this->purgeNode($childNode, $purgedCounts);
+            }
+        }
+        foreach ($this->getDriveVersionsService()->findVersionsOfNode($driveNode, 500)->getElements() as $driveFileVersion) {
+            $this->purgeVersion($driveFileVersion);
+        }
+        $this->getDriveChangesService()->recordChange($driveNode, DriveChangeEvent::EVENT_PURGED);
+        DBDriveNode::createQueryBuilder()
+            ->delete(DBDriveNode::BASE_ORM_MODEL, 'node')
+            ->where('node.id = :nodeId')
+            ->setParameter('nodeId', (int)$driveNode->id)
+            ->getQuery()->execute();
+    }
+
+    /** Deletes a version row; its blob is marked for purge when no other version shares it */
+    public function purgeVersion(DriveFileVersion $driveFileVersion): void
+    {
+        $driveBlobId = (int)$driveFileVersion->driveBlobId;
+        DBDriveFileVersion::createQueryBuilder()
+            ->delete(DBDriveFileVersion::BASE_ORM_MODEL, 'version')
+            ->where('version.id = :versionId')
+            ->setParameter('versionId', (int)$driveFileVersion->id)
+            ->getQuery()->execute();
+        $remainingReferenceCount = (int)DBDriveFileVersion::createQueryBuilder()
+            ->select('COUNT(version.id)')
+            ->from(DBDriveFileVersion::BASE_ORM_MODEL, 'version')
+            ->where('version.driveBlobId = :driveBlobId')
+            ->setParameter('driveBlobId', $driveBlobId)
+            ->getQuery()->getSingleScalarResult();
+        if ($remainingReferenceCount === 0) {
+            $driveBlob = $this->getDriveBlobsService()->find($driveBlobId, false);
+            if ($driveBlob instanceof DriveBlob) {
+                $this->getDriveBlobsService()->markForPurge($driveBlob);
+            }
+        }
+    }
+
+    protected function findSpaces(): DriveSpaces
+    {
+        /** @var DriveSpacesService $driveSpacesService */
+        $driveSpacesService = DDDService::instance()->getService(DriveSpacesService::class);
+        $driveSpaces = $driveSpacesService->findAll(null, 10000, false);
+        return $driveSpaces instanceof DriveSpaces ? $driveSpaces : new DriveSpaces();
+    }
+
+
+    protected function getDriveSpacesService(): DriveSpacesService
+    {
+        /** @var DriveSpacesService $driveSpacesService */
+        $driveSpacesService = DDDService::instance()->getService(DriveSpacesService::class);
+        return $driveSpacesService;
+    }
+
+    protected function getDriveNodesService(): DriveNodesService
+    {
+        /** @var DriveNodesService $driveNodesService */
+        $driveNodesService = DDDService::instance()->getService(DriveNodesService::class);
+        return $driveNodesService;
+    }
+
+    /**
+     * Gives blobs stored without a telling type (missing or `application/octet-stream`; older writes kept only the
+     * writer's claim) the type their first bytes name, and the versions and files on them too. Batched by id, at most
+     * `$limit` blobs per run; idempotent (a blob whose bytes name no more than `application/octet-stream` is left as
+     * it is and counted as unchanged).
+     *
+     * @param int $limit blobs read in this run
+     * @param int|null $driveSpaceId one space only
+     * @param bool $isDryRun read and count, write nothing
+     */
+    public function backfillContentTypes(int $limit = 1000, ?int $driveSpaceId = null, bool $isDryRun = false): DriveContentTypeBackfillResult
+    {
+        // a system job over every space: the rights of the account the console runs as do not narrow it
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            return $this->backfillContentTypesOfAllSpaces($limit, $driveSpaceId, $isDryRun);
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+    }
+
+    protected function backfillContentTypesOfAllSpaces(int $limit, ?int $driveSpaceId, bool $isDryRun): DriveContentTypeBackfillResult
+    {
+        $driveContentTypeBackfillResult = new DriveContentTypeBackfillResult();
+        $driveContentTypeBackfillResult->isDryRun = $isDryRun;
+        $driveBlobsService = $this->getDriveBlobsService();
+        $afterDriveBlobId = 0;
+        $limit = max(1, $limit);
+        while ($driveContentTypeBackfillResult->checkedBlobCount < $limit) {
+            $batchSize = min(self::BATCH_SIZE, $limit - $driveContentTypeBackfillResult->checkedBlobCount);
+            $driveBlobs = $driveBlobsService->findBlobsWithUnknownContentType($afterDriveBlobId, $batchSize, $driveSpaceId);
+            if ($driveBlobs->count() === 0) {
+                return $driveContentTypeBackfillResult;
+            }
+            foreach ($driveBlobs->getElements() as $driveBlob) {
+                $afterDriveBlobId = max($afterDriveBlobId, (int)$driveBlob->id);
+                $driveContentTypeBackfillResult->checkedBlobCount++;
+                $detectedContentType = $driveBlobsService->readContentTypeOfStoredBlob($driveBlob, $this->getDriveNodesService()->findFileNameOfBlob($driveBlob));
+                if ($detectedContentType === null) {
+                    $driveContentTypeBackfillResult->unreadableBlobCount++;
+                    continue;
+                }
+                if (DriveBlobsService::isContentTypeUnknown($detectedContentType)) {
+                    $driveContentTypeBackfillResult->unchangedBlobCount++;
+                    continue;
+                }
+                $driveContentTypeBackfillResult->updatedBlobCount++;
+                $driveContentTypeBackfillResult->detectedContentTypes->countContentType($detectedContentType);
+                if (!$isDryRun) {
+                    $driveBlob->contentType = $detectedContentType;
+                    $driveBlob->updatePartialIgnoringRights('contentType');
+                    $this->getDriveVersionsService()->applyContentTypeOfBlob($driveBlob);
+                }
+            }
+        }
+        $driveContentTypeBackfillResult->hasMore = $driveBlobsService->findBlobsWithUnknownContentType($afterDriveBlobId, 1, $driveSpaceId)->count() > 0;
+        return $driveContentTypeBackfillResult;
+    }
+
+    protected function getDriveBlobsService(): DriveBlobsService
+    {
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        return $driveBlobsService;
+    }
+
+    protected function getDriveVersionsService(): DriveVersionsService
+    {
+        /** @var DriveVersionsService $driveVersionsService */
+        $driveVersionsService = DDDService::instance()->getService(DriveVersionsService::class);
+        return $driveVersionsService;
+    }
+
+    protected function getDriveChangesService(): DriveChangesService
+    {
+        /** @var DriveChangesService $driveChangesService */
+        $driveChangesService = DDDService::instance()->getService(DriveChangesService::class);
+        return $driveChangesService;
+    }
+
+    protected function getDriveActivityEventsService(): DriveActivityEventsService
+    {
+        /** @var DriveActivityEventsService $driveActivityEventsService */
+        $driveActivityEventsService = DDDService::instance()->getService(DriveActivityEventsService::class);
+        return $driveActivityEventsService;
+    }
+
+    protected function getDriveSpaceScopeKeysService(): DriveSpaceScopeKeysService
+    {
+        /** @var DriveSpaceScopeKeysService $driveSpaceScopeKeysService */
+        $driveSpaceScopeKeysService = DDDService::instance()->getService(DriveSpaceScopeKeysService::class);
+        return $driveSpaceScopeKeysService;
+    }
+}
