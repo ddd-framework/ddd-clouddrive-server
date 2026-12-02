@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceNotFoundException;
 use DDD\Infrastructure\Base\DateTime\DateTime;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Domain\CloudDrive\Entities\Server\Versions\DriveFileWriteFields;
@@ -403,31 +404,57 @@ class DriveVersionsService extends EntitiesService
     /**
      * The bytes of one version of a file, for a caller that compares versions: read through the checks of a download
      * ({@see DriveContentGrantsService::resolveContentDelivery()}: the read right on the space, the trash rule, a
-     * released blob — never one waiting for or refused by its scan), by the backend, never through a URL. Null when
-     * the version is larger than `$maxBytes` (nothing is read then) or its stored content is missing.
+     * released blob — never one waiting for or refused by its scan), by the backend, never through a URL. A version
+     * larger than `$maxBytes` is refused before a byte is read (`CONTENT_TOO_LARGE`); a released blob without its object
+     * in the store is refused as `CONTENT_OBJECT_MISSING`, never as "too large" — the two need different moves.
      *
      * @param DriveNode $driveNode the file
      * @param DriveFileVersion $driveFileVersion a version of that file
      * @param int $maxBytes the most bytes read
-     * @return string|null
+     * @return string
+     * @throws DriveServiceNotFoundException `CONTENT_TOO_LARGE` or `CONTENT_OBJECT_MISSING`
      * @throws NotFoundException the version is not readable for the caller (no content released)
      * @throws ForbiddenException
      * @throws BadRequestException
      * @throws InternalErrorException
      */
-    public function readVersionContent(DriveNode $driveNode, DriveFileVersion $driveFileVersion, int $maxBytes): ?string
+    public function readVersionContent(DriveNode $driveNode, DriveFileVersion $driveFileVersion, int $maxBytes): string
     {
         /** @var DriveContentGrantsService $driveContentGrantsService */
         $driveContentGrantsService = DDDService::instance()->getService(DriveContentGrantsService::class);
         $driveContentDelivery = $driveContentGrantsService->resolveContentDelivery($driveNode, DriveContentGrant::PURPOSE_DOWNLOAD, $driveFileVersion);
-        if ($driveContentDelivery->sizeBytes === null || $driveContentDelivery->sizeBytes > $maxBytes) {
-            return null;
+        if ($driveContentDelivery->sizeBytes !== null && $driveContentDelivery->sizeBytes > $maxBytes) {
+            throw static::buildContentTooLargeException($driveContentDelivery->sizeBytes, $maxBytes);
         }
         $contentBytes = $this->getDriveBlobsService()->getObjectStorage()->getObjectContent($driveContentDelivery->storageKey);
-        if ($contentBytes === null || strlen($contentBytes) > $maxBytes) {
-            return null;
+        if ($contentBytes === null) {
+            throw static::buildContentObjectMissingException();
+        }
+        if (strlen($contentBytes) > $maxBytes) {
+            throw static::buildContentTooLargeException(strlen($contentBytes), $maxBytes);
         }
         return $contentBytes;
+    }
+
+    /** 404 `CONTENT_TOO_LARGE`: the version is larger than the read takes (D4) */
+    public static function buildContentTooLargeException(int $sizeBytes, int $maxBytes): DriveServiceNotFoundException
+    {
+        return DriveServiceNotFoundException::withReason(
+            DriveReasonCodes::CONTENT_TOO_LARGE,
+            sprintf('The version has %d bytes, more than the %d bytes this read takes.', $sizeBytes, $maxBytes)
+        );
+    }
+
+    /**
+     * 404 `CONTENT_OBJECT_MISSING`: the file and its released version are listed, but the store holds no object for its
+     * content (D4, F7, K15)
+     */
+    public static function buildContentObjectMissingException(): DriveServiceNotFoundException
+    {
+        return DriveServiceNotFoundException::withReason(
+            DriveReasonCodes::CONTENT_OBJECT_MISSING,
+            'The content of this file is missing from the drive\'s store: the file is listed, but its bytes cannot be read or copied now (e.g. while a data move still copies the content).'
+        );
     }
 
     /**

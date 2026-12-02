@@ -46,6 +46,15 @@ class DriveReasonCodes
     /** F5, F7, K11: the blob was marked for purge meanwhile (a reused released blob the purge took) */
     public const string BLOB_PURGED = 'BLOB_PURGED';
 
+    /**
+     * D4, F7, K15: the blob of a released version has no object in the store (a restore or an object import that has
+     * not reached it, lost data); the file is listed, its bytes cannot be read or copied. 404.
+     */
+    public const string CONTENT_OBJECT_MISSING = 'CONTENT_OBJECT_MISSING';
+
+    /** D4: the version is larger than the `maxBytes` of the read (nothing was read). 404 */
+    public const string CONTENT_TOO_LARGE = 'CONTENT_TOO_LARGE';
+
     /** J1: the cursor is of another epoch of the drive database (restore, other cluster) or beyond its newest transaction */
     public const string CURSOR_FROM_OTHER_EPOCH = 'CURSOR_FROM_OTHER_EPOCH';
 }

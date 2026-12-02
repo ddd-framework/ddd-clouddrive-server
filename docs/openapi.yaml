@@ -1077,6 +1077,7 @@ paths:
     get:
       operationId: readDriveNodeBytes
       summary: D4 DriveNode Bytes
+      description: 'The released bytes of the current or named version, at most maxBytes; 404 not released, 404 CONTENT_TOO_LARGE above maxBytes, 404 CONTENT_OBJECT_MISSING when the store holds no object for the released blob'
       tags:
       - Versions
       x-drive-mode: USER|SYSTEM
@@ -1574,7 +1575,7 @@ paths:
       x-drive-mode: USER|SYSTEM
       x-drive-operation-key: true
       description: 'Server copy Drive to Drive: READ on the source version, WRITE on the target
-        space (the path''s), quota reserved there; writes and ingests the file in one call; 200 with isConflict on a lost compare and set'
+        space (the path''s), quota reserved there; writes and ingests the file in one call; 200 with isConflict on a lost compare and set; 404 CONTENT_OBJECT_MISSING when the source''s blob has no object in the store'
       parameters:
       - $ref: '#/components/parameters/driveSpaceId'
       - $ref: '#/components/parameters/OperationKey'
@@ -3597,7 +3598,7 @@ components:
           - 'null'
           description: Machine code where the route names one (SYSTEM_ONLY, READ_ONLY_CREDENTIAL, CONTEXT_BINDING_MISMATCH, OPERATION_KEY_REQUIRED, OPERATION_KEY_MISMATCH,
             OPERATION_IN_PROGRESS, NODE_LOCKED_BY_TRANSFER, TRANSFER_NOT_PREPARED, CONTENT_MD5_MISMATCH, UPLOAD_NOT_CANCELLABLE, UPLOAD_COMPLETED, EXTERNAL_SPACE_BLOB, TOKEN_TOO_LONG,
-            a blob stateReasonCode)
+            CONTENT_TOO_LARGE, CONTENT_OBJECT_MISSING, a blob stateReasonCode)
       required:
       - error
     DriveLocationNotFoundError:

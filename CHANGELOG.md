@@ -8,6 +8,13 @@ S3-compatible bucket and clamd. The feed epoch reads `pg_control_system()`, `pg_
 `pg_walfile_name()` on the primary (PUBLIC may execute them in a stock PostgreSQL; where revoked, the feed fails with
 an error naming the `GRANT EXECUTE` it needs).
 
+
+- **Fix:** a released file whose object is missing from the store (a restore, an object import still running) answers
+  404 `CONTENT_OBJECT_MISSING` on D4, F7 and K15 instead of "larger than … or not readable" (D4) or a 500 (F7, K15); a
+  version above `maxBytes` answers 404 `CONTENT_TOO_LARGE` with its size. F7 and K15 look at the source object before
+  they reserve quota or write a blob row. Imports keep the host's `importSourceName` and `importProvider` (the
+  validation is the client entity's, by form since `mgamadeus/ddd-clouddrive` with the matching fix: needs that client
+  release; before it every import from a host file source such as a media library was refused with 400).
 - **API** (`docs/api.md`, `docs/openapi.yaml`): 89 routes in 12 groups — contexts, spaces, nodes/lists/search,
   versions, content, uploads, bulk, two-step transfers, working copies, the change feed, the SYSTEM API, status,
   settings, probes and metrics. Unknown routes and wrong methods answer 404 / 405 JSON.

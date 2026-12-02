@@ -119,6 +119,9 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 `DriveReasonCodes` holds every `reasonCode` of `docs/api.md`. The answer is Core's exception body plus `reasonCode`:
 `DriveServiceBadRequestException` (400), `DriveServiceUnauthorizedException` (401, `CREDENTIAL_*`, `CONTEXT_*`),
 `DriveServiceForbiddenException` (403, READ_ONLY on a write, USER on a SYSTEM route, invalid token, missing right),
+`DriveServiceNotFoundException` (404 with a reason: `CONTENT_OBJECT_MISSING` from D4, F7, K15 when the store lacks a
+released blob's object, `CONTENT_TOO_LARGE` from D4; built by `DriveVersionsService::buildContentObjectMissingException()` /
+`buildContentTooLargeException()`),
 `DriveServiceConflictException` (409; `DriveCursorEpochConflictException` for `CURSOR_FROM_OTHER_EPOCH` with the current
 `epoch`), `DriveServiceUnavailableException` (503, database unreachable).
 

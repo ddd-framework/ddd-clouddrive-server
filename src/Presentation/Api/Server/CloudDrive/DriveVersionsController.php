@@ -95,7 +95,7 @@ class DriveVersionsController extends DriveServiceController
         return $responseDto;
     }
 
-    /** D4: the released bytes of the current or a named version, at most `maxBytes` (404 not released or larger) */
+    /** D4: the released bytes of the current or a named version, at most `maxBytes` (404 not released; 404 `CONTENT_TOO_LARGE`, `CONTENT_OBJECT_MISSING`) */
     #[Get('/nodes/{driveNodeId}/bytes')]
     #[Summary('DriveNode Bytes')]
     #[DriveRoute]
@@ -112,10 +112,8 @@ class DriveVersionsController extends DriveServiceController
         }
         $ceiling = (int)(Config::get('CloudDrive.Server.settings.maxBytesRead') ?? self::DEFAULT_MAX_BYTES_READ);
         $maxBytes = max(1, min($ceiling, $requestDto->maxBytes ?? $ceiling));
+        // 404 `CONTENT_TOO_LARGE` above maxBytes, 404 `CONTENT_OBJECT_MISSING` when the store lacks the content
         $contentBytes = $driveVersionsService->readVersionContent($driveNode, $driveFileVersion, $maxBytes);
-        if ($contentBytes === null) {
-            throw new NotFoundException(sprintf('The version is larger than %d bytes or not readable.', $maxBytes));
-        }
         // a READ_ONLY credential (a workspace on production data) reads without recording: no change event is written
         if ($requestDto->recordsAgentRead && !DriveCallContextService::instance()->getClaims()->isReadOnly()) {
             $driveChangesService->recordChange($driveNode, DriveChangeEvent::EVENT_READ_BY_AGENT, (int)$driveFileVersion->id, $driveNodesService->buildPath($driveNode));

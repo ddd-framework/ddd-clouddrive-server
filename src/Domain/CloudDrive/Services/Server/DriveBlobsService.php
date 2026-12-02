@@ -7,6 +7,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveUploadObject;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceNotFoundException;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
@@ -620,8 +621,11 @@ class DriveBlobsService extends EntitiesService
     /**
      * The content of a blob in another (or the same) space, copied inside the store: a released blob of the target
      * with the same SHA-256 is reused, else a new blob is reserved against the target's quota and copied on the
-     * server (no byte passes PHP). The copy is PENDING: the target's ingest decides its release.
+     * server (no byte passes PHP). The copy is PENDING: the target's ingest decides its release. A source blob whose
+     * object is missing from the store is refused with 404 `CONTENT_OBJECT_MISSING` (nothing reserved, nothing written);
+     * a reused released blob of the target is a row only, so nothing is read for it.
      *
+     * @throws DriveServiceNotFoundException `CONTENT_OBJECT_MISSING`
      * @throws BadRequestException
      * @throws InternalErrorException
      */
@@ -635,6 +639,11 @@ class DriveBlobsService extends EntitiesService
         }
         if ((int)$sourceBlob->sizeBytes > $targetSpace->getEffectiveMaxFileSizeBytes()) {
             throw new BadRequestException(sprintf('The file is larger than the largest file the target space takes (%d bytes).', $targetSpace->getEffectiveMaxFileSizeBytes()));
+        }
+        // a released blob without its object (a restore, an object import still running) is the caller's 404 with a
+        // reason, never an internal error of the copy; looked at before the quota is reserved and a blob row is written
+        if ($this->getObjectStorage()->headObject((string)$sourceBlob->storageKey) === null) {
+            throw DriveVersionsService::buildContentObjectMissingException();
         }
         if (!$this->getDriveSpacesService()->reserveBytes($targetSpace, (int)$sourceBlob->sizeBytes)) {
             throw new BadRequestException('The target space is full: the copy would exceed its quota.');
