@@ -17,8 +17,8 @@ Request and response DTOs are documented with their routes there and in `docs/op
 |---|---|
 | `DriveContextsController` | A1 (register a call context) |
 | `DriveSpacesController` | B1–B4 |
-| `DriveNodesController` | C1–C19 (C18 uploaders, C19 file counts per family; the list filters and orders of api.md 4.8) |
-| `DriveVersionsController` | D1–D5 |
+| `DriveNodesController` | C1–C20 (C18 uploaders, C19 file counts per family, C20 the trash over every space; the list filters and orders of api.md 4.8) |
+| `DriveVersionsController` | D1–D9 (D6–D9: a version in the trash on its own) |
 | `DriveContentController` | E1–E3 (grants, the byte URL for the host) |
 | `DriveArchivesController` | E5, E6 ZIP downloads (prepare, delivery), K18 (SYSTEM: blobs with the host's paths) |
 | `DriveUploadsController` | F1, F2, F5–F8 (reservations, completion, copies) |
@@ -71,6 +71,7 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveWorkingCopiesService` | working copies of a sandbox: staged changes, commit, pull, restore grants |
 | `DriveTextMergeService` | three-way text merge with `git merge-file` |
 | `DriveSearchService` | search over every space the caller reads |
+| `DriveTrashAcrossSpacesService` | C20: the trash over every space the caller reads, nodes and versions in one keyset page; `findCoveredSpaces()` answers `DriveTrashCoveredSpaces`, `findEntries()` a `DriveTrashEntriesPage`, cursors from / to `DriveTrashPagePosition` |
 | `DriveCopyOriginsService` | where a copy came from (internal audience only) |
 | `DriveActivityEventsService` | accesses (`VIEWED`, `DOWNLOADED`), host events, change contexts |
 | `DriveTypePoliciesService` | type policy of a space kind and audience (`typePolicies.php`) |
@@ -119,6 +120,7 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 | ZIP downloads (`Archives\`) | `DriveArchive`, `DriveArchives` (the prepared row), `DriveArchiveSettings`, `DriveArchiveEntry`, `DriveArchiveEntries` (stored JSON), `DriveArchiveBlobEntry`, `DriveArchiveBlobEntries` (K18), `DriveArchiveSkippedItem`, `DriveArchiveSkippedItems`, `DriveArchiveSummary`, `DriveArchiveNodeFile`, `DriveArchiveNodeFiles` (E5: a node and its path before its blob is resolved), `DriveArchiveStreamEntry`, `DriveArchiveStreamEntries` (E7: an entry and its blob); `DriveArchiveToken` (`Tokens\`) |
 | ZIP plumbing (`Archives\`, `#[Exclude]`, built with `new`; named classes instead of closures) | `DriveArchivePaths` (unique paths, case-insensitive, `name (2).ext`), `DriveArchiveZipWriter` (exact size by a dry run, then the streamed ZIP), `DriveArchiveObjectChunkReader` (one stored object as a pump stream, read chunk by chunk) |
 | Lists and copies (`Nodes\`) | `DriveNodeListQuery` (the client's list query with principal keys, the orders and filters of 0.2.0), `DriveFileFamily` (`TEXTUAL_FAMILIES`: between TEXT and CODE the extension decides, in `findFamily()` and in `DriveNodesService::buildFamilyCondition()`), `DriveFamilyCount`, `DriveFamilyCounts` (C19), `DriveUploader`, `DriveUploaders` (C18), `DriveNodeBulkSkipWithCode`, `DriveNodeSkipReason` (a code and its reason), `DriveNodeCopyResult`, `DriveNodeCopyItem`, `DriveNodeCopyItems`, `DriveNodeCopySkip`, `DriveNodeCopySkips`, `DriveNodeCopyNameTemplates` (G6) |
+| Trash over every space (`Trash\`) | `DriveTrashCoveredSpaces` (the spaces of an answer and `isCut`), `DriveTrashEntriesPage` (the entries of a page and `nextCursor`), `DriveTrashPagePosition` (the keyset of a cursor) |
 | Import of a 0.9 drive (`Imports\`) | `DriveLegacyExportBundle`, `DriveLegacyExportTable(s)`, `DriveLegacySpaceAnchor(s)`, `DriveLegacySkippedTableRows`, `DriveLegacySkippedRows`, `DriveLegacyImportReport`, `DriveLegacyImportTableCount(s)`, `DriveObjectImportReport`, `DriveStoredObjectDigest` |
 
 DQL functions of the list orders (`src/Domain/CloudDrive/Repo/DB/Server/Query/`): `DriveDqlFunctions` registers

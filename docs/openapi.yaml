@@ -1180,6 +1180,200 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
       security: *id001
+  /api/drive/nodes/{driveNodeId}/versions/{driveFileVersionId}/trash:
+    post:
+      operationId: trashDriveFileVersion
+      summary: D6 DriveFileVersion Trash
+      description: 'An older version into the trash on its own; answers the history without it. 400 VERSION_IS_CURRENT / VERSION_IS_LATEST / VERSION_IS_PENDING, 409 NODE_LOCKED_BY_TRANSFER; WRITE'
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/driveFileVersionId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFileVersionsGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/nodes/{driveNodeId}/versions/{driveFileVersionId}/trash/restore:
+    post:
+      operationId: restoreTrashedDriveFileVersion
+      summary: D7 DriveFileVersion Restore From Trash
+      description: 'A trashed version back into the history under its number, never as the current version; WRITE'
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      - $ref: '#/components/parameters/driveFileVersionId'
+      - $ref: '#/components/parameters/OperationKey'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFileVersionsGetResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/trash:
+    get:
+      operationId: listDriveTrashAcrossSpaces
+      summary: C20 DriveTrash Across Spaces
+      description: 'The trash over every readable space (or those of spaceIds; never an external one, at most 500): files, folders and older versions trashed on their own, most recently trashed first, offset pages; driveSpaceId narrows the entries, the areas (count, rights, retention) stay those of every space asked about. Space rights and audience as C5 / D8'
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - name: spaceIds
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Space ids separated by commas; empty = every readable space
+      - name: driveSpaceId
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 1000
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveTrashOverviewGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/trash/versions:
+    get:
+      operationId: listTrashedDriveFileVersions
+      summary: D8 DriveFileVersions Trash List
+      description: 'Versions of live files in the trash on their own, most recently trashed first; READ'
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveTrashedVersionsGetResponseDto'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/versions/purge:
+    post:
+      operationId: purgeTrashedDriveFileVersions
+      summary: D9 DriveFileVersions Purge
+      description: 'At most 200 trashed versions for good (versionCount; skipped carries version ids); the unreferenced blobs are swept at once; MANAGE'
+      tags:
+      - Versions
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveVersionsBulkRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesBulkResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
   /api/drive/versions/query:
     post:
       operationId: queryDriveFileVersions
@@ -4702,6 +4896,22 @@ components:
           type: boolean
         isRestorable:
           type: boolean
+        isTrashable:
+          type:
+          - boolean
+          - 'null'
+          description: The caller may put the version in the trash on its own (D6)
+        trashRefusalCode:
+          type:
+          - string
+          - 'null'
+          enum:
+          - VERSION_IS_CURRENT
+          - VERSION_IS_LATEST
+          - VERSION_IS_PENDING
+          - NO_WRITE_RIGHT
+          - NODE_LOCKED_BY_TRANSFER
+          - null
     DriveFileCopyOrigin:
       type: object
       description: 'Where a copy came from: the service answers the version snapshot, the client completes connection facts'
@@ -4874,6 +5084,9 @@ components:
           - PURGED
           - COPIED_IN
           - READ_BY_AGENT
+          - VERSION_TRASHED
+          - VERSION_RESTORED
+          - VERSION_PURGED
           - TRANSFER_PREPARED
           - SPACE_ERASED
         driveFileVersionId:
@@ -5162,6 +5375,9 @@ components:
             $ref: '#/components/schemas/DriveNodeBulkSkip'
         hasMore:
           type: boolean
+        versionCount:
+          type: integer
+          description: Trashed versions deleted for good (D9, G5)
     DriveNodeCopyItem:
       type: object
       description: What a copy did with one node asked for
@@ -5905,6 +6121,131 @@ components:
           description: Wait up to this long for the scan before answering
       required:
       - name
+    DriveVersionsBulkRequestDto:
+      type: object
+      description: Trashed versions of a space to delete for good
+      properties:
+        driveFileVersionIds:
+          type: array
+          items:
+            type: integer
+          description: At most 200
+      required:
+      - driveFileVersionIds
+    DriveTrashedVersion:
+      type: object
+      description: A version of a live file in the trash on its own; the name of trashedBy filled by the client
+      properties:
+        id:
+          type: integer
+        driveSpaceId:
+          type: integer
+        driveNodeId:
+          type: integer
+        versionNumber:
+          type: integer
+        sizeBytes:
+          type:
+          - integer
+          - 'null'
+        contentType:
+          type:
+          - string
+          - 'null'
+        fileName:
+          type:
+          - string
+          - 'null'
+        filePath:
+          type:
+          - string
+          - 'null'
+        versionCreatedAt:
+          type:
+          - string
+          - 'null'
+        trashedAt:
+          type:
+          - string
+          - 'null'
+        trashedByPrincipalKey:
+          type:
+          - string
+          - 'null'
+        trashedByName:
+          type:
+          - string
+          - 'null'
+        purgeAfter:
+          type:
+          - string
+          - 'null'
+    DriveTrashEntry:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [NODE, VERSION]
+        id: {type: integer}
+        driveSpaceId: {type: integer}
+        spaceDisplayName: {type: string}
+        driveNodeId: {type: integer}
+        name: {type: string}
+        nodeType: {type: string}
+        extension: {type: string}
+        family: {type: [string, 'null']}
+        contentType: {type: [string, 'null']}
+        sizeBytes: {type: [integer, 'null']}
+        versionNumber: {type: [integer, 'null']}
+        versionCreatedAt: {type: [string, 'null'], format: date-time}
+        originFolderNodeId: {type: [integer, 'null']}
+        originPath: {type: string, description: 'The original folder (a version: its file), no leading slash; empty = the root'}
+        isOriginFolderGone: {type: boolean, description: 'The folder is gone or trashed: a restore goes to the root'}
+        trashedAt: {type: [string, 'null'], format: date-time}
+        trashedByPrincipalKey: {type: [string, 'null']}
+        trashedByName: {type: [string, 'null'], description: 'Empty; the client fills it'}
+        purgeAfter: {type: [string, 'null'], format: date-time}
+        canRestore: {type: boolean}
+        canPurge: {type: boolean}
+    DriveTrashArea:
+      type: object
+      properties:
+        driveSpaceId: {type: integer}
+        displayName: {type: string}
+        displayGroup: {type: [string, 'null']}
+        entryCount: {type: integer}
+        isCut: {type: boolean}
+        canRestore: {type: boolean}
+        canEmpty: {type: boolean}
+        trashRetentionDays: {type: integer}
+    DriveTrashOverviewGetResponseDto:
+      type: object
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveTrashEntry'
+        areas:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveTrashArea'
+        includesVersions: {type: boolean}
+        nextCursor: {type: [string, 'null'], description: 'Keyset cursor (k:…) of the next page; null = the last page'}
+        isCut: {type: boolean, description: 'More than 500 readable spaces: the first 500 by id are covered'}
+      required: [entries, areas, includesVersions]
+    DriveTrashedVersionsGetResponseDto:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveTrashedVersion'
+        nextCursor:
+          type:
+          - string
+          - 'null'
+      required:
+      - items
     DriveNodesBulkRequestDto:
       type: object
       description: Bulk action
@@ -6880,3 +7221,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DriveSpaceKindSettings'
+        versionTrashEnabled:
+          type: boolean
+          description: Single versions go to the trash (D6–D9)
+        trashAcrossSpacesEnabled:
+          type: boolean
+          description: The trash over spaces in one call (C20)

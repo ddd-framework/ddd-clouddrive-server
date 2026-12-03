@@ -103,7 +103,8 @@ class DriveContentController extends DriveServiceController
             return null;
         }
         $driveFileVersion = $driveVersionsService->find($versionId, false);
-        if (!$driveFileVersion instanceof DriveFileVersion || (int)$driveFileVersion->driveNodeId !== (int)$driveNode->id) {
+        // a version in the trash on its own has no content for anyone, like a trashed file
+        if (!$driveFileVersion instanceof DriveFileVersion || (int)$driveFileVersion->driveNodeId !== (int)$driveNode->id || $driveFileVersion->isTrashed()) {
             throw new NotFoundException('Version not found.');
         }
         return $driveFileVersion;

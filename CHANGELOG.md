@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- **Trash over every space (C20 `GET /trash`):** one list of what every readable space (or those of `spaceIds`) holds
+  in its trash on its own — files, folders and older versions — most recently trashed first, keyset pages (`k:` cursor
+  over trashed at, kind, id: stable while the trash changes; `nextCursor` only when a next entry exists; any other
+  cursor 400 `INVALID_CURSOR`), the `driveSpaceId` filter, and per space its count, the caller's WRITE / MANAGE right
+  and the trash retention (`DriveTrashAcrossSpacesService`; one query over both tables, limited to the spaces the
+  space rights let the caller read, `spaceIds` inside the rights query; a partner only its spaces; more than 500
+  readable spaces: `isCut`, the first 500 by id). L2 `trashAcrossSpacesEnabled`: clients ask space by space without
+  it. No schema change.
+- **Versions in the trash on their own:** D6 `POST /nodes/{id}/versions/{versionId}/trash` puts an older version of a
+  live file in the trash (write right, the right that trashes the file; never the current nor the newest version:
+  400 `VERSION_IS_CURRENT` / `VERSION_IS_LATEST`, nor one newer than the shown version, still to be released:
+  `VERSION_IS_PENDING`; compare and set on the row, a refused write names the reason from the file as it is then); a
+  version in the trash never becomes the shown one on its release (also after a rescan); D7 `…/trash/restore` puts it back into
+  the history under its number, never as the current version; D8 `GET /spaces/{id}/trash/versions` lists them (file
+  name and path, `trashedByPrincipalKey`, `purgeAfter`; no empty last page); D9 `POST /spaces/{id}/versions/purge`
+  deletes them for good (manage right, like G4; the blobs are swept at once; only while still in the trash, so a
+  version restored meanwhile stays: `DriveMaintenanceService::purgeVersion(…, $onlyIfTrashed)` and
+  `purgeTrashedVersion()` now answer whether they deleted). G5 (empty the trash) takes them too (`versionCount`), the
+  maintenance purges them after the space's `trashRetentionDays`; the version retention (`keptVersions`,
+  `versionRetentionDays`) leaves them to the trash. The history (D1) leaves them out and names per version
+  `isTrashable` / `trashRefusalCode`; content (E1–E3) and D2 refuse a trashed version. The quota counts them as trash
+  until they are purged. Change events `VERSION_TRASHED`, `VERSION_RESTORED`, `VERSION_PURGED` (activity and feed;
+  `driveFileVersionId`). Needs `mgamadeus/ddd-clouddrive` with `DriveFileVersion::$trashedAt` /
+  `$trashedByPrincipalKey`. **Upgrade (additive DDL): run `app:drive:schema:apply --dryRun` with the new image, then
+  `app:drive:schema:apply`, before its deployments switch** (two nullable columns and the index
+  `(driveSpaceId, trashedAt)` on `DriveFileVersions`).
+
 ## 0.2.1
 
 - **Fixed:** `.md`, `.txt` and other text files whose sniffed content type is a code type (`text/html`,

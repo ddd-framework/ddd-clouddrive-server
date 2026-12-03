@@ -23,6 +23,9 @@ class DriveReasonCodes
     public const string OPERATION_IN_PROGRESS = 'OPERATION_IN_PROGRESS';
     public const string NODE_LOCKED_BY_TRANSFER = 'NODE_LOCKED_BY_TRANSFER';
     public const string TRANSFER_NOT_PREPARED = 'TRANSFER_NOT_PREPARED';
+
+    /** A version in the trash on its own: restore it from the trash before restoring it as the current version or reading it */
+    public const string VERSION_TRASHED = 'VERSION_TRASHED';
     public const string TOKEN_INVALID = 'TOKEN_INVALID';
     public const string TOKEN_TOO_LONG = 'TOKEN_TOO_LONG';
 
@@ -57,6 +60,9 @@ class DriveReasonCodes
 
     /** J1: the cursor is of another epoch of the drive database (restore, other cluster) or beyond its newest transaction */
     public const string CURSOR_FROM_OTHER_EPOCH = 'CURSOR_FROM_OTHER_EPOCH';
+
+    /** C20: the cursor is no keyset cursor of the trash over every space (`k:…`). 400 */
+    public const string INVALID_CURSOR = 'INVALID_CURSOR';
 
     /** E5, K18: the archive would hold more files or bytes than `archives` allows, or more selected nodes. 400 */
     public const string ARCHIVE_LIMIT_EXCEEDED = 'ARCHIVE_LIMIT_EXCEEDED';

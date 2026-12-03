@@ -17,6 +17,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveContentGrantsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveSearchService;
 use DDD\Domain\CloudDrive\Services\Server\DriveSpacesService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTrashAcrossSpacesService;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Exceptions\NotFoundException;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveChangeEventsGetResponseDto;
@@ -36,6 +37,8 @@ use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeMetadataRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeMoveRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodesGetResponseDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveTrashGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveTrashOverviewGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveTrashOverviewGetResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFolderPathRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFreeNameGetRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFreeNameResponseDto;
@@ -154,6 +157,37 @@ class DriveNodesController extends DriveServiceController
         $responseDto->driveNodes = $driveNodesService->findTrashedNodes($driveSpace, $offset, $limit);
         $responseDto->items = $driveNodesService->buildListItems($responseDto->driveNodes, $driveSpace);
         $responseDto->nextCursor = $responseDto->driveNodes->count() >= $limit ? DriveNodesService::buildOffsetCursor($offset + $limit) : null;
+        return $responseDto;
+    }
+
+    /**
+     * C20: the trash over every readable space (or those of `spaceIds`): files, folders and older versions trashed on
+     * their own, most recently trashed first, keyset pages (`nextCursor` only when a next entry exists); `driveSpaceId`
+     * narrows the entries to one space, the areas (count, rights, retention) stay those of every space asked about.
+     * Space rights and audience as C5 and D8; more than `MAX_SPACES` readable spaces: `isCut`.
+     */
+    #[Get('/trash')]
+    #[Summary('DriveTrash Across Spaces')]
+    #[DriveRoute]
+    public function listDriveTrashAcrossSpaces(DriveTrashOverviewGetRequestDto $requestDto, DriveTrashAcrossSpacesService $driveTrashAcrossSpacesService): DriveTrashOverviewGetResponseDto
+    {
+        $driveTrashCoveredSpaces = $driveTrashAcrossSpacesService->findCoveredSpaces($requestDto->getSpaceIds());
+        $coveredSpaces = $driveTrashCoveredSpaces->driveSpaces;
+        $limit = DriveTrashAcrossSpacesService::normalizeLimit($requestDto->limit);
+        $after = DriveTrashAcrossSpacesService::parseKeysetCursor($requestDto->cursor);
+        $entrySpaceIds = [];
+        foreach ($coveredSpaces->getElements() as $driveSpace) {
+            if ($requestDto->driveSpaceId === null || (int)$driveSpace->id === $requestDto->driveSpaceId) {
+                $entrySpaceIds[] = (int)$driveSpace->id;
+            }
+        }
+        $responseDto = new DriveTrashOverviewGetResponseDto();
+        $responseDto->includesVersions = true;
+        $responseDto->isCut = $driveTrashCoveredSpaces->isCut;
+        $responseDto->areas = $driveTrashAcrossSpacesService->buildAreas($coveredSpaces);
+        $driveTrashEntriesPage = $driveTrashAcrossSpacesService->findEntries($responseDto->areas, $coveredSpaces, $entrySpaceIds, $after, $limit);
+        $responseDto->entries = $driveTrashEntriesPage->driveTrashEntries;
+        $responseDto->nextCursor = $driveTrashEntriesPage->nextCursor;
         return $responseDto;
     }
 

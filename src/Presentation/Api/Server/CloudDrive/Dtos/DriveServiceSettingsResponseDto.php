@@ -36,4 +36,12 @@ class DriveServiceSettingsResponseDto extends RestResponseDto
 
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public DriveSpaceKindSettingsList $spaceKinds;
+
+    /** @var bool The service puts single versions in the trash (D6–D9); a client offers "Delete version" only then */
+    #[Parameter(in: Parameter::RESPONSE, required: true)]
+    public bool $versionTrashEnabled = true;
+
+    /** @var bool The service answers the trash over spaces in one call (C20 `GET /trash`); a client asks space by space without it */
+    #[Parameter(in: Parameter::RESPONSE, required: true)]
+    public bool $trashAcrossSpacesEnabled = true;
 }

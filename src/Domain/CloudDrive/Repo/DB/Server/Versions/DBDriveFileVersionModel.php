@@ -73,6 +73,12 @@ class DBDriveFileVersionModel extends DoctrineModel
 	#[ORM\Column(type: 'integer')]
 	public ?int $importAgentConnectionId;
 
+	#[ORM\Column(type: 'datetime')]
+	public ?DateTime $trashedAt;
+
+	#[ORM\Column(type: 'string')]
+	public ?string $trashedByPrincipalKey;
+
 	#[ORM\Column(type: 'string')]
 	public ?string $importProvider;
 

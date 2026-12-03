@@ -259,8 +259,9 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | C17 | `GET /nodes/{folderNodeId}/freeName` | U/S, R | `DriveFreeNameGetRequestDto` → `DriveFreeNameResponseDto` | – | a free name in a folder |
 | C18 | `GET /spaces/{driveSpaceId}/uploaders` | U/S, R | `DriveUploadersGetRequestDto` → `DriveUploadersGetResponseDto` | – | who created the live nodes of the space, of a folder's children (`folderNodeId`) or of its subtree (`recursive`): `principalKey`, `nodeCount`, `fileCount`, most nodes first, ≤ 500 + `isTruncated`; `name` null (the client fills it and sorts by it); 404 folder |
 | C19 | `GET /spaces/{driveSpaceId}/familyCounts` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveFamilyCountsGetResponseDto` | – | the numbers of a type filter: per family of `DriveFileFamily::FAMILIES` (that order, 0 included) how many files the list of C1's parameters (with `recursive` and `folderNodeId`: the folder's subtree) holds under every filter except `family` / `families` (order, cursor, limit ignored), plus `fileCount` (their sum) and `folderCount`; one aggregate query with the conditions of the families filter, so a count is exactly the list with that family alone; 404 space or folder; 400 bad date |
+| C20 | `GET /trash` | U/S | `DriveTrashOverviewGetRequestDto` → `DriveTrashOverviewGetResponseDto` | – | the trash over every readable space (or those of `spaceIds`, comma-separated; never an external space, ≤ 500): files and folders trashed on their own (C5) and older versions of live files (D8), most recently trashed first (`trashedAt`, then kind, id), keyset pages (`limit` ≤ 1000, `nextCursor` = `k:` cursor of the last entry, only when a next entry exists; 400 `INVALID_CURSOR`); more than 500 readable spaces: `isCut` (the first 500 by id); `driveSpaceId` narrows the entries, `areas` stay every space asked about with `entryCount` (the whole trash), `canRestore` (WRITE), `canEmpty` (MANAGE), `trashRetentionDays`; each entry with `originPath` / `isOriginFolderGone` and `trashedByPrincipalKey` (the client fills names); 400 bad `spaceIds`; a partner (SHARED) gets only its spaces |
 
-### D. Versions (5)
+### D. Versions (9)
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
@@ -269,6 +270,10 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | D3 | `POST /versions/{driveFileVersionId}/rescan` | U/S, W | `DriveVersionRescanRequestDto` → `DriveVersionRescanResponseDto` | yes | |
 | D4 | `GET /nodes/{driveNodeId}/bytes` | U/S, R | `DriveNodeBytesGetRequestDto` → `application/octet-stream` | – | released current or named version, at most `maxBytes`; 404 not released; 404 `CONTENT_TOO_LARGE` (larger than `maxBytes`, nothing read); 404 `CONTENT_OBJECT_MISSING` (the released blob has no object in the store: a restore or an object import that has not reached it); records READ_BY_AGENT when `recordsAgentRead`, never under a READ_ONLY credential (it writes nothing) |
 | D5 | `POST /versions/query` | U/S, R | `DriveVersionsQueryRequestDto` → `DriveFileVersionStatesResponseDto` | – | versions by id (≤ 500) across nodes and spaces, each with `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt`; versions of spaces the caller cannot read are left out; optional `driveSpaceId` narrows |
+| D6 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/trash` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveFileVersionsGetResponseDto` | yes | an older version into the trash on its own (the file's history without it is the answer); 400 `VERSION_IS_CURRENT` / `VERSION_IS_LATEST` / `VERSION_IS_PENDING` (newer than the shown version, still to be released); 409 `NODE_LOCKED_BY_TRANSFER`; compare and set (a version that became current, newest or pending meanwhile is refused with that reason); a trashed version never becomes the shown one on release; a trashed version again changes nothing; VERSION_TRASHED |
+| D7 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/trash/restore` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveFileVersionsGetResponseDto` | yes | back into the history under its number, never as the current version (D2 makes it current afterwards); VERSION_RESTORED |
+| D8 | `GET /spaces/{driveSpaceId}/trash/versions` | U/S, R | `DriveTrashGetRequestDto` → `DriveTrashedVersionsGetResponseDto` | – | versions of live files in the trash on their own, most recently trashed first: file name and path, version number and date, `trashedByPrincipalKey`, `purgeAfter` (trash retention of the space); offset pages, `nextCursor` only when a next entry exists |
+| D9 | `POST /spaces/{driveSpaceId}/versions/purge` | U/S, M | `DriveVersionsBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 trashed versions for good (`versionCount`; `skipped` carries version ids: NOT_FOUND, NOT_TRASHED); the space's unreferenced blobs are swept at once (quota free); VERSION_PURGED each |
 
 ### E. Content (7)
 
@@ -303,7 +308,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | G2 | `POST /spaces/{driveSpaceId}/nodes/trash` | U/S, W | same | yes | |
 | G3 | `POST /spaces/{driveSpaceId}/nodes/restore` | U/S, W | same | yes | |
 | G4 | `POST /spaces/{driveSpaceId}/nodes/purge` | U/S, M | same | yes | trashed nodes only; a trashed folder that holds a live node (moved in after the trash) or a node held by a transfer is skipped with its reason |
-| G5 | `POST /spaces/{driveSpaceId}/trash/empty` | U/S, M | `DriveSpaceGetRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 per call, `hasMore`; skips as G4 |
+| G5 | `POST /spaces/{driveSpaceId}/trash/empty` | U/S, M | `DriveSpaceGetRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 per call (nodes, then trashed versions: `versionCount`), `hasMore`; skips as G4 |
 | G6 | `POST /spaces/{driveSpaceId}/nodes/copy` | U/S, R on the source, W on the target | `DriveNodesCopyRequestDto` → `DriveNodesCopyResponseDto` | yes | ≤ 500 nodes, ≤ 5000 with their subtrees (400 before anything is written); into `targetFolderNodeId` (default the root) of `targetDriveSpaceId` (default the same space); folders with their live subtree (empty folders too), links not; only files whose current content is RELEASED, the rest left out with `reasonCode` (`NOT_FOUND`, `TRASHED`, `NOT_RELEASED`, `BLOCKED`, `CONTENT_MISSING`, `INTO_ITSELF`, `QUOTA_EXCEEDED`, `TOO_LARGE`, `TYPE_POLICY`, `INVALID`); `result.items` one per node asked for (`isCopied`, the copy's `driveNodeId` and `name`, `isPending` while a copy in another space waits for its scan), `result.skippedInside` (inside copied folders, with `path`), counts and `skipped` as G1; a name taken in the target folder becomes `copyNameTemplate` (default `%name% (copy)`, then `copyNameTemplateNumbered`, default `%name% (copy %number%)`; the extension of a file kept; the host sends them in its language); no common transaction (what was copied stays); content: in the same space the copy shares the source's released blob (no store copy, no scan, no quota bytes), into another space the object is copied inside the store with the target's quota reserved and scanned there (a released blob of the target with the same SHA-256 is reused); 404 target folder |
 
 `reasonCode` of a bulk skip (G1–G6, K7, transfers and their preview; G6 also in `items` and `skippedInside`):
@@ -404,7 +409,7 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 | # | Route | Mode | Response | Notes |
 |---|---|---|---|---|
 | L1 | `GET /system/status` | S | `DriveServiceStatusResponseDto` | scanner name and reachability, signature age, ingest backlog per transport, renditions enabled and routed, transfers PREPARED for longer than one hour |
-| L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults |
+| L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults, `versionTrashEnabled` (D6–D9 exist), `trashAcrossSpacesEnabled` (C20 exists) |
 | L3 | `GET /healthz`, `GET /readyz` (outside `/api/drive`) | none | 200 / 503 (JSON) | probes without a credential: alive = the process answers; ready = the database is reachable. No data in the answer |
 | L4 | `GET /metrics` (outside `/api/drive`) | credential, no context | Prometheus text 0.0.4 | the monitoring's scrape (READ_ONLY suffices): `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` (waiting messages of every queue, `drive_failed` included, 0 when empty), `drive_scanner_up`, `drive_scanner_signature_age_hours` (absent without a date), `drive_scanner_problem`, `drive_transfers_stale` (PREPARED longer than `preparedTransferWarningMinutes`), `drive_renditions_problem` |
 
@@ -467,7 +472,7 @@ space of kind `externalDrive`) live in the host's database, not in the service's
 
 | Type | Written when | `payload` |
 |---|---|---|
-| `CREATED`, `VERSIONED`, `RELEASED`, `BLOCKED`, `MOVED`, `RENAMED`, `METADATA`, `TRASHED`, `RESTORED`, `PURGED`, `COPIED_IN`, `READ_BY_AGENT` | `DriveChangeEvent::EVENT_*` | none; `driveNodeId`, `driveFileVersionId`, `path`, `previousPath`, `workingCopyKey` |
+| `CREATED`, `VERSIONED`, `RELEASED`, `BLOCKED`, `MOVED`, `RENAMED`, `METADATA`, `TRASHED`, `RESTORED`, `PURGED`, `COPIED_IN`, `READ_BY_AGENT`, `VERSION_TRASHED`, `VERSION_RESTORED`, `VERSION_PURGED` (the version in `driveFileVersionId`; the file stays) | `DriveChangeEvent::EVENT_*` | none; `driveNodeId`, `driveFileVersionId`, `path`, `previousPath`, `workingCopyKey` |
 | `TRANSFER_PREPARED` | an asynchronous transfer finished step 1 | `driveTransferId`, `sourceDriveSpaceId`, `targetDriveSpaceId`, `transferredNodes` [`{sourceDriveNodeId, targetDriveNodeId}`] |
 | `SPACE_ERASED` | K8; kept after the space's rows are gone | `spaceKey`, `driveSpaceId`, `driveNodeIds` |
 
@@ -540,7 +545,8 @@ SHARED and the space is write-locked or the action is a manage action. A node of
 | Route | Kind |
 |---|---|
 | C1 plain folder listing (no filter, order by name) | keyset cursor of the last node (`n:<type>\t<name>\t<id>`; the natural name order of 4.8, then the id; a cursor of the older form without id is still read) |
-| C1 filtered / recursive / other order, C3, C5 | offset cursor (`o:<offset>`) over an order that always ends with the id, so pages neither repeat nor skip; C3 also `nextContinuation` |
+| C20 | keyset cursor (`k:` + base64url of the last entry's trashed at, kind, id): no repeat or skip while entries are trashed or restored between pages |
+| C1 filtered / recursive / other order, C3, C5, D8 | offset cursor (`o:<offset>`) over an order that always ends with the id, so pages neither repeat nor skip; C3 also `nextContinuation` |
 | C4 | offset continuation |
 | C14 history, D1 versions | `limit` only (≤ 200, ≤ 500) |
 | C2 folders | one call, ≤ 5000, `isTruncated` |

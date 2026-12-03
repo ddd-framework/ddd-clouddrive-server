@@ -23,10 +23,17 @@ use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersionCommentParameters;
 use DDD\Domain\CloudDrive\Entities\Server\Versions\DriveFileVersionListItem;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersionListItems;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersions;
+use DDD\Domain\CloudDrive\Entities\Versions\DriveTrashedVersion;
+use DDD\Domain\CloudDrive\Entities\Versions\DriveTrashedVersions;
+use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersionListItem as ClientDriveFileVersionListItem;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
 use DDD\Domain\CloudDrive\Entities\Server\Versions\DriveFileWrite;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileWriteResult;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNode;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersion;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersions;
@@ -152,7 +159,8 @@ class DriveVersionsService extends EntitiesService
 
     /**
      * The version's blob was released by the ingest: the node's read head moves to it when it is the newest released
-     * one. A blocked blob leaves the read head where it was.
+     * one and not in the trash (a rescan may release a trashed version later). A blocked blob leaves the read head where
+     * it was.
      */
     public function releaseVersion(DriveFileVersion $driveFileVersion, DriveBlob $releasedBlob, ?string $workingCopyKey = null): void
     {
@@ -175,6 +183,8 @@ class DriveVersionsService extends EntitiesService
             ->set('node.sha256', 'CASE WHEN node.latestVersionId = :versionId THEN :sha256 ELSE node.sha256 END')
             ->where('node.id = :nodeId')
             ->andWhere('(node.currentVersionId IS NULL OR node.currentVersionId < :versionId)')
+            // a version in the trash never becomes the one the file shows (checked in the same statement: no race)
+            ->andWhere('EXISTS (SELECT liveVersion.id FROM ' . DBDriveFileVersion::BASE_ORM_MODEL . ' liveVersion WHERE liveVersion.id = :versionId AND liveVersion.trashedAt IS NULL)')
             ->setParameter('versionId', (int)$driveFileVersion->id)
             ->setParameter('sha256', (string)$releasedBlob->sha256)
             ->setParameter('nodeId', (int)$driveFileVersion->driveNodeId)
@@ -366,12 +376,18 @@ class DriveVersionsService extends EntitiesService
         return $this->writeUploadedFile($driveBlob, $folderNode, $fileName, $comment, $existingNode?->latestVersionId, $existingNode !== null, false);
     }
 
-    /** The versions of a file, newest first */
-    public function findVersionsOfNode(DriveNode $driveNode, int $limit = 50): DriveFileVersions
+    /**
+     * The versions of a file, newest first: its history, without the versions in the trash on their own (`$includeTrashed`
+     * also those: the purge of the file takes every version)
+     */
+    public function findVersionsOfNode(DriveNode $driveNode, int $limit = 50, bool $includeTrashed = false): DriveFileVersions
     {
         $repoClass = $this->getEntitySetRepoClassInstance();
         $queryBuilder = $repoClass::createQueryBuilder(true);
         $alias = $repoClass::getBaseModelAlias();
+        if (!$includeTrashed) {
+            $queryBuilder->andWhere("{$alias}.trashedAt IS NULL");
+        }
         $queryBuilder->andWhere("{$alias}.driveNodeId = :driveNodeId")
             ->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
             ->setParameter('driveNodeId', (int)$driveNode->id)
@@ -472,6 +488,7 @@ class DriveVersionsService extends EntitiesService
         $queryBuilder = $repoClass::createQueryBuilder(true);
         $alias = $repoClass::getBaseModelAlias();
         $queryBuilder->andWhere("{$alias}.driveNodeId = :driveNodeId")
+            ->andWhere("{$alias}.trashedAt IS NULL")
             ->andWhere("{$alias}.versionNumber < :versionNumber")
             ->setParameter('driveNodeId', (int)$driveFileVersion->driveNodeId)
             ->setParameter('versionNumber', (int)$driveFileVersion->versionNumber)
@@ -498,6 +515,9 @@ class DriveVersionsService extends EntitiesService
         }
         if ((int)$driveFileVersion->driveNodeId !== (int)$driveNode->id) {
             throw new BadRequestException(sprintf('Version %d is no version of this file.', (int)$driveFileVersion->id));
+        }
+        if ($driveFileVersion->isTrashed()) {
+            throw DriveServiceBadRequestException::withReason(DriveReasonCodes::VERSION_TRASHED, sprintf('Version %d is in the trash: restore it from the trash first.', (int)$driveFileVersion->versionNumber));
         }
         $driveBlob = $this->getDriveBlobsService()->find((int)$driveFileVersion->driveBlobId, false);
         $restoreRefusalReason = static::findRestoreRefusalReason($driveBlob);
@@ -585,6 +605,7 @@ class DriveVersionsService extends EntitiesService
         foreach ($this->getDriveBlobsService()->findBlobsByIds($driveBlobIds)->getElements() as $driveBlob) {
             $driveBlobsById[(int)$driveBlob->id] = $driveBlob;
         }
+        $canWriteFile = $this->getDriveSpacesService()->findSpaceWithRight((int)$driveNode->driveSpaceId, DBDriveSpace::RIGHT_WRITE) !== null;
         $driveFileVersionListItems = new DriveFileVersionListItems();
         foreach ($driveFileVersions->getElements() as $driveFileVersion) {
             $driveBlob = $driveBlobsById[(int)$driveFileVersion->driveBlobId] ?? null;
@@ -606,9 +627,202 @@ class DriveVersionsService extends EntitiesService
             $driveFileVersionListItem->isCurrent = (int)$driveFileVersion->id === (int)$driveNode->currentVersionId;
             $driveFileVersionListItem->isLatest = (int)$driveFileVersion->id === (int)$driveNode->latestVersionId;
             $driveFileVersionListItem->isRestorable = !$driveFileVersionListItem->isLatest && static::findRestoreRefusalReason($driveBlob) === null;
+            $driveFileVersionListItem->trashRefusalCode = static::findTrashRefusalCode($driveNode, $driveFileVersion, $canWriteFile);
+            $driveFileVersionListItem->isTrashable = $driveFileVersionListItem->trashRefusalCode === null;
             $driveFileVersionListItems->add($driveFileVersionListItem);
         }
         return $driveFileVersionListItems;
+    }
+
+    /**
+     * Why a version of a file cannot be put in the trash on its own; null when it can. Never the version the file shows
+     * (`currentVersionId`), its newest (`latestVersionId`, maybe still in its scan) nor one newer than the shown one
+     * (`VERSION_IS_PENDING`: still in its scan, it becomes the shown one when released): a file always keeps the
+     * version it shows and the ones it may become; to be rid of those, restore an older version first or trash the
+     * file. The caller needs the write right (the right that trashes the file); a transfer that holds the file blocks it.
+     */
+    public static function findTrashRefusalCode(DriveNode $driveNode, DriveFileVersion $driveFileVersion, bool $canWriteFile): ?string
+    {
+        $currentVersionId = (int)($driveNode->currentVersionId ?? 0);
+        return match (true) {
+            (int)$driveFileVersion->id === $currentVersionId => ClientDriveFileVersionListItem::TRASH_REFUSAL_IS_CURRENT,
+            (int)$driveFileVersion->id === (int)($driveNode->latestVersionId ?? 0) => ClientDriveFileVersionListItem::TRASH_REFUSAL_IS_LATEST,
+            (int)$driveFileVersion->id > $currentVersionId => ClientDriveFileVersionListItem::TRASH_REFUSAL_IS_PENDING,
+            !$canWriteFile => ClientDriveFileVersionListItem::TRASH_REFUSAL_NO_RIGHT,
+            ($driveNode->lockedByDriveTransferId ?? null) !== null => ClientDriveFileVersionListItem::TRASH_REFUSAL_LOCKED,
+            default => null,
+        };
+    }
+
+    /**
+     * Puts an older version of a live file in the trash on its own: it leaves the history, keeps its blob (its bytes
+     * stay in the quota as trash) and is deleted for good after the space's trash retention, or earlier from the
+     * trash. A compare and set on the row: a version that became the current or the newest one meanwhile is refused,
+     * a second call for a trashed version changes nothing. A refused write names why from the file as it is then
+     * (current, newest, pending, or the file left meanwhile). Records VERSION_TRASHED (the activity and the feed).
+     *
+     * @throws BadRequestException not a version of this live file, or the current / newest / a pending version (`reasonCode`)
+     * @throws ForbiddenException no write right
+     * @throws NotFoundException
+     */
+    public function trashVersion(DriveNode $driveNode, DriveFileVersion $driveFileVersion): DriveFileVersion
+    {
+        DriveNodesService::requireNodeNotLockedByTransfer($driveNode);
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveNode->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
+        static::requireVersionOfLiveFile($driveNode, $driveFileVersion);
+        if ($driveFileVersion->isTrashed()) {
+            return $driveFileVersion;
+        }
+        $trashRefusalCode = static::findTrashRefusalCode($driveNode, $driveFileVersion, true);
+        if ($trashRefusalCode !== null) {
+            throw DriveServiceBadRequestException::withReason($trashRefusalCode, static::buildTrashRefusalMessage($trashRefusalCode, (int)$driveFileVersion->versionNumber));
+        }
+        $trashedAt = DateTime::fromTimestamp(time());
+        $trashedByPrincipalKey = $this->getDriveChangesService()->findActingPrincipalKeyOfCurrentCaller();
+        $versionTableName = DBDriveFileVersionModel::getTableName();
+        $nodeTableName = DBDriveNodeModel::getTableName();
+        // compare and set: never the version the file shows, its newest or one newer than the shown one (pending) at
+        // the moment of the write
+        $updatedCount = (int)EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . $versionTableName . '" "version" SET "trashedAt" = :trashedAt, "trashedByPrincipalKey" = :trashedBy, "updated" = NOW()
+             WHERE "version"."id" = :versionId AND "version"."trashedAt" IS NULL
+               AND NOT EXISTS (SELECT 1 FROM "' . $nodeTableName . '" "node" WHERE "node"."id" = "version"."driveNodeId"
+                   AND ("node"."currentVersionId" IS NULL OR "node"."currentVersionId" <= "version"."id"
+                        OR "node"."latestVersionId" = "version"."id" OR "node"."trashedAt" IS NOT NULL))',
+            ['trashedAt' => $trashedAt->format('Y-m-d H:i:s'), 'trashedBy' => $trashedByPrincipalKey, 'versionId' => (int)$driveFileVersion->id]
+        );
+        $freshVersion = $this->find((int)$driveFileVersion->id, false);
+        if ($updatedCount === 0) {
+            if ($freshVersion instanceof DriveFileVersion && $freshVersion->isTrashed()) {
+                return $freshVersion;
+            }
+            throw $this->buildTrashRefusalAfterChange($driveNode, $driveFileVersion);
+        }
+        $this->getDriveChangesService()->recordChange($driveNode, DriveChangeEvent::EVENT_VERSION_TRASHED, (int)$driveFileVersion->id, $this->getDriveNodesService()->buildPath($driveNode));
+        return $freshVersion instanceof DriveFileVersion ? $freshVersion : $driveFileVersion;
+    }
+
+    /**
+     * Puts a trashed version back into its file's history, under its number, never as the current version (to show
+     * it, restore it from the history afterwards). Needs the write right; the file must be live (a version of a
+     * trashed file comes back with the file). Records VERSION_RESTORED. A version not in the trash changes nothing.
+     *
+     * @throws BadRequestException
+     * @throws ForbiddenException
+     * @throws NotFoundException
+     */
+    public function restoreTrashedVersion(DriveNode $driveNode, DriveFileVersion $driveFileVersion): DriveFileVersion
+    {
+        DriveNodesService::requireNodeNotLockedByTransfer($driveNode);
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveNode->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
+        static::requireVersionOfLiveFile($driveNode, $driveFileVersion);
+        if (!$driveFileVersion->isTrashed()) {
+            return $driveFileVersion;
+        }
+        $updatedCount = (int)EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . DBDriveFileVersionModel::getTableName() . '" SET "trashedAt" = NULL, "trashedByPrincipalKey" = NULL, "updated" = NOW()
+             WHERE "id" = :versionId AND "trashedAt" IS NOT NULL',
+            ['versionId' => (int)$driveFileVersion->id]
+        );
+        if ($updatedCount > 0) {
+            $this->getDriveChangesService()->recordChange($driveNode, DriveChangeEvent::EVENT_VERSION_RESTORED, (int)$driveFileVersion->id, $this->getDriveNodesService()->buildPath($driveNode));
+        }
+        $freshVersion = $this->find((int)$driveFileVersion->id, false);
+        return $freshVersion instanceof DriveFileVersion ? $freshVersion : $driveFileVersion;
+    }
+
+    /**
+     * One page of the versions a space holds in its trash on their own, most recently trashed first: only versions of
+     * live files (a version of a trashed file is in the trash with its file). At most `MAX_LIST_LIMIT + 1` rows: a caller
+     * asks for one more than its page to know whether a next page exists.
+     */
+    public function findTrashedVersions(DriveSpace $driveSpace, int $offset = 0, int $limit = 100): DriveFileVersions
+    {
+        $repoClass = $this->getEntitySetRepoClassInstance();
+        $queryBuilder = $repoClass::createQueryBuilder(true);
+        $alias = $repoClass::getBaseModelAlias();
+        $nodeModel = DBDriveNode::BASE_ORM_MODEL;
+        $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
+            ->andWhere("{$alias}.trashedAt IS NOT NULL")
+            ->andWhere("{$alias}.driveNodeId IN (SELECT liveNode.id FROM {$nodeModel} liveNode WHERE liveNode.driveSpaceId = :driveSpaceId AND liveNode.trashedAt IS NULL)")
+            ->setParameter('driveSpaceId', (int)$driveSpace->id)
+            ->orderBy("{$alias}.trashedAt", 'DESC')
+            ->addOrderBy("{$alias}.id", 'DESC')
+            ->setFirstResult(max(0, $offset))
+            // one row past the page tells the caller whether another page exists (no empty last page)
+            ->setMaxResults(max(1, min(DriveNodesService::MAX_LIST_LIMIT + 1, $limit)));
+        $driveFileVersions = $repoClass->find($queryBuilder, false);
+        return $driveFileVersions instanceof DriveFileVersions ? $driveFileVersions : new DriveFileVersions();
+    }
+
+    /** The trash list's view of trashed versions: the file's name and path, the dates, when it is deleted for good */
+    public function buildTrashedVersionItems(DriveSpace $driveSpace, DriveFileVersions $driveFileVersions): DriveTrashedVersions
+    {
+        $driveTrashedVersions = new DriveTrashedVersions();
+        $driveNodesById = [];
+        foreach ($driveFileVersions->getElements() as $driveFileVersion) {
+            $driveNodeId = (int)$driveFileVersion->driveNodeId;
+            if (!array_key_exists($driveNodeId, $driveNodesById)) {
+                $driveNode = $this->getDriveNodesService()->find($driveNodeId, false);
+                $driveNodesById[$driveNodeId] = $driveNode instanceof DriveNode ? $driveNode : null;
+            }
+            $driveNode = $driveNodesById[$driveNodeId];
+            $driveTrashedVersion = new DriveTrashedVersion();
+            $driveTrashedVersion->id = (int)$driveFileVersion->id;
+            $driveTrashedVersion->driveSpaceId = (int)$driveFileVersion->driveSpaceId;
+            $driveTrashedVersion->driveNodeId = $driveNodeId;
+            $driveTrashedVersion->versionNumber = (int)$driveFileVersion->versionNumber;
+            $driveTrashedVersion->sizeBytes = $driveFileVersion->sizeBytes;
+            $driveTrashedVersion->contentType = $driveFileVersion->contentType;
+            $driveTrashedVersion->fileName = $driveNode?->name;
+            $driveTrashedVersion->filePath = $driveNode !== null ? $this->getDriveNodesService()->buildPath($driveNode) : null;
+            $driveTrashedVersion->versionCreatedAt = $driveFileVersion->getCreatedTime();
+            $driveTrashedVersion->trashedAt = $driveFileVersion->trashedAt;
+            // principal key only: the client fills the name (docs/api.md 3.1)
+            $driveTrashedVersion->trashedByPrincipalKey = $driveFileVersion->trashedByPrincipalKey;
+            $driveTrashedVersion->purgeAfter = $driveFileVersion->trashedAt !== null
+                ? DateTime::fromTimestamp($driveFileVersion->trashedAt->getTimestamp() + $driveSpace->getTrashRetentionDays() * 86400) : null;
+            $driveTrashedVersions->add($driveTrashedVersion);
+        }
+        return $driveTrashedVersions;
+    }
+
+    /**
+     * The refusal of a compare and set that matched nothing: why, from the file as it is now (it became current, got
+     * newer versions, or left for the trash meanwhile)
+     *
+     * @throws NotFoundException
+     */
+    protected function buildTrashRefusalAfterChange(DriveNode $driveNode, DriveFileVersion $driveFileVersion): BadRequestException
+    {
+        $freshNode = $this->getDriveNodesService()->find((int)$driveNode->id, false);
+        if (!$freshNode instanceof DriveNode || !$freshNode->isFile() || $freshNode->isTrashed()) {
+            return new BadRequestException('Only a live file has versions to put in the trash or take back.');
+        }
+        $trashRefusalCode = static::findTrashRefusalCode($freshNode, $driveFileVersion, true) ?? ClientDriveFileVersionListItem::TRASH_REFUSAL_IS_PENDING;
+        return DriveServiceBadRequestException::withReason($trashRefusalCode, static::buildTrashRefusalMessage($trashRefusalCode, (int)$driveFileVersion->versionNumber));
+    }
+
+    /** @throws BadRequestException */
+    protected static function requireVersionOfLiveFile(DriveNode $driveNode, DriveFileVersion $driveFileVersion): void
+    {
+        if (!$driveNode->isFile() || $driveNode->isTrashed()) {
+            throw new BadRequestException('Only a live file has versions to put in the trash or take back.');
+        }
+        if ((int)$driveFileVersion->driveNodeId !== (int)$driveNode->id) {
+            throw new BadRequestException(sprintf('Version %d is no version of this file.', (int)$driveFileVersion->id));
+        }
+    }
+
+    protected static function buildTrashRefusalMessage(string $trashRefusalCode, int $versionNumber): string
+    {
+        return match ($trashRefusalCode) {
+            ClientDriveFileVersionListItem::TRASH_REFUSAL_IS_CURRENT => sprintf('Version %d is the one the file shows: restore an older version first, or trash the file.', $versionNumber),
+            ClientDriveFileVersionListItem::TRASH_REFUSAL_IS_LATEST => sprintf('Version %d is the newest version of the file: it becomes the current one next.', $versionNumber),
+            ClientDriveFileVersionListItem::TRASH_REFUSAL_IS_PENDING => sprintf('Version %d is newer than the one the file shows: it becomes the current one when its check is done.', $versionNumber),
+            ClientDriveFileVersionListItem::TRASH_REFUSAL_NO_RIGHT => 'You may not change this file.',
+            default => sprintf('Version %d cannot be put in the trash now.', $versionNumber),
+        };
     }
 
     /**

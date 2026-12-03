@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersions;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent;
@@ -25,6 +26,11 @@ use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFileVersionsGetResponseDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeGetRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeGetResponseDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveVersionRestoreRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveTrashGetRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveTrashedVersionsGetResponseDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveVersionsBulkRequestDto;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodesBulkResponseDto;
+use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFileVersionStatesResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveNodeBytesGetRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveVersionRescanRequestDto;
@@ -73,6 +79,64 @@ class DriveVersionsController extends DriveServiceController
             throw new BadRequestException('Not restored: ' . $driveFileWriteResult->conflictReason);
         }
         return DriveServerResponses::buildNodeResponse($driveFileWriteResult->driveNode ?? $driveNode);
+    }
+
+    /**
+     * D6: puts an older version in the trash on its own (write right; never the current or the newest version: 400
+     * `VERSION_IS_CURRENT` / `VERSION_IS_LATEST`); answers the file's history without it
+     */
+    #[Post('/nodes/{driveNodeId}/versions/{driveFileVersionId}/trash')]
+    #[Summary('DriveFileVersion Trash')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
+    public function trashDriveFileVersion(DriveVersionRestoreRequestDto $requestDto, DriveNodesService $driveNodesService, DriveVersionsService $driveVersionsService): DriveFileVersionsGetResponseDto
+    {
+        $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
+        $driveVersionsService->trashVersion($driveNode, $this->requireVersionOfNode($driveNode, $requestDto->driveFileVersionId, $driveVersionsService));
+        return $this->buildVersionsResponse($driveNode, $driveVersionsService);
+    }
+
+    /** D7: puts a trashed version back into the file's history (write right; not as the current version) */
+    #[Post('/nodes/{driveNodeId}/versions/{driveFileVersionId}/trash/restore')]
+    #[Summary('DriveFileVersion Restore From Trash')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
+    public function restoreTrashedDriveFileVersion(DriveVersionRestoreRequestDto $requestDto, DriveNodesService $driveNodesService, DriveVersionsService $driveVersionsService): DriveFileVersionsGetResponseDto
+    {
+        $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
+        $driveVersionsService->restoreTrashedVersion($driveNode, $this->requireVersionOfNode($driveNode, $requestDto->driveFileVersionId, $driveVersionsService));
+        return $this->buildVersionsResponse($driveNode, $driveVersionsService);
+    }
+
+    /** D8: one page of the versions a space holds in its trash on their own, most recently trashed first (read right) */
+    #[Get('/spaces/{driveSpaceId}/trash/versions')]
+    #[Summary('DriveFileVersions Trash List')]
+    #[DriveRoute]
+    public function listTrashedDriveFileVersions(DriveTrashGetRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveVersionsService $driveVersionsService): DriveTrashedVersionsGetResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
+        $limit = max(1, min(DriveNodesService::MAX_LIST_LIMIT, $requestDto->limit ?? 100));
+        $offset = DriveNodesService::parseOffsetCursor($requestDto->cursor) ?? 0;
+        // one row more than the page: a next cursor only when there is a next entry (no empty last page)
+        $foundVersions = $driveVersionsService->findTrashedVersions($driveSpace, $offset, $limit + 1);
+        $trashedVersions = new DriveFileVersions();
+        foreach (array_slice($foundVersions->getElements(), 0, $limit) as $trashedVersion) {
+            $trashedVersions->add($trashedVersion);
+        }
+        $responseDto = new DriveTrashedVersionsGetResponseDto();
+        $responseDto->items = $driveVersionsService->buildTrashedVersionItems($driveSpace, $trashedVersions);
+        $responseDto->nextCursor = $foundVersions->count() > $limit ? DriveNodesService::buildOffsetCursor($offset + $limit) : null;
+        return $responseDto;
+    }
+
+    /** D9: deletes trashed versions for good, now (at most 200; MANAGE, like G4); `skipped` names version ids */
+    #[Post('/spaces/{driveSpaceId}/versions/purge')]
+    #[Summary('DriveFileVersions Purge')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
+    public function purgeTrashedDriveFileVersions(DriveVersionsBulkRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveMaintenanceService $driveMaintenanceService): DriveNodesBulkResponseDto
+    {
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_MANAGE);
+        $responseDto = new DriveNodesBulkResponseDto();
+        $responseDto->result = $driveMaintenanceService->purgeTrashedVersions($driveSpace, $requestDto->driveFileVersionIds);
+        return $responseDto;
     }
 
     /** D3: scans a version's blob again (write right on its space) */
@@ -166,6 +230,23 @@ class DriveVersionsController extends DriveServiceController
             $driveFileVersionState->blobCreatedAt = $driveBlob?->changeHistory?->createdTime ?? null;
             $responseDto->items->add($driveFileVersionState);
         }
+        return $responseDto;
+    }
+
+    /** @throws NotFoundException */
+    protected function requireVersionOfNode(DriveNode $driveNode, int $driveFileVersionId, DriveVersionsService $driveVersionsService): DriveFileVersion
+    {
+        $driveFileVersion = $driveVersionsService->find($driveFileVersionId, false);
+        if (!$driveFileVersion instanceof DriveFileVersion || (int)$driveFileVersion->driveNodeId !== (int)$driveNode->id) {
+            throw new NotFoundException('Version not found.');
+        }
+        return $driveFileVersion;
+    }
+
+    protected function buildVersionsResponse(DriveNode $driveNode, DriveVersionsService $driveVersionsService): DriveFileVersionsGetResponseDto
+    {
+        $responseDto = new DriveFileVersionsGetResponseDto();
+        $responseDto->items = $driveVersionsService->buildVersionListItems($driveNode, $driveVersionsService->findVersionsOfNode($driveNode, 500));
         return $responseDto;
     }
 }

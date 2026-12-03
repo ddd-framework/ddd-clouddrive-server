@@ -904,7 +904,8 @@ class DriveBlobsService extends EntitiesService
 
     /**
      * The released bytes of the spaces by what they hold ({@see DriveSpaceUsage}): one grouped query; each released blob
-     * counts once, as a current version of a live file, else as trash (a version of a trashed file), else as an older
+     * counts once, as a current version of a live file, else as trash (a version of a trashed file, or a version in the
+     * trash on its own), else as an older
      * version (or unreferenced, until the sweep). Not released blobs are left out (the quota's `pendingBytes`). A space
      * without released blobs is missing from the answer. Reads every blob of the spaces: no rights condition (counters
      * of spaces the caller already holds).
@@ -928,7 +929,7 @@ class DriveBlobsService extends EntitiesService
             . ' SUM(CASE WHEN `blobUse`.`isCurrentOfLiveFile` = 0 AND `blobUse`.`isOfTrashedFile` = 0 THEN `blobUse`.`sizeBytes` ELSE 0 END) AS `olderVersionBytes`'
             . ' FROM (SELECT `blob`.`id`, `blob`.`driveSpaceId`, MAX(COALESCE(`blob`.`sizeBytes`, 0)) AS `sizeBytes`,'
             . ' MAX(CASE WHEN `node`.`id` IS NOT NULL AND `node`.`trashedAt` IS NULL AND `node`.`currentVersionId` = `version`.`id` THEN 1 ELSE 0 END) AS `isCurrentOfLiveFile`,'
-            . ' MAX(CASE WHEN `node`.`trashedAt` IS NOT NULL THEN 1 ELSE 0 END) AS `isOfTrashedFile`'
+            . ' MAX(CASE WHEN `node`.`trashedAt` IS NOT NULL OR `version`.`trashedAt` IS NOT NULL THEN 1 ELSE 0 END) AS `isOfTrashedFile`'
             . ' FROM `' . $blobTableName . '` `blob`'
             . ' LEFT JOIN `' . $versionTableName . '` `version` ON `version`.`driveBlobId` = `blob`.`id`'
             . ' LEFT JOIN `' . $nodeTableName . '` `node` ON `node`.`id` = `version`.`driveNodeId`'

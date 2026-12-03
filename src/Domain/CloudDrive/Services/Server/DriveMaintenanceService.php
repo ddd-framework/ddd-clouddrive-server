@@ -282,6 +282,13 @@ class DriveMaintenanceService extends Service
                     $this->purgeNode($trashedNode, $purgedCounts);
                 }
             }
+            $trashedBefore = DateTime::fromTimestamp(time() - $driveSpace->getTrashRetentionDays() * 86400);
+            foreach ($this->findTrashedVersionsOfSpace($driveSpace, self::BATCH_SIZE, $trashedBefore)->getElements() as $trashedVersion) {
+                $resultLines[] = sprintf('%s trashed version %d of node %d of space %d', $isDryRun ? 'would purge' : 'purged', (int)$trashedVersion->id, (int)$trashedVersion->driveNodeId, (int)$driveSpace->id);
+                if (!$isDryRun) {
+                    $this->purgeTrashedVersion($trashedVersion);
+                }
+            }
         }
         return $resultLines;
     }
@@ -300,7 +307,9 @@ class DriveMaintenanceService extends Service
             $queryBuilder = $repoClass::createQueryBuilder(true);
             $alias = $repoClass::getBaseModelAlias();
             $nodeModel = DBDriveNode::BASE_ORM_MODEL;
+            // a version in the trash on its own is left to the trash retention (purgeExpiredTrash)
             $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
+                ->andWhere("{$alias}.trashedAt IS NULL")
                 ->andWhere("{$alias}.created < :createdBefore")
                 ->andWhere("{$alias}.versionNumber + :keptVersions <= (SELECT MAX(retentionNode.versionNumber) FROM {$nodeModel} retentionNode WHERE retentionNode.id = {$alias}.driveNodeId)")
                 ->andWhere("{$alias}.id NOT IN (SELECT COALESCE(currentNode.currentVersionId, 0) FROM {$nodeModel} currentNode WHERE currentNode.id = {$alias}.driveNodeId)")
@@ -812,7 +821,132 @@ class DriveMaintenanceService extends Service
             $trashedNodesToPurge->add($trashedNode);
         }
         $this->purgeNodesOfSpace($driveSpace, $trashedNodesToPurge, $driveNodeBulkResult);
+        // the versions in the trash on their own go too (in the same budget of one call)
+        $versionBudget = self::MAX_NODES_PER_EMPTY_TRASH - $driveNodeBulkResult->processedCount;
+        if ($versionBudget > 0) {
+            $trashedVersions = $this->findTrashedVersionsOfSpace($driveSpace, $versionBudget + 1);
+            $trashedVersionsToPurge = new DriveFileVersions();
+            foreach ($trashedVersions->getElements() as $trashedVersion) {
+                if ($trashedVersionsToPurge->count() >= $versionBudget) {
+                    $driveNodeBulkResult->hasMore = true;
+                    break;
+                }
+                $trashedVersionsToPurge->add($trashedVersion);
+            }
+            $driveNodeBulkResult->versionCount += $this->purgeVersionsOfSpace($driveSpace, $trashedVersionsToPurge);
+        } elseif ($this->findTrashedVersionsOfSpace($driveSpace, 1)->count() > 0) {
+            $driveNodeBulkResult->hasMore = true;
+        }
         return $driveNodeBulkResult;
+    }
+
+    /**
+     * Deletes versions a space holds in its trash on their own for good, now (at most 200): each a VERSION_PURGED
+     * change; then the space's blobs nothing references any more are deleted from the store and their bytes given back
+     * to the quota at once. Needs the manage right on the space (the right that deletes trashed files for good). A
+     * version that is not in the trash is skipped with its reason (`skipped` carries the version ids).
+     *
+     * @param int[] $driveFileVersionIds
+     * @throws BadRequestException
+     * @throws ForbiddenException
+     * @throws NotFoundException
+     */
+    public function purgeTrashedVersions(DriveSpace $driveSpace, array $driveFileVersionIds): DriveNodeBulkResult
+    {
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_MANAGE);
+        $driveFileVersionIds = DriveNodesService::normalizeBulkNodeIds($driveFileVersionIds);
+        $driveNodeBulkResult = new DriveNodeBulkResult();
+        $trashedVersionsToPurge = new DriveFileVersions();
+        $versionsById = [];
+        foreach ($this->getDriveVersionsService()->findVersionsByIds($driveFileVersionIds)->getElements() as $driveFileVersion) {
+            $versionsById[(int)$driveFileVersion->id] = $driveFileVersion;
+        }
+        foreach ($driveFileVersionIds as $driveFileVersionId) {
+            $driveFileVersion = $versionsById[$driveFileVersionId] ?? null;
+            $skip = match (true) {
+                $driveFileVersion === null || (int)$driveFileVersion->driveSpaceId !== (int)$driveSpace->id
+                    => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_FOUND, 'not found in this space'),
+                !$driveFileVersion->isTrashed() => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_TRASHED, 'not in the trash'),
+                default => null,
+            };
+            if ($skip !== null) {
+                DriveNodeBulkSkipWithCode::addTo($driveNodeBulkResult->skipped, $driveFileVersionId, $skip->reasonCode, $skip->reason);
+                continue;
+            }
+            $trashedVersionsToPurge->add($driveFileVersion);
+        }
+        $driveNodeBulkResult->versionCount = $this->purgeVersionsOfSpace($driveSpace, $trashedVersionsToPurge);
+        $driveNodeBulkResult->processedCount = $driveNodeBulkResult->versionCount;
+        return $driveNodeBulkResult;
+    }
+
+    /**
+     * The versions a space holds in its trash on their own (of live files; a trashed file purges its versions with it),
+     * oldest trashed first; `$trashedBefore`: only those trashed before (the retention)
+     */
+    public function findTrashedVersionsOfSpace(DriveSpace $driveSpace, int $limit, ?DateTime $trashedBefore = null): DriveFileVersions
+    {
+        $repoClass = new DBDriveFileVersions();
+        $queryBuilder = $repoClass::createQueryBuilder(true);
+        $alias = $repoClass::getBaseModelAlias();
+        $nodeModel = DBDriveNode::BASE_ORM_MODEL;
+        $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
+            ->andWhere("{$alias}.trashedAt IS NOT NULL")
+            ->andWhere("{$alias}.driveNodeId IN (SELECT liveNode.id FROM {$nodeModel} liveNode WHERE liveNode.driveSpaceId = :driveSpaceId AND liveNode.trashedAt IS NULL)")
+            ->setParameter('driveSpaceId', (int)$driveSpace->id)
+            ->orderBy("{$alias}.trashedAt", 'ASC')
+            ->addOrderBy("{$alias}.id", 'ASC')
+            ->setMaxResults(max(1, $limit));
+        if ($trashedBefore !== null) {
+            $queryBuilder->andWhere("{$alias}.trashedAt < :trashedBefore")->setParameter('trashedBefore', $trashedBefore->format('Y-m-d H:i:s'));
+        }
+        $driveFileVersions = $repoClass->find($queryBuilder, false);
+        return $driveFileVersions instanceof DriveFileVersions ? $driveFileVersions : new DriveFileVersions();
+    }
+
+    /** Deletes one trashed version for good with its VERSION_PURGED change; its blob is marked when nothing else shares it */
+    public function purgeTrashedVersion(DriveFileVersion $driveFileVersion): bool
+    {
+        // only while it is still in the trash: a version taken back meanwhile stays (and records no purge)
+        if (!$this->purgeVersion($driveFileVersion, true)) {
+            return false;
+        }
+        $driveNode = $this->getDriveNodesService()->find((int)$driveFileVersion->driveNodeId, false);
+        if ($driveNode instanceof DriveNode) {
+            $this->getDriveChangesService()->recordChange($driveNode, DriveChangeEvent::EVENT_VERSION_PURGED, (int)$driveFileVersion->id, $this->getDriveNodesService()->buildPath($driveNode));
+        }
+        return true;
+    }
+
+    /** Purges trashed versions in one transaction, then sweeps the space's unreferenced blobs (the quota frees at once) */
+    protected function purgeVersionsOfSpace(DriveSpace $driveSpace, DriveFileVersions $trashedVersions): int
+    {
+        if ($trashedVersions->count() === 0) {
+            return 0;
+        }
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->beginTransaction();
+        $purgedCount = 0;
+        try {
+            foreach ($trashedVersions->getElements() as $trashedVersion) {
+                if ($this->purgeTrashedVersion($trashedVersion)) {
+                    $purgedCount++;
+                }
+            }
+            $connection->commit();
+        } catch (Throwable $throwable) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $throwable;
+        }
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            $this->sweepBlobs(false, (int)$driveSpace->id);
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+        return $purgedCount;
     }
 
     /**
@@ -964,7 +1098,7 @@ class DriveMaintenanceService extends Service
                 $this->purgeNode($childNode, $purgedCounts);
             }
         }
-        foreach ($this->getDriveVersionsService()->findVersionsOfNode($driveNode, 500)->getElements() as $driveFileVersion) {
+        foreach ($this->getDriveVersionsService()->findVersionsOfNode($driveNode, 500, true)->getElements() as $driveFileVersion) {
             $this->purgeVersion($driveFileVersion);
         }
         $this->getDriveChangesService()->recordChange($driveNode, DriveChangeEvent::EVENT_PURGED);
@@ -975,15 +1109,25 @@ class DriveMaintenanceService extends Service
             ->getQuery()->execute();
     }
 
-    /** Deletes a version row; its blob is marked for purge when no other version shares it */
-    public function purgeVersion(DriveFileVersion $driveFileVersion): void
+    /**
+     * Deletes a version row; its blob is marked for purge when no other version shares it. `$onlyIfTrashed`: only while
+     * the row is in the trash, checked in the delete itself (a version restored meanwhile stays). Answers whether the
+     * row was deleted.
+     */
+    public function purgeVersion(DriveFileVersion $driveFileVersion, bool $onlyIfTrashed = false): bool
     {
         $driveBlobId = (int)$driveFileVersion->driveBlobId;
-        DBDriveFileVersion::createQueryBuilder()
+        $deleteQueryBuilder = DBDriveFileVersion::createQueryBuilder()
             ->delete(DBDriveFileVersion::BASE_ORM_MODEL, 'version')
             ->where('version.id = :versionId')
-            ->setParameter('versionId', (int)$driveFileVersion->id)
-            ->getQuery()->execute();
+            ->setParameter('versionId', (int)$driveFileVersion->id);
+        if ($onlyIfTrashed) {
+            $deleteQueryBuilder->andWhere('version.trashedAt IS NOT NULL');
+        }
+        $deletedCount = (int)$deleteQueryBuilder->getQuery()->execute();
+        if ($deletedCount === 0) {
+            return false;
+        }
         $remainingReferenceCount = (int)DBDriveFileVersion::createQueryBuilder()
             ->select('COUNT(version.id)')
             ->from(DBDriveFileVersion::BASE_ORM_MODEL, 'version')
@@ -996,6 +1140,7 @@ class DriveMaintenanceService extends Service
                 $this->getDriveBlobsService()->markForPurge($driveBlob);
             }
         }
+        return true;
     }
 
     protected function findSpaces(): DriveSpaces

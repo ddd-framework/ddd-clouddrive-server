@@ -22,6 +22,7 @@ use Symfony\Component\Validator\Constraints\Length;
  */
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_UNIQUE, indexColumns: ['driveNodeId', 'versionNumber'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'driveBlobId'])]
+#[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'trashedAt'])]
 #[LazyLoadRepo(LazyLoadRepo::DB, DBDriveFileVersion::class)]
 class DriveFileVersion extends ClientDriveFileVersion
 {

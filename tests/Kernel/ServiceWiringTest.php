@@ -58,7 +58,7 @@ class ServiceWiringTest extends TestCase
                 $undeclared[] = $routeName;
             }
         }
-        $this->assertSame(94, $apiRouteCount + $byteRouteCount, 'docs/api.md has 95 route ids: 94 routes (HEAD on E4 rides the GET route) and L3, the probes');
+        $this->assertSame(99, $apiRouteCount + $byteRouteCount, 'docs/api.md has 100 route ids: 99 routes (HEAD on E4 rides the GET route) and L3, the probes');
         $this->assertSame([], $undeclared);
     }
 }
