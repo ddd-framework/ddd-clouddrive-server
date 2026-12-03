@@ -7,7 +7,7 @@ info:
     /api/drive are reached server to server by the host with its service credential and a signed call context; byte routes below /drive-content are internal too (bytes always pass the host''s backend) and take the service credential plus the token of their purpose: the delivery token in the query
     parameter `token`, the upload and working-copy tokens in the header X-Drive-Token; callers are the host''s PHP, the host''s nginx (X-Accel-Redirect) and the sandbox
     runner''s transfer proxy. x-drive-mode names the allowed context modes (USER, SYSTEM, token, none); x-drive-operation-key says whether X-Drive-Operation-Key is
-    required. 96 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (98 operations).'
+    required. 101 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (103 operations).'
 servers:
 - url: http://{serviceHost}:8080
   variables:
@@ -1041,6 +1041,7 @@ paths:
     get:
       operationId: listDriveFileVersions
       summary: D1 DriveFileVersions List
+      description: 'The versions of a file, newest first; versions in the trash on their own (D6) are left out; per version isTrashable and trashRefusalCode; READ'
       tags:
       - Versions
       x-drive-mode: USER|SYSTEM
@@ -1065,6 +1066,7 @@ paths:
     post:
       operationId: restoreDriveFileVersion
       summary: D2 DriveFileVersion Restore
+      description: 'Makes an older released version the newest again; 400 not restorable (blocked, pending), 400 VERSION_TRASHED (in the trash on its own: D7 first); WRITE'
       tags:
       - Versions
       x-drive-mode: USER|SYSTEM
@@ -1256,7 +1258,7 @@ paths:
     get:
       operationId: listDriveTrashAcrossSpaces
       summary: C20 DriveTrash Across Spaces
-      description: 'The trash over every readable space (or those of spaceIds; never an external one, at most 500): files, folders and older versions trashed on their own, most recently trashed first, offset pages; driveSpaceId narrows the entries, the areas (count, rights, retention) stay those of every space asked about. Space rights and audience as C5 / D8'
+      description: 'The trash over every readable space (or those of spaceIds; never an external one, at most 500): files, folders and older versions trashed on their own, most recently trashed first (trashedAt, then kind, id), keyset pages (nextCursor k:…, only when a next entry exists; any other cursor 400 INVALID_CURSOR; limit at most 1000); more than 500 readable spaces: isCut; driveSpaceId narrows the entries, the areas (count, rights, retention) stay those of every space asked about. Space rights and audience as C5 / D8'
       tags:
       - Nodes
       x-drive-mode: USER|SYSTEM
@@ -1407,6 +1409,7 @@ paths:
     get:
       operationId: getDriveNodeContent
       summary: E1 DriveNode Content
+      description: 'A content grant of the current or named version; 404 not released, no rendition, or a versionId in the trash on its own (also E2, E3); READ'
       tags:
       - Content
       x-drive-mode: USER|SYSTEM
@@ -2379,7 +2382,7 @@ paths:
       - Bulk
       x-drive-mode: USER|SYSTEM
       x-drive-operation-key: true
-      description: MANAGE right; at most 200 per call, hasMore
+      description: 'MANAGE right; at most 200 per call (trashed nodes, then versions in the trash on their own: versionCount), hasMore'
       parameters:
       - $ref: '#/components/parameters/driveSpaceId'
       - $ref: '#/components/parameters/OperationKey'
@@ -4197,7 +4200,8 @@ components:
           - 'null'
           description: Machine code where the route names one (SYSTEM_ONLY, READ_ONLY_CREDENTIAL, CONTEXT_BINDING_MISMATCH, OPERATION_KEY_REQUIRED, OPERATION_KEY_MISMATCH,
             OPERATION_IN_PROGRESS, NODE_LOCKED_BY_TRANSFER, TRANSFER_NOT_PREPARED, CONTENT_MD5_MISMATCH, UPLOAD_NOT_CANCELLABLE, UPLOAD_COMPLETED, EXTERNAL_SPACE_BLOB, TOKEN_TOO_LONG,
-            CONTENT_TOO_LARGE, CONTENT_OBJECT_MISSING, ARCHIVE_LIMIT_EXCEEDED, ARCHIVE_EMPTY, a blob stateReasonCode)
+            CONTENT_TOO_LARGE, CONTENT_OBJECT_MISSING, ARCHIVE_LIMIT_EXCEEDED, ARCHIVE_EMPTY, VERSION_IS_CURRENT, VERSION_IS_LATEST,
+            VERSION_IS_PENDING, VERSION_TRASHED, INVALID_CURSOR, a blob stateReasonCode)
       required:
       - error
     DriveLocationNotFoundError:

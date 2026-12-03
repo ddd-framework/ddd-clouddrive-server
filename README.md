@@ -4,10 +4,10 @@ The drive service of [mgamadeus/ddd](https://github.com/ddd-framework/ddd): the 
 It keeps the drive's metadata in its own PostgreSQL database and the bytes in its own S3-compatible bucket, scans
 uploads with clamd, renders Office files to PDF, sanitises SVG, runs ingest and maintenance, and serves the drive over
 HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://github.com/ddd-framework/ddd-clouddrive)
-(0.10 or later).
+(0.11.3 or later).
 
-- **96 routes** (spaces, nodes and lists with natural sort and filters, versions, content and ZIP downloads, uploads,
-  bulk incl. copy, transfers, working copies, change feed, system API, status, probes, metrics): [docs/api.md](docs/api.md), machine-readable in [docs/openapi.yaml](docs/openapi.yaml).
+- **101 routes** (spaces, nodes and lists with natural sort and filters, versions, the trash over every space and
+  single versions in the trash, content and ZIP downloads, uploads, bulk incl. copy, transfers, working copies, change feed, system API, status, probes, metrics): [docs/api.md](docs/api.md), machine-readable in [docs/openapi.yaml](docs/openapi.yaml).
 - **Access:** every call carries the host's service credential (normal or read-only); JSON calls also carry a call
   context the host signs with Ed25519. Bytes always pass the host's backend: the service has no ingress, no public
   link and no CORS.
@@ -23,8 +23,8 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 ## Requirements
 
 - PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 3.53.2 or later (no warning floods in an
-  image with a read-only `vendor/`), `mgamadeus/ddd-clouddrive` 0.10.2 or later (its entity classes check the import
-  origin of a write by its form only)
+  image with a read-only `vendor/`), `mgamadeus/ddd-clouddrive` 0.11.3 or later (its entity classes check the import
+  origin of a write by its form only and carry the version trash, `DriveFileVersion::$trashedAt`)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
   superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported
 - an S3-compatible bucket for the service alone (`app:drive:store-probe` checks it)
@@ -56,7 +56,8 @@ docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<ver
 **Upgrade order (binding):** build the new image, run `app:drive:schema:apply --dryRun` and then
 `app:drive:schema:apply` with the new image, and only then switch the deployments (web, workers, maintenance loop).
 Never the other way round: from 0.2.0 the lists sort by the ICU collation `drive_natural` that the apply creates, and
-until it exists every list answers 500. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
+until it exists every list answers 500; from 0.3.0 every version read and write uses the columns
+`DriveFileVersions.trashedAt` / `trashedByPrincipalKey` that the apply adds. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, credentials, context keys, token secret, clamd, trusted proxies) and
 their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and credentials.

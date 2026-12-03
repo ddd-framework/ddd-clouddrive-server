@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image, clamd, own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply before every rollout (collation drive_natural), workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, credentials, EdDSA contexts, operation keys, tokens, secret rotation, change feed epoch, transfers, scanners, list sort and filters, ZIP downloads (archives limits), node copy G6, bulk skip reasonCode. Use when deploying or upgrading the drive service, every list answers 500 after a rollout, moving a 0.9 drive in, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, schema diff wants DriveExternal tables, a restore, a 404 CONTENT_OBJECT_MISSING, a 400 on importSourceName, or a worker does not drain."
+description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, server of ddd-clouddrive 0.11: image, clamd, own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply before every rollout (drive_natural), workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, credentials, EdDSA contexts, operation keys, tokens, transfers, scanners, list sort/filters, ZIP downloads, node copy G6, bulk skip reasonCode, trash over all spaces C20, version trash D6-D9. Use when deploying or upgrading it, lists answer 500 after a rollout, moving a 0.9 drive in, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, VERSION_TRASHED or INVALID_CURSOR, trashing one version, schema diff wants DriveExternal*, a restore, a 404 CONTENT_OBJECT_MISSING, a 400 on importSourceName, or a worker does not drain."
 metadata:
   author: mgamadeus
   version: 0.2.1
@@ -11,7 +11,7 @@ metadata:
 
 The drive as its own HTTP service: metadata in its own PostgreSQL database, bytes in its own S3-compatible bucket,
 malware scan, Office renditions, SVG sanitising, ingest and maintenance. Hosts reach it through the client
-`mgamadeus/ddd-clouddrive` 0.10 (skill `ddd-module-clouddrive-specialist`). `docs/api.md` is the API (routes, access,
+`mgamadeus/ddd-clouddrive` 0.11 (skill `ddd-module-clouddrive-specialist`). `docs/api.md` is the API (routes, access,
 tokens, data shapes, semantics; twin `docs/openapi.yaml`), `docs/operations.md` the operations sheet, `AGENTS.md` the
 code rules, [references/code-map.md](references/code-map.md) the classes.
 
@@ -35,7 +35,8 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
 4. **Per release, schema first (binding):** build the new image, run `app:drive:schema:apply --dryRun`, then
    `app:drive:schema:apply`, both **with the new image** (direct host, database owner); only then switch the
    deployments. Reversed, every list answers 500 from 0.2.0 on (the ICU collation `drive_natural` of the list order
-   does not exist yet). Operations sheet › Rollout / Upgrade.
+   does not exist yet), and from 0.3.0 every version read and write fails (the columns `DriveFileVersions.trashedAt` /
+   `trashedByPrincipalKey` do not exist yet). Operations sheet › Rollout / Upgrade.
 5. Start the consumers and the `drive-maintain` loop of `config/system/workers.yaml` (fixed replicas).
 6. Hand each host its credential, `hostId` and `kid`; its context public key goes into `CLOUDDRIVE_SERVER_CONTEXT_KEYS`.
 7. No ingress. Network policy admits the host's pods, the sandbox transfer proxy and monitoring to 8080. A host in
@@ -43,7 +44,7 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
 8. Host configuration files (`settings.php`, `spaceKinds.php`, `typePolicies.php`) are mounted read-only into
    `app/config/app/CloudDrive/Server/`; a mounted file replaces the package file of the same name whole.
 
-**As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client 0.10.2 and Core
+**As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client 0.11.3 and Core
 3.53.2). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
 import the package's `config/services.yaml` (client class → server class map; without it `newInstance()` builds the
 client class). Copy from `app/config/`: `app/Base/Repo/database.php` (the whole `excludedTables` list: a module cannot
@@ -62,16 +63,17 @@ ignored by the diff, never dropped.
 
 | Topic | Where / what |
 |---|---|
-| Upgrade | new image → `app:drive:schema:apply --dryRun` → `app:drive:schema:apply` (new image) → only then the deployments; additive and idempotent (0.2.0: collation `drive_natural`, table `DriveArchives`, index `DriveNodes (driveSpaceId, createdByPrincipalKey)`) |
+| Upgrade | new image → `app:drive:schema:apply --dryRun` → `app:drive:schema:apply` (new image) → only then the deployments; additive and idempotent (0.2.0: collation `drive_natural`, table `DriveArchives`, index `DriveNodes (driveSpaceId, createdByPrincipalKey)`; 0.3.0: nullable `DriveFileVersions.trashedAt` / `trashedByPrincipalKey`, index `DriveFileVersions (driveSpaceId, trashedAt)`) |
 | Probes | `GET /healthz`, `GET /readyz` (database), JSON through nginx and FPM, no credential |
 | Metrics | `GET /metrics` (L4): Prometheus text, credential without context (READ_ONLY is enough); queues incl. `drive_failed`, scanner up and signature age, stale transfers |
 | Status | `GET /api/drive/system/status` (L1): credential plus SYSTEM context (the host's health section) |
 | Release | `X-App-Release` on every PHP answer (`APP_RELEASE`, `dev` without one) |
 | Workers | `drive_ingest` (2), `drive_ingest_bulk` (1), `drive_render` (1), `drive_transfer` (1), loop `drive-maintain` every 900 s; `app:workers:check` reads the list |
-| Maintenance | `app:drive:maintain [--dryRun]`: trash, retention, rescans, blob and upload-attempt sweep, multipart aborts, operation keys, contexts, stale transfers, expired ZIP downloads (`DriveArchives`) |
+| Maintenance | `app:drive:maintain [--dryRun]`: trash (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (`keptVersions`, `versionRetentionDays`; never a trashed version), rescans, blob and upload-attempt sweep, multipart aborts, operation keys, contexts, stale transfers, expired ZIP downloads (`DriveArchives`) |
 | Lists | C1 / C3 orders `name` (natural, `drive_natural`), `created`, `updated`, `size`, `kind`, `extension`, `status`, `uploader`; filters `families` (incl. CODE, AUDIO; between TEXT and CODE the extension decides over a textual type, so `notes.md` sniffed as `text/html` is TEXT: `DriveFileFamily`, SQL and items agree), `updatedFrom` / `updatedTo`, `uploadedBy`; C18 uploaders, C19 file counts per family; `recursive` with `folderNodeId` = the folder's subtree; `includeSystem` (`work/`) honoured for every caller, not given = shown only with MANAGE (`docs/api.md` 4.8) |
 | ZIP downloads | E5 / K18 prepare a `DriveArchives` row, E6 the host's delivery, E7 streams the stored ZIP (exact `Content-Length`); limits `archives` of `CloudDrive.Server.settings` (`maxFiles` 5000, `maxTotalBytes` 10 GiB, `maxSelection` 500, `lifetimeSeconds` 900); left-out files in `_not-included.txt` (`docs/api.md` 4.9) |
 | Copy and bulk | G6 copies files and folders (`DriveNodeCopiesService`; same space shares the released blob, another space copies, scans and charges quota); every bulk and transfer skip carries `reasonCode` (`docs/api.md` › G, the codes below the table) |
+| Trash | C5 one space's trashed nodes; C20 `GET /trash` (`DriveTrashAcrossSpacesService`) the trash over every readable space (or `spaceIds`, ≤ 500, `isCut` beyond): nodes and trashed versions in one list, newest first, keyset cursor `k:` (anything else 400 `INVALID_CURSOR`), per space count, WRITE / MANAGE right and retention; a partner sees only its spaces. Versions: D6 puts an older version of a live file in the trash (never the current, newest or a pending one: 400 `VERSION_IS_CURRENT` / `VERSION_IS_LATEST` / `VERSION_IS_PENDING`; compare and set), D7 restores it under its number (not as current), D8 lists them, D9 purges them (MANAGE; blobs swept at once), G5 takes them after the nodes (`versionCount`). D1 leaves them out with `isTrashable` / `trashRefusalCode`; D2 400 `VERSION_TRASHED`, E1–E3 404; quota counts them as trash; events `VERSION_TRASHED` / `VERSION_RESTORED` / `VERSION_PURGED`; L2 `versionTrashEnabled`, `trashAcrossSpacesEnabled` (`docs/api.md` › C20, D6–D9) |
 | Restore | the epoch is `<system identifier>.<timeline>.<restore generation>`: another cluster and a failover change it by themselves; database restored in place: `app:drive:feed:new-epoch --reason=…` (hosts' cursors answer 409 `CURSOR_FROM_OTHER_EPOCH`, they start over); bucket older than the database: `app:drive:reconcile [--apply]` |
 | Secret rotation | `CLOUDDRIVE_SERVER_TOKEN_SECRET=<new>,<old>` (first signs, all verify), after the longest token lifetime `<new>` alone; credentials and `kid`s: add the new entry, remove the old one |
 | Pooler | PgBouncer transaction mode works: no session `SET`, only transaction advisory locks, Doctrine transport without NOTIFY |
@@ -80,11 +82,12 @@ ignored by the diff, never dropped.
 
 ## Relationship to the client
 
-The client `mgamadeus/ddd-clouddrive` 0.10 holds the entity classes and every host-side part (service client, call
+The client `mgamadeus/ddd-clouddrive` 0.11 holds the entity classes and every host-side part (service client, call
 context provider, outbox, feed consumer, mirror tables of connected drives, screens, agent part). This package requires
-0.10.2 or later: the client entity's validation is the service's, and only from 0.10.1 it checks `importSourceName` /
+0.11.3 or later: the client entity's validation is the service's, and only from 0.10.1 it checks `importSourceName` /
 `importProvider` by their form (`DriveFileVersion::IMPORT_NAME_PATTERN`), so a write naming any host file source or
-connection provider passes. This package derives
+connection provider passes; from 0.11.3 `DriveFileVersion` carries `trashedAt` / `trashedByPrincipalKey` (the version
+trash). This package derives
 each persisted client entity under `Entities\Server\` and binds it to the service's database; no class is shipped by
 both packages (`tests/ModuleNamespacesTest`). A host on client 0.9 moves its drive into a fresh service with
 the import below (the host's side: client README › "Upgrade from 0.9"). A fresh service starts with an empty database.
@@ -144,6 +147,10 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | E7 answers 404 | the prepared archive expired (`archives.lifetimeSeconds`, 900 s) and `app:drive:maintain` deleted it: prepare it again (E5) |
 | a bulk or copy skip says `NOT_RELEASED` / `BLOCKED` | `NOT_RELEASED`: upload or scan still running, retry later; `BLOCKED`: the scan found malware or the type rules refused it, the file never becomes copyable as is |
 | `.md` / `.txt` files listed as CODE | a service of 0.2.0 or older: the sniffed code type (`text/html`, `text/x-shellscript`, `application/json` …) won over the extension; later releases let the extension decide between TEXT and CODE (derived at read time, no data change) |
+| D6 answers 400 `VERSION_IS_CURRENT`, `VERSION_IS_LATEST` or `VERSION_IS_PENDING` | only an older version of a live file goes into the trash: never the one the file shows, its newest, or one newer than the shown one still waiting for its release; D1's `trashRefusalCode` names the reason before the call |
+| D2 answers 400 `VERSION_TRASHED`, E1–E3 404 for a `versionId` | the version is in the trash on its own: D7 puts it back into the history first |
+| C20 answers 400 `INVALID_CURSOR` | the cursor is not a `k:` keyset cursor of C20 (an offset cursor of C5 / D8, or altered): start without a cursor |
+| version histories, uploads and the maintenance fail right after a rollout to 0.3.0, `trashedAt` missing in the log | the deployments switched before `app:drive:schema:apply` of 0.3.0: run the apply with the new image now |
 | `work/` folders appear or vanish in lists | `includeSystem`: false hides system nodes for every caller, true shows them, not given only a caller with MANAGE sees them |
 | 401 `CONTEXT_INVALID` | signature, `kid` or `cb` wrong; `CONTEXT_ISSUER_MISMATCH` only after a valid signature |
 | 401 `CREDENTIAL_*` | the credential's SHA-256 (no trailing newline) is not in `CLOUDDRIVE_SERVER_CREDENTIALS` |

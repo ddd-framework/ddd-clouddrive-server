@@ -25,7 +25,7 @@
   `isTrashable` / `trashRefusalCode`; content (E1–E3) and D2 refuse a trashed version. The quota counts them as trash
   until they are purged. Change events `VERSION_TRASHED`, `VERSION_RESTORED`, `VERSION_PURGED` (activity and feed;
   `driveFileVersionId`). Needs `mgamadeus/ddd-clouddrive` with `DriveFileVersion::$trashedAt` /
-  `$trashedByPrincipalKey`. **Upgrade (additive DDL): run `app:drive:schema:apply --dryRun` with the new image, then
+  `$trashedByPrincipalKey` (`^0.11.3`). **Upgrade (additive DDL): run `app:drive:schema:apply --dryRun` with the new image, then
   `app:drive:schema:apply`, before its deployments switch** (two nullable columns and the index
   `(driveSpaceId, trashedAt)` on `DriveFileVersions`).
 

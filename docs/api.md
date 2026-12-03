@@ -7,7 +7,7 @@ prose here wins on any difference. Operation of the image: [`operations.md`](ope
 
 ## Summary
 
-- **96 routes in 12 groups** (see "Routes"): contexts 1, spaces 4, nodes/lists/search 19, versions 5, content 7,
+- **101 routes in 12 groups** (see "Routes"): contexts 1, spaces 4, nodes/lists/search 20, versions 9, content 7,
   upload 8, bulk 6, transfer 4, working copies 19, change feed 1, system API 18, status, settings, probes and metrics 4.
 - **Two credentials on every JSON call:** the host's service credential (`Authorization: Bearer`, normal or read-only)
   and a call context the host signs (`X-Drive-Context`, EdDSA JWS, at most 60 s, bound to the call, modes USER and
@@ -236,7 +236,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | B3 | `POST /spaces/{driveSpaceId}/settings` | U/S, M | `DriveSpaceSettingsRequestDto` → `DriveSpaceGetResponseDto` | yes | 403 no MANAGE; 400 out of range |
 | B4 | `POST /spaces/query` | U/S | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | readable spaces by `driveSpaceIds` (≤ 5000), `spaceKeys` or `spaceKind`, with usage |
 
-### C. Nodes, lists, search (18)
+### C. Nodes, lists, search (20)
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
@@ -265,8 +265,8 @@ not "unknown or not readable": the file is listed and readable, its content cann
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
-| D1 | `GET /nodes/{driveNodeId}/versions` | U/S, R | `DriveNodeGetRequestDto` → `DriveFileVersionsGetResponseDto` | – | ≤ 500; names filled by the client |
-| D2 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/restore` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 not restorable (blocked, pending) |
+| D1 | `GET /nodes/{driveNodeId}/versions` | U/S, R | `DriveNodeGetRequestDto` → `DriveFileVersionsGetResponseDto` | – | ≤ 500; names filled by the client; versions in the trash on their own (D6) left out; per version `isTrashable` and `trashRefusalCode` (`VERSION_IS_CURRENT`, `VERSION_IS_LATEST`, `VERSION_IS_PENDING`, no write right, locked by a transfer; null when D6 would accept it) |
+| D2 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/restore` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 not restorable (blocked, pending); 400 `VERSION_TRASHED` (in the trash on its own: D7 first) |
 | D3 | `POST /versions/{driveFileVersionId}/rescan` | U/S, W | `DriveVersionRescanRequestDto` → `DriveVersionRescanResponseDto` | yes | |
 | D4 | `GET /nodes/{driveNodeId}/bytes` | U/S, R | `DriveNodeBytesGetRequestDto` → `application/octet-stream` | – | released current or named version, at most `maxBytes`; 404 not released; 404 `CONTENT_TOO_LARGE` (larger than `maxBytes`, nothing read); 404 `CONTENT_OBJECT_MISSING` (the released blob has no object in the store: a restore or an object import that has not reached it); records READ_BY_AGENT when `recordsAgentRead`, never under a READ_ONLY credential (it writes nothing) |
 | D5 | `POST /versions/query` | U/S, R | `DriveVersionsQueryRequestDto` → `DriveFileVersionStatesResponseDto` | – | versions by id (≤ 500) across nodes and spaces, each with `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt`; versions of spaces the caller cannot read are left out; optional `driveSpaceId` narrows |
@@ -275,11 +275,19 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | D8 | `GET /spaces/{driveSpaceId}/trash/versions` | U/S, R | `DriveTrashGetRequestDto` → `DriveTrashedVersionsGetResponseDto` | – | versions of live files in the trash on their own, most recently trashed first: file name and path, version number and date, `trashedByPrincipalKey`, `purgeAfter` (trash retention of the space); offset pages, `nextCursor` only when a next entry exists |
 | D9 | `POST /spaces/{driveSpaceId}/versions/purge` | U/S, M | `DriveVersionsBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 trashed versions for good (`versionCount`; `skipped` carries version ids: NOT_FOUND, NOT_TRASHED); the space's unreferenced blobs are swept at once (quota free); VERSION_PURGED each |
 
+A version in the trash on its own (D6) stays out of D1, E1–E3 answer 404 for it and D2 400 `VERSION_TRASHED`, until D7
+puts it back; its file stays live. It counts in the space's quota as trash (`trashedBytes`) until it is purged: by D9, by G5 (after the
+trashed nodes), or by `app:drive:maintain` after the space's `trashRetentionDays`. The version retention
+(`keptVersions`, `versionRetentionDays`) never purges a trashed version; it leaves it to the trash. A version restored
+from the trash meanwhile is never purged (the purge deletes only while `trashedAt` is still set). Events
+`VERSION_TRASHED`, `VERSION_RESTORED`, `VERSION_PURGED` (3.3). L2 `versionTrashEnabled` tells a client that D6–D9
+exist.
+
 ### E. Content (7)
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
-| E1 | `GET /nodes/{driveNodeId}/content` | U/S, R | `DriveContentGetRequestDto` → `DriveContentGrantResponseDto` | – | 404 not released / no rendition; 400 purpose; `grant.url` empty (the client mints the host URL) |
+| E1 | `GET /nodes/{driveNodeId}/content` | U/S, R | `DriveContentGetRequestDto` → `DriveContentGrantResponseDto` | – | 404 not released / no rendition; 404 a `versionId` in the trash on its own (also E2, E3); 400 purpose; `grant.url` empty (the client mints the host URL) |
 | E2 | `GET /nodes/{driveNodeId}/rendition` | U/S, R | `DriveRenditionGetRequestDto` → `DriveRenditionResponseDto` | – | 400 not an Office file; `grant.url` empty |
 | E3 | `POST /deliveries` | U/S, R | `DriveContentDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: same checks as E1 under the current context; answers the internal path `/drive-content/deliveries?token=…` (60 s, bound to the calling host), which the host streams or hands to its nginx (1.7); 403 / 404 as E1 |
 | E4 | `GET`/`HEAD /drive-content/deliveries?token=` | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only) |

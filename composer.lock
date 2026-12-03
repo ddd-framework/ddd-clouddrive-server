@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "7b54dd0427190cd18c77167f59936fc2",
+    "content-hash": "d51abb2b8d7576cd1279654ea7d8bada",
     "packages": [
         {
             "name": "async-aws/core",
@@ -2898,16 +2898,16 @@
         },
         {
             "name": "mgamadeus/ddd",
-            "version": "3.53.3",
+            "version": "3.53.4",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd.git",
-                "reference": "1a6f93127109fbeff72928c8df722225a836af2e"
+                "reference": "33a215acdd74cf2fd52acd1ac63eeba1b1eb5875"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/1a6f93127109fbeff72928c8df722225a836af2e",
-                "reference": "1a6f93127109fbeff72928c8df722225a836af2e",
+                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/33a215acdd74cf2fd52acd1ac63eeba1b1eb5875",
+                "reference": "33a215acdd74cf2fd52acd1ac63eeba1b1eb5875",
                 "shasum": ""
             },
             "require": {
@@ -3003,20 +3003,20 @@
                 "issues": "https://github.com/ddd-framework/ddd/issues",
                 "source": "https://github.com/ddd-framework/ddd"
             },
-            "time": "2026-12-03T07:19:30+00:00"
+            "time": "2026-12-03T11:59:42+00:00"
         },
         {
             "name": "mgamadeus/ddd-clouddrive",
-            "version": "0.10.2",
+            "version": "0.11.3",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "f6a5e9501b67c851e1924cb5f636143e55791165"
+                "reference": "0bb728351121df0f34258ff41090d434b8e2d91e"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/f6a5e9501b67c851e1924cb5f636143e55791165",
-                "reference": "f6a5e9501b67c851e1924cb5f636143e55791165",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/0bb728351121df0f34258ff41090d434b8e2d91e",
+                "reference": "0bb728351121df0f34258ff41090d434b8e2d91e",
                 "shasum": ""
             },
             "require": {
@@ -3027,15 +3027,15 @@
             },
             "conflict": {
                 "mgamadeus/ddd-agent-browser": "<0.7.0",
-                "mgamadeus/ddd-agents": "<0.13.0"
+                "mgamadeus/ddd-agents": "<0.15.0"
             },
             "require-dev": {
-                "mgamadeus/ddd-agents": "^0.14.0",
+                "mgamadeus/ddd-agents": "^0.15.0",
                 "phpunit/phpunit": "^9.5"
             },
             "suggest": {
                 "mgamadeus/ddd-agent-browser": "^0.7.0 — with ddd-agents: files that leave the agent's browser land in the own drive (CloudDriveBrowserFileSinkService)",
-                "mgamadeus/ddd-agents": "^0.13.0 — mounts drive spaces into the agent workspace, an own drive per agent space, the drive tools and widgets, the agent reads documents of the drive (^0.3.14: the drive in the chat canvas; ^0.5.0: the drive takes part in app:agent:check-installation; ^0.11.0: external drives of agent connections; ^0.12.0: Google Drive roots and the Agent.Files base tools over every drive; ^0.13.0: provider item ids, rename and move on connected drives)",
+                "mgamadeus/ddd-agents": "^0.15.0 — mounts drive spaces into the agent workspace, an own drive per agent space, the drive tools and widgets, the agent reads documents of the drive (^0.3.14: the drive in the chat canvas; ^0.5.0: the drive takes part in app:agent:check-installation; ^0.11.0: external drives of agent connections; ^0.12.0: Google Drive roots and the Agent.Files base tools over every drive; ^0.13.0: provider item ids, rename and move on connected drives; ^0.15.0: drive item ownership, copy batches, agent finder paths)",
                 "mgamadeus/ddd-clouddrive-server": "The drive service this client calls (deployed on its own, reference kernel and image in that package)"
             },
             "type": "library",
@@ -3061,9 +3061,9 @@
             "homepage": "https://github.com/ddd-framework/ddd-clouddrive",
             "support": {
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
-                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v0.10.2"
+                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v0.11.3"
             },
-            "time": "2026-12-02T21:11:53+00:00"
+            "time": "2026-12-03T16:01:55+00:00"
         },
         {
             "name": "mockery/mockery",

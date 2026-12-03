@@ -9,7 +9,7 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
 
 | Where | What |
 |---|---|
-| `src/Presentation/Api/Server/CloudDrive/` | the 96 routes (`Drive*Controller`), DTOs, `Security/` (credentials, EdDSA context, operation keys, byte-route attribute, log redaction) |
+| `src/Presentation/Api/Server/CloudDrive/` | the 101 routes (`Drive*Controller`), DTOs, `Security/` (credentials, EdDSA context, operation keys, byte-route attribute, log redaction) |
 | `src/Domain/CloudDrive/Entities/Server/` | server entities and value objects (derived from the client's, `Server` in every layer) |
 | `src/Domain/CloudDrive/Repo/DB/Server/` | repositories and shipped Doctrine models |
 | `src/Domain/CloudDrive/Services/Server/` | the services (spaces, nodes and lists, node copies, ZIP downloads, versions, blobs, working copies, changes/feed and its epoch, transfers, maintenance, reconcile, import of a 0.9 drive and its objects) |
@@ -52,7 +52,7 @@ exceptions). Plain `php`, never `bin/php`; target PHP 8.3.
 
 ## The client
 
-`mgamadeus/ddd-clouddrive` 0.10 (floor 0.10.2) holds the entity classes and the host side; no class is shipped by both
+`mgamadeus/ddd-clouddrive` 0.11 (floor 0.11.3) holds the entity classes and the host side; no class is shipped by both
 packages (`tests/ModuleNamespacesTest`, its list of pending duplicates is empty and only shrinks). A change of a shared entity
 lands in the client first; the server class repeats the client class's attributes (`ServerEntityParityTest`).
 

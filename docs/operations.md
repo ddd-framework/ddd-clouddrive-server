@@ -21,7 +21,10 @@ Never the deployments first. The new code may use what only the new schema step 
 `app:drive:schema:apply` of 0.2.0 has created that collation **every list answers 500**. In one rollout done the other
 way round, every list answered 500 for about two and a half minutes, from the switch to the apply. The apply is
 additive and idempotent: running it while the old deployments still serve does not disturb them (0.2.0 adds the
-collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (driveSpaceId, createdByPrincipalKey)`).
+collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (driveSpaceId, createdByPrincipalKey)`;
+0.3.0 the nullable columns `DriveFileVersions.trashedAt` / `trashedByPrincipalKey` and the index
+`DriveFileVersions (driveSpaceId, trashedAt)`: from 0.3.0 every read and write of a version uses these columns, so
+version histories, uploads, ingest and the maintenance fail until the apply has added them).
 A destructive step always needs `--allowDestructive`.
 
 ## Environment of the service
@@ -184,7 +187,7 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   the diff, never dropped: a database created before stays as it is until someone drops those tables by hand.
 - Tables of 0.2.0: `DriveArchives` (prepared ZIP downloads, E5 / K18; expired rows deleted by `app:drive:maintain`)
   and the index `DriveNodes (driveSpaceId, createdByPrincipalKey)` (C18, the `uploadedBy` filter), both additive.
-- Columns of the next release: `DriveFileVersions.trashedAt`, `DriveFileVersions.trashedByPrincipalKey` (nullable) and
+- Columns of 0.3.0: `DriveFileVersions.trashedAt`, `DriveFileVersions.trashedByPrincipalKey` (nullable) and
   the index `DriveFileVersions (driveSpaceId, trashedAt)` (versions in the trash on their own, D6–D9), additive:
   `app:drive:schema:apply --dryRun` with the new image shows exactly these, then apply, then switch the deployments.
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
@@ -430,8 +433,8 @@ versioning.
 **Image and lock.** The image installs exactly the committed `composer.lock` (`composer install --no-dev`). The lock is
 resolved on the image's own PHP 8.3 and extensions: `docker build --target lock-file --output type=local,dest=. .`
 writes it into the checkout; it is renewed and committed with every release (the Core and client versions it holds
-must be on Packagist; Core at least 3.53.2, the client at least 0.10.2; from 0.10.1 the client's entity checks the import origin of a write by
-its form).
+must be on Packagist; Core at least 3.53.2, the client at least 0.11.3; from 0.10.1 the client's entity checks the import origin of a write by
+its form, from 0.11.3 it carries `DriveFileVersion::$trashedAt` / `$trashedByPrincipalKey` of the version trash).
 
 **Host configuration.** The package's defaults live in `config/app/CloudDrive/Server/` (`settings.php`,
 `spaceKinds.php`, `typePolicies.php`). The kernel's `app/config/app/CloudDrive/Server/` is versioned empty (`.gitkeep`)
