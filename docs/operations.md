@@ -146,7 +146,9 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
 - `app:drive:schema:apply` (idempotent; `--dryRun` prints and keeps nothing: the ensure statements and the diff run
   in one transaction that is rolled back, so it works on an empty database too): the extensions `pg_trgm` and `unaccent` (both trusted:
   the database owner creates them, **no superuser**; a pre-created extension is left alone), the ICU collation
-  `ddd_ci_ai`, the `ddd_*` functions and text search configurations, the entity tables by Core's schema diff (adds and
+  `ddd_ci_ai` and the service's own `drive_natural` (`und-u-ks-level1-kn-true`, deterministic: the natural name order of
+  the lists, no column, no backfill; **run the apply with the new image before its deployments switch**: from the
+  release with list orders on, every list query uses `COLLATE "drive_natural"` and answers 500 until it exists), the `ddd_*` functions and text search configurations, the entity tables by Core's schema diff (adds and
   changes only; a drop needs `--allowDestructive`), the Messenger table `messenger_messages`. No `vector`, `postgis`,
   `vectorscale`, `pg_stat_statements` (Core's full list; the drive needs none). Proved on PostgreSQL 18 as a
   non-superuser owner of a fresh `template0` database, through PgBouncer. Run as a superuser, Core's diff apply also
@@ -397,6 +399,8 @@ versioning.
 | token `maxTokenLength` / `maxFileNameLength` | 4096 / 255 |
 | clamd `unreachableRetrySeconds` / `maxSignatureAgeHours` | 60 / 72 |
 | nginx `client_max_body_size` | 64 MiB (one part) |
+| `archives.maxFiles` / `maxTotalBytes` (env `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `CLOUDDRIVE_ARCHIVE_MAX_BYTES`) | 5000 / 10 GiB per ZIP download |
+| `archives.maxSelection` / `lifetimeSeconds` / `skippedListFileName` | 500 / 900 s / `_not-included.txt` |
 
 **Image and lock.** The image installs exactly the committed `composer.lock` (`composer install --no-dev`). The lock is
 resolved on the image's own PHP 8.3 and extensions: `docker build --target lock-file --output type=local,dest=. .`

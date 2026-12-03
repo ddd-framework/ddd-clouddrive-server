@@ -11,6 +11,8 @@ use DDD\Domain\CloudDrive\Entities\Blobs\DriveContentTypeBackfillResult;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeBulkResult;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeBulkSkipWithCode;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeSkipReason;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeCounts;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
@@ -99,14 +101,14 @@ class DriveMaintenanceService extends Service
 
     /**
      * Operation keys past their retention (`operations.retentionDays`, 7) and registered call contexts past their
-     * expiry are deleted (docs/api.md 4.2, A1).
+     * expiry are deleted (docs/api.md 4.2, A1), and prepared archives past theirs (E5).
      *
      * @return string[]
      */
     public function deleteExpiredOperationsAndContexts(bool $isDryRun): array
     {
         if ($isDryRun) {
-            return ['operation keys and registered contexts past their time: deleted on a real run'];
+            return ['operation keys, registered contexts and prepared archives past their time: deleted on a real run'];
         }
         /** @var DriveOperationsService $driveOperationsService */
         $driveOperationsService = DDDService::instance()->getService(DriveOperationsService::class);
@@ -120,6 +122,12 @@ class DriveMaintenanceService extends Service
         $deletedContextCount = $driveCallContextsService->deleteExpiredContexts();
         if ($deletedContextCount > 0) {
             $resultLines[] = sprintf('registered call contexts: %d expired deleted', $deletedContextCount);
+        }
+        /** @var DriveArchivesService $driveArchivesService */
+        $driveArchivesService = DDDService::instance()->getService(DriveArchivesService::class);
+        $deletedArchiveCount = $driveArchivesService->deleteExpiredArchives();
+        if ($deletedArchiveCount > 0) {
+            $resultLines[] = sprintf('prepared archives: %d expired deleted', $deletedArchiveCount);
         }
         return $resultLines;
     }
@@ -762,14 +770,14 @@ class DriveMaintenanceService extends Service
         $trashedNodes = new DriveNodes();
         foreach ($driveNodeIds as $driveNodeId) {
             $driveNode = $this->getDriveNodesService()->findNodeOfSpace($driveSpace, $driveNodeId);
-            $skipReason = match (true) {
-                $driveNode === null => 'not found in this space',
-                !$driveNode->isTrashed() => 'not in the trash',
-                $driveNode->trashedWithNodeId !== null => 'trashed with its folder: purge the folder',
-                default => $this->findPurgeBlockReason($driveNode),
+            $skip = match (true) {
+                $driveNode === null => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_FOUND, 'not found in this space'),
+                !$driveNode->isTrashed() => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_TRASHED, 'not in the trash'),
+                $driveNode->trashedWithNodeId !== null => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_TRASHED_WITH_FOLDER, 'trashed with its folder: purge the folder'),
+                default => $this->findPurgeBlock($driveNode),
             };
-            if ($skipReason !== null) {
-                $driveNodeBulkResult->addSkip($driveNodeId, $skipReason);
+            if ($skip !== null) {
+                DriveNodeBulkSkipWithCode::addTo($driveNodeBulkResult->skipped, $driveNodeId, $skip->reasonCode, $skip->reason);
                 continue;
             }
             $trashedNodes->add($driveNode);
@@ -796,9 +804,9 @@ class DriveMaintenanceService extends Service
                 $driveNodeBulkResult->hasMore = true;
                 break;
             }
-            $purgeBlockReason = $this->findPurgeBlockReason($trashedNode);
-            if ($purgeBlockReason !== null) {
-                $driveNodeBulkResult->addSkip((int)$trashedNode->id, $purgeBlockReason);
+            $purgeBlock = $this->findPurgeBlock($trashedNode);
+            if ($purgeBlock !== null) {
+                DriveNodeBulkSkipWithCode::addTo($driveNodeBulkResult->skipped, (int)$trashedNode->id, $purgeBlock->reasonCode, $purgeBlock->reason);
                 continue;
             }
             $trashedNodesToPurge->add($trashedNode);
@@ -827,14 +835,14 @@ class DriveMaintenanceService extends Service
         try {
             foreach (DriveNodesService::normalizeBulkNodeIds($driveNodeIds) as $driveNodeId) {
                 $driveNode = $this->getDriveNodesService()->find($driveNodeId, false);
-                $skipReason = match (true) {
-                    !$driveNode instanceof DriveNode => 'not found',
-                    $driveNode->isRoot() => 'the root folder of a space is erased with its space',
-                    $driveNode->trashedWithNodeId !== null => 'trashed with its folder: purge the folder',
-                    default => $this->findPurgeBlockReason($driveNode),
+                $skip = match (true) {
+                    !$driveNode instanceof DriveNode => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_FOUND, 'not found'),
+                    $driveNode->isRoot() => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_ROOT_FOLDER, 'the root folder of a space is erased with its space'),
+                    $driveNode->trashedWithNodeId !== null => DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_TRASHED_WITH_FOLDER, 'trashed with its folder: purge the folder'),
+                    default => $this->findPurgeBlock($driveNode),
                 };
-                if ($skipReason !== null) {
-                    $driveNodeBulkResult->addSkip($driveNodeId, $skipReason);
+                if ($skip !== null) {
+                    DriveNodeBulkSkipWithCode::addTo($driveNodeBulkResult->skipped, $driveNodeId, $skip->reasonCode, $skip->reason);
                     continue;
                 }
                 $nodesBySpaceId[(int)$driveNode->driveSpaceId][] = $driveNode;
@@ -908,6 +916,15 @@ class DriveMaintenanceService extends Service
      */
     public function findPurgeBlockReason(DriveNode $driveNode, ?int $ownDriveTransferId = null): ?string
     {
+        return $this->findPurgeBlock($driveNode, $ownDriveTransferId)?->reason;
+    }
+
+    /**
+     * {@see findPurgeBlockReason()} with its code: `HOLDS_LIVE_NODE` or `LOCKED` ({@see DriveNodeBulkSkipWithCode})
+     * (null when nothing blocks the purge)
+     */
+    public function findPurgeBlock(DriveNode $driveNode, ?int $ownDriveTransferId = null): ?DriveNodeSkipReason
+    {
         $tableName = DBDriveNodeModel::getTableName();
         $row = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
             'WITH RECURSIVE "subtree" AS (
@@ -925,9 +942,9 @@ class DriveMaintenanceService extends Service
             return null;
         }
         if ($driveNode->isTrashed() && $row['hasLiveNode']) {
-            return 'holds a live node that is not in the trash: move it out first';
+            return DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_HOLDS_LIVE_NODE, 'holds a live node that is not in the trash: move it out first');
         }
-        return $row['hasForeignLock'] ? 'held by a transfer until it is finalized' : null;
+        return $row['hasForeignLock'] ? DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_LOCKED, 'held by a transfer until it is finalized') : null;
     }
 
     /** Deletes a node (a folder with everything below it) and its versions; their blobs are swept when unreferenced */

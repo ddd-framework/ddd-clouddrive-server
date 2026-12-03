@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
+use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveArchiveToken;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveDeliveryToken;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveUploadToken;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveWorkingCopyToken;
@@ -38,6 +39,9 @@ class DriveContentTokensService extends Service
     public const string KIND_UPLOAD = 'upload';
 
     public const string KIND_WORKING_COPY = 'workingCopy';
+
+    /** @var string A prepared ZIP archive (E6/E7): names only the archive row, never a list of files */
+    public const string KIND_ARCHIVE = 'archive';
 
     /** Context of the key derivation: `<prefix>:<kind>` */
     public const string KEY_CONTEXT_PREFIX = 'ddd-clouddrive-server-token-v1';
@@ -170,6 +174,32 @@ class DriveContentTokensService extends Service
         $driveWorkingCopyToken->expiresAt = $payload['e'];
         $driveWorkingCopyToken->hostId = is_string($payload['h'] ?? null) ? $payload['h'] : null;
         return $driveWorkingCopyToken->isExpired($now) ? null : $driveWorkingCopyToken;
+    }
+
+    /**
+     * @throws DriveServiceBadRequestException
+     * @throws InternalErrorException
+     */
+    public function createArchiveToken(DriveArchiveToken $driveArchiveToken): string
+    {
+        return $this->sign(self::KIND_ARCHIVE, ['a' => $driveArchiveToken->driveArchiveId, 'e' => $driveArchiveToken->expiresAt]);
+    }
+
+    /**
+     * The archive token, or null for a forged, altered or malformed one, or one of another host. An expired one is
+     * answered too (`isExpired()` true): the caller refuses it with `TOKEN_EXPIRED`.
+     */
+    public function readArchiveToken(string $token): ?DriveArchiveToken
+    {
+        $payload = $this->verify(self::KIND_ARCHIVE, $token);
+        if ($payload === null || !is_int($payload['a'] ?? null) || !is_int($payload['e'] ?? null)) {
+            return null;
+        }
+        $driveArchiveToken = new DriveArchiveToken();
+        $driveArchiveToken->driveArchiveId = $payload['a'];
+        $driveArchiveToken->expiresAt = $payload['e'];
+        $driveArchiveToken->hostId = is_string($payload['h'] ?? null) ? $payload['h'] : null;
+        return $driveArchiveToken;
     }
 
     /** The path of a delivery on the service (internal; the host proxies it by `X-Accel-Redirect` or streams it) */

@@ -7,7 +7,7 @@ info:
     /api/drive are reached server to server by the host with its service credential and a signed call context; byte routes below /drive-content are internal too (bytes always pass the host''s backend) and take the service credential plus the token of their purpose: the delivery token in the query
     parameter `token`, the upload and working-copy tokens in the header X-Drive-Token; callers are the host''s PHP, the host''s nginx (X-Accel-Redirect) and the sandbox
     runner''s transfer proxy. x-drive-mode names the allowed context modes (USER, SYSTEM, token, none); x-drive-operation-key says whether X-Drive-Operation-Key is
-    required. 88 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (90 operations).'
+    required. 95 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (97 operations).'
 servers:
 - url: http://{serviceHost}:8080
   variables:
@@ -205,11 +205,13 @@ paths:
         required: false
         schema:
           type: boolean
+        description: System nodes (work/ folders); not given, a caller with MANAGE sees them; false hides them for everyone
       - name: recursive
         in: query
         required: false
         schema:
           type: boolean
+        description: Every matching node below folderNodeId (its subtree, not the folder itself), without folderNodeId of the whole space
       - name: query
         in: query
         required: false
@@ -237,12 +239,42 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: families
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; unknown 400'
+      - name: updatedFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: updatedTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: uploadedBy
+        in: query
+        required: false
+        schema:
+          type: string
+        description: A principal key (C18); only nodes it created
+      - name: uploaderOrder
+        in: query
+        required: false
+        schema:
+          type: string
+        description: With orderBy=uploader, comma list of principal keys in the order of their names (at most 500; the client sends it)
       - name: orderBy
         in: query
         required: false
         schema:
           type: string
-        description: name, created, size
+        description: name (natural, case and accents ignored), created, updated, size, kind, extension, status, uploader; folders first, the id last
       - name: orderDirection
         in: query
         required: false
@@ -288,6 +320,7 @@ paths:
         required: false
         schema:
           type: boolean
+        description: System nodes (work/ folders); not given, a caller with MANAGE sees them; false hides them for everyone
       responses:
         '200':
           description: OK
@@ -384,6 +417,36 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: families
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; unknown 400'
+      - name: updatedFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: updatedTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: uploadedBy
+        in: query
+        required: false
+        schema:
+          type: string
+        description: A principal key (C18); only nodes it created
+      - name: uploaderOrder
+        in: query
+        required: false
+        schema:
+          type: string
+        description: With orderBy=uploader, comma list of principal keys in the order of their names (at most 500; the client sends it)
       - name: orderBy
         in: query
         required: false
@@ -1345,6 +1408,272 @@ paths:
       security:
       - serviceCredential: []
         deliveryToken: []
+  /api/drive/spaces/{driveSpaceId}/uploaders:
+    get:
+      operationId: listDriveUploaders
+      summary: C18 DriveUploaders List
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: Who created the live nodes of the space, of a folder's children or (recursive) of its subtree; most nodes first, at most 500 with isTruncated; name null (the client fills it)
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: folderNodeId
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: recursive
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: includeSystem
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: System nodes (work/ folders); not given, a caller with MANAGE sees them; false hides them for everyone
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveUploadersGetResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/familyCounts:
+    get:
+      operationId: getDriveFamilyCounts
+      summary: C19 DriveFamilyCounts Get
+      tags:
+      - Nodes
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: 'The numbers of a type filter: per family (the order of DriveFileFamily::FAMILIES, 0 included) how many files the list of C1''s parameters holds under every filter except family / families (orderBy, orderDirection, cursor, limit ignored), plus fileCount and folderCount'
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - name: folderNodeId
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+        description: Default 100, at most 1000
+      - name: includeSystem
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: System nodes (work/ folders); not given, a caller with MANAGE sees them; false hides them for everyone
+      - name: recursive
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: Every matching node below folderNodeId (its subtree, not the folder itself), without folderNodeId of the whole space
+      - name: query
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: family
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: createdFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: createdTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: createdByMe
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: families
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; unknown 400'
+      - name: updatedFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: updatedTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+      - name: uploadedBy
+        in: query
+        required: false
+        schema:
+          type: string
+        description: A principal key (C18); only nodes it created
+      - name: uploaderOrder
+        in: query
+        required: false
+        schema:
+          type: string
+        description: With orderBy=uploader, comma list of principal keys in the order of their names (at most 500; the client sends it)
+      - name: orderBy
+        in: query
+        required: false
+        schema:
+          type: string
+        description: name (natural, case and accents ignored), created, updated, size, kind, extension, status, uploader; folders first, the id last
+      - name: orderDirection
+        in: query
+        required: false
+        schema:
+          type: string
+        description: asc, desc
+      - name: driveNodeIds
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Comma list, at most 500
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveFamilyCountsGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/archives:
+    post:
+      operationId: createDriveArchive
+      summary: E5 DriveArchive Create
+      tags:
+      - Content
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: 'Files and folders of the space as one ZIP (folders with their subtree); files without released content are left out (skippedItems, listed inside the ZIP); 400 ARCHIVE_LIMIT_EXCEEDED, 400 ARCHIVE_EMPTY; READ_ONLY credential 403'
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveArchiveCreateRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveArchiveResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/archives/{driveArchiveId}/deliveries:
+    post:
+      operationId: createDriveArchiveDelivery
+      summary: E6 DriveArchive Delivery
+      tags:
+      - Content
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: The internal byte path of a prepared archive (/drive-content/archives?token=…, 60 s, the calling host only); only for the principal and host that prepared it, before its expiresAt (404 otherwise)
+      parameters:
+      - name: driveArchiveId
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveContentDeliveryResponseDto'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /drive-content/archives:
+    get:
+      operationId: getDriveArchive
+      summary: E7 DriveArchive Stream
+      tags:
+      - Content
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      description: 'Internal (no ingress): the ZIP streamed from the store (stored entries, exact Content-Length, Zip64, UTF-8 names); 401 without the credential; 403 TOKEN_INVALID, TOKEN_EXPIRED; 404 archive expired; no ranges'
+      parameters:
+      - $ref: '#/components/parameters/token'
+      responses:
+        '200':
+          description: The ZIP
+          content:
+            application/zip:
+              schema:
+                type: string
+                contentMediaType: application/zip
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /api/drive/spaces/{driveSpaceId}/uploads:
     post:
       operationId: reserveDriveUpload
@@ -1640,6 +1969,47 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '409':
           $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/spaces/{driveSpaceId}/nodes/copy:
+    post:
+      operationId: copyDriveNodes
+      summary: G6 DriveNodes Bulk Copy
+      tags:
+      - Bulk
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: true
+      description: READ right on the source space, WRITE right on the target space; at most 500 nodes, 5000 with their subtrees; only released files, the rest left out with a reason code; one item per node asked for
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveNodesCopyRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveNodesCopyResponseDto'
+          headers:
+            X-Drive-Operation-Replayed:
+              $ref: '#/components/headers/OperationReplayed'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '503':
           $ref: '#/components/responses/Unavailable'
       security: *id001
@@ -3285,6 +3655,41 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
       security: *id001
+  /api/drive/system/spaces/{driveSpaceId}/archives:
+    post:
+      operationId: createDriveBlobArchive
+      summary: K18 DriveArchive System Create
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      description: A ZIP of released blobs of the space with the host's paths and the host's own skippedItems (a connected drive's selection); limits and answer as E5; delivered by E6 to the same SYSTEM principal
+      parameters:
+      - $ref: '#/components/parameters/driveSpaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveBlobArchiveCreateRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveArchiveResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
   /api/drive/system/status:
     get:
       operationId: getDriveServiceStatus
@@ -3598,7 +4003,7 @@ components:
           - 'null'
           description: Machine code where the route names one (SYSTEM_ONLY, READ_ONLY_CREDENTIAL, CONTEXT_BINDING_MISMATCH, OPERATION_KEY_REQUIRED, OPERATION_KEY_MISMATCH,
             OPERATION_IN_PROGRESS, NODE_LOCKED_BY_TRANSFER, TRANSFER_NOT_PREPARED, CONTENT_MD5_MISMATCH, UPLOAD_NOT_CANCELLABLE, UPLOAD_COMPLETED, EXTERNAL_SPACE_BLOB, TOKEN_TOO_LONG,
-            CONTENT_TOO_LARGE, CONTENT_OBJECT_MISSING, a blob stateReasonCode)
+            CONTENT_TOO_LARGE, CONTENT_OBJECT_MISSING, ARCHIVE_LIMIT_EXCEEDED, ARCHIVE_EMPTY, a blob stateReasonCode)
       required:
       - error
     DriveLocationNotFoundError:
@@ -4731,10 +5136,14 @@ components:
       - isMultipart
     DriveNodeBulkSkip:
       type: object
-      description: A node left out with its reason
+      description: A node left out with its code and readable reason
       properties:
         driveNodeId:
           type: integer
+        reasonCode:
+          type: string
+          nullable: true
+          enum: [NOT_FOUND, TRASHED, NOT_TRASHED, TRASHED_WITH_FOLDER, INTO_ITSELF, NAME_TAKEN, ROOT_FOLDER, LOCKED, HOLDS_LIVE_NODE, NOT_RELEASED, BLOCKED, CONTENT_MISSING, QUOTA_EXCEEDED, TOO_LARGE, TYPE_POLICY, TOO_MANY, INVALID]
         reason:
           type: string
     DriveNodeBulkResult:
@@ -4753,6 +5162,85 @@ components:
             $ref: '#/components/schemas/DriveNodeBulkSkip'
         hasMore:
           type: boolean
+    DriveNodeCopyItem:
+      type: object
+      description: What a copy did with one node asked for
+      properties:
+        sourceDriveNodeId:
+          type: integer
+        isCopied:
+          type: boolean
+        driveNodeId:
+          type:
+          - integer
+          - 'null'
+        name:
+          type:
+          - string
+          - 'null'
+        nodeType:
+          type:
+          - string
+          - 'null'
+        isPending:
+          type: boolean
+          description: A copy in another space waits for its scan
+        reasonCode:
+          type:
+          - string
+          - 'null'
+          enum:
+          - NOT_FOUND
+          - TRASHED
+          - NOT_RELEASED
+          - BLOCKED
+          - CONTENT_MISSING
+          - INTO_ITSELF
+          - QUOTA_EXCEEDED
+          - TOO_LARGE
+          - TYPE_POLICY
+          - INVALID
+          - null
+        reason:
+          type:
+          - string
+          - 'null'
+    DriveNodeCopySkip:
+      type: object
+      description: A node inside a copied folder that was left out
+      properties:
+        driveNodeId:
+          type: integer
+        path:
+          type: string
+        reasonCode:
+          type: string
+        reason:
+          type: string
+    DriveNodeCopyResult:
+      type: object
+      description: Counts and skips as every bulk action, one item per node asked for, what was left out inside copied folders
+      properties:
+        processedCount:
+          type: integer
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+        skipped:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveNodeBulkSkip'
+        hasMore:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveNodeCopyItem'
+        skippedInside:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveNodeCopySkip'
     DriveTransferLostLink:
       type: object
       description: A host link lost by a transfer (added by the host)
@@ -5433,6 +5921,37 @@ components:
           description: Move only
       required:
       - driveNodeIds
+    DriveNodesCopyRequestDto:
+      type: object
+      description: Copy into a folder of the same or another space
+      properties:
+        driveNodeIds:
+          type: array
+          items:
+            type: integer
+          description: At most 500
+        targetDriveSpaceId:
+          type:
+          - integer
+          - 'null'
+          description: Default the source space
+        targetFolderNodeId:
+          type:
+          - integer
+          - 'null'
+          description: Default the target's root
+        copyNameTemplate:
+          type:
+          - string
+          - 'null'
+          description: The name of a copy whose name is taken, with %name%; default "%name% (copy)"
+        copyNameTemplateNumbered:
+          type:
+          - string
+          - 'null'
+          description: With %name% and %number%; default "%name% (copy %number%)"
+      required:
+      - driveNodeIds
     DriveNodesTransferRequestDto:
       type: object
       description: Transfer into another space
@@ -6019,6 +6538,125 @@ components:
           oneOf:
           - $ref: '#/components/schemas/DriveContentGrant'
           - type: 'null'
+    DriveUploadersGetResponseDto:
+      type: object
+      description: C18, the creators of a space or folder
+      properties:
+        items:
+          type: object
+          properties:
+            elements:
+              type: array
+              items:
+                type: object
+                properties:
+                  principalKey:
+                    type: string
+                  name:
+                    type:
+                    - string
+                    - 'null'
+                  nodeCount:
+                    type: integer
+                  fileCount:
+                    type: integer
+        isTruncated:
+          type: boolean
+    DriveFamilyCountsGetResponseDto:
+      type: object
+      description: C19, the file count per family of a list
+      properties:
+        items:
+          type: object
+          properties:
+            elements:
+              type: array
+              items:
+                type: object
+                properties:
+                  family:
+                    type: string
+                  count:
+                    type: integer
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+    DriveArchiveCreateRequestDto:
+      type: object
+      required:
+      - driveNodeIds
+      properties:
+        driveNodeIds:
+          type: array
+          items:
+            type: integer
+          description: At most archives.maxSelection (500)
+        fileName:
+          type:
+          - string
+          - 'null'
+          description: The ZIP's name (.zip is added); default the one selected node's name, else the space's title
+        includeSystem:
+          type:
+          - boolean
+          - 'null'
+    DriveBlobArchiveCreateRequestDto:
+      type: object
+      required:
+      - entries
+      properties:
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              driveBlobId:
+                type: integer
+              path:
+                type: string
+        skippedItems:
+          type: array
+          items:
+            $ref: '#/components/schemas/DriveArchiveSkippedItem'
+        fileName:
+          type:
+          - string
+          - 'null'
+    DriveArchiveSkippedItem:
+      type: object
+      properties:
+        path:
+          type: string
+        reasonCode:
+          type: string
+          description: PENDING, BLOCKED, INFECTED, FAILED, NO_CONTENT, NOT_FOUND, LINK, or the host's own (K18)
+        reason:
+          type: string
+    DriveArchiveResponseDto:
+      type: object
+      description: A prepared archive (E5, K18)
+      properties:
+        driveArchiveId:
+          type: integer
+        fileName:
+          type: string
+        fileCount:
+          type: integer
+        folderCount:
+          type: integer
+        totalBytes:
+          type: integer
+        expiresAt:
+          type: string
+          format: date-time
+        skippedItems:
+          type: object
+          properties:
+            elements:
+              type: array
+              items:
+                $ref: '#/components/schemas/DriveArchiveSkippedItem'
     DriveContentDeliveryResponseDto:
       type: object
       description: An internal delivery path of the service (60 s, for the calling host only)
@@ -6066,6 +6704,12 @@ components:
       properties:
         result:
           $ref: '#/components/schemas/DriveNodeBulkResult'
+    DriveNodesCopyResponseDto:
+      type: object
+      description: A copy result
+      properties:
+        result:
+          $ref: '#/components/schemas/DriveNodeCopyResult'
     DriveSpaceTransferPreviewResponseDto:
       type: object
       description: A preview

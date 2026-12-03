@@ -29,6 +29,8 @@ class ServerEntityParityTest extends TestCase
         ],
         // the mark of single-PUT attempts the maintenance sweeps (DriveBlobsService::writeUploadContent); server-only
         'DDD\Domain\CloudDrive\Entities\Server\Blobs\DriveBlob' => ['DatabaseIndex {"indexType":"INDEX","indexColumns":["uploadAttemptsSweepAfter"]}'],
+        // the uploader filter of file lists and C18 (the creators of a space); server-only
+        'DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode' => ['DatabaseIndex {"indexType":"INDEX","indexColumns":["driveSpaceId","createdByPrincipalKey"]}'],
     ];
 
     /**

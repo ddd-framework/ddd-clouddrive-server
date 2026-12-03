@@ -57,4 +57,10 @@ class DriveReasonCodes
 
     /** J1: the cursor is of another epoch of the drive database (restore, other cluster) or beyond its newest transaction */
     public const string CURSOR_FROM_OTHER_EPOCH = 'CURSOR_FROM_OTHER_EPOCH';
+
+    /** E5, K18: the archive would hold more files or bytes than `archives` allows, or more selected nodes. 400 */
+    public const string ARCHIVE_LIMIT_EXCEEDED = 'ARCHIVE_LIMIT_EXCEEDED';
+
+    /** E5, K18: none of the selected files can go into an archive (not released, not found). 400 */
+    public const string ARCHIVE_EMPTY = 'ARCHIVE_EMPTY';
 }

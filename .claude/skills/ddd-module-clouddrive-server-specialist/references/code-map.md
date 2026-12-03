@@ -17,13 +17,14 @@ Request and response DTOs are documented with their routes there and in `docs/op
 |---|---|
 | `DriveContextsController` | A1 (register a call context) |
 | `DriveSpacesController` | B1–B4 |
-| `DriveNodesController` | C1–C17 |
+| `DriveNodesController` | C1–C19 (C18 uploaders, C19 file counts per family; the list filters and orders of api.md 4.8) |
 | `DriveVersionsController` | D1–D5 |
 | `DriveContentController` | E1–E3 (grants, the byte URL for the host) |
+| `DriveArchivesController` | E5, E6 ZIP downloads (prepare, delivery), K18 (SYSTEM: blobs with the host's paths) |
 | `DriveUploadsController` | F1, F2, F5–F8 (reservations, completion, copies) |
-| `DriveBulkAndTransfersController` | G1–G5 bulk, H1–H4 transfers |
+| `DriveBulkAndTransfersController` | G1–G6 bulk (G6 copy: `DriveNodeCopiesService`), H1–H4 transfers |
 | `DriveWorkingCopiesController` | I1–I15 |
-| `DriveContentBytesController` | the byte routes below `/drive-content`: E4, F3, F4, I16–I19 (`#[DriveByteRoute]`) |
+| `DriveContentBytesController` | the byte routes below `/drive-content`: E4, E7 (ZIP), F3, F4, I16–I19 (`#[DriveByteRoute]`) |
 | `DriveFeedController` | J1 |
 | `DriveSystemSpacesController` | K1–K5, K8 (SYSTEM only) |
 | `DriveSystemBlobsController` | K6, K7, K9–K17 (SYSTEM only) |
@@ -32,6 +33,7 @@ Request and response DTOs are documented with their routes there and in `docs/op
 | `DriveMetricsController` | L4 `/metrics` (credential, no context) |
 
 JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `DriveRequestSubscriber` enforces it.
+The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`.
 
 ## Security (`…/CloudDrive/Security/`)
 
@@ -51,12 +53,13 @@ JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `Dri
 | `DriveCallContextsService` | registered contexts of A1 (`X-Drive-Context-Id`) |
 | `DriveSpacesService` | spaces, root folder, rights check, quota and counters (atomic statements) |
 | `DriveSpaceScopeKeysService` | scope keys of the spaces, matched against a context's `scopeGrants` |
-| `DriveNodesService` | folders, files, links: lookup by path, listing, rename, move, tags, trash, restore |
+| `DriveNodesService` | folders, files, links: lookup by path, listing (natural order `DRIVE_NATURAL`, families as SQL by `Server\Nodes\DriveFileFamily`, status / uploader / kind / extension orders, `findUploaders()`), rename, move, tags, trash, restore |
+| `DriveArchivesService` | ZIP downloads: prepares an archive row (rights, subtree, released only, limits `archives`, paths, collisions), the archive token, streams the ZIP with `maennchen/zipstream-php` (stored, exact size), deletes expired rows |
 | `DriveVersionsService` | writes (compare and swap on `latestVersionId`), release after ingest, `ingestVersion()`, `readVersionContent()` (D4: returns the bytes or throws `CONTENT_TOO_LARGE` / `CONTENT_OBJECT_MISSING`) |
 | `DriveBlobsService` | reservations against the quota, single and multipart uploads by attempt, completion, ingest, dedup; `copyBlobIntoSpace()` (F7, K15, transfers) HEADs the source object before quota and blob row |
 | `DriveContentGrantsService` | the one gate for content: purpose (DOWNLOAD, INLINE, THUMBNAIL …) under the reader's rights |
 | `DriveContentStreamsService` | streamed byte answers with ranges, validators, 304 |
-| `DriveContentTokensService` | delivery, upload and working-copy tokens (HMAC, bound to the issuing host) |
+| `DriveContentTokensService` | delivery, upload, working-copy and archive tokens (HMAC, bound to the issuing host) |
 | `DriveChangesService` | the change feed: `spaceSeq` per space, the global cursor `(txid, id)` |
 | `DriveRestoreGenerationsService` | the feed's `epoch` (system identifier + WAL timeline + restore generation; `app:drive:feed:new-epoch`) |
 | `DriveOperationsService` | operation keys: claim with lease and lease token, DONE with result ids, replay |
@@ -112,7 +115,13 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 | Uploads and versions | `DriveUploadObject`, `DriveFileVersionStates`, `DriveTransferSettings` |
 | Spaces and settings | `DriveSpaceEnsureResult` (K1), `DriveSpaceKindSettingsList`, `DriveSystemFolderSettingsList`, `DriveOfficeRenditionSettings` |
 | Transactions | `DriveAfterCommitWork` |
+| ZIP downloads (`Archives\`) | `DriveArchive`, `DriveArchives` (the prepared row), `DriveArchiveSettings`, `DriveArchiveEntry`, `DriveArchiveEntries` (stored JSON), `DriveArchiveBlobEntry`, `DriveArchiveBlobEntries` (K18), `DriveArchiveSkippedItem`, `DriveArchiveSkippedItems`, `DriveArchiveSummary`, `DriveArchiveNodeFile`, `DriveArchiveNodeFiles` (E5: a node and its path before its blob is resolved), `DriveArchiveStreamEntry`, `DriveArchiveStreamEntries` (E7: an entry and its blob); `DriveArchiveToken` (`Tokens\`) |
+| ZIP plumbing (`Archives\`, `#[Exclude]`, built with `new`) | `DriveArchivePaths` (unique paths, case-insensitive, `name (2).ext`), `DriveArchiveZipWriter` (exact size by a dry run, then the streamed ZIP), `DriveArchiveObjectChunkReader` (one stored object as a pump stream, read chunk by chunk) |
+| Lists and copies (`Nodes\`) | `DriveFileFamily`, `DriveFamilyCount`, `DriveFamilyCounts` (C19), `DriveUploader`, `DriveUploaders` (C18), `DriveNodeBulkSkipWithCode`, `DriveNodeSkipReason` (a code and its reason), `DriveNodeCopyResult`, `DriveNodeCopyItem`, `DriveNodeCopyItems`, `DriveNodeCopySkip`, `DriveNodeCopySkips`, `DriveNodeCopyNameTemplates` (G6) |
 | Import of a 0.9 drive (`Imports\`) | `DriveLegacyExportBundle`, `DriveLegacyExportTable(s)`, `DriveLegacySpaceAnchor(s)`, `DriveLegacySkippedTableRows`, `DriveLegacySkippedRows`, `DriveLegacyImportReport`, `DriveLegacyImportTableCount(s)`, `DriveObjectImportReport`, `DriveStoredObjectDigest` |
+
+DQL functions of the list orders (`src/Domain/CloudDrive/Repo/DB/Server/Query/`): `DriveDqlFunctions` registers
+`DriveNaturalOrder` (`DRIVE_NATURAL`) and `DriveFileExtension` (`DRIVE_EXTENSION`).
 
 ## Exceptions (`src/Modules/CloudDriveServer/Exceptions/`)
 

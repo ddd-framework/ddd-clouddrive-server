@@ -10,9 +10,65 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListQuery as ClientDriveNodeLi
  * {@see ClientDriveNodeListQuery} with principal keys instead of account ids (docs/api.md 3.1: every `…AccountId` becomes
  * `…PrincipalKey`, every name beside it is null in the service's answer and filled by the client). Until the client
  * carries these fields (pending client change), the server answers with this subclass; the account ids stay null.
+ *
+ * Also pending in the client: the orders `updated`, `kind`, `extension`, `status`, `uploader`, several families
+ * (`families`, with CODE and OTHER) and the uploader filter and order (`uploadedByPrincipalKey`, `uploaderOrder`).
  */
 class DriveNodeListQuery extends ClientDriveNodeListQuery
 {
+    /** @var string Changed (never changed: created) */
+    public const string ORDER_BY_UPDATED = 'updated';
+
+    /** @var string The family in {@see DriveFileFamily::FAMILIES} order, then the extension, then the name */
+    public const string ORDER_BY_KIND = 'kind';
+
+    /** @var string The extension, then the name */
+    public const string ORDER_BY_EXTENSION = 'extension';
+
+    /** @var string The scan status of the shown version: clean, uploading, pending, failed, blocked, infected, purging; then the name */
+    public const string ORDER_BY_STATUS = 'status';
+
+    /** @var string The creator in the host's order of `uploaderOrder` (its names), unlisted ones by key, none last; then the name */
+    public const string ORDER_BY_UPLOADER = 'uploader';
+
+    /** @var string[] Every order a list takes */
+    public const array ORDER_BY_VALUES = [
+        self::ORDER_BY_NAME, self::ORDER_BY_CREATED, self::ORDER_BY_UPDATED, self::ORDER_BY_SIZE, self::ORDER_BY_KIND,
+        self::ORDER_BY_EXTENSION, self::ORDER_BY_STATUS, self::ORDER_BY_UPLOADER,
+    ];
+
+    /** @var int The most principal keys of `uploaderOrder` */
+    public const int MAX_UPLOADER_ORDER_KEYS = 500;
+
     /** @var string|null Only nodes created by this principal (`createdByMe` reads the context's principal) (principal key); the client resolves the name */
     public ?string $createdByPrincipalKey = null;
+
+    /** @var string[] Files of any of these families ({@see DriveFileFamily::FAMILIES}, OTHER included); `family` adds to them */
+    public array $families = [];
+
+    /** @var string|null Only nodes created by this principal (the uploader filter, any principal the caller names) */
+    public ?string $uploadedByPrincipalKey = null;
+
+    /** @var string[] The host's order of creators for `orderBy=uploader` (its sorted display names, as principal keys) */
+    public array $uploaderOrder = [];
+
+    /** @return string[] `families` and `family` together, upper case, without repeats */
+    public function findFamilies(): array
+    {
+        $families = $this->families;
+        if ($this->family !== null) {
+            $families[] = $this->family;
+        }
+        return array_values(array_unique(array_map(static fn(string $family): string => strtoupper(trim($family)), array_filter($families, static fn(string $family): bool => trim($family) !== ''))));
+    }
+
+    public function isUnfiltered(): bool
+    {
+        return parent::isUnfiltered() && $this->families === [] && $this->uploadedByPrincipalKey === null;
+    }
+
+    public function isPlainFolderListing(): bool
+    {
+        return parent::isPlainFolderListing() && $this->families === [] && $this->uploadedByPrincipalKey === null;
+    }
 }

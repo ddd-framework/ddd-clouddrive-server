@@ -10,6 +10,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Transfers\DriveTransfer;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
+use DDD\Domain\CloudDrive\Services\Server\DriveNodeCopiesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveSpacesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveSpaceTransfersService;
@@ -21,6 +22,8 @@ use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodesTransferRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveSpaceGetRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveSpaceTransferPreviewResponseDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveSpaceTransferResponseDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveNodesCopyRequestDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveNodesCopyResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveTransferGetRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
 use DDD\Presentation\Base\OpenApi\Attributes\Summary;
@@ -28,7 +31,7 @@ use DDD\Presentation\Base\Router\Routes\Get;
 use DDD\Presentation\Base\Router\Routes\Post;
 use DDD\Presentation\Base\Router\Routes\Route;
 
-/** G. Bulk (G1-G5) and H. transfers between spaces (H1-H4) */
+/** G. Bulk (G1-G6) and H. transfers between spaces (H1-H4) */
 #[Route('/api/drive')]
 class DriveBulkAndTransfersController extends DriveServiceController
 {
@@ -47,6 +50,32 @@ class DriveBulkAndTransfersController extends DriveServiceController
         }
         $responseDto = new DriveNodesBulkResponseDto();
         $responseDto->result = $driveNodesService->moveNodes($driveSpace, $requestDto->driveNodeIds, $targetFolderNode);
+        return $responseDto;
+    }
+
+    /**
+     * G6: copies files and folders of a space into a folder of the same or another space (at most 500; folders with
+     * their subtree, at most 5000 nodes; read right on the source, write right on the target; only released files,
+     * the rest left out with its reason; one item per node asked for)
+     */
+    #[Post('/spaces/{driveSpaceId}/nodes/copy')]
+    #[Summary('DriveNodes Bulk Copy')]
+    #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
+    public function copyDriveNodes(DriveNodesCopyRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveNodeCopiesService $driveNodeCopiesService): DriveNodesCopyResponseDto
+    {
+        $sourceSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_READ);
+        $targetSpace = $requestDto->targetDriveSpaceId !== null && $requestDto->targetDriveSpaceId !== (int)$sourceSpace->id
+            ? $driveSpacesService->requireSpaceWithRight($requestDto->targetDriveSpaceId, DBDriveSpace::RIGHT_WRITE)
+            : $driveSpacesService->requireSpaceWithRight((int)$sourceSpace->id, DBDriveSpace::RIGHT_WRITE);
+        $responseDto = new DriveNodesCopyResponseDto();
+        $responseDto->result = $driveNodeCopiesService->copyNodes(
+            $sourceSpace,
+            $requestDto->driveNodeIds,
+            $targetSpace,
+            $requestDto->targetFolderNodeId,
+            $requestDto->copyNameTemplate,
+            $requestDto->copyNameTemplateNumbered
+        );
         return $responseDto;
     }
 

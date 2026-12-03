@@ -9,6 +9,7 @@ use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveUploadToken;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveWorkingCopyToken;
+use DDD\Domain\CloudDrive\Services\Server\DriveArchivesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentStreamsService;
@@ -56,6 +57,15 @@ class DriveContentBytesController extends HttpController
     public function streamDriveDelivery(Request $request, DriveContentStreamsService $driveContentStreamsService): Response
     {
         return $driveContentStreamsService->createDeliveryResponse((string)$request->query->get('token', ''), $request);
+    }
+
+    /** E7: the ZIP of a prepared archive, streamed from the store (403 `TOKEN_EXPIRED` after 60 s; no ranges) */
+    #[Get('/archives')]
+    #[DriveByteRoute]
+    #[Summary('DriveArchive Stream')]
+    public function streamDriveArchive(Request $request, DriveArchivesService $driveArchivesService): Response
+    {
+        return $driveArchivesService->createArchiveResponse((string)$request->query->get('token', ''), $request);
     }
 
     /** F3: the whole content of a single-part upload, streamed into the store; a second PUT replaces the first */

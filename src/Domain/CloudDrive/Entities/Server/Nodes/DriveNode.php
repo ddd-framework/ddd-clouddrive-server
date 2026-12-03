@@ -24,6 +24,8 @@ use Symfony\Component\Validator\Constraints\Length;
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'nameFolded'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'trashedAt'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'expiresAt'])]
+// the uploader filter of file lists and C18 (the creators of a space): server-only, the drive's tables live here
+#[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'createdByPrincipalKey'])]
 #[LazyLoadRepo(LazyLoadRepo::DB, DBDriveNode::class)]
 class DriveNode extends ClientDriveNode
 {

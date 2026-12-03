@@ -7,8 +7,8 @@ prose here wins on any difference. Operation of the image: [`operations.md`](ope
 
 ## Summary
 
-- **89 routes in 12 groups** (see "Routes"): contexts 1, spaces 4, nodes/lists/search 17, versions 5, content 4,
-  upload 8, bulk 5, transfer 4, working copies 19, change feed 1, system API 17, status, settings, probes and metrics 4.
+- **96 routes in 12 groups** (see "Routes"): contexts 1, spaces 4, nodes/lists/search 19, versions 5, content 7,
+  upload 8, bulk 6, transfer 4, working copies 19, change feed 1, system API 18, status, settings, probes and metrics 4.
 - **Two credentials on every JSON call:** the host's service credential (`Authorization: Bearer`, normal or read-only)
   and a call context the host signs (`X-Drive-Context`, EdDSA JWS, at most 60 s, bound to the call, modes USER and
   SYSTEM). Three token kinds of the service carry bytes: delivery (60 s, in the query of the internal path), upload and
@@ -236,13 +236,13 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | B3 | `POST /spaces/{driveSpaceId}/settings` | U/S, M | `DriveSpaceSettingsRequestDto` → `DriveSpaceGetResponseDto` | yes | 403 no MANAGE; 400 out of range |
 | B4 | `POST /spaces/query` | U/S | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | readable spaces by `driveSpaceIds` (≤ 5000), `spaceKeys` or `spaceKind`, with usage |
 
-### C. Nodes, lists, search (17)
+### C. Nodes, lists, search (18)
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
-| C1 | `GET /spaces/{driveSpaceId}/children` | U/S, R | `DriveChildrenGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 bad date/order; `createdByMe` reads the context's principal |
+| C1 | `GET /spaces/{driveSpaceId}/children` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 bad date, order or family; `createdByMe` reads the context's principal; `recursive` lists every matching node below `folderNodeId` (its subtree, the folder itself not listed; as C18 and C19), without `folderNodeId` the whole space; the list filters and orders of 4.8; system nodes: `includeSystem` true or false as asked, not given only for a caller with MANAGE (also C2, C18, C19, E5) |
 | C2 | `GET /spaces/{driveSpaceId}/folders` | U/S, R | `DriveFoldersGetRequestDto` → `DriveFoldersGetResponseDto` | – | 404; ≤ 5000 + `isTruncated` |
-| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 |
+| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveListSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400; the filters and orders of 4.8 (`kinds` replaces `families` when both are sent; the kind `TEXT` takes the families TEXT and CODE, every file read as text) |
 | C4 | `GET /search` | U/S | `DriveCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`) |
 | C5 | `GET /spaces/{driveSpaceId}/trash` | U/S, R | `DriveTrashGetRequestDto` → `DriveNodesGetResponseDto` | – | 404 |
 | C6 | `GET /spaces/{driveSpaceId}/resolve` | U/S, R | `DriveLocationResolveRequestDto` → `DriveLocationResolveResponseDto` | – | 404 `DriveLocationNotFoundException` (`missingSegment`, `path`, `deepestFolder`); a mount path is resolved to a space by the client first; `adminLink` filled by the client |
@@ -257,6 +257,8 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | C15 | `POST /nodes/{driveNodeId}/hostEvents` | U/S, R | `DriveHostEventRequestDto` → `DriveHostEventResponseDto` | yes | 400 type is a drive type (`DRIVE_EVENT_TYPES`) |
 | C16 | `POST /cards` | U/S | `DriveFileCardsRequestDto` → `DriveFileCardsResponseDto` | – | ≤ 100 references; `inlineUrl`, `downloadUrl`, `thumbnailUrl`, `adminLink` empty: the client mints host URLs |
 | C17 | `GET /nodes/{folderNodeId}/freeName` | U/S, R | `DriveFreeNameGetRequestDto` → `DriveFreeNameResponseDto` | – | a free name in a folder |
+| C18 | `GET /spaces/{driveSpaceId}/uploaders` | U/S, R | `DriveUploadersGetRequestDto` → `DriveUploadersGetResponseDto` | – | who created the live nodes of the space, of a folder's children (`folderNodeId`) or of its subtree (`recursive`): `principalKey`, `nodeCount`, `fileCount`, most nodes first, ≤ 500 + `isTruncated`; `name` null (the client fills it and sorts by it); 404 folder |
+| C19 | `GET /spaces/{driveSpaceId}/familyCounts` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveFamilyCountsGetResponseDto` | – | the numbers of a type filter: per family of `DriveFileFamily::FAMILIES` (that order, 0 included) how many files the list of C1's parameters (with `recursive` and `folderNodeId`: the folder's subtree) holds under every filter except `family` / `families` (order, cursor, limit ignored), plus `fileCount` (their sum) and `folderCount`; one aggregate query with the conditions of the families filter, so a count is exactly the list with that family alone; 404 space or folder; 400 bad date |
 
 ### D. Versions (5)
 
@@ -268,7 +270,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | D4 | `GET /nodes/{driveNodeId}/bytes` | U/S, R | `DriveNodeBytesGetRequestDto` → `application/octet-stream` | – | released current or named version, at most `maxBytes`; 404 not released; 404 `CONTENT_TOO_LARGE` (larger than `maxBytes`, nothing read); 404 `CONTENT_OBJECT_MISSING` (the released blob has no object in the store: a restore or an object import that has not reached it); records READ_BY_AGENT when `recordsAgentRead`, never under a READ_ONLY credential (it writes nothing) |
 | D5 | `POST /versions/query` | U/S, R | `DriveVersionsQueryRequestDto` → `DriveFileVersionStatesResponseDto` | – | versions by id (≤ 500) across nodes and spaces, each with `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt`; versions of spaces the caller cannot read are left out; optional `driveSpaceId` narrows |
 
-### E. Content (4)
+### E. Content (7)
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
@@ -276,6 +278,9 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | E2 | `GET /nodes/{driveNodeId}/rendition` | U/S, R | `DriveRenditionGetRequestDto` → `DriveRenditionResponseDto` | – | 400 not an Office file; `grant.url` empty |
 | E3 | `POST /deliveries` | U/S, R | `DriveContentDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: same checks as E1 under the current context; answers the internal path `/drive-content/deliveries?token=…` (60 s, bound to the calling host), which the host streams or hands to its nginx (1.7); 403 / 404 as E1 |
 | E4 | `GET`/`HEAD /drive-content/deliveries?token=` | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only) |
+| E5 | `POST /spaces/{driveSpaceId}/archives` | U/S, R (READ_ONLY credential 403) | `DriveArchiveCreateRequestDto` → `DriveArchiveResponseDto` | – | ZIP of files and folders (4.9): `driveNodeIds` (≤ `archives.maxSelection`, 500), `fileName`, `includeSystem` (as C1); folders with their subtree, a node inside a selected folder once; files without released content left out (`skippedItems`); answers `driveArchiveId`, `fileName`, `fileCount`, `folderCount`, `totalBytes`, `expiresAt`, `skippedItems` (`path`, `reasonCode`, `reason`); 400 `ARCHIVE_LIMIT_EXCEEDED` (files, bytes or selection above `archives`), 400 `ARCHIVE_EMPTY` (nothing downloadable), 404 space |
+| E6 | `POST /archives/{driveArchiveId}/deliveries` | U/S (READ_ONLY credential 403) | `DriveArchiveRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: the internal path `/drive-content/archives?token=…` (60 s, bound to the calling host); only the principal and host that prepared the archive, before its `expiresAt` (404 otherwise) |
+| E7 | `GET`/`HEAD /drive-content/archives?token=` | credential + token | — → `application/zip` | – | the ZIP streamed from the store, entry by entry (no local copy): stored, exact `Content-Length`, Zip64, UTF-8 names, `Content-Disposition: attachment`; a file no longer released is moved to the list of what is left out; 401 without the credential; 403 `TOKEN_INVALID` / `TOKEN_EXPIRED`; 404 archive expired; no ranges |
 
 ### F. Upload (8)
 
@@ -290,15 +295,38 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | F7 | `POST /spaces/{driveSpaceId}/copies` | U/S, R on the source, W on the target space | `DriveFileCopyRequestDto` → `DriveNodeGetResponseDto` | yes | 409 as F5; server copy Drive → Drive in one call: source version (default the current released one), target folder (id or path, created when missing), name, CAS `expectedLatestVersionId`, `DriveFileWriteFields` (`copiedFrom*` always set by the service from the source), `scanWaitSeconds`; quota reserved in the target; 404 source not readable; 404 `CONTENT_OBJECT_MISSING` (the source's blob has no object in the store; nothing reserved or written; a released blob of the target with the same SHA-256 is reused without reading the store); 400 quota, type policy, size; 200 + `isConflict` on a lost CAS |
 | F8 | `DELETE /uploads/{driveBlobId}` | U/S, W | — → `DriveUploadCancelResponseDto` | yes | an UPLOADING blob becomes FAILED, its multipart upload is aborted, its reserved bytes are given back at once; 400 `UPLOAD_NOT_CANCELLABLE` in any other state; repeatable |
 
-### G. Bulk (5)
+### G. Bulk (6)
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
-| G1 | `POST /spaces/{driveSpaceId}/nodes/move` | U/S, W | `DriveNodesBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200; skips with reason |
+| G1 | `POST /spaces/{driveSpaceId}/nodes/move` | U/S, W | `DriveNodesBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200; skips with `reasonCode` and `reason` (`skipped[]`; codes below the table) |
 | G2 | `POST /spaces/{driveSpaceId}/nodes/trash` | U/S, W | same | yes | |
 | G3 | `POST /spaces/{driveSpaceId}/nodes/restore` | U/S, W | same | yes | |
 | G4 | `POST /spaces/{driveSpaceId}/nodes/purge` | U/S, M | same | yes | trashed nodes only; a trashed folder that holds a live node (moved in after the trash) or a node held by a transfer is skipped with its reason |
 | G5 | `POST /spaces/{driveSpaceId}/trash/empty` | U/S, M | `DriveSpaceGetRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 per call, `hasMore`; skips as G4 |
+| G6 | `POST /spaces/{driveSpaceId}/nodes/copy` | U/S, R on the source, W on the target | `DriveNodesCopyRequestDto` → `DriveNodesCopyResponseDto` | yes | ≤ 500 nodes, ≤ 5000 with their subtrees (400 before anything is written); into `targetFolderNodeId` (default the root) of `targetDriveSpaceId` (default the same space); folders with their live subtree (empty folders too), links not; only files whose current content is RELEASED, the rest left out with `reasonCode` (`NOT_FOUND`, `TRASHED`, `NOT_RELEASED`, `BLOCKED`, `CONTENT_MISSING`, `INTO_ITSELF`, `QUOTA_EXCEEDED`, `TOO_LARGE`, `TYPE_POLICY`, `INVALID`); `result.items` one per node asked for (`isCopied`, the copy's `driveNodeId` and `name`, `isPending` while a copy in another space waits for its scan), `result.skippedInside` (inside copied folders, with `path`), counts and `skipped` as G1; a name taken in the target folder becomes `copyNameTemplate` (default `%name% (copy)`, then `copyNameTemplateNumbered`, default `%name% (copy %number%)`; the extension of a file kept; the host sends them in its language); no common transaction (what was copied stays); content: in the same space the copy shares the source's released blob (no store copy, no scan, no quota bytes), into another space the object is copied inside the store with the target's quota reserved and scanned there (a released blob of the target with the same SHA-256 is reused); 404 target folder |
+
+`reasonCode` of a bulk skip (G1–G6, K7, transfers and their preview; G6 also in `items` and `skippedInside`):
+
+| Code | Where | Meaning |
+|---|---|---|
+| `NOT_FOUND` | all | not in this space, or not readable |
+| `TRASHED` | G1, G2, G6 | in the trash (move, trash again, copy) |
+| `NOT_TRASHED` | G3, G4 | restore or purge of a live node |
+| `TRASHED_WITH_FOLDER` | G3, G4 | went to the trash with its folder: restore or purge the folder |
+| `INTO_ITSELF` | G1, G6 | a folder into itself or one of its own folders |
+| `NAME_TAKEN` | G1, transfer preview | the name exists in the target folder |
+| `ROOT_FOLDER` | G1, G2, G4, K7 | the root folder of a space |
+| `LOCKED` | G1–G5, K7 | held by a transfer between spaces until it is finalized |
+| `HOLDS_LIVE_NODE` | G4, G5, K7 | a trashed folder that still holds a live node |
+| `NOT_RELEASED` | G6, transfers | upload or malware scan still running |
+| `BLOCKED` | G6, transfers | the scan found malware, or the type rules refused it |
+| `CONTENT_MISSING` | G6, transfers | content failed, being purged, or its object missing |
+| `QUOTA_EXCEEDED` | G6, transfers | no room in the target space |
+| `TOO_LARGE` | G6, transfers | larger than the target space takes |
+| `TYPE_POLICY` | G6, transfers | the target's type rules refuse its name or type |
+| `TOO_MANY` | transfers | more files than one transfer takes |
+| `INVALID` | all | any other refusal (invalid name, target no folder, a write that failed) |
 
 ### H. Transfer in two steps (4)
 
@@ -348,7 +376,7 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 |---|---|---|---|---|---|
 | J1 | `GET /changes` | S | `?after=<txid>:<id>&epoch&limit` (≤ 5000) → `DriveFeedGetResponseDto` (`driveChangeEvents`, `nextCursor`, `epoch`) | – | every space; only events with `txid < pg_snapshot_xmin(pg_current_snapshot())`, read on the primary; 409 `CURSOR_FROM_OTHER_EPOCH` (3.4) |
 
-### K. System API (17)
+### K. System API (18)
 
 | # | Route | Request → Response | Op | Notes |
 |---|---|---|---|---|
@@ -369,6 +397,7 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 | K15 | `POST /system/blobs/{driveBlobId}/copies` | `DriveBlobCopyRequestDto` → `DriveUploadReservationResponseDto` | yes | server-side copy of a blob of an EXTERNAL space into another space, quota reserved there (404 `CONTENT_OBJECT_MISSING` when the source has no object in the store); finished by F5 under the caller's context. Not merged with F7: K15's source is reached only in SYSTEM, F7's source is checked for READ under the caller's context |
 | K16 | `DELETE /system/blobs/{driveBlobId}` | — → `DriveBlobGetResponseDto` | yes | purge; 409 `BLOB_IN_USE` while a version or a working-copy entry (staged or base blob) refers to it, checked with the purge mark in one locked step; the object is deleted after the commit |
 | K17 | `POST /system/blobs/{driveBlobId}/parts` | `DriveUploadPartsRequestDto` → `DriveUploadReservationResponseDto` | – | the SYSTEM counterpart of F2 for an UPLOADING blob of an EXTERNAL space: the reservation again with a fresh upload token and the parts held; 400 not EXTERNAL |
+| K18 | `POST /system/spaces/{driveSpaceId}/archives` | `DriveBlobArchiveCreateRequestDto` → `DriveArchiveResponseDto` | – | a ZIP of released blobs of the space with the host's paths (`entries`: `driveBlobId`, `path`) and the host's own `skippedItems` (a connected drive's selection the host fetched and checked); same limits, paths and answer as E5; a blob not released or of another space is left out; delivered by E6 to the same SYSTEM principal |
 
 ### L. Status, settings, probes and metrics (4)
 
@@ -510,8 +539,8 @@ SHARED and the space is write-locked or the action is a manage action. A node of
 
 | Route | Kind |
 |---|---|
-| C1 plain folder listing (no filter, order by name) | keyset cursor of the last node |
-| C1 filtered / recursive / other order, C3, C5 | offset cursor; C3 also `nextContinuation` |
+| C1 plain folder listing (no filter, order by name) | keyset cursor of the last node (`n:<type>\t<name>\t<id>`; the natural name order of 4.8, then the id; a cursor of the older form without id is still read) |
+| C1 filtered / recursive / other order, C3, C5 | offset cursor (`o:<offset>`) over an order that always ends with the id, so pages neither repeat nor skip; C3 also `nextContinuation` |
 | C4 | offset continuation |
 | C14 history, D1 versions | `limit` only (≤ 200, ≤ 500) |
 | C2 folders | one call, ≤ 5000, `isTruncated` |
@@ -541,3 +570,36 @@ The rights are checked when the job is enqueued, under the call's context. The j
 `onBehalfOfPrincipalKey` and `audience` (for the events it writes) and runs without a further space-rights check: a
 right withdrawn between enqueue and run does not stop an enqueued job. Nodes are read as they are at run time (trashed
 ones skipped).
+
+
+### 4.8 List filters and orders (C1, C3)
+
+| Parameter | Meaning |
+|---|---|
+| `orderBy` | `name` (natural: `Datei 2` before `Datei 10`, case and accents ignored, ICU collation `drive_natural`), `created`, `updated` (changed, never changed = created), `size`, `kind` (the family in the order of `families` below, then the extension, then the name), `extension` (then the name), `status` (scan status of the shown version: clean, uploading, pending, failed, blocked by policy, infected, purging; then the name), `uploader` (the client's order of `uploaderOrder`, names; unlisted keys by key, none last; then the name). Folders always first; every order ends with the id. Unknown: 400 |
+| `orderDirection` | `asc` (default), `desc`; the secondary name stays ascending |
+| `family` | one family, as before |
+| `families` | several, comma-separated, case ignored: `PDF`, `SPREADSHEET`, `DOCUMENT`, `PRESENTATION`, `CODE` (source code, markup, configuration: `.php`, `.ts`, `.json`, `.yaml`, `.html` …), `TEXT` (plain text, Markdown, logs), `IMAGE`, `VECTOR`, `VIDEO`, `AUDIO` (`audio/*`, `application/ogg`, `.mp3`, `.m4a`, `.wav`, `.ogg`, `.flac`, `.aac`, `.opus` …), `ARCHIVE`, `OTHER` (a file of none of them); `family` adds to them; unknown: 400. The SQL filter follows `DriveFileFamily::findFamily()` exactly (an unspecific type: the extension decides; `text/plain` with a family's extension: that family) |
+| `updatedFrom`, `updatedTo` | the change window, each a day `Y-m-d` (inclusive); another form: 400 |
+| `createdFrom`, `createdTo` | the creation window, as before |
+| `uploadedBy` | only nodes created by this principal key (C18 lists them) |
+| `uploaderOrder` | with `orderBy=uploader`: the principal keys in the order of their names (≤ 500; the client sends it) |
+| `createdByMe` | as before; together with `uploadedBy` both must match |
+
+`items[].family` carries the same families; C19 counts them for the type filter. Index: `DriveNodes (driveSpaceId, createdByPrincipalKey)` (service-only);
+the collation and the index are created by `app:drive:schema:apply` (additive).
+
+### 4.9 ZIP downloads (E5–E7, K18)
+
+Prepared once, streamed many times: E5 / K18 resolve the selection under the caller's rights (folders with their whole
+subtree, system folders only with `includeSystem`), keep released files only and store the result as a row of
+`DriveArchives` (the token names only the row). Paths: every segment keeps its Unicode (NFC); `/ \ : * ? " < > |` and
+control characters become `_`, no trailing dots or blanks; two entries whose paths differ only in case get
+`name (2).ext`, `name (3).ext` …; folders appear as entries (an empty folder too). What is left out (`PENDING`,
+`BLOCKED`, `INFECTED`, `FAILED`, `NO_CONTENT`, `NOT_FOUND`, `LINK`, or the host's own codes on K18) is answered in
+`skippedItems` and listed in a text file at the root of the ZIP (`archives.skippedListFileName`, `_not-included.txt`).
+Limits (`archives` of the settings): `maxFiles` 5000, `maxTotalBytes` 10 GiB (env `CLOUDDRIVE_ARCHIVE_MAX_FILES`,
+`CLOUDDRIVE_ARCHIVE_MAX_BYTES`), `maxSelection` 500, `lifetimeSeconds` 900; `app:drive:maintain` deletes expired rows.
+The ZIP is stored without compression (most files are compressed already), so its size is known before the first
+byte: `Content-Length` is exact and a download can show its progress. The host fetches it exactly like a file (E6 on
+every request of its own URL, then `stream` or `x-accel`).

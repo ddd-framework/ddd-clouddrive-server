@@ -9,7 +9,7 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
 
 | Where | What |
 |---|---|
-| `src/Presentation/Api/Server/CloudDrive/` | the 89 routes (`Drive*Controller`), DTOs, `Security/` (credentials, EdDSA context, operation keys, byte-route attribute, log redaction) |
+| `src/Presentation/Api/Server/CloudDrive/` | the 96 routes (`Drive*Controller`), DTOs, `Security/` (credentials, EdDSA context, operation keys, byte-route attribute, log redaction) |
 | `src/Domain/CloudDrive/Entities/Server/` | server entities and value objects (derived from the client's, `Server` in every layer) |
 | `src/Domain/CloudDrive/Repo/DB/Server/` | repositories and shipped Doctrine models |
 | `src/Domain/CloudDrive/Services/Server/` | the services (spaces, nodes, versions, blobs, working copies, changes/feed and its epoch, transfers, maintenance, reconcile, import of a 0.9 drive and its objects) |

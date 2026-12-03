@@ -162,4 +162,19 @@ return [
     'preparedTransferWarningMinutes' => 60,
     // the largest read of D4 (`maxBytes` default and ceiling)
     'maxBytesRead' => 16 * 1024 * 1024,
+    // ZIP downloads of several files and folders (docs/api.md E5–E7, K18): streamed from the store, stored without
+    // compression (the exact size is known up front). A selection above the limits is refused with
+    // ARCHIVE_LIMIT_EXCEEDED. Env CLOUDDRIVE_ARCHIVE_MAX_FILES / CLOUDDRIVE_ARCHIVE_MAX_BYTES override the two limits.
+    'archives' => [
+        // the most files of one archive (folders count their whole subtree)
+        'maxFiles' => 5000,
+        // the most bytes of every file of one archive together
+        'maxTotalBytes' => 10 * 1024 * 1024 * 1024,
+        // the most files and folders one request selects
+        'maxSelection' => 500,
+        // a prepared archive is delivered until this many seconds after it was prepared
+        'lifetimeSeconds' => 900,
+        // the list of what the archive leaves out (blocked, not yet checked …), a text file at the archive's root
+        'skippedListFileName' => '_not-included.txt',
+    ],
 ];

@@ -7,13 +7,17 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineQueryBuilder;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
-use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveFamilyCount;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeBulkSkipWithCode;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveFamilyCounts;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveLocationReference;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveLocationResolution;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
@@ -28,6 +32,10 @@ use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Exceptions\DriveLocationNotFoundException;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNode;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodes;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlob;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Query\DriveDqlFunctions;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveUploader;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveUploaders;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersion;
 use DDD\Infrastructure\Base\DateTime\DateTime;
@@ -65,12 +73,40 @@ class DriveNodesService extends EntitiesService
     public const string BULK_ACTION_TRASH = 'TRASH';
     public const string BULK_ACTION_RESTORE = 'RESTORE';
 
-    /** @var string[] Families a list filter accepts (OTHER is no filter: it is what matches none) */
-    public const array FILTERABLE_FAMILIES = [
-        DriveFileFamily::FAMILY_PDF, DriveFileFamily::FAMILY_SPREADSHEET, DriveFileFamily::FAMILY_DOCUMENT,
-        DriveFileFamily::FAMILY_PRESENTATION, DriveFileFamily::FAMILY_TEXT, DriveFileFamily::FAMILY_IMAGE,
-        DriveFileFamily::FAMILY_VECTOR, DriveFileFamily::FAMILY_VIDEO, DriveFileFamily::FAMILY_ARCHIVE,
+    /** @var string[] Families a list filter accepts: every family, OTHER = the files no other family takes */
+    public const array FILTERABLE_FAMILIES = DriveFileFamily::FAMILIES;
+
+    /** @var int The creators one C18 answer holds at most (more: `isTruncated`) */
+    public const int MAX_UPLOADERS = 500;
+
+    /**
+     * @var array<string, string[]> A search kind ({@see DriveSearchRequest::KINDS}) → the file families it stands for;
+     * TEXT is every file read as text (TEXT and CODE). Pending client change: the client's
+     * `DriveSearchRequest::FAMILIES_BY_KIND` holds lists from its next release on (0.10.2: one family, TEXT without CODE).
+     */
+    public const array FAMILIES_BY_KIND = [
+        DriveSearchRequest::KIND_PDF => [DriveFileFamily::FAMILY_PDF],
+        DriveSearchRequest::KIND_DOCUMENT => [DriveFileFamily::FAMILY_DOCUMENT],
+        DriveSearchRequest::KIND_SPREADSHEET => [DriveFileFamily::FAMILY_SPREADSHEET],
+        DriveSearchRequest::KIND_PRESENTATION => [DriveFileFamily::FAMILY_PRESENTATION],
+        DriveSearchRequest::KIND_IMAGE => [DriveFileFamily::FAMILY_IMAGE],
+        DriveSearchRequest::KIND_TEXT => [DriveFileFamily::FAMILY_TEXT, DriveFileFamily::FAMILY_CODE],
     ];
+
+    /** @var array<string, int> The rank of a blob state for `orderBy=status` (clean first, what blocks reading last) */
+    public const array STATUS_ORDER_RANKS = [
+        DriveBlob::STATE_RELEASED => 0,
+        DriveBlob::STATE_UPLOADING => 1,
+        DriveBlob::STATE_STAGED => 2,
+        DriveBlob::STATE_PENDING => 2,
+        DriveBlob::STATE_SCAN_FAILED => 3,
+        DriveBlob::STATE_FAILED => 3,
+        DriveBlob::STATE_BLOCKED => 5,
+        DriveBlob::STATE_PURGING => 6,
+    ];
+
+    /** @var int The rank of a BLOCKED blob refused by policy or the scanner's size limit (scan status BLOCKED, not INFECTED) */
+    public const int STATUS_ORDER_RANK_BLOCKED_BY_POLICY = 4;
 
     /** @var string The cursor of a listing: the last name of the previous page */
     public const string LIST_CURSOR_PREFIX = 'n:';
@@ -238,14 +274,16 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
-     * One page of a folder's live children: folders first, then files, by name; `$cursor` continues after the last
-     * name of the previous page. System folders are left out unless `$includeSystem`.
+     * One page of a folder's live children: folders first, then files, by name in natural order (case and accents do
+     * not matter, "Datei 2" before "Datei 10"), the id last; `$cursor` ({@see buildListCursor()}) continues after the
+     * last node of the previous page. System folders are left out unless `$includeSystem`.
      */
     public function findChildren(DriveNode $folderNode, ?string $cursor = null, int $limit = 100, bool $includeSystem = true): DriveNodes
     {
         $repoClass = $this->getEntitySetRepoClassInstance();
         $queryBuilder = $repoClass::createQueryBuilder(true);
         $alias = $repoClass::getBaseModelAlias();
+        DriveDqlFunctions::register($queryBuilder->getEntityManager()->getConfiguration());
         $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
             ->andWhere("{$alias}.parentNodeId = :parentNodeId")
             ->andWhere("{$alias}.trashedAt IS NULL")
@@ -253,27 +291,36 @@ class DriveNodesService extends EntitiesService
             ->setParameter('parentNodeId', (int)$folderNode->id)
             ->setMaxResults(max(1, min(self::MAX_LIST_LIMIT, $limit)));
         $this->applyFoldersFirstOrder($queryBuilder, $alias);
-        $queryBuilder->addOrderBy("{$alias}.nameSlot", 'ASC');
+        $queryBuilder->addSelect("DRIVE_NATURAL({$alias}.name) AS HIDDEN naturalName")
+            ->addOrderBy('naturalName', 'ASC')
+            ->addOrderBy("{$alias}.id", 'ASC');
         if (!$includeSystem) {
             $queryBuilder->andWhere("{$alias}.isSystem = :isSystem")->setParameter('isSystem', false);
         }
         $cursorParts = $cursor !== null && str_starts_with($cursor, self::LIST_CURSOR_PREFIX)
-            ? explode("\t", substr($cursor, strlen(self::LIST_CURSOR_PREFIX)), 2) : null;
-        if ($cursorParts !== null && count($cursorParts) === 2) {
+            ? explode("\t", substr($cursor, strlen(self::LIST_CURSOR_PREFIX)), 3) : null;
+        if ($cursorParts !== null && count($cursorParts) >= 2) {
             $folderRankExpression = $this->buildFolderRankExpression($alias);
-            $queryBuilder->andWhere("({$folderRankExpression} > :cursorRank OR ({$folderRankExpression} = :cursorRank AND {$alias}.nameSlot > :cursorName))")
+            // a cursor of 0.1 names no id: the names of one folder differ in the natural order too (it is deterministic)
+            $cursorId = isset($cursorParts[2]) && ctype_digit($cursorParts[2]) ? (int)$cursorParts[2] : 0;
+            $queryBuilder->andWhere(
+                "({$folderRankExpression} > :cursorRank OR ({$folderRankExpression} = :cursorRank AND ("
+                . "DRIVE_NATURAL({$alias}.name) > DRIVE_NATURAL(:cursorName)"
+                . " OR (DRIVE_NATURAL({$alias}.name) = DRIVE_NATURAL(:cursorName) AND {$alias}.id > :cursorId))))"
+            )
                 ->setParameter('folderNodeType', DriveNode::NODE_TYPE_FOLDER)
                 ->setParameter('cursorRank', $cursorParts[0] === DriveNode::NODE_TYPE_FOLDER ? 0 : 1)
-                ->setParameter('cursorName', $cursorParts[1]);
+                ->setParameter('cursorName', $cursorParts[1])
+                ->setParameter('cursorId', $cursorId);
         }
         $driveNodes = $repoClass->find($queryBuilder, false);
         return $driveNodes instanceof DriveNodes ? $driveNodes : new DriveNodes();
     }
 
-    /** The cursor that continues a listing after this node */
+    /** The cursor that continues a listing after this node: its kind, name and id (`n:<type>\t<name>\t<id>`) */
     public static function buildListCursor(DriveNode $driveNode): string
     {
-        return self::LIST_CURSOR_PREFIX . $driveNode->nodeType . "\t" . $driveNode->nameSlot;
+        return self::LIST_CURSOR_PREFIX . $driveNode->nodeType . "\t" . $driveNode->name . "\t" . (int)$driveNode->id;
     }
 
     /**
@@ -332,25 +379,25 @@ class DriveNodesService extends EntitiesService
         static::requireNodeNotLockedByTransfer($driveNode);
         $this->requireWriteRight($driveNode);
         if ($driveNode->isRoot()) {
-            throw new BadRequestException('The root folder cannot be moved or renamed.');
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_ROOT_FOLDER, 'The root folder cannot be moved or renamed.');
         }
         $previousPath = $this->buildPath($driveNode);
         $targetFolderNode ??= $this->find((int)$driveNode->parentNodeId, false);
         if (!$targetFolderNode instanceof DriveNode || !$targetFolderNode->isFolder() || $targetFolderNode->driveSpaceId !== $driveNode->driveSpaceId) {
-            throw new BadRequestException('The target is no folder of the same space.');
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_INVALID, 'The target is no folder of the same space.');
         }
         if ($driveNode->isFolder() && $this->isNodeOrAncestor($driveNode, $targetFolderNode)) {
-            throw new BadRequestException('A folder cannot be moved into itself.');
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_INTO_ITSELF, 'A folder cannot be moved into itself.');
         }
         static::requireWritableFolder($targetFolderNode);
         $newName ??= (string)$driveNode->name;
         $invalidNameReason = DriveNode::findInvalidNameReason($newName);
         if ($invalidNameReason !== null) {
-            throw new BadRequestException(sprintf('"%s": %s.', $newName, $invalidNameReason));
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_INVALID, sprintf('"%s": %s.', $newName, $invalidNameReason));
         }
         $existingNode = $this->findChildByName($targetFolderNode, $newName);
         if ($existingNode !== null && $existingNode->id !== $driveNode->id) {
-            throw new BadRequestException(sprintf('"%s" exists already in "%s".', $newName, $this->buildPath($targetFolderNode)));
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_NAME_TAKEN, sprintf('"%s" exists already in "%s".', $newName, $this->buildPath($targetFolderNode)));
         }
         $previousParentNodeId = (int)$driveNode->parentNodeId;
         $driveNode->parentNodeId = (int)$targetFolderNode->id;
@@ -402,7 +449,7 @@ class DriveNodesService extends EntitiesService
         static::requireNodeNotLockedByTransfer($driveNode);
         $this->requireWriteRight($driveNode);
         if ($driveNode->isRoot()) {
-            throw new BadRequestException('The root folder cannot be trashed.');
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_ROOT_FOLDER, 'The root folder cannot be trashed.');
         }
         if ($driveNode->isTrashed()) {
             return $driveNode;
@@ -509,9 +556,10 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
-     * One page of a file list: a folder or the whole space, filtered by name, family, creation window and creator,
-     * ordered by name, creation or size (folders first unless a family is asked for). A plain folder listing in the
-     * default order is {@see findChildren()} with its name cursor; everything else pages by `offset`.
+     * One page of a file list: a folder or the whole space, filtered by name, families, creation and change window,
+     * creator and node ids, in one of the orders of {@see DriveNodeListQuery::ORDER_BY_VALUES} (folders first; the id
+     * breaks every tie, so the offset pages of an unchanged list never repeat or skip a node). A plain folder listing in
+     * the default order is {@see findChildren()} with its keyset cursor; everything else pages by `offset`.
      *
      * @throws BadRequestException
      * @throws NotFoundException
@@ -528,19 +576,40 @@ class DriveNodesService extends EntitiesService
             }
             return $this->findChildren($folderNode, $cursor, $limit, $driveNodeListQuery->includeSystem);
         }
-        if ($driveNodeListQuery->family !== null && !in_array($driveNodeListQuery->family, static::FILTERABLE_FAMILIES, true)) {
-            throw new BadRequestException(sprintf('Unknown file family "%s"; one of %s.', $driveNodeListQuery->family, implode(', ', static::FILTERABLE_FAMILIES)));
-        }
-        if (!in_array($driveNodeListQuery->orderBy, DriveNodeListQuery::ORDER_BY_VALUES, true)) {
-            throw new BadRequestException(sprintf('Unknown order "%s"; one of %s.', $driveNodeListQuery->orderBy, implode(', ', DriveNodeListQuery::ORDER_BY_VALUES)));
-        }
+        static::requireValidListQuery($driveNodeListQuery);
+        $repoClass = $this->getEntitySetRepoClassInstance();
+        $queryBuilder = $this->buildListQueryBuilder($driveSpace, $driveNodeListQuery);
+        $alias = $repoClass::getBaseModelAlias();
+        $this->applyFoldersFirstOrder($queryBuilder, $alias);
+        static::applyListOrder($queryBuilder, $alias, $driveNodeListQuery);
+        $queryBuilder->setFirstResult(static::parseOffsetCursor($cursor) ?? max(0, $driveNodeListQuery->offset))
+            ->setMaxResults($limit);
+        $driveNodes = $repoClass->find($queryBuilder, false);
+        return $driveNodes instanceof DriveNodes ? $driveNodes : new DriveNodes();
+    }
+
+    /**
+     * The query of a list without order and page: the folder (or the whole space with `recursive`), system nodes,
+     * name, families, kinds, creation and change window, creator, size, tags and node ids of the list query. The nodes
+     * carry the base model alias of the set repository (`getEntitySetRepoClassInstance()::getBaseModelAlias()`).
+     *
+     * @throws BadRequestException
+     * @throws NotFoundException
+     */
+    public function buildListQueryBuilder(DriveSpace $driveSpace, DriveNodeListQuery $driveNodeListQuery): DoctrineQueryBuilder
+    {
         $repoClass = $this->getEntitySetRepoClassInstance();
         $queryBuilder = $repoClass::createQueryBuilder(true);
         $alias = $repoClass::getBaseModelAlias();
+        DriveDqlFunctions::register($queryBuilder->getEntityManager()->getConfiguration());
         $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
             ->andWhere("{$alias}.trashedAt IS NULL")
             ->setParameter('driveSpaceId', (int)$driveSpace->id);
-        if ($driveNodeListQuery->isRecursive) {
+        if ($driveNodeListQuery->isRecursive && $driveNodeListQuery->folderNodeId !== null) {
+            // the subtree of the folder: every node below it (the folder itself is not listed)
+            $queryBuilder->andWhere("{$alias}.parentNodeId IN (:recursiveFolderNodeIds)")
+                ->setParameter('recursiveFolderNodeIds', $this->findFolderSubtreeIds($driveSpace, $driveNodeListQuery->folderNodeId));
+        } elseif ($driveNodeListQuery->isRecursive) {
             $queryBuilder->andWhere("{$alias}.parentNodeId IS NOT NULL");
         } else {
             $folderNode = $driveNodeListQuery->folderNodeId !== null
@@ -559,44 +628,201 @@ class DriveNodesService extends EntitiesService
             $queryBuilder->andWhere("{$alias}.nameFolded LIKE :foldedQuery")
                 ->setParameter('foldedQuery', '%' . addcslashes($foldedQuery, '%_\\') . '%');
         }
-        if ($driveNodeListQuery->family !== null) {
-            $this->applyFamilyFilter($queryBuilder, $alias, $driveNodeListQuery->family);
-        }
+        static::applyFamiliesFilter($queryBuilder, $alias, $driveNodeListQuery->findFamilies());
         static::applyKindsFilter($queryBuilder, $alias, $driveNodeListQuery->kinds);
-        if ($driveNodeListQuery->createdFrom !== null) {
-            $queryBuilder->andWhere("{$alias}.created >= :createdFrom")->setParameter('createdFrom', $driveNodeListQuery->createdFrom->format('Y-m-d') . ' 00:00:00');
-        }
-        if ($driveNodeListQuery->createdTo !== null) {
-            $queryBuilder->andWhere("{$alias}.created <= :createdTo")->setParameter('createdTo', $driveNodeListQuery->createdTo->format('Y-m-d') . ' 23:59:59');
-        }
+        static::applyCreationFilters($queryBuilder, $alias, $driveNodeListQuery);
         static::applySearchFilters(
             $queryBuilder,
             $alias,
             $driveNodeListQuery,
             $driveNodeListQuery->belowFolderNodeId !== null ? $this->findFolderSubtreeIds($driveSpace, $driveNodeListQuery->belowFolderNodeId) : []
         );
+        if ($driveNodeListQuery->driveNodeIds !== []) {
+            $queryBuilder->andWhere("{$alias}.id IN (:listedDriveNodeIds)")->setParameter('listedDriveNodeIds', array_values(array_map('intval', $driveNodeListQuery->driveNodeIds)));
+        }
+        return $queryBuilder;
+    }
+
+    /**
+     * C19: how many files of each family the list of the query holds under every filter except its families (`family`,
+     * `families`), plus its files and folders: the numbers next to the type filter of a file list. One aggregate query
+     * over the same conditions as the list ({@see buildListQueryBuilder()}); the family conditions are those of the
+     * family filter, so a family's count is exactly what the list shows with that family alone.
+     *
+     * @throws BadRequestException
+     * @throws NotFoundException
+     */
+    public function findFamilyCounts(DriveSpace $driveSpace, DriveNodeListQuery $driveNodeListQuery): DriveFamilyCounts
+    {
+        $countQuery = clone $driveNodeListQuery;
+        $countQuery->family = null;
+        $countQuery->families = [];
+        $countQuery->orderBy = DriveNodeListQuery::ORDER_BY_NAME;
+        $countQuery->uploaderOrder = [];
+        static::requireValidListQuery($countQuery);
+        $queryBuilder = $this->buildListQueryBuilder($driveSpace, $countQuery);
+        $alias = $this->getEntitySetRepoClassInstance()::getBaseModelAlias();
+        $queryBuilder->select("SUM(CASE WHEN {$alias}.nodeType = :countFolderNodeType THEN 1 ELSE 0 END) AS folderCount")
+            ->setParameter('countFolderNodeType', DriveNode::NODE_TYPE_FOLDER);
+        foreach (DriveFileFamily::FAMILIES as $familyIndex => $family) {
+            $queryBuilder->addSelect('SUM(CASE WHEN ' . static::buildFamilyCondition($queryBuilder, $alias, $family, 'count' . $familyIndex) . " THEN 1 ELSE 0 END) AS family{$familyIndex}");
+        }
+        $row = $queryBuilder->getQuery()->getArrayResult()[0] ?? [];
+        $driveFamilyCounts = new DriveFamilyCounts();
+        $driveFamilyCounts->setFolderCount((int)($row['folderCount'] ?? 0));
+        foreach (DriveFileFamily::FAMILIES as $familyIndex => $family) {
+            $count = (int)($row['family' . $familyIndex] ?? 0);
+            $driveFamilyCount = DriveFamilyCount::create($family, $count);
+            $driveFamilyCounts->add($driveFamilyCount);
+        }
+        return $driveFamilyCounts;
+    }
+
+    /**
+     * The checks of a list query before it is run: known families and order, at most {@see DriveNodeListQuery::MAX_NODE_IDS}
+     * node ids and {@see DriveNodeListQuery::MAX_UPLOADER_ORDER_KEYS} keys of `uploaderOrder`.
+     *
+     * @throws BadRequestException
+     */
+    public static function requireValidListQuery(DriveNodeListQuery $driveNodeListQuery): void
+    {
+        $unknownFamilies = array_values(array_diff($driveNodeListQuery->findFamilies(), static::FILTERABLE_FAMILIES));
+        if ($unknownFamilies !== []) {
+            throw new BadRequestException(sprintf('Unknown file family "%s"; one of %s.', $unknownFamilies[0], implode(', ', static::FILTERABLE_FAMILIES)));
+        }
+        if (!in_array($driveNodeListQuery->orderBy, DriveNodeListQuery::ORDER_BY_VALUES, true)) {
+            throw new BadRequestException(sprintf('Unknown order "%s"; one of %s.', $driveNodeListQuery->orderBy, implode(', ', DriveNodeListQuery::ORDER_BY_VALUES)));
+        }
+        if (count($driveNodeListQuery->driveNodeIds) > DriveNodeListQuery::MAX_NODE_IDS) {
+            throw new BadRequestException(sprintf('At most %d node ids per list.', DriveNodeListQuery::MAX_NODE_IDS));
+        }
+        if (count($driveNodeListQuery->uploaderOrder) > DriveNodeListQuery::MAX_UPLOADER_ORDER_KEYS) {
+            throw new BadRequestException(sprintf('At most %d principal keys in uploaderOrder.', DriveNodeListQuery::MAX_UPLOADER_ORDER_KEYS));
+        }
+    }
+
+    /**
+     * The creation window (whole days) and the creator: `createdByPrincipalKey` (`createdByMe`) and
+     * `uploadedByPrincipalKey` (the uploader filter); both given, a node must match both.
+     */
+    public static function applyCreationFilters(DoctrineQueryBuilder $queryBuilder, string $alias, DriveNodeListQuery $driveNodeListQuery): void
+    {
+        if ($driveNodeListQuery->createdFrom !== null) {
+            $queryBuilder->andWhere("{$alias}.created >= :createdFrom")->setParameter('createdFrom', $driveNodeListQuery->createdFrom->format('Y-m-d') . ' 00:00:00');
+        }
+        if ($driveNodeListQuery->createdTo !== null) {
+            $queryBuilder->andWhere("{$alias}.created <= :createdTo")->setParameter('createdTo', $driveNodeListQuery->createdTo->format('Y-m-d') . ' 23:59:59');
+        }
         if ($driveNodeListQuery->createdByPrincipalKey !== null) {
             $queryBuilder->andWhere("{$alias}.createdByPrincipalKey = :createdByPrincipalKey")->setParameter('createdByPrincipalKey', $driveNodeListQuery->createdByPrincipalKey);
         }
-        if ($driveNodeListQuery->driveNodeIds !== []) {
-            if (count($driveNodeListQuery->driveNodeIds) > DriveNodeListQuery::MAX_NODE_IDS) {
-                throw new BadRequestException(sprintf('At most %d node ids per list.', DriveNodeListQuery::MAX_NODE_IDS));
-            }
-            $queryBuilder->andWhere("{$alias}.id IN (:listedDriveNodeIds)")->setParameter('listedDriveNodeIds', array_values(array_map('intval', $driveNodeListQuery->driveNodeIds)));
+        if ($driveNodeListQuery->uploadedByPrincipalKey !== null) {
+            $queryBuilder->andWhere("{$alias}.createdByPrincipalKey = :uploadedByPrincipalKey")->setParameter('uploadedByPrincipalKey', $driveNodeListQuery->uploadedByPrincipalKey);
         }
+    }
+
+    /**
+     * The order of a list after the folders-first rank: the chosen key in the chosen direction, then (for the keys that
+     * group: kind, extension, status, uploader) the name in natural order ascending, last the id. Names sort naturally
+     * (`DRIVE_NATURAL`: case and accents do not matter, "Datei 2" before "Datei 10").
+     */
+    public static function applyListOrder(DoctrineQueryBuilder $queryBuilder, string $alias, DriveNodeListQuery $driveNodeListQuery): void
+    {
         $orderDirection = strtolower($driveNodeListQuery->orderDirection) === DriveNodeListQuery::DIRECTION_DESC ? 'DESC' : 'ASC';
-        $orderColumn = match ($driveNodeListQuery->orderBy) {
-            DriveNodeListQuery::ORDER_BY_CREATED => 'created',
-            DriveNodeListQuery::ORDER_BY_SIZE => 'sizeBytes',
-            default => 'nameSlot',
-        };
-        $this->applyFoldersFirstOrder($queryBuilder, $alias);
-        $queryBuilder->addOrderBy("{$alias}.{$orderColumn}", $orderDirection)
-            ->addOrderBy("{$alias}.id", $orderDirection)
-            ->setFirstResult(static::parseOffsetCursor($cursor) ?? max(0, $driveNodeListQuery->offset))
-            ->setMaxResults($limit);
-        $driveNodes = $repoClass->find($queryBuilder, false);
-        return $driveNodes instanceof DriveNodes ? $driveNodes : new DriveNodes();
+        $queryBuilder->addSelect("DRIVE_NATURAL({$alias}.name) AS HIDDEN naturalName");
+        switch ($driveNodeListQuery->orderBy) {
+            case DriveNodeListQuery::ORDER_BY_CREATED:
+                $queryBuilder->addOrderBy("{$alias}.created", $orderDirection)->addOrderBy("{$alias}.id", $orderDirection);
+                return;
+            case DriveNodeListQuery::ORDER_BY_UPDATED:
+                $queryBuilder->addSelect("COALESCE({$alias}.updated, {$alias}.created) AS HIDDEN updatedOrCreated")
+                    ->addOrderBy('updatedOrCreated', $orderDirection)->addOrderBy("{$alias}.id", $orderDirection);
+                return;
+            case DriveNodeListQuery::ORDER_BY_SIZE:
+                $queryBuilder->addOrderBy("{$alias}.sizeBytes", $orderDirection)->addOrderBy("{$alias}.id", $orderDirection);
+                return;
+            case DriveNodeListQuery::ORDER_BY_KIND:
+                $queryBuilder->addSelect(static::buildFamilyRankExpression($queryBuilder, $alias) . ' AS HIDDEN familyRank')
+                    ->addSelect("DRIVE_EXTENSION({$alias}.name) AS HIDDEN fileExtension")
+                    ->addOrderBy('familyRank', $orderDirection)
+                    ->addOrderBy('fileExtension', $orderDirection);
+                break;
+            case DriveNodeListQuery::ORDER_BY_EXTENSION:
+                $queryBuilder->addSelect("DRIVE_EXTENSION({$alias}.name) AS HIDDEN fileExtension")
+                    ->addOrderBy('fileExtension', $orderDirection);
+                break;
+            case DriveNodeListQuery::ORDER_BY_STATUS:
+                $queryBuilder->addSelect('(' . static::buildStatusRankSubselect($queryBuilder, $alias) . ') AS HIDDEN statusRank')
+                    ->addOrderBy('statusRank', $orderDirection);
+                break;
+            case DriveNodeListQuery::ORDER_BY_UPLOADER:
+                $queryBuilder->addSelect(static::buildUploaderRankExpression($queryBuilder, $alias, $driveNodeListQuery->uploaderOrder) . ' AS HIDDEN uploaderRank')
+                    ->addSelect("COALESCE({$alias}.createdByPrincipalKey, '') AS HIDDEN uploaderKey")
+                    ->addOrderBy('uploaderRank', $orderDirection)
+                    ->addOrderBy('uploaderKey', $orderDirection);
+                break;
+            default:
+                $queryBuilder->addOrderBy('naturalName', $orderDirection)->addOrderBy("{$alias}.id", $orderDirection);
+                return;
+        }
+        $queryBuilder->addOrderBy('naturalName', 'ASC')->addOrderBy("{$alias}.id", 'ASC');
+    }
+
+    /**
+     * `CASE` rank of a node's family in {@see DriveFileFamily::FAMILIES} order (folders and links: after OTHER; they
+     * come first anyway by the folder rank)
+     */
+    public static function buildFamilyRankExpression(DoctrineQueryBuilder $queryBuilder, string $alias): string
+    {
+        $whens = [];
+        foreach (DriveFileFamily::FAMILIES as $familyIndex => $family) {
+            if ($family === DriveFileFamily::FAMILY_OTHER) {
+                continue;
+            }
+            $whens[] = 'WHEN ' . static::buildFamilyCondition($queryBuilder, $alias, $family, 'rank' . $familyIndex) . " THEN {$familyIndex}";
+        }
+        $otherRank = (int)array_search(DriveFileFamily::FAMILY_OTHER, DriveFileFamily::FAMILIES, true);
+        $queryBuilder->setParameter('rankFileNodeType', DriveNode::NODE_TYPE_FILE);
+        return 'CASE ' . implode(' ', $whens) . " WHEN {$alias}.nodeType = :rankFileNodeType THEN {$otherRank} ELSE " . ($otherRank + 1) . ' END';
+    }
+
+    /**
+     * Subselect: the rank of the scan status of what a file shows (its current version, else its latest), by
+     * {@see STATUS_ORDER_RANKS}; null for folders and links. No join: the list keeps its single-root shape.
+     */
+    public static function buildStatusRankSubselect(DoctrineQueryBuilder $queryBuilder, string $alias): string
+    {
+        $versionModelClass = DBDriveFileVersion::BASE_ORM_MODEL;
+        $blobModelClass = DBDriveBlob::BASE_ORM_MODEL;
+        $whens = [];
+        foreach (static::STATUS_ORDER_RANKS as $state => $rank) {
+            if ($state === DriveBlob::STATE_BLOCKED) {
+                $whens[] = 'WHEN statusBlob.state = :statusStateBlocked AND statusBlob.stateReasonCode IN (:statusPolicyReasonCodes) THEN ' . static::STATUS_ORDER_RANK_BLOCKED_BY_POLICY;
+                $queryBuilder->setParameter('statusStateBlocked', DriveBlob::STATE_BLOCKED)
+                    ->setParameter('statusPolicyReasonCodes', [DriveBlob::STATE_REASON_CODE_TYPE_POLICY, DriveBlob::STATE_REASON_CODE_SCAN_TOO_LARGE]);
+            }
+            $whens[] = "WHEN statusBlob.state = :statusState{$rank}" . strtolower(str_replace('_', '', $state)) . " THEN {$rank}";
+            $queryBuilder->setParameter('statusState' . $rank . strtolower(str_replace('_', '', $state)), $state);
+        }
+        return "SELECT CASE " . implode(' ', $whens) . " ELSE 2 END FROM {$versionModelClass} statusVersion, {$blobModelClass} statusBlob"
+            . " WHERE statusVersion.id = COALESCE({$alias}.currentVersionId, {$alias}.latestVersionId) AND statusBlob.id = statusVersion.driveBlobId";
+    }
+
+    /**
+     * `CASE` rank of a node's creator in the host's `uploaderOrder` (0, 1, …); a creator the host did not list ranks
+     * after them (then by principal key), a node without creator last.
+     *
+     * @param string[] $uploaderOrder
+     */
+    public static function buildUploaderRankExpression(DoctrineQueryBuilder $queryBuilder, string $alias, array $uploaderOrder): string
+    {
+        $uploaderOrder = array_values(array_unique(array_filter(array_map('strval', $uploaderOrder), static fn(string $principalKey): bool => $principalKey !== '')));
+        $whens = ["WHEN {$alias}.createdByPrincipalKey IS NULL THEN " . (count($uploaderOrder) + 1)];
+        foreach ($uploaderOrder as $uploaderIndex => $principalKey) {
+            $whens[] = "WHEN {$alias}.createdByPrincipalKey = :uploaderOrderKey{$uploaderIndex} THEN {$uploaderIndex}";
+            $queryBuilder->setParameter('uploaderOrderKey' . $uploaderIndex, $principalKey);
+        }
+        return 'CASE ' . implode(' ', $whens) . ' ELSE ' . count($uploaderOrder) . ' END';
     }
 
     /**
@@ -616,8 +842,9 @@ class DriveNodesService extends EntitiesService
         if ($driveNodeListQuery->belowFolderNodeId !== null) {
             throw new BadRequestException('A search over several spaces takes no folder.');
         }
-        if ($driveNodeListQuery->family !== null && !in_array($driveNodeListQuery->family, static::FILTERABLE_FAMILIES, true)) {
-            throw new BadRequestException(sprintf('Unknown file family "%s"; one of %s.', $driveNodeListQuery->family, implode(', ', static::FILTERABLE_FAMILIES)));
+        $unknownFamilies = array_values(array_diff($driveNodeListQuery->findFamilies(), static::FILTERABLE_FAMILIES));
+        if ($unknownFamilies !== []) {
+            throw new BadRequestException(sprintf('Unknown file family "%s"; one of %s.', $unknownFamilies[0], implode(', ', static::FILTERABLE_FAMILIES)));
         }
         $repoClass = $this->getEntitySetRepoClassInstance();
         $queryBuilder = $repoClass::createQueryBuilder(true);
@@ -635,16 +862,9 @@ class DriveNodesService extends EntitiesService
             // the order of the name search: files, folders, links, then by name
             $queryBuilder->orderBy("{$alias}.nodeType", 'ASC')->addOrderBy("{$alias}.nameSlot", 'ASC');
         }
-        if ($driveNodeListQuery->family !== null) {
-            $this->applyFamilyFilter($queryBuilder, $alias, $driveNodeListQuery->family);
-        }
+        static::applyFamiliesFilter($queryBuilder, $alias, $driveNodeListQuery->findFamilies());
         static::applyKindsFilter($queryBuilder, $alias, $driveNodeListQuery->kinds);
-        if ($driveNodeListQuery->createdFrom !== null) {
-            $queryBuilder->andWhere("{$alias}.created >= :createdFrom")->setParameter('createdFrom', $driveNodeListQuery->createdFrom->format('Y-m-d') . ' 00:00:00');
-        }
-        if ($driveNodeListQuery->createdTo !== null) {
-            $queryBuilder->andWhere("{$alias}.created <= :createdTo")->setParameter('createdTo', $driveNodeListQuery->createdTo->format('Y-m-d') . ' 23:59:59');
-        }
+        static::applyCreationFilters($queryBuilder, $alias, $driveNodeListQuery);
         static::applySearchFilters($queryBuilder, $alias, $driveNodeListQuery);
         $queryBuilder->addOrderBy("{$alias}.id", 'ASC')
             ->setFirstResult(max(0, $driveNodeListQuery->offset))
@@ -655,8 +875,8 @@ class DriveNodesService extends EntitiesService
 
     /**
      * The kinds of a list query ({@see DriveSearchRequest::KINDS}) as one OR condition: FOLDER every folder, FILE every
-     * file, a family kind the files of that family. A provider's native kind (GOOGLE_DOC …) lies in no space of ours:
-     * kinds of that sort alone match nothing.
+     * file, a family kind the files of its families ({@see FAMILIES_BY_KIND}: TEXT takes TEXT and CODE). A provider's
+     * native kind (GOOGLE_DOC …) lies in no space of ours: kinds of that sort alone match nothing.
      *
      * @param string[] $kinds
      */
@@ -672,53 +892,89 @@ class DriveNodesService extends EntitiesService
                 $queryBuilder->setParameter('kindNodeType' . $kindIndex, $kind === DriveSearchRequest::KIND_FOLDER ? DriveNode::NODE_TYPE_FOLDER : DriveNode::NODE_TYPE_FILE);
                 continue;
             }
-            $family = DriveSearchRequest::FAMILIES_BY_KIND[$kind] ?? null;
-            if ($family !== null) {
-                $kindConditions[] = static::buildFamilyCondition($queryBuilder, $alias, $family, 'kind' . $kindIndex);
+            foreach (static::FAMILIES_BY_KIND[$kind] ?? [] as $familyIndex => $family) {
+                $kindConditions[] = static::buildFamilyCondition($queryBuilder, $alias, $family, 'kind' . $kindIndex . 'f' . $familyIndex);
             }
         }
         $queryBuilder->andWhere($kindConditions !== [] ? '(' . implode(' OR ', $kindConditions) . ')' : "{$alias}.id IS NULL");
     }
 
     /**
-     * The condition "a file of this family" (content type, prefix without the types of other families, or the
-     * extension of a file without a specific type), its parameters named with `$parameterPrefix` so several families
-     * fit one query.
+     * The condition "a file of this family" by the rules of {@see DriveFileFamily} (the same as its `findFamily()`):
+     * the family's exact types; its prefixes without the exact types of every family and without a weak type whose
+     * extension names a family; its extensions where the type is weak, tells nothing or names no family. OTHER: a file
+     * no other family takes. Its parameters are named with `$parameterPrefix`, so several families fit one query.
      */
     public static function buildFamilyCondition(DoctrineQueryBuilder $queryBuilder, string $alias, string $family, string $parameterPrefix): string
     {
+        DriveDqlFunctions::register($queryBuilder->getEntityManager()->getConfiguration());
+        if ($family === DriveFileFamily::FAMILY_OTHER) {
+            $queryBuilder->setParameter($parameterPrefix . 'NodeType', DriveNode::NODE_TYPE_FILE);
+            $otherFamilyConditions = [];
+            foreach (DriveFileFamily::FAMILIES as $familyIndex => $otherFamily) {
+                if ($otherFamily !== DriveFileFamily::FAMILY_OTHER) {
+                    $otherFamilyConditions[] = static::buildFamilyCondition($queryBuilder, $alias, $otherFamily, $parameterPrefix . 'Not' . $familyIndex);
+                }
+            }
+            return "({$alias}.nodeType = :{$parameterPrefix}NodeType AND NOT (" . implode(' OR ', $otherFamilyConditions) . '))';
+        }
+        $contentTypeExpression = "COALESCE({$alias}.contentType, '')";
+        $extensionExpression = "DRIVE_EXTENSION({$alias}.name)";
         $familyConditions = [];
         $exactContentTypes = DriveFileFamily::CONTENT_TYPES_BY_FAMILY[$family] ?? [];
         if ($exactContentTypes !== []) {
-            $familyConditions[] = "{$alias}.contentType IN (:{$parameterPrefix}ContentTypes)";
+            $familyConditions[] = "{$contentTypeExpression} IN (:{$parameterPrefix}ContentTypes)";
             $queryBuilder->setParameter($parameterPrefix . 'ContentTypes', $exactContentTypes);
         }
+        // a weak type (text/plain) whose extension names a family belongs to that family, not to its prefix's
+        $weakTypeWithFamilyExtension = "({$contentTypeExpression} IN (:{$parameterPrefix}WeakContentTypes) AND {$extensionExpression} IN (:{$parameterPrefix}AllExtensions))";
         $prefixConditions = [];
         foreach (array_values(DriveFileFamily::CONTENT_TYPE_PREFIXES_BY_FAMILY[$family] ?? []) as $prefixIndex => $contentTypePrefix) {
-            $prefixConditions[] = "{$alias}.contentType LIKE :{$parameterPrefix}ContentTypePrefix{$prefixIndex}";
+            $prefixConditions[] = "{$contentTypeExpression} LIKE :{$parameterPrefix}ContentTypePrefix{$prefixIndex}";
             $queryBuilder->setParameter($parameterPrefix . 'ContentTypePrefix' . $prefixIndex, addcslashes($contentTypePrefix, '%_\\') . '%');
         }
         if ($prefixConditions !== []) {
-            $otherFamiliesContentTypes = DriveFileFamily::findContentTypesOfOtherFamilies($family);
-            $familyConditions[] = '((' . implode(' OR ', $prefixConditions) . ')' . ($otherFamiliesContentTypes !== [] ? " AND {$alias}.contentType NOT IN (:{$parameterPrefix}OtherFamiliesContentTypes)" : '') . ')';
-            if ($otherFamiliesContentTypes !== []) {
-                $queryBuilder->setParameter($parameterPrefix . 'OtherFamiliesContentTypes', $otherFamiliesContentTypes);
+            $familyConditions[] = '((' . implode(' OR ', $prefixConditions) . ")"
+                . " AND {$contentTypeExpression} NOT IN (:{$parameterPrefix}AllContentTypes) AND NOT {$weakTypeWithFamilyExtension})";
+            $queryBuilder->setParameter($parameterPrefix . 'WeakContentTypes', DriveFileFamily::WEAK_CONTENT_TYPES)
+                ->setParameter($parameterPrefix . 'AllExtensions', DriveFileFamily::findAllExtensions())
+                ->setParameter($parameterPrefix . 'AllContentTypes', DriveFileFamily::findAllContentTypes());
+        }
+        $extensions = DriveFileFamily::EXTENSIONS_BY_FAMILY[$family] ?? [];
+        if ($extensions !== []) {
+            $anyPrefixConditions = [];
+            foreach (DriveFileFamily::findAllContentTypePrefixes() as $prefixIndex => $contentTypePrefix) {
+                $anyPrefixConditions[] = "{$contentTypeExpression} LIKE :{$parameterPrefix}AnyContentTypePrefix{$prefixIndex}";
+                $queryBuilder->setParameter($parameterPrefix . 'AnyContentTypePrefix' . $prefixIndex, addcslashes($contentTypePrefix, '%_\\') . '%');
             }
-        }
-        $extensionConditions = [];
-        foreach (array_values(DriveFileFamily::EXTENSIONS_BY_FAMILY[$family] ?? []) as $extensionIndex => $extension) {
-            $extensionConditions[] = "{$alias}.nameFolded LIKE :{$parameterPrefix}Extension{$extensionIndex}";
-            $queryBuilder->setParameter($parameterPrefix . 'Extension' . $extensionIndex, '%.' . $extension);
-        }
-        if ($extensionConditions !== []) {
-            $familyConditions[] = "(({$alias}.contentType IS NULL OR {$alias}.contentType IN (:{$parameterPrefix}UnspecificContentTypes)) AND (" . implode(' OR ', $extensionConditions) . '))';
-            $queryBuilder->setParameter($parameterPrefix . 'UnspecificContentTypes', DriveFileFamily::UNSPECIFIC_CONTENT_TYPES);
+            $familyConditions[] = "({$extensionExpression} IN (:{$parameterPrefix}Extensions) AND ({$contentTypeExpression} IN (:{$parameterPrefix}WeakContentTypes)"
+                . " OR ({$contentTypeExpression} NOT IN (:{$parameterPrefix}AllContentTypes)" . ($anyPrefixConditions !== [] ? ' AND NOT (' . implode(' OR ', $anyPrefixConditions) . ')' : '') . ')))';
+            $queryBuilder->setParameter($parameterPrefix . 'Extensions', $extensions)
+                ->setParameter($parameterPrefix . 'WeakContentTypes', DriveFileFamily::WEAK_CONTENT_TYPES)
+                ->setParameter($parameterPrefix . 'AllContentTypes', DriveFileFamily::findAllContentTypes());
         }
         if ($familyConditions === []) {
             return "{$alias}.id IS NULL";
         }
         $queryBuilder->setParameter($parameterPrefix . 'NodeType', DriveNode::NODE_TYPE_FILE);
         return "({$alias}.nodeType = :{$parameterPrefix}NodeType AND (" . implode(' OR ', $familyConditions) . '))';
+    }
+
+    /**
+     * Files of any of the families (none: no filter), as one OR condition.
+     *
+     * @param string[] $families
+     */
+    public static function applyFamiliesFilter(DoctrineQueryBuilder $queryBuilder, string $alias, array $families): void
+    {
+        if ($families === []) {
+            return;
+        }
+        $familyConditions = [];
+        foreach (array_values(array_unique($families)) as $familyIndex => $family) {
+            $familyConditions[] = static::buildFamilyCondition($queryBuilder, $alias, $family, 'family' . $familyIndex);
+        }
+        $queryBuilder->andWhere('(' . implode(' OR ', $familyConditions) . ')');
     }
 
     /**
@@ -830,40 +1086,48 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
-     * Files of one family: its content types (the exact ones of every family win over a prefix), and files whose type
-     * tells nothing by their extension ({@see DriveFileFamily}).
+     * The creators of the live nodes of a space (no folder), of a folder's children, or with `$isRecursive` of a folder
+     * and everything below it (C18): principal keys with their node and file counts, most nodes first, then by key; at
+     * most {@see MAX_UPLOADERS} (one more is read to tell a cut answer). Nodes without a creator are left out. One
+     * grouped query on (`driveSpaceId`, `createdByPrincipalKey`).
+     *
+     * @throws NotFoundException
      */
-    protected function applyFamilyFilter(DoctrineQueryBuilder $queryBuilder, string $alias, string $family): void
+    public function findUploaders(DriveSpace $driveSpace, ?int $folderNodeId = null, bool $isRecursive = false, bool $includeSystem = false): DriveUploaders
     {
-        $familyConditions = [];
-        $exactContentTypes = DriveFileFamily::CONTENT_TYPES_BY_FAMILY[$family] ?? [];
-        if ($exactContentTypes !== []) {
-            $familyConditions[] = "{$alias}.contentType IN (:familyContentTypes)";
-            $queryBuilder->setParameter('familyContentTypes', $exactContentTypes);
-        }
-        $prefixConditions = [];
-        foreach (array_values(DriveFileFamily::CONTENT_TYPE_PREFIXES_BY_FAMILY[$family] ?? []) as $prefixIndex => $contentTypePrefix) {
-            $prefixConditions[] = "{$alias}.contentType LIKE :familyContentTypePrefix{$prefixIndex}";
-            $queryBuilder->setParameter('familyContentTypePrefix' . $prefixIndex, addcslashes($contentTypePrefix, '%_\\') . '%');
-        }
-        if ($prefixConditions !== []) {
-            $otherFamiliesContentTypes = DriveFileFamily::findContentTypesOfOtherFamilies($family);
-            $familyConditions[] = '((' . implode(' OR ', $prefixConditions) . ')' . ($otherFamiliesContentTypes !== [] ? " AND {$alias}.contentType NOT IN (:otherFamiliesContentTypes)" : '') . ')';
-            if ($otherFamiliesContentTypes !== []) {
-                $queryBuilder->setParameter('otherFamiliesContentTypes', $otherFamiliesContentTypes);
+        $repoClass = $this->getEntitySetRepoClassInstance();
+        $queryBuilder = $repoClass::createQueryBuilder(true);
+        $alias = $repoClass::getBaseModelAlias();
+        $queryBuilder->select("{$alias}.createdByPrincipalKey AS principalKey")
+            ->addSelect("COUNT({$alias}.id) AS nodeCount")
+            ->addSelect("SUM(CASE WHEN {$alias}.nodeType = :uploaderFileNodeType THEN 1 ELSE 0 END) AS fileCount")
+            ->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
+            ->andWhere("{$alias}.trashedAt IS NULL")
+            ->andWhere("{$alias}.parentNodeId IS NOT NULL")
+            ->andWhere("{$alias}.createdByPrincipalKey IS NOT NULL")
+            ->setParameter('uploaderFileNodeType', DriveNode::NODE_TYPE_FILE)
+            ->setParameter('driveSpaceId', (int)$driveSpace->id)
+            ->groupBy("{$alias}.createdByPrincipalKey")
+            ->orderBy('nodeCount', 'DESC')
+            ->addOrderBy("{$alias}.createdByPrincipalKey", 'ASC')
+            ->setMaxResults(self::MAX_UPLOADERS + 1);
+        if ($folderNodeId !== null) {
+            $folderNode = $this->findNodeOfSpace($driveSpace, $folderNodeId);
+            if ($folderNode === null || !$folderNode->isFolder()) {
+                throw new NotFoundException('Folder not found.');
             }
+            $queryBuilder->andWhere("{$alias}.parentNodeId IN (:uploaderParentNodeIds)")
+                ->setParameter('uploaderParentNodeIds', $isRecursive ? $this->findFolderSubtreeIds($driveSpace, $folderNodeId) : [(int)$folderNode->id]);
         }
-        $extensionConditions = [];
-        foreach (array_values(DriveFileFamily::EXTENSIONS_BY_FAMILY[$family] ?? []) as $extensionIndex => $extension) {
-            $extensionConditions[] = "{$alias}.nameFolded LIKE :familyExtension{$extensionIndex}";
-            $queryBuilder->setParameter('familyExtension' . $extensionIndex, '%.' . $extension);
+        if (!$includeSystem) {
+            $queryBuilder->andWhere("{$alias}.isSystem = :isSystem")->setParameter('isSystem', false);
         }
-        if ($extensionConditions !== []) {
-            $familyConditions[] = "(({$alias}.contentType IS NULL OR {$alias}.contentType IN (:unspecificContentTypes)) AND (" . implode(' OR ', $extensionConditions) . '))';
-            $queryBuilder->setParameter('unspecificContentTypes', DriveFileFamily::UNSPECIFIC_CONTENT_TYPES);
+        $driveUploaders = new DriveUploaders();
+        foreach ($queryBuilder->getQuery()->getArrayResult() as $row) {
+            $driveUploader = DriveUploader::create((string)$row['principalKey'], (int)$row['nodeCount'], (int)$row['fileCount']);
+            $driveUploaders->add($driveUploader);
         }
-        $queryBuilder->andWhere("{$alias}.nodeType = :familyNodeType")->setParameter('familyNodeType', DriveNode::NODE_TYPE_FILE);
-        $queryBuilder->andWhere($familyConditions !== [] ? '(' . implode(' OR ', $familyConditions) . ')' : "{$alias}.id IS NULL");
+        return $driveUploaders;
     }
 
     /**
@@ -876,7 +1140,8 @@ class DriveNodesService extends EntitiesService
             return null;
         }
         if ($driveNodeListQuery->isRecursive) {
-            return (int)$driveSpace->fileCount + max(0, (int)$driveSpace->folderCount);
+            // a folder's subtree keeps no counter
+            return $driveNodeListQuery->folderNodeId === null ? (int)$driveSpace->fileCount + max(0, (int)$driveSpace->folderCount) : null;
         }
         $folderNode = $driveNodeListQuery->folderNodeId !== null
             ? $this->findNodeOfSpace($driveSpace, $driveNodeListQuery->folderNodeId)
@@ -1120,14 +1385,14 @@ class DriveNodesService extends EntitiesService
             foreach ($driveNodeIds as $driveNodeId) {
                 $driveNode = $this->findNodeOfSpace($driveSpace, $driveNodeId);
                 if ($driveNode === null) {
-                    $driveNodeBulkResult->addSkip($driveNodeId, 'not found in this space');
+                    DriveNodeBulkSkipWithCode::addTo($driveNodeBulkResult->skipped, $driveNodeId, DriveNodeBulkSkipWithCode::REASON_NOT_FOUND, 'not found in this space');
                     continue;
                 }
                 try {
                     $this->applyBulkActionToNode($driveNode, $bulkAction, $targetFolderNode, $driveNodeBulkResult);
                 } catch (BadRequestException|DriveServiceConflictException $refusal) {
-                    // a refused node (a taken name, a node held by a transfer) is skipped with its reason
-                    $driveNodeBulkResult->addSkip($driveNodeId, $refusal->getMessage());
+                    // a refused node (a taken name, a node held by a transfer) is skipped with its reason and code
+                    DriveNodeBulkSkipWithCode::addTo($driveNodeBulkResult->skipped, $driveNodeId, static::findBulkReasonCode($refusal), $refusal->getMessage());
                 }
             }
             $connection->commit();
@@ -1140,6 +1405,16 @@ class DriveNodesService extends EntitiesService
         return $driveNodeBulkResult;
     }
 
+    /** The `reasonCode` of a node a bulk action refused ({@see DriveNodeBulkSkipWithCode}) */
+    public static function findBulkReasonCode(BadRequestException|DriveServiceConflictException $refusal): string
+    {
+        if ($refusal instanceof DriveServiceConflictException) {
+            return $refusal->reasonCode === DriveReasonCodes::NODE_LOCKED_BY_TRANSFER ? DriveNodeBulkSkipWithCode::REASON_LOCKED : DriveNodeBulkSkipWithCode::REASON_INVALID;
+        }
+        $reasonCode = $refusal instanceof DriveServiceBadRequestException ? $refusal->reasonCode : null;
+        return $reasonCode !== null && defined(DriveNodeBulkSkipWithCode::class . '::REASON_' . $reasonCode) ? $reasonCode : DriveNodeBulkSkipWithCode::REASON_INVALID;
+    }
+
     /**
      * @throws BadRequestException
      */
@@ -1148,20 +1423,20 @@ class DriveNodesService extends EntitiesService
         $isFolder = $driveNode->isFolder();
         if ($bulkAction === self::BULK_ACTION_MOVE) {
             if ($driveNode->isTrashed()) {
-                throw new BadRequestException('trashed');
+                throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_TRASHED, 'in the trash');
             }
             $this->moveNode($driveNode, $targetFolderNode, null);
         } elseif ($bulkAction === self::BULK_ACTION_TRASH) {
             if ($driveNode->isTrashed()) {
-                throw new BadRequestException('already in the trash');
+                throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_TRASHED, 'already in the trash');
             }
             $this->trashNode($driveNode);
         } else {
             if (!$driveNode->isTrashed()) {
-                throw new BadRequestException('not in the trash');
+                throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_NOT_TRASHED, 'not in the trash');
             }
             if ($driveNode->trashedWithNodeId !== null) {
-                throw new BadRequestException('trashed with its folder: restore the folder');
+                throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_TRASHED_WITH_FOLDER, 'trashed with its folder: restore the folder');
             }
             $this->restoreNode($driveNode);
         }

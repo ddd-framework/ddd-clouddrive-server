@@ -6,7 +6,8 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
-use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeBulkSkip;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeBulkSkipWithCode;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeSkipReason;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeCounts;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
@@ -26,6 +27,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Versions\DriveFileWrite;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Infrastructure\Exceptions\BadRequestException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceNotFoundException;
 use DDD\Infrastructure\Exceptions\ForbiddenException;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Exceptions\NotFoundException;
@@ -70,10 +72,7 @@ class DriveSpaceTransfersService extends Service
         $subtreeNodes = new DriveNodes();
         foreach ($driveNodes->getElements() as $driveNode) {
             if ($this->getDriveNodesService()->findChildByName($targetFolderNode, (string)$driveNode->name) !== null) {
-                $nameConflictSkip = new DriveNodeBulkSkip();
-                $nameConflictSkip->driveNodeId = (int)$driveNode->id;
-                $nameConflictSkip->reason = sprintf('"%s" exists in the target folder: it moves as "%s"', $driveNode->name, $this->getDriveNodesService()->findFreeName($targetFolderNode, (string)$driveNode->name));
-                $driveSpaceTransferPreview->nameConflicts->add($nameConflictSkip);
+                DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferPreview->nameConflicts, (int)$driveNode->id, DriveNodeBulkSkipWithCode::REASON_NAME_TAKEN, sprintf('"%s" exists in the target folder: it moves as "%s"', $driveNode->name, $this->getDriveNodesService()->findFreeName($targetFolderNode, (string)$driveNode->name)));
             }
             $this->collectSubtree($driveNode, $subtreeNodes);
         }
@@ -82,12 +81,9 @@ class DriveSpaceTransfersService extends Service
                 $driveSpaceTransferPreview->folderCount++;
                 continue;
             }
-            $refusalReason = $this->findFileRefusalReason($subtreeNode, $driveTypePolicy);
-            if ($refusalReason !== null) {
-                $refusedSkip = new DriveNodeBulkSkip();
-                $refusedSkip->driveNodeId = (int)$subtreeNode->id;
-                $refusedSkip->reason = $refusalReason;
-                $driveSpaceTransferPreview->refused->add($refusedSkip);
+            $fileRefusal = $this->findFileRefusal($subtreeNode, $driveTypePolicy);
+            if ($fileRefusal !== null) {
+                DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferPreview->refused, (int)$subtreeNode->id, $fileRefusal->reasonCode, $fileRefusal->reason);
                 continue;
             }
             $driveSpaceTransferPreview->fileCount++;
@@ -228,7 +224,7 @@ class DriveSpaceTransfersService extends Service
             'fileCount' => $driveSpaceTransferResult->fileCount,
             'folderCount' => $driveSpaceTransferResult->folderCount,
             'transferredNodes' => array_map(static fn(DriveTransferredNode $node) => [$node->sourceDriveNodeId, $node->targetDriveNodeId], $driveSpaceTransferResult->transferredNodes->getElements()),
-            'skipped' => array_map(static fn($skip) => [(int)$skip->driveNodeId, (string)$skip->reason], $driveSpaceTransferResult->skipped->getElements()),
+            'skipped' => array_map(static fn($skip) => [(int)$skip->driveNodeId, (string)$skip->reason, $skip instanceof DriveNodeBulkSkipWithCode ? $skip->reasonCode : null], $driveSpaceTransferResult->skipped->getElements()),
             'purgeRootNodeIds' => $lockedRootNodeIds,
             'purgeFileNodeIds' => $lockedFileNodeIds,
         ], JSON_THROW_ON_ERROR);
@@ -308,8 +304,9 @@ class DriveSpaceTransfersService extends Service
         foreach ($storedResult['transferredNodes'] ?? [] as [$sourceDriveNodeId, $targetDriveNodeId]) {
             $driveSpaceTransferResult->addTransferredNode((int)$sourceDriveNodeId, (int)$targetDriveNodeId);
         }
-        foreach ($storedResult['skipped'] ?? [] as [$driveNodeId, $reason]) {
-            $driveSpaceTransferResult->addSkip((int)$driveNodeId, (string)$reason);
+        foreach ($storedResult['skipped'] ?? [] as $storedSkip) {
+            // a transfer prepared before the codes stored two fields
+            DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$storedSkip[0], (string)($storedSkip[2] ?? DriveNodeBulkSkipWithCode::REASON_INVALID), (string)$storedSkip[1]);
         }
         return $driveSpaceTransferResult;
     }
@@ -390,7 +387,7 @@ class DriveSpaceTransfersService extends Service
             try {
                 $targetSubfolderNode = $this->getDriveNodesService()->createFolder($targetDriveSpace, $targetFolderNode, $targetName);
             } catch (Throwable $throwable) {
-                $driveSpaceTransferResult->addSkip((int)$driveNode->id, 'the folder could not be created in the target: ' . $throwable->getMessage());
+                DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, DriveNodeBulkSkipWithCode::REASON_INVALID, 'the folder could not be created in the target: ' . $throwable->getMessage());
                 return false;
             }
             $driveSpaceTransferResult->folderCount++;
@@ -411,19 +408,19 @@ class DriveSpaceTransfersService extends Service
             return $isFullyMoved;
         }
         if ($driveSpaceTransferResult->fileCount >= static::MAX_TRANSFERRED_FILES) {
-            $driveSpaceTransferResult->addSkip((int)$driveNode->id, sprintf('more than %d files in one transfer', static::MAX_TRANSFERRED_FILES));
+            DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, DriveNodeBulkSkipWithCode::REASON_TOO_MANY, sprintf('more than %d files in one transfer', static::MAX_TRANSFERRED_FILES));
             return false;
         }
-        $refusalReason = $this->findFileRefusalReason($driveNode, $driveTypePolicy);
-        if ($refusalReason !== null) {
-            $driveSpaceTransferResult->addSkip((int)$driveNode->id, $refusalReason);
+        $fileRefusal = $this->findFileRefusal($driveNode, $driveTypePolicy);
+        if ($fileRefusal !== null) {
+            DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, $fileRefusal->reasonCode, $fileRefusal->reason);
             return false;
         }
         try {
             $sourceVersion = $this->getDriveVersionsService()->find((int)$driveNode->currentVersionId, false);
             $sourceBlob = $sourceVersion instanceof DriveFileVersion ? $this->getDriveBlobsService()->find((int)$sourceVersion->driveBlobId, false) : null;
             if (!$sourceVersion instanceof DriveFileVersion || !$sourceBlob instanceof DriveBlob) {
-                $driveSpaceTransferResult->addSkip((int)$driveNode->id, 'its content is missing');
+                DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, DriveNodeBulkSkipWithCode::REASON_CONTENT_MISSING, 'its content is missing');
                 return false;
             }
             $copiedBlob = $this->getDriveBlobsService()->copyBlobIntoSpace($sourceBlob, $targetDriveSpace);
@@ -441,14 +438,14 @@ class DriveSpaceTransfersService extends Service
             $driveFileWrite->copiedFromVersionId = (int)$sourceVersion->id;
             $driveFileWriteResult = $this->getDriveVersionsService()->writeFile($targetDriveSpace, $targetFolderNode, $targetName, $driveFileWrite);
             if ($driveFileWriteResult->isConflict || $driveFileWriteResult->driveNode === null) {
-                $driveSpaceTransferResult->addSkip((int)$driveNode->id, (string)($driveFileWriteResult->conflictReason ?? 'not written in the target'));
+                DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, DriveNodeBulkSkipWithCode::REASON_INVALID, (string)($driveFileWriteResult->conflictReason ?? 'not written in the target'));
                 return false;
             }
             if ($driveFileWriteResult->driveFileVersion !== null) {
                 $this->getDriveVersionsService()->ingestVersion($driveFileWriteResult->driveFileVersion, !(bool)$targetFolderNode->isSystem);
             }
         } catch (Throwable $throwable) {
-            $driveSpaceTransferResult->addSkip((int)$driveNode->id, 'not moved: ' . mb_substr($throwable->getMessage(), 0, 300));
+            DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, static::findTransferFailureCode($throwable), 'not moved: ' . mb_substr($throwable->getMessage(), 0, 300));
             return false;
         }
         $driveSpaceTransferResult->fileCount++;
@@ -457,21 +454,38 @@ class DriveSpaceTransfersService extends Service
         return true;
     }
 
-    /** Why the target does not take a file: its type policy, content that is not released; null when it does */
-    protected function findFileRefusalReason(DriveNode $driveNode, DriveTypePolicy $driveTypePolicy): ?string
+    /**
+     * Why a file does not move into the target, with its code: its name or size refused by the target's type rules, or
+     * no released version (BLOCKED when its newest version's blob is blocked, else NOT_RELEASED)
+     * (null when the target takes it)
+     */
+    protected function findFileRefusal(DriveNode $driveNode, DriveTypePolicy $driveTypePolicy): ?DriveNodeSkipReason
     {
         $fileNameRefusalReason = $driveTypePolicy->findFileNameRefusalReason((string)$driveNode->name);
         if ($fileNameRefusalReason !== null) {
-            return $fileNameRefusalReason;
+            return DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_TYPE_POLICY, $fileNameRefusalReason);
         }
         $sizeRefusalReason = $driveTypePolicy->findSizeRefusalReason((int)$driveNode->sizeBytes);
         if ($sizeRefusalReason !== null) {
-            return $sizeRefusalReason;
+            return DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_TOO_LARGE, $sizeRefusalReason);
         }
         if ($driveNode->currentVersionId === null) {
-            return 'it has no released version (it waits for its scan, or the scan blocked it)';
+            $latestVersion = $driveNode->latestVersionId !== null ? $this->getDriveVersionsService()->find((int)$driveNode->latestVersionId, false) : null;
+            $latestBlob = $latestVersion instanceof DriveFileVersion ? $this->getDriveBlobsService()->find((int)$latestVersion->driveBlobId, false) : null;
+            return $latestBlob instanceof DriveBlob && $latestBlob->state === DriveBlob::STATE_BLOCKED
+                ? DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_BLOCKED, 'it has no released version: the scan or the type rules blocked it')
+                : DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_RELEASED, 'it has no released version (it waits for its scan, or the scan blocked it)');
         }
         return null;
+    }
+
+    /** The code of a file that failed to move: the target's quota or size limit, a missing object, else INVALID */
+    public static function findTransferFailureCode(Throwable $throwable): string
+    {
+        if ($throwable instanceof DriveServiceNotFoundException) {
+            return DriveNodeBulkSkipWithCode::REASON_CONTENT_MISSING;
+        }
+        return $throwable instanceof BadRequestException ? DriveNodeBulkSkipWithCode::REASON_QUOTA_EXCEEDED : DriveNodeBulkSkipWithCode::REASON_INVALID;
     }
 
     /** The nodes and every live node below them */

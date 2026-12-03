@@ -40,7 +40,7 @@ class ExcludedTablesTest extends TestCase
      * new client or Core version brings fails {@see testTheTargetSchemaIsExactlyTheKeptTables()} until it is placed.
      */
     public const array KEPT_TABLES = [
-        'DriveActivityEvents', 'DriveBlobs', 'DriveCallContexts', 'DriveChangeEvents', 'DriveFileVersions', 'DriveNodes',
+        'DriveActivityEvents', 'DriveArchives', 'DriveBlobs', 'DriveCallContexts', 'DriveChangeEvents', 'DriveFileVersions', 'DriveNodes',
         'DriveOperations', 'DriveRestoreGenerations', 'DriveSpaceScopeKeys', 'DriveSpaces', 'DriveTransfers', 'DriveWorkingCopies',
         'DriveWorkingCopyEntries', 'WorkerMessageRuns', 'WorkerProcesses', 'WorkerStatBuckets', 'WorkerTransportSamples',
     ];

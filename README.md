@@ -6,8 +6,8 @@ uploads with clamd, renders Office files to PDF, sanitises SVG, runs ingest and 
 HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://github.com/ddd-framework/ddd-clouddrive)
 (0.10 or later).
 
-- **89 routes** (spaces, nodes, versions, content, uploads, bulk, transfers, working copies, change feed, system API,
-  status, probes, metrics): [docs/api.md](docs/api.md), machine-readable in [docs/openapi.yaml](docs/openapi.yaml).
+- **96 routes** (spaces, nodes, versions, content and ZIP downloads, uploads, bulk, transfers, working copies, change
+  feed, system API, status, probes, metrics): [docs/api.md](docs/api.md), machine-readable in [docs/openapi.yaml](docs/openapi.yaml).
 - **Access:** every call carries the host's service credential (normal or read-only); JSON calls also carry a call
   context the host signs with Ed25519. Bytes always pass the host's backend: the service has no ingress, no public
   link and no CORS.

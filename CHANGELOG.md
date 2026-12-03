@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+- **Lists (C1, C3):** `orderBy` also `updated`, `kind`, `extension`, `status`, `uploader` (with the client's
+  `uploaderOrder`); `name` sorts naturally, case and accents ignored (ICU collation `drive_natural`); folders first, the
+  id last, so offset pages never repeat or skip; the plain listing's keyset cursor carries the id. `families` (several,
+  CODE split from TEXT, AUDIO, OTHER; `family` stays), `updatedFrom` / `updatedTo`, `uploadedBy`; the SQL family filter
+  follows `DriveFileFamily::findFamily()` (json, xml, yaml are CODE now, no longer TEXT; the search kind `TEXT` takes TEXT
+  and CODE). New C19 `GET /spaces/{id}/familyCounts` (files per family under the other filters, for a type filter). New C18
+  `GET /spaces/{id}/uploaders`. Index `DriveNodes (driveSpaceId, createdByPrincipalKey)`; collation and index by
+  `app:drive:schema:apply` (additive). **Upgrade: run `app:drive:schema:apply` with the new image before its
+  deployments switch**; without the collation every list answers 500.
+- **ZIP downloads:** E5 `POST /spaces/{id}/archives`, E6 `POST /archives/{id}/deliveries`, E7
+  `GET /drive-content/archives?token=`, K18 `POST /system/spaces/{id}/archives` (SYSTEM, a connected drive's blobs with
+  the host's paths). Folders with their subtree, released files only (the rest listed in `_not-included.txt`),
+  collisions as `name (2).ext`, Unicode names in NFC, streamed from the store without a local copy, stored with an
+  exact `Content-Length`. Limits `archives` (env `CLOUDDRIVE_ARCHIVE_MAX_FILES`, `CLOUDDRIVE_ARCHIVE_MAX_BYTES`); new
+  table `DriveArchives`, expired rows deleted by `app:drive:maintain`. Requires `maennchen/zipstream-php` ^3.1 and
+  `guzzlehttp/psr7` ^2.6.
+- **Copy (G6):** `POST /spaces/{id}/nodes/copy` (`DriveNodeCopiesService`): files and folders (with their subtree) into
+  a folder of the same or another space; read right on the source, write right on the target; only released files,
+  the rest left out with a reason code; one result per node asked for (`DriveNodeCopyResult`), what was left out inside
+  copied folders; a taken name gets the host's copy name (`%name% (copy)`, `%name% (copy 2)`). In the same space the
+  copy shares the released blob (no store copy, no scan, no quota); into another space a store copy within the target's
+  quota, scanned there. No DDL. The family counts answer their totals beside `items` only (the set no longer carries
+  `fileCount` / `folderCount`). 96 routes.
+- **Lists (C1, C19): `recursive` with `folderNodeId` is the folder's subtree** (every node below it, the folder itself
+  not listed), as C18 already did; without `folderNodeId` still the whole space. Before, `folderNodeId` was ignored
+  with `recursive` (whole space). A recursive subtree has no approximate total (`approximateTotalCount` null). No DDL.
+- **System nodes (C1, C2, C18, C19, E5):** `includeSystem=false` hides system nodes (`work/`) for every caller, also
+  with MANAGE and in recursive lists and subtrees; not given, a caller with MANAGE still sees them, others do not
+  (`DriveServiceController::resolveIncludeSystem()`). Before, MANAGE always showed them. No DDL.
+- **Bulk skips with a code (G1–G6, K7, transfers and their preview):** every `skipped` entry carries `reasonCode` beside
+  `reason`: `NOT_FOUND`, `TRASHED`, `NOT_TRASHED`, `TRASHED_WITH_FOLDER`, `INTO_ITSELF`, `NAME_TAKEN`, `ROOT_FOLDER`,
+  `LOCKED`, `HOLDS_LIVE_NODE`, `NOT_RELEASED`, `BLOCKED`, `CONTENT_MISSING`, `QUOTA_EXCEEDED`, `TOO_LARGE`,
+  `TYPE_POLICY`, `TOO_MANY`, `INVALID` (`DriveNodeBulkSkipWithCode`; the copy codes of G6 are the same). A transfer
+  result stored before keeps its skips with `INVALID`. No DDL.
+- **Fix (G6, transfers):** a file whose content was never released because the scan found malware or the type rules
+  refused it (`currentVersionId` empty, the latest version BLOCKED) is skipped as `BLOCKED`, no longer `NOT_RELEASED`;
+  `NOT_RELEASED` stays for an upload or a scan still running.
+- **API:** 96 routes (C18, C19, E5–E7, G6, K18 added).
+
 ## 0.1.1
 
 - **`app:drive:reconcile` shows its progress:** a line every 100 blobs and every 30 s with the blobs checked of the

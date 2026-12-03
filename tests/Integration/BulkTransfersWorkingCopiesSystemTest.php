@@ -34,6 +34,35 @@ class BulkTransfersWorkingCopiesSystemTest extends ServerApiTestCase
         $this->assertSame(404, $this->callApi('GET', '/api/drive/nodes/' . $second['id'], null, $writer)->getStatusCode());
     }
 
+    public function testEveryBulkSkipCarriesItsReasonCode(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $manager = static::writerClaims('account:1', ['library'], ['MANAGE']);
+        $spaceId = (int)$space['id'];
+        $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/folders', ['name' => 'Akten'], $manager, 'codes-folder'))['driveNode'];
+        $inner = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/folders', ['name' => 'Innen', 'parentNodeId' => $folder['id']], $manager, 'codes-inner'))['driveNode'];
+        $file = $this->uploadFile($spaceId, 'a.txt', 'aaa', $manager, [], 'codes-a')['driveNode'];
+        $twin = $this->uploadFile($spaceId, 'a.txt', 'bbb', $manager, ['folderNodeId' => $folder['id']], 'codes-twin')['driveNode'];
+
+        $moved = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/nodes/move', ['driveNodeIds' => [$file['id'], 999999], 'targetFolderNodeId' => $folder['id']], $manager, 'codes-move'));
+        $this->assertSame([$file['id'] => 'NAME_TAKEN', 999999 => 'NOT_FOUND'], static::findSkippedReasonCodes($moved), 'move: a taken name, an unknown node');
+        $intoItself = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/nodes/move', ['driveNodeIds' => [$folder['id']], 'targetFolderNodeId' => $inner['id']], $manager, 'codes-move-2'));
+        $this->assertSame([$folder['id'] => 'INTO_ITSELF'], static::findSkippedReasonCodes($intoItself));
+
+        $this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/nodes/trash', ['driveNodeIds' => [$folder['id']]], $manager, 'codes-trash');
+        $trashedAgain = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/nodes/trash', ['driveNodeIds' => [$folder['id']]], $manager, 'codes-trash-2'));
+        $this->assertSame([$folder['id'] => 'TRASHED'], static::findSkippedReasonCodes($trashedAgain), 'trash: already in the trash');
+        $movedTrashed = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/nodes/move', ['driveNodeIds' => [$folder['id']]], $manager, 'codes-move-3'));
+        $this->assertSame([$folder['id'] => 'TRASHED'], static::findSkippedReasonCodes($movedTrashed), 'move: a node in the trash');
+        $restored = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/nodes/restore', ['driveNodeIds' => [$file['id'], $twin['id']]], $manager, 'codes-restore'));
+        $this->assertSame([$file['id'] => 'NOT_TRASHED', $twin['id'] => 'TRASHED_WITH_FOLDER'], static::findSkippedReasonCodes($restored));
+        $purged = static::json($this->callApi('POST', '/api/drive/spaces/' . $spaceId . '/nodes/purge', ['driveNodeIds' => [$file['id'], $twin['id'], 999999]], $manager, 'codes-purge'));
+        $this->assertSame([$file['id'] => 'NOT_TRASHED', $twin['id'] => 'TRASHED_WITH_FOLDER', 999999 => 'NOT_FOUND'], static::findSkippedReasonCodes($purged));
+        foreach (static::elements($purged['result']['skipped']) as $skip) {
+            $this->assertNotSame('', $skip['reason'], 'the readable reason stays beside the code');
+        }
+    }
+
     public function testTwoStepTransferLocksTheSourceUntilFinalized(): void
     {
         $source = $this->createSpace('world:1', ['worldFiles:1']);
@@ -157,5 +186,16 @@ class BulkTransfersWorkingCopiesSystemTest extends ServerApiTestCase
         $settings = static::json($this->callApi('GET', '/api/drive/settings', null, $claims));
         $this->assertGreaterThan(0, $settings['partBytes']);
         $this->assertContains('agentSpace', array_column(static::elements($settings['spaceKinds']), 'kind'));
+    }
+
+    /**
+     * The reason codes of a bulk answer's skipped nodes, node id => code
+     *
+     * @param array<string, mixed> $answer
+     * @return string[]
+     */
+    protected static function findSkippedReasonCodes(array $answer): array
+    {
+        return array_column(static::elements($answer['result']['skipped']), 'reasonCode', 'driveNodeId');
     }
 }

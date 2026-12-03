@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Symfony\Commands\CloudDrive;
 
+use DDD\Domain\CloudDrive\Repo\DB\Server\Query\DriveDqlFunctions;
 use DDD\Domain\Base\Repo\DB\Dialect\Schema\DdlStatement;
 use DDD\Domain\Base\Repo\DB\Dialect\Schema\DdlStatements;
 use DDD\Domain\Base\Repo\DB\Dialect\SqlDialect;
@@ -50,7 +51,8 @@ class DriveSchemaApply extends Command
      * Core's ensure() narrowed to what the drive uses: of the extensions only {@see REQUIRED_EXTENSIONS} (both trusted:
      * the database owner creates them, no superuser), and no statement that needs a type of a left-out extension
      * (`vec_totext(vector)`). The collation `ddd_ci_ai` (ICU), the `ddd_*` functions and the text search
-     * configurations stay; all of them need only the owner's CREATE on schema `public`.
+     * configurations stay; the drive adds its collation `drive_natural` (ICU, natural order of names,
+     * {@see DriveDqlFunctions::NATURAL_COLLATION}); all of them need only the owner's CREATE on schema `public`.
      */
     public static function buildEnsureStatements(DdlStatements $coreEnsureStatements): DdlStatements
     {
@@ -67,6 +69,8 @@ class DriveSchemaApply extends Command
             }
             $keptStatements[] = $statement;
         }
+        // the natural order of names in file lists (DRIVE_NATURAL): ICU like ddd_ci_ai, additive, idempotent
+        $keptStatements[] = new DdlStatement(sql: DriveDqlFunctions::CREATE_NATURAL_COLLATION_SQL, phase: DdlStatement::PHASE_COLLATION);
         return DdlStatements::fromStatements(...$keptStatements)->sortedByPhase();
     }
 

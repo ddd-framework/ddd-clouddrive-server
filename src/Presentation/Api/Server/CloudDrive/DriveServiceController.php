@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
+use DDD\Domain\CloudDrive\Services\Server\DriveSpacesService;
 use DDD\Infrastructure\Exceptions\NotFoundException;
 use DDD\Presentation\Base\Controller\HttpController;
 
@@ -16,6 +19,15 @@ use DDD\Presentation\Base\Controller\HttpController;
  */
 abstract class DriveServiceController extends HttpController
 {
+    /**
+     * Whether a list shows system nodes: `includeSystem` as asked (`false` hides them for everyone); not given, a
+     * caller with MANAGE on the space sees them, others do not
+     */
+    public static function resolveIncludeSystem(?bool $includeSystem, DriveSpacesService $driveSpacesService, DriveSpace $driveSpace): bool
+    {
+        return $includeSystem ?? $driveSpacesService->hasRightOnSpace($driveSpace, DBDriveSpace::RIGHT_MANAGE);
+    }
+
     /**
      * A node the caller may read (404 otherwise, docs/api.md 4.4)
      *
