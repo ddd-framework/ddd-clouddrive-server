@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "b975a9482a28f0cc5737a88453fc1059",
+    "content-hash": "7b54dd0427190cd18c77167f59936fc2",
     "packages": [
         {
             "name": "async-aws/core",
@@ -2898,16 +2898,16 @@
         },
         {
             "name": "mgamadeus/ddd",
-            "version": "3.53.2",
+            "version": "3.53.3",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd.git",
-                "reference": "f1b34e6e37e67b2f0ce99a4ad49c611340caa77d"
+                "reference": "1a6f93127109fbeff72928c8df722225a836af2e"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/f1b34e6e37e67b2f0ce99a4ad49c611340caa77d",
-                "reference": "f1b34e6e37e67b2f0ce99a4ad49c611340caa77d",
+                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/1a6f93127109fbeff72928c8df722225a836af2e",
+                "reference": "1a6f93127109fbeff72928c8df722225a836af2e",
                 "shasum": ""
             },
             "require": {
@@ -3003,7 +3003,7 @@
                 "issues": "https://github.com/ddd-framework/ddd/issues",
                 "source": "https://github.com/ddd-framework/ddd"
             },
-            "time": "2026-12-02T21:11:20+00:00"
+            "time": "2026-12-03T07:19:30+00:00"
         },
         {
             "name": "mgamadeus/ddd-clouddrive",

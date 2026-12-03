@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - **Fixed:** `.md`, `.txt` and other text files whose sniffed content type is a code type (`text/html`,
   `text/x-shellscript`, `text/x-c`, `application/json` …) were listed and filtered as CODE. Between the two textual
