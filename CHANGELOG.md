@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - **Trash over every space (C20 `GET /trash`):** one list of what every readable space (or those of `spaceIds`) holds
   in its trash on its own — files, folders and older versions — most recently trashed first, keyset pages (`k:` cursor
