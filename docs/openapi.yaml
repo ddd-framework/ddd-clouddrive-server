@@ -244,7 +244,7 @@ paths:
         required: false
         schema:
           type: string
-        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; unknown 400'
+        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; between TEXT and CODE the file extension decides over a textual content type (notes.md sent as text/html is TEXT); unknown 400'
       - name: updatedFrom
         in: query
         required: false
@@ -422,7 +422,7 @@ paths:
         required: false
         schema:
           type: string
-        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; unknown 400'
+        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; between TEXT and CODE the file extension decides over a textual content type (notes.md sent as text/html is TEXT); unknown 400'
       - name: updatedFrom
         in: query
         required: false
@@ -1522,7 +1522,7 @@ paths:
         required: false
         schema:
           type: string
-        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; unknown 400'
+        description: 'Comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; family adds to them; between TEXT and CODE the file extension decides over a textual content type (notes.md sent as text/html is TEXT); unknown 400'
       - name: updatedFrom
         in: query
         required: false

@@ -16,8 +16,15 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily as ClientDriveFileFamil
  * 1. a type that tells nothing (`application/octet-stream`, none): the extension decides, else OTHER;
  * 2. a weak type (`text/plain`, {@see WEAK_CONTENT_TYPES}): an extension of a family decides (a `.py` or `.csv` sent as
  *    `text/plain`), else the type's own family (TEXT);
- * 3. the exact types of every family, then the prefixes (`image/`, `video/`, `text/`);
- * 4. any other type: the extension decides, else OTHER.
+ * 3. between the textual families TEXT and CODE ({@see TEXTUAL_FAMILIES}) the extension decides: when the type names
+ *    one of them (an exact type or a prefix) and the extension names one of them, the extension's family wins. An
+ *    upload's sniffed type of a Markdown or plain text file is often a code type (`text/html`, `text/x-shellscript`,
+ *    `text/x-c`, `application/json` …): `notes.md` stays TEXT, `app.py` sent as `text/markdown` is CODE;
+ * 4. the exact types of every family, then the prefixes (`image/`, `video/`, `text/`);
+ * 5. any other type: the extension decides, else OTHER.
+ *
+ * A type of another family keeps it (`notes.md` as `application/pdf` is PDF, `.md` as `text/csv` SPREADSHEET), and
+ * without an extension of a family the type decides (`README` as `text/html` is CODE).
  */
 class DriveFileFamily extends ClientDriveFileFamily
 {
@@ -97,6 +104,9 @@ class DriveFileFamily extends ClientDriveFileFamily
     /** @var string[] Types that say only "text": an extension of a family wins over them */
     public const array WEAK_CONTENT_TYPES = ['text/plain'];
 
+    /** @var string[] The families read as text: between them the extension decides over the content type */
+    public const array TEXTUAL_FAMILIES = [self::FAMILY_TEXT, self::FAMILY_CODE];
+
     /**
      * The family of a file by the rules of the class comment; OTHER when nothing tells.
      */
@@ -110,7 +120,14 @@ class DriveFileFamily extends ClientDriveFileFamily
         if (in_array($normalizedContentType, static::WEAK_CONTENT_TYPES, true) && $familyOfExtension !== static::FAMILY_OTHER) {
             return $familyOfExtension;
         }
-        return static::findFamilyOfContentType($normalizedContentType) ?? $familyOfExtension;
+        $familyOfContentType = static::findFamilyOfContentType($normalizedContentType);
+        if (
+            $familyOfContentType !== null && in_array($familyOfContentType, static::TEXTUAL_FAMILIES, true)
+            && in_array($familyOfExtension, static::TEXTUAL_FAMILIES, true)
+        ) {
+            return $familyOfExtension;
+        }
+        return $familyOfContentType ?? $familyOfExtension;
     }
 
     /** Lower case, without parameters (`text/plain; charset=utf-8` → `text/plain`) */
@@ -161,6 +178,36 @@ class DriveFileFamily extends ClientDriveFileFamily
     public static function findAllContentTypePrefixes(): array
     {
         return array_values(array_merge(...array_values(static::CONTENT_TYPE_PREFIXES_BY_FAMILY)));
+    }
+
+    /** @return string[] The exact content types of the textual families ({@see TEXTUAL_FAMILIES}) */
+    public static function findTextualContentTypes(): array
+    {
+        $textualContentTypes = [];
+        foreach (static::TEXTUAL_FAMILIES as $textualFamily) {
+            array_push($textualContentTypes, ...(static::CONTENT_TYPES_BY_FAMILY[$textualFamily] ?? []));
+        }
+        return $textualContentTypes;
+    }
+
+    /** @return string[] The content type prefixes of the textual families ({@see TEXTUAL_FAMILIES}) */
+    public static function findTextualContentTypePrefixes(): array
+    {
+        $textualContentTypePrefixes = [];
+        foreach (static::TEXTUAL_FAMILIES as $textualFamily) {
+            array_push($textualContentTypePrefixes, ...(static::CONTENT_TYPE_PREFIXES_BY_FAMILY[$textualFamily] ?? []));
+        }
+        return $textualContentTypePrefixes;
+    }
+
+    /** @return string[] The extensions of the textual families ({@see TEXTUAL_FAMILIES}) */
+    public static function findTextualExtensions(): array
+    {
+        $textualExtensions = [];
+        foreach (static::TEXTUAL_FAMILIES as $textualFamily) {
+            array_push($textualExtensions, ...(static::EXTENSIONS_BY_FAMILY[$textualFamily] ?? []));
+        }
+        return $textualExtensions;
     }
 
     /** @return string[] Every extension of every family */

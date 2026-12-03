@@ -902,8 +902,10 @@ class DriveNodesService extends EntitiesService
     /**
      * The condition "a file of this family" by the rules of {@see DriveFileFamily} (the same as its `findFamily()`):
      * the family's exact types; its prefixes without the exact types of every family and without a weak type whose
-     * extension names a family; its extensions where the type is weak, tells nothing or names no family. OTHER: a file
-     * no other family takes. Its parameters are named with `$parameterPrefix`, so several families fit one query.
+     * extension names a family; its extensions where the type is weak, tells nothing or names no family. A textual
+     * family ({@see DriveFileFamily::TEXTUAL_FAMILIES}: TEXT, CODE) loses its types to a textual extension and takes
+     * its extensions under any textual type (between TEXT and CODE the extension decides). OTHER: a file no other
+     * family takes. Its parameters are named with `$parameterPrefix`, so several families fit one query.
      */
     public static function buildFamilyCondition(DoctrineQueryBuilder $queryBuilder, string $alias, string $family, string $parameterPrefix): string
     {
@@ -921,9 +923,17 @@ class DriveNodesService extends EntitiesService
         $contentTypeExpression = "COALESCE({$alias}.contentType, '')";
         $extensionExpression = "DRIVE_EXTENSION({$alias}.name)";
         $familyConditions = [];
+        $isTextualFamily = in_array($family, DriveFileFamily::TEXTUAL_FAMILIES, true);
+        $textualExtensions = DriveFileFamily::findTextualExtensions();
+        // between the textual families the extension decides: a textual extension takes the file from the type's family
+        $withoutTextualExtension = '';
+        if ($isTextualFamily && $textualExtensions !== []) {
+            $withoutTextualExtension = " AND {$extensionExpression} NOT IN (:{$parameterPrefix}TextualExtensions)";
+            $queryBuilder->setParameter($parameterPrefix . 'TextualExtensions', $textualExtensions);
+        }
         $exactContentTypes = DriveFileFamily::CONTENT_TYPES_BY_FAMILY[$family] ?? [];
         if ($exactContentTypes !== []) {
-            $familyConditions[] = "{$contentTypeExpression} IN (:{$parameterPrefix}ContentTypes)";
+            $familyConditions[] = "({$contentTypeExpression} IN (:{$parameterPrefix}ContentTypes){$withoutTextualExtension})";
             $queryBuilder->setParameter($parameterPrefix . 'ContentTypes', $exactContentTypes);
         }
         // a weak type (text/plain) whose extension names a family belongs to that family, not to its prefix's
@@ -935,7 +945,7 @@ class DriveNodesService extends EntitiesService
         }
         if ($prefixConditions !== []) {
             $familyConditions[] = '((' . implode(' OR ', $prefixConditions) . ")"
-                . " AND {$contentTypeExpression} NOT IN (:{$parameterPrefix}AllContentTypes) AND NOT {$weakTypeWithFamilyExtension})";
+                . " AND {$contentTypeExpression} NOT IN (:{$parameterPrefix}AllContentTypes) AND NOT {$weakTypeWithFamilyExtension}{$withoutTextualExtension})";
             $queryBuilder->setParameter($parameterPrefix . 'WeakContentTypes', DriveFileFamily::WEAK_CONTENT_TYPES)
                 ->setParameter($parameterPrefix . 'AllExtensions', DriveFileFamily::findAllExtensions())
                 ->setParameter($parameterPrefix . 'AllContentTypes', DriveFileFamily::findAllContentTypes());
@@ -952,6 +962,27 @@ class DriveNodesService extends EntitiesService
             $queryBuilder->setParameter($parameterPrefix . 'Extensions', $extensions)
                 ->setParameter($parameterPrefix . 'WeakContentTypes', DriveFileFamily::WEAK_CONTENT_TYPES)
                 ->setParameter($parameterPrefix . 'AllContentTypes', DriveFileFamily::findAllContentTypes());
+        }
+        if ($isTextualFamily && $extensions !== []) {
+            // a textual type (an exact type of TEXT or CODE, or their prefix without another family's exact type)
+            $textualTypeConditions = [];
+            $textualContentTypes = DriveFileFamily::findTextualContentTypes();
+            if ($textualContentTypes !== []) {
+                $textualTypeConditions[] = "{$contentTypeExpression} IN (:{$parameterPrefix}TextualContentTypes)";
+                $queryBuilder->setParameter($parameterPrefix . 'TextualContentTypes', $textualContentTypes);
+            }
+            $textualPrefixConditions = [];
+            foreach (DriveFileFamily::findTextualContentTypePrefixes() as $prefixIndex => $contentTypePrefix) {
+                $textualPrefixConditions[] = "{$contentTypeExpression} LIKE :{$parameterPrefix}TextualContentTypePrefix{$prefixIndex}";
+                $queryBuilder->setParameter($parameterPrefix . 'TextualContentTypePrefix' . $prefixIndex, addcslashes($contentTypePrefix, '%_\\') . '%');
+            }
+            if ($textualPrefixConditions !== []) {
+                $textualTypeConditions[] = '((' . implode(' OR ', $textualPrefixConditions) . ") AND {$contentTypeExpression} NOT IN (:{$parameterPrefix}AllContentTypes))";
+                $queryBuilder->setParameter($parameterPrefix . 'AllContentTypes', DriveFileFamily::findAllContentTypes());
+            }
+            if ($textualTypeConditions !== []) {
+                $familyConditions[] = "({$extensionExpression} IN (:{$parameterPrefix}Extensions) AND (" . implode(' OR ', $textualTypeConditions) . '))';
+            }
         }
         if ($familyConditions === []) {
             return "{$alias}.id IS NULL";

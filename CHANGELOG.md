@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** `.md`, `.txt` and other text files whose sniffed content type is a code type (`text/html`,
+  `text/x-shellscript`, `text/x-c`, `application/json` …) were listed and filtered as CODE. Between the two textual
+  families TEXT and CODE the extension now decides: a content type of TEXT or CODE (exact or by prefix) with an
+  extension of TEXT or CODE gives the extension's family (`DriveFileFamily::TEXTUAL_FAMILIES`). The same in
+  `findFamily()` (list items' `family`) and in the SQL condition of the `families` filter, the C19 counts and the
+  `kind` order. Everything else unchanged (`notes.md` as `application/pdf` stays PDF, `.json` as `text/plain` stays
+  CODE, no extension: the type decides). The family is derived at read time, so a rename (`x.html` → `x.txt`) changes
+  it; no DDL, no data change.
+
 ## 0.2.0
 
 - **Lists (C1, C3):** `orderBy` also `updated`, `kind`, `extension`, `status`, `uploader` (with the client's
