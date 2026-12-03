@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - **Lists (C1, C3):** `orderBy` also `updated`, `kind`, `extension`, `status`, `uploader` (with the client's
   `uploaderOrder`); `name` sorts naturally, case and accents ignored (ICU collation `drive_natural`); folders first, the
@@ -10,7 +10,8 @@
   and CODE). New C19 `GET /spaces/{id}/familyCounts` (files per family under the other filters, for a type filter). New C18
   `GET /spaces/{id}/uploaders`. Index `DriveNodes (driveSpaceId, createdByPrincipalKey)`; collation and index by
   `app:drive:schema:apply` (additive). **Upgrade: run `app:drive:schema:apply` with the new image before its
-  deployments switch**; without the collation every list answers 500.
+  deployments switch** (`--dryRun` first; `docs/operations.md` › Rollout / Upgrade); without the collation every list
+  answers 500.
 - **ZIP downloads:** E5 `POST /spaces/{id}/archives`, E6 `POST /archives/{id}/deliveries`, E7
   `GET /drive-content/archives?token=`, K18 `POST /system/spaces/{id}/archives` (SYSTEM, a connected drive's blobs with
   the host's paths). Folders with their subtree, released files only (the rest listed in `_not-included.txt`),
