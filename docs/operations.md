@@ -6,6 +6,24 @@ kernel (`app/`), PHP 8.3 with Imagick, nginx + php-fpm on port 8080, LibreOffice
 PostgreSQL only. clamd is not in the image; it runs beside it. The service calls nothing but its database, its object
 store and clamd: no host callback (the host pulls `/api/drive/changes`), no internet.
 
+## Rollout / Upgrade
+
+**Binding order for every release, the schema first:**
+
+1. Build (or pull) the image of the new version.
+2. Run `app:drive:schema:apply --dryRun` **with the new image** (direct database host, database owner) and read what
+   it would do.
+3. Run `app:drive:schema:apply` **with the new image**.
+4. Only then switch the deployments (web, workers, the maintenance loop) to the new image.
+
+Never the deployments first. The new code may use what only the new schema step creates: from 0.2.0 every list query
+(C1 folder listings, filtered or not, and the list filters of C3) sorts names with `COLLATE "drive_natural"`, and until
+`app:drive:schema:apply` of 0.2.0 has created that collation **every list answers 500**. In one rollout done the other
+way round, every list answered 500 for about two and a half minutes, from the switch to the apply. The apply is
+additive and idempotent: running it while the old deployments still serve does not disturb them (0.2.0 adds the
+collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (driveSpaceId, createdByPrincipalKey)`).
+A destructive step always needs `--allowDestructive`.
+
 ## Environment of the service
 
 | Variable | Required | Meaning |
@@ -25,6 +43,7 @@ store and clamd: no host callback (the host pulls `/api/drive/changes`), no inte
 | `CLOUDDRIVE_MALWARE_SCANNER` | no (`clamd`) | `none` releases unscanned: local tests only |
 | `CLOUDDRIVE_ASYNC_INGEST` | no (on) | `0` ingests in the request |
 | `CLOUDDRIVE_ASYNC_TRANSFER` | no (off) | `1` runs H2 as a job (`isQueued`) |
+| `CLOUDDRIVE_ARCHIVE_MAX_FILES`, `CLOUDDRIVE_ARCHIVE_MAX_BYTES` | no (5000, 10 GiB) | override `archives.maxFiles` / `archives.maxTotalBytes` of the ZIP downloads (E5, K18; Limits below); a larger selection answers 400 `ARCHIVE_LIMIT_EXCEEDED` |
 | `CLOUDDRIVE_TRUSTED_PROXIES` | yes | CIDRs of the in-cluster callers whose `X-Forwarded-For` is taken (the host's nginx and PHP pods, the transfer proxy, the ingress pods in front of the host); the service records the first address outside them |
 | `ISSUES_LOG_TARGET`, `ISSUES_SERVICE_NAME`, `ISSUES_WORKSPACE` | recommended | Core's issues log (Monolog channel `issues`): `stderr`, `clouddrive-server`, the workspace code or `prod` |
 
@@ -77,7 +96,7 @@ one host during a key change. Remove an entry to withdraw it.
 | web, container `nginx` | `nginx` | FastCGI to `127.0.0.1:9000` in the same pod; port 8080 |
 | web, one container (local) | `web` (default) | both; the container exits as soon as either exits |
 | workers, loop | `php app/bin/console …` | `config/system/workers.yaml` |
-| schema job | `php app/bin/console app:drive:schema:apply` | below |
+| schema job | `php app/bin/console app:drive:schema:apply` | before the deployments switch, with the new image (Rollout / Upgrade) |
 
 Probes: `GET /healthz` (liveness) and `GET /readyz` (readiness, the database answers) on 8080, answered by PHP through
 nginx (`fastcgi_pass 127.0.0.1:9000`) as `application/json` `{"status":"ok","service":"clouddrive-server"}` (503 with
@@ -147,7 +166,8 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   in one transaction that is rolled back, so it works on an empty database too): the extensions `pg_trgm` and `unaccent` (both trusted:
   the database owner creates them, **no superuser**; a pre-created extension is left alone), the ICU collation
   `ddd_ci_ai` and the service's own `drive_natural` (`und-u-ks-level1-kn-true`, deterministic: the natural name order of
-  the lists, no column, no backfill; **run the apply with the new image before its deployments switch**: from the
+  the lists, no column, no backfill; **run the apply with the new image before its deployments switch** (Rollout /
+  Upgrade): from the
   release with list orders on, every list query uses `COLLATE "drive_natural"` and answers 500 until it exists), the `ddd_*` functions and text search configurations, the entity tables by Core's schema diff (adds and
   changes only; a drop needs `--allowDestructive`), the Messenger table `messenger_messages`. No `vector`, `postgis`,
   `vectorscale`, `pg_stat_statements` (Core's full list; the drive needs none). Proved on PostgreSQL 18 as a
@@ -162,6 +182,8 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   `DriveSpaces.accountId` and its foreign key to `Accounts`: the diff drops them only with `--allowDestructive`. A
   table that is left out is ignored by
   the diff, never dropped: a database created before stays as it is until someone drops those tables by hand.
+- Tables of 0.2.0: `DriveArchives` (prepared ZIP downloads, E5 / K18; expired rows deleted by `app:drive:maintain`)
+  and the index `DriveNodes (driveSpaceId, createdByPrincipalKey)` (C18, the `uploadedBy` filter), both additive.
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
 
 ## Pooler (PgBouncer, transaction mode)
@@ -228,8 +250,8 @@ proxy and monitoring to port 8080; nothing else.
 
 | Command | Purpose |
 |---|---|
-| `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release |
-| `app:drive:maintain [--dryRun]` | the maintenance loop: trash and expiry, retention, rescans, blob sweep, upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers |
+| `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
+| `app:drive:maintain [--dryRun]` | the maintenance loop: trash and expiry, retention, rescans, blob sweep, upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`) |
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |
 | `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s; the summary counts blobs and objects apart (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |

@@ -7,7 +7,7 @@ info:
     /api/drive are reached server to server by the host with its service credential and a signed call context; byte routes below /drive-content are internal too (bytes always pass the host''s backend) and take the service credential plus the token of their purpose: the delivery token in the query
     parameter `token`, the upload and working-copy tokens in the header X-Drive-Token; callers are the host''s PHP, the host''s nginx (X-Accel-Redirect) and the sandbox
     runner''s transfer proxy. x-drive-mode names the allowed context modes (USER, SYSTEM, token, none); x-drive-operation-key says whether X-Drive-Operation-Key is
-    required. 95 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (97 operations).'
+    required. 96 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (98 operations).'
 servers:
 - url: http://{serviceHost}:8080
   variables:
@@ -6387,6 +6387,7 @@ components:
           type:
           - integer
           - 'null'
+          description: only for an unfiltered C1 list (the folder's childCount; recursive without folderNodeId the space's counters); null when filtered and for a folder's recursive subtree
         supportedSearchFilters:
           type: array
           items:

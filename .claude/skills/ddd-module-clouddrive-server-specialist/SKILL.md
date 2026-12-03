@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image (nginx, php-fpm, LibreOffice), clamd, own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply, workers drive_ingest(_bulk), drive_render, drive_transfer, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects (0.9 migration), probes, /metrics, X-App-Release, PgBouncer, graceful stop, NORMAL and READ_ONLY credentials, EdDSA contexts, operation keys, tokens, secret rotation, change feed and epoch, two-step transfers, byte routes, malware scanners. Use when deploying or upgrading the drive service, moving a 0.9 drive in, choosing a bucket, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, schema diff wants DriveExternal tables, a restore or failover, a 404 CONTENT_OBJECT_MISSING, a 400 on importSourceName, or a worker does not drain."
+description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, the drive service of ddd-clouddrive 0.10 clients: image, clamd, own kernel, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply before every rollout (collation drive_natural), workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, credentials, EdDSA contexts, operation keys, tokens, secret rotation, change feed epoch, transfers, scanners, list sort and filters, ZIP downloads (archives limits), node copy G6, bulk skip reasonCode. Use when deploying or upgrading the drive service, every list answers 500 after a rollout, moving a 0.9 drive in, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, schema diff wants DriveExternal tables, a restore, a 404 CONTENT_OBJECT_MISSING, a 400 on importSourceName, or a worker does not drain."
 metadata:
   author: mgamadeus
   version: 0.1.0
@@ -28,10 +28,14 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
    pool where one exists, a bucket, and run clamd beside the service.
 2. Set the environment of `docs/operations.md` › Environment of the service: database (pooled and direct host),
    `OBJECT_STORAGE_CLOUDDRIVE_*`, `CLOUDDRIVE_SERVER_CREDENTIALS` (SHA-256 hashes), `CLOUDDRIVE_SERVER_CONTEXT_KEYS`
-   (Ed25519 public keys), `CLOUDDRIVE_SERVER_TOKEN_SECRET`, `CLOUDDRIVE_CLAMD_ADDRESS`, `CLOUDDRIVE_TRUSTED_PROXIES`.
-   Formats: operations sheet › Keys and credentials.
+   (Ed25519 public keys), `CLOUDDRIVE_SERVER_TOKEN_SECRET`, `CLOUDDRIVE_CLAMD_ADDRESS`, `CLOUDDRIVE_TRUSTED_PROXIES`;
+   optional `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `CLOUDDRIVE_ARCHIVE_MAX_BYTES` (ZIP download limits, default 5000 files /
+   10 GiB). Formats: operations sheet › Keys and credentials.
 3. Check the bucket once: `php app/bin/console app:drive:store-probe` (exit 1 = a required guarantee is missing).
-4. Per release: `app:drive:schema:apply` as the pre-rollout job (direct host, database owner), then the rollout.
+4. **Per release, schema first (binding):** build the new image, run `app:drive:schema:apply --dryRun`, then
+   `app:drive:schema:apply`, both **with the new image** (direct host, database owner); only then switch the
+   deployments. Reversed, every list answers 500 from 0.2.0 on (the ICU collation `drive_natural` of the list order
+   does not exist yet). Operations sheet › Rollout / Upgrade.
 5. Start the consumers and the `drive-maintain` loop of `config/system/workers.yaml` (fixed replicas).
 6. Hand each host its credential, `hostId` and `kid`; its context public key goes into `CLOUDDRIVE_SERVER_CONTEXT_KEYS`.
 7. No ingress. Network policy admits the host's pods, the sandbox transfer proxy and monitoring to 8080. A host in
@@ -58,12 +62,16 @@ ignored by the diff, never dropped.
 
 | Topic | Where / what |
 |---|---|
+| Upgrade | new image → `app:drive:schema:apply --dryRun` → `app:drive:schema:apply` (new image) → only then the deployments; additive and idempotent (0.2.0: collation `drive_natural`, table `DriveArchives`, index `DriveNodes (driveSpaceId, createdByPrincipalKey)`) |
 | Probes | `GET /healthz`, `GET /readyz` (database), JSON through nginx and FPM, no credential |
 | Metrics | `GET /metrics` (L4): Prometheus text, credential without context (READ_ONLY is enough); queues incl. `drive_failed`, scanner up and signature age, stale transfers |
 | Status | `GET /api/drive/system/status` (L1): credential plus SYSTEM context (the host's health section) |
 | Release | `X-App-Release` on every PHP answer (`APP_RELEASE`, `dev` without one) |
 | Workers | `drive_ingest` (2), `drive_ingest_bulk` (1), `drive_render` (1), `drive_transfer` (1), loop `drive-maintain` every 900 s; `app:workers:check` reads the list |
-| Maintenance | `app:drive:maintain [--dryRun]`: trash, retention, rescans, blob and upload-attempt sweep, multipart aborts, operation keys, contexts, stale transfers |
+| Maintenance | `app:drive:maintain [--dryRun]`: trash, retention, rescans, blob and upload-attempt sweep, multipart aborts, operation keys, contexts, stale transfers, expired ZIP downloads (`DriveArchives`) |
+| Lists | C1 / C3 orders `name` (natural, `drive_natural`), `created`, `updated`, `size`, `kind`, `extension`, `status`, `uploader`; filters `families` (incl. CODE, AUDIO), `updatedFrom` / `updatedTo`, `uploadedBy`; C18 uploaders, C19 file counts per family; `recursive` with `folderNodeId` = the folder's subtree; `includeSystem` (`work/`) honoured for every caller, not given = shown only with MANAGE (`docs/api.md` 4.8) |
+| ZIP downloads | E5 / K18 prepare a `DriveArchives` row, E6 the host's delivery, E7 streams the stored ZIP (exact `Content-Length`); limits `archives` of `CloudDrive.Server.settings` (`maxFiles` 5000, `maxTotalBytes` 10 GiB, `maxSelection` 500, `lifetimeSeconds` 900); left-out files in `_not-included.txt` (`docs/api.md` 4.9) |
+| Copy and bulk | G6 copies files and folders (`DriveNodeCopiesService`; same space shares the released blob, another space copies, scans and charges quota); every bulk and transfer skip carries `reasonCode` (`docs/api.md` › G, the codes below the table) |
 | Restore | the epoch is `<system identifier>.<timeline>.<restore generation>`: another cluster and a failover change it by themselves; database restored in place: `app:drive:feed:new-epoch --reason=…` (hosts' cursors answer 409 `CURSOR_FROM_OTHER_EPOCH`, they start over); bucket older than the database: `app:drive:reconcile [--apply]` |
 | Secret rotation | `CLOUDDRIVE_SERVER_TOKEN_SECRET=<new>,<old>` (first signs, all verify), after the longest token lifetime `<new>` alone; credentials and `kid`s: add the new entry, remove the old one |
 | Pooler | PgBouncer transaction mode works: no session `SET`, only transaction advisory locks, Doctrine transport without NOTIFY |
@@ -130,6 +138,12 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 
 | Symptom | Cause |
 |---|---|
+| every list (C1, C3) answers 500 right after a rollout, `collation "drive_natural" … does not exist` in the log | the deployments switched before `app:drive:schema:apply` of 0.2.0 or later ran: run the apply with the new image now (the lists answer again once it has run); next time the schema first (operations sheet › Rollout / Upgrade) |
+| E5 / K18 answer 400 `ARCHIVE_LIMIT_EXCEEDED` | the selection holds more than `archives.maxSelection` nodes, or more files / bytes than `maxFiles` / `maxTotalBytes` (env `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `_MAX_BYTES`) |
+| E5 / K18 answer 400 `ARCHIVE_EMPTY` | none of the selected files has released content (still scanning, blocked, not found) |
+| E7 answers 404 | the prepared archive expired (`archives.lifetimeSeconds`, 900 s) and `app:drive:maintain` deleted it: prepare it again (E5) |
+| a bulk or copy skip says `NOT_RELEASED` / `BLOCKED` | `NOT_RELEASED`: upload or scan still running, retry later; `BLOCKED`: the scan found malware or the type rules refused it, the file never becomes copyable as is |
+| `work/` folders appear or vanish in lists | `includeSystem`: false hides system nodes for every caller, true shows them, not given only a caller with MANAGE sees them |
 | 401 `CONTEXT_INVALID` | signature, `kid` or `cb` wrong; `CONTEXT_ISSUER_MISMATCH` only after a valid signature |
 | 401 `CREDENTIAL_*` | the credential's SHA-256 (no trailing newline) is not in `CLOUDDRIVE_SERVER_CREDENTIALS` |
 | 401 on `/drive-content/*` with a valid token | the credential is missing: the host's nginx location or the transfer proxy does not set `Authorization` |

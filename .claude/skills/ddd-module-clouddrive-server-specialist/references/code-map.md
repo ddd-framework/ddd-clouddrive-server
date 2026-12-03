@@ -54,6 +54,7 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveSpacesService` | spaces, root folder, rights check, quota and counters (atomic statements) |
 | `DriveSpaceScopeKeysService` | scope keys of the spaces, matched against a context's `scopeGrants` |
 | `DriveNodesService` | folders, files, links: lookup by path, listing (natural order `DRIVE_NATURAL`, families as SQL by `Server\Nodes\DriveFileFamily`, status / uploader / kind / extension orders, `findUploaders()`), rename, move, tags, trash, restore |
+| `DriveNodeCopiesService` | G6: copies files and folders (with their live subtree) into a folder of the same or another space; read right on the source, write on the target; only released files, the rest skipped with a code (`DriveNodeSkipReason`); a taken name gets the host's copy name (`DriveNodeCopyNameTemplates`); same space shares the released blob, another space copies, scans and charges quota |
 | `DriveArchivesService` | ZIP downloads: prepares an archive row (rights, subtree, released only, limits `archives`, paths, collisions), the archive token, streams the ZIP with `maennchen/zipstream-php` (stored, exact size), deletes expired rows |
 | `DriveVersionsService` | writes (compare and swap on `latestVersionId`), release after ingest, `ingestVersion()`, `readVersionContent()` (D4: returns the bytes or throws `CONTENT_TOO_LARGE` / `CONTENT_OBJECT_MISSING`) |
 | `DriveBlobsService` | reservations against the quota, single and multipart uploads by attempt, completion, ingest, dedup; `copyBlobIntoSpace()` (F7, K15, transfers) HEADs the source object before quota and blob row |
@@ -77,7 +78,7 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveOfficeRenditionsService` | PDF renditions of Office files with LibreOffice (`officeRenditions`, off by default) |
 | `DriveMalwareScannersService` | picks the scanner `malwareScanner` names; fails closed (only `none` releases unscanned) |
 | `ClamdDriveMalwareScannerService` | the `clamd` scanner: INSTREAM over TCP or a Unix socket, straight from the store |
-| `DriveMaintenanceService` | `app:drive:maintain`: trash and expiry, retention, rescans, blob and upload-attempt sweep, multipart aborts, stale transfers |
+| `DriveMaintenanceService` | `app:drive:maintain`: trash and expiry, retention, rescans, blob and upload-attempt sweep, multipart aborts, stale transfers, expired ZIP downloads (`DriveArchivesService::deleteExpiredArchives()`) |
 | `DriveReconcileService` | `app:drive:reconcile`: blobs whose object is missing after a restore; `--verifyContent` also compares size and sha256; counters, progress and summary line in `DriveReconcileReport` (`Reconciles\`) |
 | `DriveLegacyImportService` | `app:drive:import-0.9`: a host's 0.9 export into the empty database (checks, left-out rows, one transaction, marker epoch, `--verify`) |
 | `DriveObjectImportService` | `app:drive:import-objects`: the blob objects from another store, size and sha256 checked (dry run by HEAD, progress, shards; derived objects source first, counted apart) |
@@ -116,8 +117,8 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 | Spaces and settings | `DriveSpaceEnsureResult` (K1), `DriveSpaceKindSettingsList`, `DriveSystemFolderSettingsList`, `DriveOfficeRenditionSettings` |
 | Transactions | `DriveAfterCommitWork` |
 | ZIP downloads (`Archives\`) | `DriveArchive`, `DriveArchives` (the prepared row), `DriveArchiveSettings`, `DriveArchiveEntry`, `DriveArchiveEntries` (stored JSON), `DriveArchiveBlobEntry`, `DriveArchiveBlobEntries` (K18), `DriveArchiveSkippedItem`, `DriveArchiveSkippedItems`, `DriveArchiveSummary`, `DriveArchiveNodeFile`, `DriveArchiveNodeFiles` (E5: a node and its path before its blob is resolved), `DriveArchiveStreamEntry`, `DriveArchiveStreamEntries` (E7: an entry and its blob); `DriveArchiveToken` (`Tokens\`) |
-| ZIP plumbing (`Archives\`, `#[Exclude]`, built with `new`) | `DriveArchivePaths` (unique paths, case-insensitive, `name (2).ext`), `DriveArchiveZipWriter` (exact size by a dry run, then the streamed ZIP), `DriveArchiveObjectChunkReader` (one stored object as a pump stream, read chunk by chunk) |
-| Lists and copies (`Nodes\`) | `DriveFileFamily`, `DriveFamilyCount`, `DriveFamilyCounts` (C19), `DriveUploader`, `DriveUploaders` (C18), `DriveNodeBulkSkipWithCode`, `DriveNodeSkipReason` (a code and its reason), `DriveNodeCopyResult`, `DriveNodeCopyItem`, `DriveNodeCopyItems`, `DriveNodeCopySkip`, `DriveNodeCopySkips`, `DriveNodeCopyNameTemplates` (G6) |
+| ZIP plumbing (`Archives\`, `#[Exclude]`, built with `new`; named classes instead of closures) | `DriveArchivePaths` (unique paths, case-insensitive, `name (2).ext`), `DriveArchiveZipWriter` (exact size by a dry run, then the streamed ZIP), `DriveArchiveObjectChunkReader` (one stored object as a pump stream, read chunk by chunk) |
+| Lists and copies (`Nodes\`) | `DriveNodeListQuery` (the client's list query with principal keys, the orders and filters of 0.2.0), `DriveFileFamily`, `DriveFamilyCount`, `DriveFamilyCounts` (C19), `DriveUploader`, `DriveUploaders` (C18), `DriveNodeBulkSkipWithCode`, `DriveNodeSkipReason` (a code and its reason), `DriveNodeCopyResult`, `DriveNodeCopyItem`, `DriveNodeCopyItems`, `DriveNodeCopySkip`, `DriveNodeCopySkips`, `DriveNodeCopyNameTemplates` (G6) |
 | Import of a 0.9 drive (`Imports\`) | `DriveLegacyExportBundle`, `DriveLegacyExportTable(s)`, `DriveLegacySpaceAnchor(s)`, `DriveLegacySkippedTableRows`, `DriveLegacySkippedRows`, `DriveLegacyImportReport`, `DriveLegacyImportTableCount(s)`, `DriveObjectImportReport`, `DriveStoredObjectDigest` |
 
 DQL functions of the list orders (`src/Domain/CloudDrive/Repo/DB/Server/Query/`): `DriveDqlFunctions` registers
@@ -126,13 +127,14 @@ DQL functions of the list orders (`src/Domain/CloudDrive/Repo/DB/Server/Query/`)
 ## Exceptions (`src/Modules/CloudDriveServer/Exceptions/`)
 
 `DriveReasonCodes` holds every `reasonCode` of `docs/api.md`. The answer is Core's exception body plus `reasonCode`:
-`DriveServiceBadRequestException` (400), `DriveServiceUnauthorizedException` (401, `CREDENTIAL_*`, `CONTEXT_*`),
+`DriveServiceBadRequestException` (400; `ARCHIVE_LIMIT_EXCEEDED`, `ARCHIVE_EMPTY` from E5 / K18), `DriveServiceUnauthorizedException` (401, `CREDENTIAL_*`, `CONTEXT_*`),
 `DriveServiceForbiddenException` (403, READ_ONLY on a write, USER on a SYSTEM route, invalid token, missing right),
 `DriveServiceNotFoundException` (404 with a reason: `CONTENT_OBJECT_MISSING` from D4, F7, K15 when the store lacks a
 released blob's object, `CONTENT_TOO_LARGE` from D4; built by `DriveVersionsService::buildContentObjectMissingException()` /
 `buildContentTooLargeException()`),
 `DriveServiceConflictException` (409; `DriveCursorEpochConflictException` for `CURSOR_FROM_OTHER_EPOCH` with the current
-`epoch`), `DriveServiceUnavailableException` (503, database unreachable).
+`epoch`), `DriveServiceUnavailableException` (503, database unreachable). The `reasonCode` of a bulk or transfer skip
+(`NOT_FOUND` … `INVALID`, `docs/api.md` › G) is no exception: `DriveNodeBulkSkipWithCode` carries it in `skipped[]`.
 
 ## Commands (`src/Symfony/Commands/CloudDrive/`)
 

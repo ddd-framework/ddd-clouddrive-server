@@ -6,8 +6,8 @@ uploads with clamd, renders Office files to PDF, sanitises SVG, runs ingest and 
 HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://github.com/ddd-framework/ddd-clouddrive)
 (0.10 or later).
 
-- **96 routes** (spaces, nodes, versions, content and ZIP downloads, uploads, bulk, transfers, working copies, change
-  feed, system API, status, probes, metrics): [docs/api.md](docs/api.md), machine-readable in [docs/openapi.yaml](docs/openapi.yaml).
+- **96 routes** (spaces, nodes and lists with natural sort and filters, versions, content and ZIP downloads, uploads,
+  bulk incl. copy, transfers, working copies, change feed, system API, status, probes, metrics): [docs/api.md](docs/api.md), machine-readable in [docs/openapi.yaml](docs/openapi.yaml).
 - **Access:** every call carries the host's service credential (normal or read-only); JSON calls also carry a call
   context the host signs with Ed25519. Bytes always pass the host's backend: the service has no ingress, no public
   link and no CORS.
@@ -40,7 +40,9 @@ port 8080, LibreOffice; every answer names its version in `X-App-Release`). One 
 # web, one container (local run); in a cluster: the containers `php-fpm` and `nginx` of the same image in one pod
 docker run --env-file drive.env -p 8080:8080 ghcr.io/ddd-framework/ddd-clouddrive-server:<version>
 
-# before every rollout: the schema (direct database host, database owner)
+# before every rollout, with the NEW image: the schema (direct database host, database owner), dry run first
+docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<version> \
+    php app/bin/console app:drive:schema:apply --dryRun
 docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<version> \
     php app/bin/console app:drive:schema:apply
 
@@ -50,6 +52,11 @@ docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<ver
 docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<version> \
     php app/bin/console app:drive:maintain
 ```
+
+**Upgrade order (binding):** build the new image, run `app:drive:schema:apply --dryRun` and then
+`app:drive:schema:apply` with the new image, and only then switch the deployments (web, workers, maintenance loop).
+Never the other way round: from 0.2.0 the lists sort by the ICU collation `drive_natural` that the apply creates, and
+until it exists every list answers 500. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, credentials, context keys, token secret, clamd, trusted proxies) and
 their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and credentials.

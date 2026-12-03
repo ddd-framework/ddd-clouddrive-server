@@ -546,6 +546,10 @@ SHARED and the space is write-locked or the action is a manage action. A node of
 | C2 folders | one call, ≤ 5000, `isTruncated` |
 | I11, J1 | cursors of 3.4, ≤ 5000 per page |
 
+`approximateTotalCount` of C1 (`DriveNodesGetResponseDto`): only for an unfiltered list: the folder's `childCount`, or
+with `recursive` and without `folderNodeId` the space's file and folder counters; `null` for a filtered list and for a
+folder's recursive subtree (no counter is kept for it).
+
 ### 4.6 Limits
 
 | Limit | Value |

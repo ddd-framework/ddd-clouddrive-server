@@ -12,7 +12,7 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
 | `src/Presentation/Api/Server/CloudDrive/` | the 96 routes (`Drive*Controller`), DTOs, `Security/` (credentials, EdDSA context, operation keys, byte-route attribute, log redaction) |
 | `src/Domain/CloudDrive/Entities/Server/` | server entities and value objects (derived from the client's, `Server` in every layer) |
 | `src/Domain/CloudDrive/Repo/DB/Server/` | repositories and shipped Doctrine models |
-| `src/Domain/CloudDrive/Services/Server/` | the services (spaces, nodes, versions, blobs, working copies, changes/feed and its epoch, transfers, maintenance, reconcile, import of a 0.9 drive and its objects) |
+| `src/Domain/CloudDrive/Services/Server/` | the services (spaces, nodes and lists, node copies, ZIP downloads, versions, blobs, working copies, changes/feed and its epoch, transfers, maintenance, reconcile, import of a 0.9 drive and its objects) |
 | `src/Symfony/Commands/CloudDrive/` | `app:drive:*` |
 | `config/` | module config (`CloudDrive.Server.settings`) and `services.yaml` (client id → server class map) |
 | `app/` | reference kernel: `config/app/Base/Repo/database.php` (excludedTables), Symfony config, `public/index.php` |
@@ -35,6 +35,12 @@ conventions apply (no `private`, no `final`, uninitialized nullable entity prope
   call on the client class does not. Use the server class (`\DDD\Domain\CloudDrive\Entities\Server\…`).
 - **Body lists** arrive as `stdClass` elements: `DriveServiceController::toArrays()`.
 - **Transactions**: only transaction advisory locks; no session `SET`; Messenger on Doctrine with `use_notify: false`.
+- **Schema before code**: new DDL (a collation, a table, an index) is additive and created by `app:drive:schema:apply`;
+  operators run it with the new image before the deployments switch (`docs/operations.md` › Rollout / Upgrade). Code
+  that needs it (e.g. `COLLATE "drive_natural"` in every list) answers 500 until then, so the changelog entry says
+  "Upgrade: run `app:drive:schema:apply` …".
+- **Archive plumbing** (`DriveArchivePaths`, `DriveArchiveZipWriter`, `DriveArchiveObjectChunkReader`) is `#[Exclude]`
+  and built with `new`; helpers are named classes, not closures held in properties.
 - **Mirror tables** `DriveExternal*` are the host's: excluded in the reference kernel, never written here.
 - **Duplicates of client classes** (`tests/ModuleNamespacesTest::DUPLICATES_PENDING_CLIENT_CHANGE`) only shrink.
 

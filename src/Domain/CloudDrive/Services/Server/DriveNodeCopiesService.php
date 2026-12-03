@@ -26,7 +26,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceNotFoundException;
 
 /**
- * G6: copies files and folders of a space into a folder of the same or another space (docs/api.md G6, board DS-18).
+ * G6: copies files and folders of a space into a folder of the same or another space (docs/api.md G6).
  *
  * - Rights: read on the source space, write on the target space.
  * - A folder is copied with its live subtree (empty folders too); a link is not copied.
