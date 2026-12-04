@@ -1995,7 +1995,7 @@ paths:
       - Upload
       x-drive-mode: token
       x-drive-operation-key: false
-      description: 'Internal: as F3'
+      description: 'Internal: as F3. The body is the part''s bytes and is never read as JSON, whatever Content-Type arrives'
       parameters:
       - $ref: '#/components/parameters/partNumber'
       - $ref: '#/components/parameters/DriveToken'
@@ -3092,7 +3092,7 @@ paths:
         workingCopyToken: []
       description: 'Internal: the runner sends the token, its transfer proxy adds the host''s credential; a blob of another space answers 403 TOKEN_INVALID;
         READ_ONLY answers 403 READ_ONLY_CREDENTIAL. A single PUT on a blob reserved for parts aborts its multipart upload first and stores the whole object (the migration,
-        MIG:199-205)'
+        MIG:199-205). The body is the file''s bytes and is never read as JSON, whatever Content-Type arrives'
   /drive-content/workingCopies/blobs/{driveBlobId}/parts/{partNumber}:
     put:
       operationId: putDriveStagedBlobPart
@@ -3135,7 +3135,7 @@ paths:
       - serviceCredential: []
         workingCopyToken: []
       description: 'Internal: the runner sends the token, its transfer proxy adds the host''s credential; a blob of another space answers 403 TOKEN_INVALID;
-        READ_ONLY answers 403 READ_ONLY_CREDENTIAL'
+        READ_ONLY answers 403 READ_ONLY_CREDENTIAL. The body is the part''s bytes and is never read as JSON, whatever Content-Type arrives'
   /drive-content/workingCopies/blobs/{driveBlobId}/complete:
     post:
       operationId: completeDriveStagedBlob

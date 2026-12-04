@@ -369,7 +369,7 @@ runner works for. A blob of another space answers 403 `TOKEN_INVALID`; I16–I18
 | I7 | `GET /workingCopies/{driveWorkingCopyId}/entries` | `?currentOnly&path` → `DriveWorkingCopyEntriesResponseDto` | – | |
 | I8 | `POST /workingCopies/{driveWorkingCopyId}/stage` | `DriveStageRequestDto` → `DriveStagedUploadsResponseDto` | yes | ≤ 1000; each upload carries a `DriveStagedBlobUpload` (I16/I17/I18 URLs, part facts, the working-copy token of its blob for `X-Drive-Token`); the operation record keeps paths and blob ids only, a replay mints fresh tokens |
 | I9 | `POST /workingCopies/{driveWorkingCopyId}/discard` | `DriveDiscardRequestDto` → `DriveWorkingCopyGetResponseDto` | yes | |
-| I10 | `POST /workingCopies/{driveWorkingCopyId}/commit` | `DriveCommitRequestDto` → `DriveCommitResultResponseDto` | yes | a repeat with the same key returns the stored result, not CAS conflicts |
+| I10 | `POST /workingCopies/{driveWorkingCopyId}/commit` | `DriveCommitRequestDto` → `DriveCommitResultResponseDto` | yes | a repeat with the same key returns the stored result, not CAS conflicts; each entry runs in a savepoint of the request's transaction, so an entry that fails (e.g. its content never arrived) is not committed and the others are |
 | I11 | `GET /workingCopies/{driveWorkingCopyId}/changes` | `?after=<spaceSeq>&limit` → `DriveWorkingCopyChangesResponseDto` | – | cursor = `spaceSeq` |
 | I12 | `GET /workingCopies/{driveWorkingCopyId}/ownChanges` | `?eventTypes&limit` → `DriveChangeEventsListResponseDto` | – | |
 | I13 | `POST /workingCopies/{driveWorkingCopyId}/acknowledge` | `DriveAcknowledgeRequestDto` → `DriveWorkingCopyGetResponseDto` | yes | |

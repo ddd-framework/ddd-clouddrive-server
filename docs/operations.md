@@ -440,7 +440,7 @@ versioning.
 **Image and lock.** The image installs exactly the committed `composer.lock` (`composer install --no-dev`). The lock is
 resolved on the image's own PHP 8.3 and extensions: `docker build --target lock-file --output type=local,dest=. .`
 writes it into the checkout; it is renewed and committed with every release (the Core and client versions it holds
-must be on Packagist; Core at least 3.53.2, the client at least 0.11.3; from 0.10.1 the client's entity checks the import origin of a write by
+must be on Packagist; Core at least 3.54.0 (`#[RawRequestBody]` of the byte routes), the client at least 0.11.3; from 0.10.1 the client's entity checks the import origin of a write by
 its form, from 0.11.3 it carries `DriveFileVersion::$trashedAt` / `$trashedByPrincipalKey` of the version trash).
 
 **Host configuration.** The package's defaults live in `config/app/CloudDrive/Server/` (`settings.php`,

@@ -64,7 +64,7 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveChangesService` | the change feed: `spaceSeq` per space, the global cursor `(txid, id)` |
 | `DriveRestoreGenerationsService` | the feed's `epoch` (system identifier + WAL timeline + restore generation; `app:drive:feed:new-epoch`) |
 | `DriveOperationsService` | operation keys: claim with lease and lease token, DONE with result ids, replay |
-| `DriveTransactionsService` | runs a caller's method in a transaction (a savepoint when one is open) |
+| `DriveTransactionsService` | runs a caller's method in a transaction: `runInTransaction()` opens one, or inside an open transaction (the request's) sets a savepoint of its own through `runInSavepoint()` (names `SAVEPOINT_NAME_PREFIX` + a counter), so a failed work rolls back to it and the outer transaction still commits (I10: one entry's failure leaves the others committed); `runInCurrentOrNewTransaction()` joins an open transaction as it is |
 | `DriveAfterCommitService` | work after the outermost commit (store deletes), queued as `DriveAfterCommitWork` |
 | `DriveSpaceTransfersService` | two-step transfers H1–H4 (preview, prepare, finalize) |
 | `DriveTransfersService` | the transfer records (QUEUED → PREPARED → FINALIZED / FAILED) |

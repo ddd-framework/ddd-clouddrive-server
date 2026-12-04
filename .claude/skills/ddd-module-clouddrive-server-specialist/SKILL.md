@@ -45,7 +45,7 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
    `app/config/app/CloudDrive/Server/`; a mounted file replaces the package file of the same name whole.
 
 **As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client 0.11.3 and Core
-3.53.2). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
+3.54.0). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
 import the package's `config/services.yaml` (client class → server class map; without it `newInstance()` builds the
 client class). Copy from `app/config/`: `app/Base/Repo/database.php` (the whole `excludedTables` list: a module cannot
 bring it), `app/Common/Workers.php` (`definitionFile`), the Messenger transports (`drive-doctrine://`, `use_notify`
@@ -63,7 +63,7 @@ ignored by the diff, never dropped.
 
 | Topic | Where / what |
 |---|---|
-| Upgrade | new image → `app:drive:schema:apply --dryRun` → `app:drive:schema:apply` (new image) → only then the deployments; additive and idempotent (0.2.0: collation `drive_natural`, table `DriveArchives`, index `DriveNodes (driveSpaceId, createdByPrincipalKey)`; 0.3.0: nullable `DriveFileVersions.trashedAt` / `trashedByPrincipalKey`, index `DriveFileVersions (driveSpaceId, trashedAt)`) |
+| Upgrade | new image → `app:drive:schema:apply --dryRun` → `app:drive:schema:apply` (new image) → only then the deployments; additive and idempotent (0.2.0: collation `drive_natural`, table `DriveArchives`, index `DriveNodes (driveSpaceId, createdByPrincipalKey)`; 0.3.0: nullable `DriveFileVersions.trashedAt` / `trashedByPrincipalKey`, indexes `DriveFileVersions (driveSpaceId, trashedAt)` and `(trashedAt)`). Back to an older image: switch the deployments back and leave the schema; never the older image's schema apply on the newer schema (it wants to drop the newer columns, `--allowDestructive` would delete the version trash state) |
 | Probes | `GET /healthz`, `GET /readyz` (database), JSON through nginx and FPM, no credential |
 | Metrics | `GET /metrics` (L4): Prometheus text, credential without context (READ_ONLY is enough); queues incl. `drive_failed`, scanner up and signature age, stale transfers |
 | Status | `GET /api/drive/system/status` (L1): credential plus SYSTEM context (the host's health section) |
@@ -173,4 +173,6 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | blobs stay `SCAN_FAILED` | clamd unreachable or signatures older than 72 h; maintenance rescans |
 | messages wait, `drive_failed` > 0 | no consumer for the transport, or a job failed three times: `messenger:failed:show` |
 | the log fills with HTMLPurifier "not writable" warnings, or `scandir()` warnings on `app/src/Domain` (e.g. on every `app:drive:schema:apply`) | an image or lock with `mgamadeus/ddd` below 3.53.2: HTMLPurifier's cache lay below the read-only `vendor/`, and `ClassFinder` scanned the missing directory. Update the image or the kernel's lock |
+| I10 (commit) answers 500 as a whole when one entry's content never arrived | a service below 0.3.1: the entry's rollback marked the request's transaction rollback-only. From 0.3.1 `DriveTransactionsService::runInTransaction()` sets a savepoint inside the open transaction; that entry is not committed, the others are |
+| F4, I16 or I17 answers 403 `TOKEN_*` or stores a part under the wrong number when the file's content is a JSON object | a service below 0.3.1 read the body as JSON when no `application/octet-stream` arrived. From 0.3.1 their request DTOs (`DriveUploadPartBytesRequestDto`, `DriveStagedBlobBytesRequestDto`) carry `#[RawRequestBody]` (Core 3.54.0) |
 | `app:workers:check` reports `DEFINITION_FILE_MISSING` | an own kernel without `app/Common/Workers.php` `definitionFile` |
