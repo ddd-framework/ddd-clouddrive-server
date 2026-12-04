@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - **Fixed: a commit (I10) failed as a whole (500) when one entry's content never arrived.** The per-entry error was
   caught, but the completion ran in a nested DBAL transaction without savepoints, so its rollback marked the request's
