@@ -22,10 +22,17 @@ Never the deployments first. The new code may use what only the new schema step 
 way round, every list answered 500 for about two and a half minutes, from the switch to the apply. The apply is
 additive and idempotent: running it while the old deployments still serve does not disturb them (0.2.0 adds the
 collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (driveSpaceId, createdByPrincipalKey)`;
-0.3.0 the nullable columns `DriveFileVersions.trashedAt` / `trashedByPrincipalKey` and the index
-`DriveFileVersions (driveSpaceId, trashedAt)`: from 0.3.0 every read and write of a version uses these columns, so
-version histories, uploads, ingest and the maintenance fail until the apply has added them).
+0.3.0 the nullable columns `DriveFileVersions.trashedAt` / `trashedByPrincipalKey` and two indexes,
+`DriveFileVersions (driveSpaceId, trashedAt)` and `DriveFileVersions (trashedAt)`: from 0.3.0 every read and write of
+a version uses these columns, so version histories, uploads, ingest and the maintenance fail until the apply has added
+them).
 A destructive step always needs `--allowDestructive`.
+
+**Going back to an older image** (a rollback of the deployments): the old code ignores columns and indexes it does not
+know, so switch the deployments back without touching the schema. Never run `app:drive:schema:apply` of the older
+image on the newer schema: it wants to drop what the newer release added (0.2.1 on a 0.3.0 schema: the two
+`DriveFileVersions` columns and their indexes) and refuses without `--allowDestructive` — which would delete the trash
+state of versions.
 
 ## Environment of the service
 

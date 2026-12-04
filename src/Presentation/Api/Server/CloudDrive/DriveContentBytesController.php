@@ -21,6 +21,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceForbiddenException;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveUploadBytesResponseDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveStagedBlobBytesRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveStagedBlobRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveStagedBlobResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveUploadPartBytesRequestDto;
@@ -110,7 +111,7 @@ class DriveContentBytesController extends HttpController
     #[Put('/workingCopies/blobs/{driveBlobId}/content')]
     #[DriveByteRoute(mutating: true)]
     #[Summary('DriveStagedBlob Content')]
-    public function putDriveStagedBlobContent(DriveStagedBlobRequestDto $requestDto, Request $request, DriveContentTokensService $driveContentTokensService, DriveBlobsService $driveBlobsService): DriveUploadBytesResponseDto
+    public function putDriveStagedBlobContent(DriveStagedBlobBytesRequestDto $requestDto, Request $request, DriveContentTokensService $driveContentTokensService, DriveBlobsService $driveBlobsService): DriveUploadBytesResponseDto
     {
         $driveWorkingCopyToken = static::requireWorkingCopyToken($request, DriveWorkingCopyToken::OPERATION_PUT_STAGED, $driveContentTokensService);
         $contentLength = static::requireContentLength($request);
@@ -129,7 +130,7 @@ class DriveContentBytesController extends HttpController
     #[Put('/workingCopies/blobs/{driveBlobId}/parts/{partNumber}', requirements: ['partNumber' => '\d+'])]
     #[DriveByteRoute(mutating: true)]
     #[Summary('DriveStagedBlob Part')]
-    public function putDriveStagedBlobPart(DriveStagedBlobRequestDto $requestDto, Request $request, DriveContentTokensService $driveContentTokensService, DriveBlobsService $driveBlobsService): DriveUploadBytesResponseDto
+    public function putDriveStagedBlobPart(DriveStagedBlobBytesRequestDto $requestDto, Request $request, DriveContentTokensService $driveContentTokensService, DriveBlobsService $driveBlobsService): DriveUploadBytesResponseDto
     {
         $driveWorkingCopyToken = static::requireWorkingCopyToken($request, DriveWorkingCopyToken::OPERATION_PUT_STAGED, $driveContentTokensService);
         $contentLength = static::requireContentLength($request);

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: a commit (I10) failed as a whole (500) when one entry's content never arrived.** The per-entry error was
+  caught, but the completion ran in a nested DBAL transaction without savepoints, so its rollback marked the request's
+  transaction rollback-only and the final commit failed. `DriveTransactionsService::runInTransaction()` now sets a
+  savepoint of its own inside an open transaction (`runInSavepoint()`, `SAVEPOINT_NAME_PREFIX`): a failed work rolls
+  back to it and the other entries are committed. The same holds for every other caller (completion, purge, reuse of
+  a released blob, maintenance).
+- **Fixed: the byte routes F4, I16 and I17 read their body as JSON** when the client sent no
+  `application/octet-stream`: a file whose content is a JSON object could set `partNumber` (and `driveBlobId`, which
+  the token check then refused with 403). `DriveUploadPartBytesRequestDto` carries `#[RawRequestBody]`, I16 and I17
+  take the new `DriveStagedBlobBytesRequestDto` (`#[RawRequestBody]`); the body is the file's bytes whatever
+  `Content-Type` arrives. I18 and I19 keep `DriveStagedBlobRequestDto`. Needs `mgamadeus/ddd` `^3.54.0`.
+- **Docs:** operations › Upgrade names both indexes 0.3.0 creates on `DriveFileVersions` and how to go back to an older
+  image (never the older image's schema apply on a newer schema).
+
 ## 0.3.0
 
 - **Trash over every space (C20 `GET /trash`):** one list of what every readable space (or those of `spaceIds`) holds

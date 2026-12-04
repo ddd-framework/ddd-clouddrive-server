@@ -20,7 +20,7 @@
         "enshrined/svg-sanitize": "^0.21 || ^1.1",
         "guzzlehttp/psr7": "^2.6",
         "maennchen/zipstream-php": "^3.1",
-        "mgamadeus/ddd": "^3.53.2",
+        "mgamadeus/ddd": "^3.54.0",
         "mgamadeus/ddd-clouddrive": "^0.11.3",
         "symfony/doctrine-messenger": "7.4.*"
     },
