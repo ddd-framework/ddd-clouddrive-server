@@ -18,7 +18,7 @@ class DriveSpacesQueryRequestDto extends RequestDto
     #[Parameter(in: Parameter::BODY, required: false)]
     public array $spaceKeys = [];
 
-    /** @var string[] The spaces that carry one of these scope keys (exact keys, e.g. `agentDrive:location:42`) */
+    /** @var string[] SYSTEM only: the spaces that carry one of these scope keys (whole key, case and accents ignored, e.g. `agentDrive:location:42`) */
     #[Parameter(in: Parameter::BODY, required: false)]
     public array $scopeKeys = [];
 

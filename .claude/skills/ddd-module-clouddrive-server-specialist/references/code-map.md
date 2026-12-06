@@ -16,7 +16,7 @@ Request and response DTOs are documented with their routes there and in `docs/op
 | Controller | Routes |
 |---|---|
 | `DriveContextsController` | A1 (register a call context) |
-| `DriveSpacesController` | B1–B4 |
+| `DriveSpacesController` | B1–B4; `findSpacesOfQuery()` (ids, space keys, scope keys, kind) also answers K5 |
 | `DriveNodesController` | C1–C20 (C18 uploaders, C19 file counts per family, C20 the trash over every space; the list filters and orders of api.md 4.8) |
 | `DriveVersionsController` | D1–D9 (D6–D9: a version in the trash on its own) |
 | `DriveContentController` | E1–E3 (grants, the byte URL for the host) |

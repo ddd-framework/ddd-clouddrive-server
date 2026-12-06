@@ -65,13 +65,16 @@ class DriveSpacesController extends DriveServiceController
 
     /**
      * B4: readable spaces by ids (at most 5000), keys or kind, with usage. The read rights filter the answer; a space
-     * the caller cannot read is left out.
+     * the caller cannot read is left out. `scopeKeys` is SYSTEM only (K5): a USER answer never tells scope keys.
      */
     #[Post('/spaces/query')]
     #[Summary('DriveSpaces Query')]
     #[DriveRoute]
     public function queryDriveSpaces(DriveSpacesQueryRequestDto $requestDto, DriveSpacesService $driveSpacesService): DriveSpacesGetResponseDto
     {
+        if ($requestDto->scopeKeys !== []) {
+            throw new BadRequestException('scopeKeys is answered only in a SYSTEM call (POST /system/spaces/query).');
+        }
         return static::buildSpacesResponse(static::findSpacesOfQuery($requestDto, $driveSpacesService), $driveSpacesService);
     }
 
@@ -86,7 +89,7 @@ class DriveSpacesController extends DriveServiceController
         if (count($driveSpaceIds) > self::MAX_QUERIED_SPACE_IDS) {
             throw new BadRequestException(sprintf('At most %d space ids per query.', self::MAX_QUERIED_SPACE_IDS));
         }
-        $scopeKeys = array_values(array_unique(array_filter(array_map('strval', $requestDto->scopeKeys), static fn (string $scopeKey): bool => $scopeKey !== '')));
+        $scopeKeys = array_values(array_unique(array_filter(array_map(static fn (mixed $scopeKey): string => trim((string)$scopeKey), $requestDto->scopeKeys), static fn (string $scopeKey): bool => $scopeKey !== '')));
         if (count($scopeKeys) > self::MAX_QUERIED_SPACE_IDS) {
             throw new BadRequestException(sprintf('At most %d scope keys per query.', self::MAX_QUERIED_SPACE_IDS));
         }

@@ -85,7 +85,7 @@ class DriveSystemSpacesController extends DriveServiceController
         return DriveServerResponses::buildSpaceResponse($driveSpace);
     }
 
-    /** K5: spaces over all spaces (rights ignored) by ids, keys or kind, with usage */
+    /** K5: spaces over all spaces (rights ignored) by ids, keys, scope keys or kind, with usage */
     #[Post('/system/spaces/query')]
     #[Summary('DriveSpaces System Query')]
     #[DriveRoute(systemOnly: true)]

@@ -5937,7 +5937,7 @@ components:
           - 'null'
     DriveSpacesQueryRequestDto:
       type: object
-      description: 'Spaces by ids, keys or kind (USER: readable only; SYSTEM: all)'
+      description: 'Spaces by ids, keys, scope keys or kind (USER: readable only; SYSTEM: all)'
       properties:
         driveSpaceIds:
           type: array
@@ -5948,6 +5948,12 @@ components:
           type: array
           items:
             type: string
+        scopeKeys:
+          type: array
+          items:
+            type: string
+          description: 'SYSTEM only (B4 answers 400): the spaces that carry one of these scope keys (at most 5000; a whole key, no `:*` prefix; case
+            and accents ignored), e.g. `agentDrive:location:42`'
         spaceKind:
           type:
           - string

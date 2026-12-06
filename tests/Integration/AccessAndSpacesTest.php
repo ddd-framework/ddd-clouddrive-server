@@ -135,6 +135,8 @@ class AccessAndSpacesTest extends ServerApiTestCase
         $this->assertSame([], static::json($this->callApi('POST', '/api/drive/system/spaces/query', ['scopeKeys' => ['worldFiles:4']], static::systemClaims()))['driveSpaces']['elements'] ?? [], 'a replaced scope key finds nothing');
         $userQuery = static::json($this->callApi('POST', '/api/drive/spaces/query', ['driveSpaceIds' => [(int)$space['id']]], static::userClaims('account:2')));
         $this->assertCount(0, $userQuery['driveSpaces']['elements'] ?? [], 'B4 leaves out what the caller cannot read');
+        $this->assertSame(400, $this->callApi('POST', '/api/drive/spaces/query', ['scopeKeys' => ['campaign:1']], static::userClaims('account:2'))->getStatusCode(), 'scopeKeys is SYSTEM only');
+        $this->assertCount(1, static::json($this->callApi('POST', '/api/drive/system/spaces/query', ['scopeKeys' => [' campaign:1 ']], static::systemClaims()))['driveSpaces']['elements'], 'keys are trimmed');
     }
 
     public function testProbesNeedNoCredential(): void
