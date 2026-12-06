@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 - **Added:** K5 (`POST /system/spaces/query`) takes `scopeKeys` (B4 answers 400 for it: a USER answer never tells scope keys): the spaces that carry one of these scope keys (≤ 5000; a whole key, no `:*` prefix; case and accents ignored as on every text column), so a host whose own anchor row is gone still finds the space of a scope (`agentDrive:location:42`) and erases it (K8). No schema change.
 
