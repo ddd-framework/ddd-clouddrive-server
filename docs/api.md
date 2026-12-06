@@ -234,7 +234,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | B1 | `GET /spaces/list` | U/S | — → `DriveSpacesGetResponseDto` | – | at most 500; items carry the service's default `displayName` / `groupLabel` / `displayGroup`, the client replaces them (host hooks) and sorts |
 | B2 | `GET /spaces/{driveSpaceId}` | U/S | `DriveSpaceGetRequestDto` → `DriveSpaceGetResponseDto` | – | 404 not readable |
 | B3 | `POST /spaces/{driveSpaceId}/settings` | U/S, M | `DriveSpaceSettingsRequestDto` → `DriveSpaceGetResponseDto` | yes | 403 no MANAGE; 400 out of range |
-| B4 | `POST /spaces/query` | U/S | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | readable spaces by `driveSpaceIds` (≤ 5000), `spaceKeys` or `spaceKind`, with usage |
+| B4 | `POST /spaces/query` | U/S | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | readable spaces by `driveSpaceIds` (≤ 5000), `spaceKeys`, `scopeKeys` (exact, ≤ 5000) or `spaceKind`, with usage |
 
 ### C. Nodes, lists, search (20)
 
@@ -397,7 +397,7 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 | K2 | `GET /system/spaces/keys/{spaceKey}` | — → `DriveSpaceGetResponseDto` (404) | – | |
 | K3 | `PUT /system/spaces/{driveSpaceId}/scopeKeys` | `DriveSpaceScopeKeysRequestDto` → `DriveSpaceGetResponseDto` | yes | replaces the set |
 | K4 | `POST /system/spaces/{driveSpaceId}/limits` | `DriveSpaceLimitsRequestDto` → `DriveSpaceGetResponseDto` | yes | quota, largest file, audience write lock, title |
-| K5 | `POST /system/spaces/query` | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | over all spaces by ids, keys, `spaceKind`, with usage |
+| K5 | `POST /system/spaces/query` | `DriveSpacesQueryRequestDto` → `DriveSpacesGetResponseDto` | – | over all spaces by ids, keys, `scopeKeys`, `spaceKind`, with usage |
 | K6 | `POST /system/nodes/query` | `DriveNodesSystemQueryRequestDto` → `DriveNodesGetResponseDto` | – | `expiresBefore` over all spaces, oldest first, ≤ 1000 |
 | K7 | `POST /system/nodes/purge` | `DriveNodesPurgeRequestDto` → `DriveNodesBulkResponseDto` | yes | live or trashed nodes, no trash; ≤ 200; a trashed folder holding a live node and nodes held by a transfer are skipped (as G4) |
 | K8 | `POST /system/spaces/{driveSpaceId}/erase` | — → `DriveSpaceEraseResponseDto` | yes | all rows and objects; writes `SPACE_ERASED` (kept after the rows are gone) |

@@ -130,6 +130,9 @@ class AccessAndSpacesTest extends ServerApiTestCase
         $this->assertSame((int)$space['id'], static::json($this->callApi('GET', '/api/drive/system/spaces/keys/world%3A4', null, static::systemClaims()))['driveSpace']['id']);
         $byKey = static::json($this->callApi('POST', '/api/drive/system/spaces/query', ['spaceKeys' => ['world:4']], static::systemClaims()));
         $this->assertCount(1, $byKey['driveSpaces']['elements']);
+        $byScopeKey = static::json($this->callApi('POST', '/api/drive/system/spaces/query', ['scopeKeys' => ['campaign:1', 'unknown:9']], static::systemClaims()));
+        $this->assertSame([(int)$space['id']], array_column($byScopeKey['driveSpaces']['elements'], 'id'), 'a space is found by one of its scope keys');
+        $this->assertSame([], static::json($this->callApi('POST', '/api/drive/system/spaces/query', ['scopeKeys' => ['worldFiles:4']], static::systemClaims()))['driveSpaces']['elements'] ?? [], 'a replaced scope key finds nothing');
         $userQuery = static::json($this->callApi('POST', '/api/drive/spaces/query', ['driveSpaceIds' => [(int)$space['id']]], static::userClaims('account:2')));
         $this->assertCount(0, $userQuery['driveSpaces']['elements'] ?? [], 'B4 leaves out what the caller cannot read');
     }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpaceScopeKeyModel;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
@@ -85,8 +86,12 @@ class DriveSpacesController extends DriveServiceController
         if (count($driveSpaceIds) > self::MAX_QUERIED_SPACE_IDS) {
             throw new BadRequestException(sprintf('At most %d space ids per query.', self::MAX_QUERIED_SPACE_IDS));
         }
-        if ($driveSpaceIds === [] && $requestDto->spaceKeys === [] && ($requestDto->spaceKind === null || $requestDto->spaceKind === '')) {
-            throw new BadRequestException('Name driveSpaceIds, spaceKeys or spaceKind.');
+        $scopeKeys = array_values(array_unique(array_filter(array_map('strval', $requestDto->scopeKeys), static fn (string $scopeKey): bool => $scopeKey !== '')));
+        if (count($scopeKeys) > self::MAX_QUERIED_SPACE_IDS) {
+            throw new BadRequestException(sprintf('At most %d scope keys per query.', self::MAX_QUERIED_SPACE_IDS));
+        }
+        if ($driveSpaceIds === [] && $requestDto->spaceKeys === [] && $scopeKeys === [] && ($requestDto->spaceKind === null || $requestDto->spaceKind === '')) {
+            throw new BadRequestException('Name driveSpaceIds, spaceKeys, scopeKeys or spaceKind.');
         }
         $repoClass = $driveSpacesService->getEntitySetRepoClassInstance();
         $queryBuilder = $repoClass::createQueryBuilder(true);
@@ -96,6 +101,11 @@ class DriveSpacesController extends DriveServiceController
         }
         if ($requestDto->spaceKeys !== []) {
             $queryBuilder->andWhere("{$alias}.spaceKey IN (:spaceKeys)")->setParameter('spaceKeys', array_values(array_map('strval', $requestDto->spaceKeys)));
+        }
+        if ($scopeKeys !== []) {
+            $queryBuilder->andWhere(
+                "{$alias}.id IN (SELECT scopeKeyRow.driveSpaceId FROM " . DBDriveSpaceScopeKeyModel::class . ' scopeKeyRow WHERE scopeKeyRow.scopeKey IN (:scopeKeys))'
+            )->setParameter('scopeKeys', $scopeKeys);
         }
         if ($requestDto->spaceKind !== null && $requestDto->spaceKind !== '') {
             $queryBuilder->andWhere("{$alias}.spaceKind = :spaceKind")->setParameter('spaceKind', $requestDto->spaceKind);

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Added:** B4 / K5 (`POST /spaces/query`, `/system/spaces/query`) take `scopeKeys`: the spaces that carry one of these exact scope keys (≤ 5000), so a host whose own anchor row is gone still finds the space of a scope (`agentDrive:location:42`) and erases it (K8). No schema change.
+
 ## 0.3.1
 
 - **Fixed: a commit (I10) failed as a whole (500) when one entry's content never arrived.** The per-entry error was
