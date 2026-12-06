@@ -28,6 +28,9 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNode;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodes;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpaceModel;
+use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSystemFolderSettingsList;
+use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineEntityRegistry;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersion;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersions;
 use DDD\Domain\CloudDrive\Repo\DB\Server\WorkingCopies\DBDriveWorkingCopyEntry;
@@ -48,7 +51,8 @@ use DDD\Infrastructure\ObjectStorage\ObjectStorage;
 
 /**
  * Housekeeping without rights (a cron or an operator runs it): the trash past its retention, versions beyond the
- * kept ones and their retention, expired system-folder files (`work/`), and the blob sweep — unfinished uploads,
+ * kept ones and their retention, system folders (`work/`, `.agent/`: unmarked nodes marked, files past their folder's
+ * expiry trashed), and the blob sweep — unfinished uploads,
  * unreferenced staged blobs and blobs marked for purge. Scans never run here: failed scans and lost ingests are
  * dispatched to the `drive_ingest` worker, so the maintenance cron needs no scanner and little memory. Every method answers lines of what it did (or would do with
  * `$isDryRun`).
@@ -80,6 +84,7 @@ class DriveMaintenanceService extends Service
         DDDService::instance()->deactivateEntityRightsRestrictions();
         try {
             return [
+                ...$this->markUnmarkedSystemFolderNodes($isDryRun),
                 ...$this->expireSystemFolderFiles($isDryRun),
                 ...$this->purgeExpiredTrash($isDryRun),
                 ...$this->purgeVersionsBeyondRetention($isDryRun),
@@ -224,34 +229,126 @@ class DriveMaintenanceService extends Service
     }
 
     /**
-     * Trashes files of system folders (`work/`) unchanged for longer than the folder's expiry.
+     * Marks as system nodes what lies in a system folder but is not marked: a root folder whose name is configured in
+     * `systemFolders` (`work`, `.agent`) and everything below it, made before the name was configured, by the 0.9 drive
+     * or moved in under another name. Only ever sets `isSystem` (hides, never reveals an unscanned file); connected
+     * drives (`externalDrive`) are left out. Idempotent: a second run finds nothing.
+     *
+     * @return string[]
+     */
+    public function markUnmarkedSystemFolderNodes(bool $isDryRun): array
+    {
+        $resultLines = [];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        foreach (DriveSystemFolderSettingsList::fromConfig()->getElements() as $driveSystemFolderSettings) {
+            $subtreeSql = static::buildSystemFolderSubtreeSql();
+            $parameters = [
+                'systemFolderName' => $driveSystemFolderSettings->name,
+                'folderNodeType' => DriveNode::NODE_TYPE_FOLDER,
+                'externalSpaceKind' => DriveSpace::EXTERNAL_SPACE_KIND,
+            ];
+            $nodeTableName = DBDriveNodeModel::getTableName();
+            $markedRows = $isDryRun
+                ? $connection->fetchAllAssociative(
+                    $subtreeSql . ' SELECT "node"."id", "node"."driveSpaceId" FROM "' . $nodeTableName . '" "node" JOIN "subtree" ON "node"."id" = "subtree"."id" WHERE "node"."isSystem" = FALSE',
+                    $parameters
+                )
+                : $connection->fetchAllAssociative(
+                    $subtreeSql . ' UPDATE "' . $nodeTableName . '" "node" SET "isSystem" = TRUE FROM "subtree" WHERE "node"."id" = "subtree"."id" AND "node"."isSystem" = FALSE RETURNING "node"."id", "node"."driveSpaceId"',
+                    $parameters
+                );
+            if ($markedRows === []) {
+                continue;
+            }
+            $spaceIds = array_values(array_unique(array_map(static fn(array $markedRow): int => (int)$markedRow['driveSpaceId'], $markedRows)));
+            sort($spaceIds);
+            $resultLines[] = sprintf(
+                '%s %d node(s) in the system folder "%s" as system nodes (spaces %s)',
+                $isDryRun ? 'would mark' : 'marked',
+                count($markedRows),
+                $driveSystemFolderSettings->name,
+                implode(', ', $spaceIds)
+            );
+        }
+        if ($resultLines !== [] && !$isDryRun) {
+            DoctrineEntityRegistry::getInstance()->forgetSetsOfRepoClass(DBDriveNodes::class);
+        }
+        return $resultLines;
+    }
+
+    /**
+     * `WITH RECURSIVE "subtree"`: every node (live or trashed) of the root folders named `:systemFolderName` (node type
+     * `:folderNodeType`, a child of a space's root) and the folders themselves, outside the spaces of kind
+     * `:externalSpaceKind`
+     */
+    public static function buildSystemFolderSubtreeSql(): string
+    {
+        $nodeTableName = DBDriveNodeModel::getTableName();
+        $spaceTableName = DBDriveSpaceModel::getTableName();
+        return 'WITH RECURSIVE "subtree" AS (
+                SELECT "folder"."id" FROM "' . $nodeTableName . '" "folder"
+                    JOIN "' . $nodeTableName . '" "root" ON "root"."id" = "folder"."parentNodeId" AND "root"."parentNodeId" IS NULL
+                    JOIN "' . $spaceTableName . '" "space" ON "space"."id" = "folder"."driveSpaceId"
+                    WHERE "folder"."name" = :systemFolderName AND "folder"."nodeType" = :folderNodeType AND "space"."spaceKind" <> :externalSpaceKind
+                UNION ALL
+                SELECT "child"."id" FROM "' . $nodeTableName . '" "child" JOIN "subtree" ON "child"."parentNodeId" = "subtree"."id"
+            )';
+    }
+
+    /**
+     * Trashes the files of each system folder unchanged for longer than THAT folder's `expiryDays` (`work/` 7 days);
+     * a folder whose `expiryDays` is null (`.agent/`) keeps its files. Only marked system files below a root folder of
+     * a configured name are trashed (at most {@see BATCH_SIZE} per folder and run); a system file elsewhere, e.g. below
+     * a folder no longer configured, stays.
      *
      * @return string[]
      */
     public function expireSystemFolderFiles(bool $isDryRun): array
     {
-        $systemFolders = Config::get('CloudDrive.Server.settings.systemFolders');
-        $expiryDays = 7;
-        foreach (is_array($systemFolders) ? $systemFolders : [] as $systemFolderSettings) {
-            $expiryDays = (int)($systemFolderSettings['expiryDays'] ?? $expiryDays);
-        }
-        $repoClass = new DBDriveNodes();
-        $queryBuilder = $repoClass::createQueryBuilder(true);
-        $alias = $repoClass::getBaseModelAlias();
-        $queryBuilder->andWhere("{$alias}.isSystem = :isSystem")
-            ->andWhere("{$alias}.nodeType = :nodeType")
-            ->andWhere("{$alias}.trashedAt IS NULL")
-            ->andWhere("COALESCE({$alias}.updated, {$alias}.created) < :expiredBefore")
-            ->setParameter('isSystem', true)
-            ->setParameter('nodeType', DriveNode::NODE_TYPE_FILE)
-            ->setParameter('expiredBefore', DateTime::fromTimestamp(time() - $expiryDays * 86400)->format('Y-m-d H:i:s'))
-            ->setMaxResults(self::BATCH_SIZE);
-        $expiredNodes = $repoClass->find($queryBuilder, false);
         $resultLines = [];
-        foreach (($expiredNodes instanceof DriveNodes ? $expiredNodes->getElements() : []) as $expiredNode) {
-            $resultLines[] = sprintf('%s system file %d of space %d (unchanged for %d days)', $isDryRun ? 'would trash' : 'trashed', (int)$expiredNode->id, (int)$expiredNode->driveSpaceId, $expiryDays);
-            if (!$isDryRun) {
-                $this->getDriveNodesService()->trashNode($expiredNode);
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $nodeTableName = DBDriveNodeModel::getTableName();
+        foreach (DriveSystemFolderSettingsList::fromConfig()->getElements() as $driveSystemFolderSettings) {
+            $expiryDays = $driveSystemFolderSettings->expiryDays;
+            if ($expiryDays === null) {
+                continue;
+            }
+            $expiredNodeIds = $connection->fetchFirstColumn(
+                static::buildSystemFolderSubtreeSql()
+                . ' SELECT "node"."id" FROM "' . $nodeTableName . '" "node" JOIN "subtree" ON "node"."id" = "subtree"."id"
+                    WHERE "node"."isSystem" = TRUE AND "node"."nodeType" = :fileNodeType AND "node"."trashedAt" IS NULL
+                    AND COALESCE("node"."updated", "node"."created") < :expiredBefore
+                    ORDER BY "node"."id" LIMIT ' . self::BATCH_SIZE,
+                [
+                    'systemFolderName' => $driveSystemFolderSettings->name,
+                    'folderNodeType' => DriveNode::NODE_TYPE_FOLDER,
+                    'externalSpaceKind' => DriveSpace::EXTERNAL_SPACE_KIND,
+                    'fileNodeType' => DriveNode::NODE_TYPE_FILE,
+                    'expiredBefore' => DateTime::fromTimestamp(time() - max(0, $expiryDays) * 86400)->format('Y-m-d H:i:s'),
+                ]
+            );
+            if ($expiredNodeIds === []) {
+                continue;
+            }
+            $repoClass = new DBDriveNodes();
+            $queryBuilder = $repoClass::createQueryBuilder(true);
+            $alias = $repoClass::getBaseModelAlias();
+            $queryBuilder->andWhere("{$alias}.id IN (:expiredNodeIds)")
+                ->setParameter('expiredNodeIds', array_map('intval', $expiredNodeIds))
+                ->orderBy("{$alias}.id", 'ASC');
+            $expiredNodes = $repoClass->find($queryBuilder, false);
+            foreach (($expiredNodes instanceof DriveNodes ? $expiredNodes->getElements() : []) as $expiredNode) {
+                $resultLines[] = sprintf(
+                    '%s system file %d of space %d in "%s" (unchanged for %d days)',
+                    $isDryRun ? 'would trash' : 'trashed',
+                    (int)$expiredNode->id,
+                    (int)$expiredNode->driveSpaceId,
+                    $driveSystemFolderSettings->name,
+                    $expiryDays
+                );
+                if (!$isDryRun) {
+                    $this->getDriveNodesService()->trashNode($expiredNode);
+                }
             }
         }
         return $resultLines;

@@ -390,6 +390,12 @@ paths:
       x-drive-operation-key: false
       parameters:
       - $ref: '#/components/parameters/driveSpaceId'
+      - name: includeSystem
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: System nodes (work/, .agent/) as in the lists; true shows them, false hides them for everyone, not given only a caller with MANAGE sees them (4.13)
       - name: query
         in: query
         required: false
@@ -560,6 +566,12 @@ paths:
       x-drive-mode: USER|SYSTEM
       x-drive-operation-key: false
       parameters:
+      - name: includeSystem
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: System nodes (work/, .agent/); true in every searched space, false in none, not given only in the spaces the caller has MANAGE on (4.13)
       - name: query
         in: query
         required: false
@@ -6739,7 +6751,7 @@ components:
       - kind
     DriveSystemFolderSettings:
       type: object
-      description: A system folder (CloudDrive.Server systemFolders, e.g. work → 7 days)
+      description: A system folder (CloudDrive.Server systemFolders, e.g. work → 7 days, .agent → no expiry)
       properties:
         name:
           type: string

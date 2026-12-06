@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- **Added: `includeSystem` on the searches C3 and C4**, by the rule of the lists: true shows system nodes (`work/`,
+  `.agent/`), false hides them for every caller, not given shows them only where the caller has MANAGE (C4 per
+  searched space, one rights query: `DriveSearchService::findSpaceIdsShowingSystemNodes()`,
+  `DriveNodesService::findNodesOfSpacesByListQuery()`'s `$includeSystemOfSpaceIds`). Declared on the server's DTOs
+  (`DriveIncludeSystemDtoTrait`, new `DriveListCrossSpaceSearchGetRequestDto` for C4) until the server requires a
+  client that carries it. **Behaviour change:** before, C3 and C4 never answered system nodes; a caller with MANAGE
+  that sends no `includeSystem` now gets them. Client 0.15.0 sends it explicitly (agent `findFiles`, the screen's
+  search); update hosts to client 0.15.0 before (or with) this server, or a manager's search and an older agent's
+  `findFiles` show `work/` scratch. `docs/api.md` › C3, C4, 4.13; `docs/openapi.yaml`.
+- **Fixed: each system folder expires by its own `expiryDays`.** `DriveMaintenanceService::expireSystemFolderFiles()`
+  used the `expiryDays` of the last configured folder for every system file; it now trashes the files below each root
+  system folder by that folder's days, and `null` means no expiry. A system file outside a configured root folder
+  (a folder removed from `systemFolders`, a file moved out) is no longer expired.
+- **Added: the system folder `.agent`** (`systemFolders`: `'.agent' => ['expiryDays' => null]`): a hidden place for
+  agent material the owner need not see (saved web pages). A leading dot is a valid name (name rules, path parsing).
+  Like `work/` its files are **not scanned** on ingest. A host that mounts its own `settings.php` adds the entry itself.
+- **Added: repair of unmarked system folders.** `app:drive:maintain` first marks a root folder of a `systemFolders`
+  name that lacks `isSystem` and everything below it (`markUnmarkedSystemFolderNodes()`; folders made before the name
+  was configured, by a 0.9 drive, or moved in; never in `externalDrive` spaces; only ever sets the mark; idempotent;
+  `--dryRun` lists it). A person's root folder named `work` or `.agent` thereby becomes hidden and its files past the
+  folder's expiry go to the trash in that run: rename such a folder before the update. No schema change.
+- **Added: a move into a system folder marks the node** and its subtree (`DriveNodesService::isSystemLocation()`,
+  `markSubtreeAsSystem()`), also a folder moved or renamed to the root under a system folder name. A move out keeps
+  the mark (the content was never scanned).
+- `DriveSystemFolderSettingsList::fromConfig()`, `getNames()`, `findByName()`; L2 builds its `systemFolders` from it.
+
 ## 0.4.0
 
 - **Added: file origins on list items, and an `origin` filter.** Every file item (C1 with and without `recursive`,

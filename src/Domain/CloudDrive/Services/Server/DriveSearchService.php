@@ -11,6 +11,7 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
@@ -33,12 +34,14 @@ class DriveSearchService extends Service
 
     /**
      * One page of hits in every readable space of ours (or only in those of `$onlySpaceIds` the caller reads; an id
-     * the caller does not read yields no hit), files first, each with its space.
+     * the caller does not read yields no hit), files first, each with its space. System nodes (`work/`, `.agent/`) by
+     * `$includeSystem` as the lists take it: true everywhere, false nowhere, null only in the spaces the caller manages
+     * ({@see findSpaceIdsShowingSystemNodes()}).
      *
      * @param int[] $onlySpaceIds
      * @throws BadRequestException no words and no filter, a bad continuation or size
      */
-    public function searchReadableSpaces(DriveSearchRequest $driveSearchRequest, array $onlySpaceIds = []): DriveSearchResult
+    public function searchReadableSpaces(DriveSearchRequest $driveSearchRequest, array $onlySpaceIds = [], ?bool $includeSystem = null): DriveSearchResult
     {
         $driveSearchRequest->requireValidSizes();
         if (trim($driveSearchRequest->query) === '' && !$driveSearchRequest->hasFilters()) {
@@ -62,12 +65,37 @@ class DriveSearchService extends Service
         foreach ($searchedSpaces->getElements() as $driveSpace) {
             $searchedSpaceIds[] = (int)$driveSpace->id;
         }
-        $foundNodes = $this->getDriveNodesService()->findNodesOfSpacesByListQuery($searchedSpaceIds, $driveNodeListQuery);
+        $foundNodes = $this->getDriveNodesService()->findNodesOfSpacesByListQuery(
+            $searchedSpaceIds,
+            $driveNodeListQuery,
+            $this->findSpaceIdsShowingSystemNodes($searchedSpaces, $includeSystem)
+        );
         $driveSearchResult->items = $this->withoutHitsOutsideSearchedSpaces($this->buildListItemsOfSpaces($foundNodes, $searchedSpaces), $searchedSpaces);
         if ($foundNodes->count() >= $limit) {
             $driveSearchResult->nextContinuation = (string)($offset + $limit);
         }
         return $driveSearchResult;
+    }
+
+    /**
+     * The searched spaces whose system nodes the search shows: every one for true, none for false; not given, those
+     * the caller has MANAGE on (the rule of the lists, `DriveServiceController::resolveIncludeSystem()`)
+     *
+     * @return int[]
+     */
+    public function findSpaceIdsShowingSystemNodes(DriveSpaces $searchedSpaces, ?bool $includeSystem): array
+    {
+        if ($includeSystem === false) {
+            return [];
+        }
+        $searchedSpaceIds = [];
+        foreach ($searchedSpaces->getElements() as $driveSpace) {
+            $searchedSpaceIds[] = (int)$driveSpace->id;
+        }
+        if ($includeSystem === true) {
+            return $searchedSpaceIds;
+        }
+        return $this->getDriveSpacesService()->findSpaceIdsWithRight($searchedSpaceIds, DBDriveSpace::RIGHT_MANAGE);
     }
 
     /**

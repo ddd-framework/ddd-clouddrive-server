@@ -7,7 +7,6 @@ namespace DDD\Presentation\Api\Server\CloudDrive;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSpaceKindSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSpaceKindSettingsList;
-use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSystemFolderSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSystemFolderSettingsList;
 use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveTransferSettings;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
@@ -82,13 +81,7 @@ class DriveServiceStatusController extends DriveServiceController
         $responseDto->singlePartMaxBytes = $driveTransferSettings->singlePartMaxBytes;
         $responseDto->multipartThresholdBytes = (int)(Config::get('CloudDrive.Server.settings.multipartThresholdBytes') ?? 0);
         $responseDto->workingCopyExcludedNames = array_values(array_map('strval', (array)(Config::get('CloudDrive.Server.settings.workingCopyExcludedNames') ?? [])));
-        $responseDto->systemFolders = new DriveSystemFolderSettingsList();
-        foreach ((array)(Config::get('CloudDrive.Server.settings.systemFolders') ?? []) as $folderName => $folderSettings) {
-            $driveSystemFolderSettings = new DriveSystemFolderSettings();
-            $driveSystemFolderSettings->name = (string)$folderName;
-            $driveSystemFolderSettings->expiryDays = isset($folderSettings['expiryDays']) ? (int)$folderSettings['expiryDays'] : null;
-            $responseDto->systemFolders->add($driveSystemFolderSettings);
-        }
+        $responseDto->systemFolders = DriveSystemFolderSettingsList::fromConfig();
         $driveOfficeRenditionSettings = $driveOfficeRenditionsService->getSettings();
         $responseDto->officeRenditionsEnabled = $driveOfficeRenditionSettings->enabled;
         $responseDto->officeRenditionMaxSourceBytes = $driveOfficeRenditionSettings->maxSourceBytes;

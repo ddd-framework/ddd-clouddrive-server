@@ -132,6 +132,8 @@ return [
     // system folders of an agent workspace: hidden, not scanned; their files expire after this many days
     'systemFolders' => [
         'work' => ['expiryDays' => 7],
+        // the agent's hidden material the owner need not see (saved web pages, notes for itself); null = never expires
+        '.agent' => ['expiryDays' => null],
     ],
     // paths never taken into a working copy commit (gitignore-like prefixes and names)
     'workingCopyExcludedNames' => ['.venv', 'node_modules', '__pycache__', '.git', '.runner', '.cache', 'mounts', 'drivespaces'],

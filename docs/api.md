@@ -243,8 +243,8 @@ not "unknown or not readable": the file is listed and readable, its content cann
 |---|---|---|---|---|---|
 | C1 | `GET /spaces/{driveSpaceId}/children` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 bad date, order or family; `createdByMe` reads the context's principal; `recursive` lists every matching node below `folderNodeId` (its subtree, the folder itself not listed; as C18 and C19), without `folderNodeId` the whole space; the list filters and orders of 4.8; system nodes: `includeSystem` true or false as asked, not given only for a caller with MANAGE (also C2, C18, C19, E5) |
 | C2 | `GET /spaces/{driveSpaceId}/folders` | U/S, R | `DriveFoldersGetRequestDto` → `DriveFoldersGetResponseDto` | – | 404; ≤ 5000 + `isTruncated` |
-| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveListSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400; the filters and orders of 4.8 (`kinds` replaces `families` when both are sent; the kind `TEXT` takes the families TEXT and CODE, every file read as text) |
-| C4 | `GET /search` | U/S | `DriveCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`) |
+| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveListSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400; the filters and orders of 4.8 (`kinds` replaces `families` when both are sent; the kind `TEXT` takes the families TEXT and CODE, every file read as text); `includeSystem` as C1 (4.13) |
+| C4 | `GET /search` | U/S | `DriveListCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`); `includeSystem` per space: true every space, false none, not given the spaces the caller manages (4.13) |
 | C5 | `GET /spaces/{driveSpaceId}/trash` | U/S, R | `DriveTrashGetRequestDto` → `DriveNodesGetResponseDto` | – | 404 |
 | C6 | `GET /spaces/{driveSpaceId}/resolve` | U/S, R | `DriveLocationResolveRequestDto` → `DriveLocationResolveResponseDto` | – | 404 `DriveLocationNotFoundException` (`missingSegment`, `path`, `deepestFolder`); a mount path is resolved to a space by the client first; `adminLink` filled by the client |
 | C7 | `GET /nodes/{driveNodeId}` | U/S, R | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | – | 404; `copyOrigin` is the version snapshot, the client completes it |
@@ -676,3 +676,26 @@ flag; `unrestrictedRights` give it through MANAGE only). It opens nothing else o
 it may write). C20 answers it as `canEmpty` per area and `canPurge` per entry, B2 / B4 as the space item's
 `canEmptyTrash`. A client before it sends no key and keeps needing MANAGE; a service before it ignores the key, so
 the grant degrades to MANAGE there.
+
+### 4.13 System folders (`systemFolders`, `includeSystem`)
+
+A root folder of a space whose name is a key of `CloudDrive.Server.settings.systemFolders` is a system folder; by
+default `work` (the sandbox's scratch, `expiryDays` 7) and `.agent` (the agent's material the owner need not see, such
+as saved web pages; `expiryDays` null). Names compare exactly; a leading dot is a valid name. The folder and every
+node written, created or moved below it carry `isSystem` (a folder created at the root under such a name, also by C9
+or a rename / move of a folder to the root under that name). A system node is not scanned on ingest. Moving a node
+out of a system folder keeps the mark: its content was never scanned as a person's file.
+
+- **Lists and searches:** C1, C2, C3, C18, C19, E5 take `includeSystem`: true shows system nodes, false hides them for
+  every caller, not given shows them only to a caller with MANAGE on the space. C4 applies the same per searched space.
+  Before 0.5.0 C3 and C4 never answered system nodes.
+- **Expiry:** `app:drive:maintain` trashes the files below each system folder unchanged for longer than THAT folder's
+  `expiryDays` (at most 500 per folder and run); null never expires. Only marked files below a root folder of a
+  configured name are trashed; a system file anywhere else (e.g. below a folder no longer configured) stays. Before
+  0.5.0 the `expiryDays` of the last configured folder applied to every system file.
+- **Repair:** the same run first marks what lies in a system folder without the mark (a folder made before its name was
+  configured, by a 0.9 drive, or moved in under another name) and everything below it; connected drives
+  (`externalDrive`) are left out. It only ever sets the mark (never reveals an unscanned file) and is idempotent.
+  Consequence: a person's root folder of such a name becomes hidden, and its files older than the folder's expiry go to
+  the trash in that run (restorable while the trash keeps them).
+- L2 `systemFolders` lists the folders with their `expiryDays` (a null `expiryDays` is left out of the JSON).

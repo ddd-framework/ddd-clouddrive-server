@@ -33,7 +33,7 @@ Request and response DTOs are documented with their routes there and in `docs/op
 | `DriveMetricsController` | L4 `/metrics` (credential, no context) |
 
 JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `DriveRequestSubscriber` enforces it.
-The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`.
+The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`; `includeSystem` of the searches C3 and C4 is `DriveIncludeSystemDtoTrait` (C4: `DriveListCrossSpaceSearchGetRequestDto`).
 
 ## Security (`…/CloudDrive/Security/`)
 
@@ -79,7 +79,7 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveOfficeRenditionsService` | PDF renditions of Office files with LibreOffice (`officeRenditions`, off by default) |
 | `DriveMalwareScannersService` | picks the scanner `malwareScanner` names; fails closed (only `none` releases unscanned) |
 | `ClamdDriveMalwareScannerService` | the `clamd` scanner: INSTREAM over TCP or a Unix socket, straight from the store |
-| `DriveMaintenanceService` | `app:drive:maintain`: trash and expiry (trashed versions too), retention (never a trashed version), rescans, blob and upload-attempt sweep, multipart aborts, stale transfers, expired ZIP downloads (`DriveArchivesService::deleteExpiredArchives()`); G4 / G5 / D9: `purgeTrashedNodes()`, `emptyTrash()` (nodes, then trashed versions), `purgeTrashedVersions()`; `purgeVersion(…, $onlyIfTrashed)` and `purgeTrashedVersion()` answer `bool` (deleted or not: a version restored meanwhile stays) |
+| `DriveMaintenanceService` | `app:drive:maintain`: system folders (`markUnmarkedSystemFolderNodes()`, `expireSystemFolderFiles()` per folder, `buildSystemFolderSubtreeSql()`), trash and expiry (trashed versions too), retention (never a trashed version), rescans, blob and upload-attempt sweep, multipart aborts, stale transfers, expired ZIP downloads (`DriveArchivesService::deleteExpiredArchives()`); G4 / G5 / D9: `purgeTrashedNodes()`, `emptyTrash()` (nodes, then trashed versions), `purgeTrashedVersions()`; `purgeVersion(…, $onlyIfTrashed)` and `purgeTrashedVersion()` answer `bool` (deleted or not: a version restored meanwhile stays) |
 | `DriveReconcileService` | `app:drive:reconcile`: blobs whose object is missing after a restore; `--verifyContent` also compares size and sha256; counters, progress and summary line in `DriveReconcileReport` (`Reconciles\`) |
 | `DriveLegacyImportService` | `app:drive:import-0.9`: a host's 0.9 export into the empty database (checks, left-out rows, one transaction, marker epoch, `--verify`) |
 | `DriveObjectImportService` | `app:drive:import-objects`: the blob objects from another store, size and sha256 checked (dry run by HEAD, progress, shards; derived objects source first, counted apart) |

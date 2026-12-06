@@ -21,7 +21,6 @@ use DDD\Domain\CloudDrive\Services\Server\DriveTrashAcrossSpacesService;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Exceptions\NotFoundException;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveChangeEventsGetResponseDto;
-use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveCrossSpaceSearchGetRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveCrossSpaceSearchGetResponseDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFileCardsRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveFileCardsResponseDto;
@@ -45,6 +44,7 @@ use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFreeNameResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveHostEventRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveHostEventResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveListChildrenGetRequestDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveListCrossSpaceSearchGetRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveListSearchGetRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFamilyCountsGetResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveUploadersGetRequestDto;
@@ -94,7 +94,10 @@ class DriveNodesController extends DriveServiceController
         return $responseDto;
     }
 
-    /** C3: the nodes of a space whose name contains the query; with filters or an order, one page of them */
+    /**
+     * C3: the nodes of a space whose name contains the query; with filters or an order, one page of them. System nodes
+     * by the rule of the lists ({@see resolveIncludeSystem()}).
+     */
     #[Get('/spaces/{driveSpaceId}/search')]
     #[Summary('DriveNodes Search')]
     #[DriveRoute]
@@ -102,7 +105,9 @@ class DriveNodesController extends DriveServiceController
     {
         $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
         $driveSearchRequest = $requestDto->buildSearchRequest();
+        $includeSystem = static::resolveIncludeSystem($requestDto->includeSystem, $driveSpacesService, $driveSpace);
         $driveNodeListQuery = static::buildDriveNodeListQuery($requestDto, max(1, min(200, $requestDto->limit ?? 50)));
+        $driveNodeListQuery->includeSystem = $includeSystem;
         $driveNodeListQuery->modifiedFrom = $driveSearchRequest->changedSince ?? $driveNodeListQuery->modifiedFrom;
         $driveNodeListQuery->modifiedTo = $driveSearchRequest->changedUntil ?? $driveNodeListQuery->modifiedTo;
         if ($driveSearchRequest->kinds !== []) {
@@ -113,7 +118,7 @@ class DriveNodesController extends DriveServiceController
         $supportedSearchFilters = array_values(array_unique([...DriveNodeListQuery::SEARCH_FILTERS, ...DriveSearchRequest::OWN_SPACE_FILTERS]));
         if ($driveNodeListQuery->isPlainFolderListing()) {
             $responseDto = new DriveNodesGetResponseDto();
-            $responseDto->driveNodes = $driveNodesService->searchNodesByName([(int)$driveSpace->id], $requestDto->query, $requestDto->limit ?? 50);
+            $responseDto->driveNodes = $driveNodesService->searchNodesByName([(int)$driveSpace->id], $requestDto->query, $requestDto->limit ?? 50, $includeSystem);
             $responseDto->items = $driveNodesService->buildListItems($responseDto->driveNodes, $driveSpace);
             $responseDto->supportedSearchFilters = $supportedSearchFilters;
             $responseDto->unsupportedFilters = $driveSearchService->findUnsupportedFilters($driveSearchRequest);
@@ -128,13 +133,16 @@ class DriveNodesController extends DriveServiceController
         return $responseDto;
     }
 
-    /** C4: one search over every readable space (or those of `spaceIds`), files first; at most 500 spaces (`isCut`) */
+    /**
+     * C4: one search over every readable space (or those of `spaceIds`), files first; at most 500 spaces (`isCut`).
+     * System nodes by the rule of the lists, per space: not given, only in the spaces the caller manages.
+     */
     #[Get('/search')]
     #[Summary('DriveNodes Search Across Spaces')]
     #[DriveRoute]
-    public function searchDriveNodesAcrossSpaces(DriveCrossSpaceSearchGetRequestDto $requestDto, DriveSearchService $driveSearchService): DriveCrossSpaceSearchGetResponseDto
+    public function searchDriveNodesAcrossSpaces(DriveListCrossSpaceSearchGetRequestDto $requestDto, DriveSearchService $driveSearchService): DriveCrossSpaceSearchGetResponseDto
     {
-        $driveSearchResult = $driveSearchService->searchReadableSpaces($requestDto->buildSearchRequest(), $requestDto->getSpaceIds());
+        $driveSearchResult = $driveSearchService->searchReadableSpaces($requestDto->buildSearchRequest(), $requestDto->getSpaceIds(), $requestDto->includeSystem);
         $responseDto = new DriveCrossSpaceSearchGetResponseDto();
         $responseDto->items = $driveSearchResult->items;
         $responseDto->nextContinuation = $driveSearchResult->nextContinuation;

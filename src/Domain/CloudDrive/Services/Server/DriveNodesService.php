@@ -10,6 +10,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineQueryBuilder;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineEntityRegistry;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent;
@@ -405,6 +406,9 @@ class DriveNodesService extends EntitiesService
         $driveNode->nameSlot = $newName;
         $driveNode->nameFolded = DriveNode::foldName($newName);
         $driveNode->updatePartialIgnoringRights('parentNodeId', 'name', 'nameSlot', 'nameFolded');
+        if (!(bool)$driveNode->isSystem && $this->isSystemLocation($targetFolderNode, $newName, $driveNode->isFolder())) {
+            $this->markSubtreeAsSystem($driveNode);
+        }
         if ($previousParentNodeId !== (int)$targetFolderNode->id) {
             $this->adjustChildCount($previousParentNodeId, -1);
             $this->adjustChildCount((int)$targetFolderNode->id, 1);
@@ -828,14 +832,16 @@ class DriveNodesService extends EntitiesService
 
     /**
      * One page of a search over several spaces in ONE query (the caller passes only spaces the account reads): every
-     * live, non-system node below the roots whose folded name holds every word of the query, narrowed by family,
+     * live node below the roots (system nodes only in the spaces of `$includeSystemOfSpaceIds`) whose folded name holds
+     * every word of the query, narrowed by family,
      * kinds, creation and change window, size range and tags of the list query (a folder of one space makes no sense
      * here and is refused); files before folders, then by name; offset pages (`offset`, `limit`).
      *
      * @param int[] $driveSpaceIds
+     * @param int[] $includeSystemOfSpaceIds the spaces whose system nodes (`work/`, `.agent/`) are searched too
      * @throws BadRequestException
      */
-    public function findNodesOfSpacesByListQuery(array $driveSpaceIds, DriveNodeListQuery $driveNodeListQuery): DriveNodes
+    public function findNodesOfSpacesByListQuery(array $driveSpaceIds, DriveNodeListQuery $driveNodeListQuery, array $includeSystemOfSpaceIds = []): DriveNodes
     {
         if ($driveSpaceIds === []) {
             return new DriveNodes();
@@ -853,9 +859,15 @@ class DriveNodesService extends EntitiesService
         $queryBuilder->andWhere("{$alias}.driveSpaceId IN (:driveSpaceIds)")
             ->andWhere("{$alias}.trashedAt IS NULL")
             ->andWhere("{$alias}.parentNodeId IS NOT NULL")
-            ->andWhere("{$alias}.isSystem = :isSystem")
-            ->setParameter('driveSpaceIds', array_values(array_unique(array_map('intval', $driveSpaceIds))))
-            ->setParameter('isSystem', false);
+            ->setParameter('driveSpaceIds', array_values(array_unique(array_map('intval', $driveSpaceIds))));
+        $includeSystemOfSpaceIds = array_values(array_intersect(array_unique(array_map('intval', $includeSystemOfSpaceIds)), array_map('intval', $driveSpaceIds)));
+        if ($includeSystemOfSpaceIds === []) {
+            $queryBuilder->andWhere("{$alias}.isSystem = :isSystem")->setParameter('isSystem', false);
+        } else {
+            $queryBuilder->andWhere("({$alias}.isSystem = :isSystem OR {$alias}.driveSpaceId IN (:includeSystemOfSpaceIds))")
+                ->setParameter('isSystem', false)
+                ->setParameter('includeSystemOfSpaceIds', $includeSystemOfSpaceIds);
+        }
         $foldedQuery = $driveNodeListQuery->nameQuery !== null ? DriveNode::foldName($driveNodeListQuery->nameQuery) : '';
         if ($foldedQuery !== '') {
             static::applyNameSearch($queryBuilder, $alias, $foldedQuery);
@@ -1667,11 +1679,41 @@ class DriveNodesService extends EntitiesService
         return $pathSegments;
     }
 
-    /** True for a name configured as a system folder (`work`) at the root */
+    /**
+     * Whether a node named `$name` in `$folderNode` is a system node: the folder is one, or the node is a folder at the
+     * root under a configured system folder name (the rule of {@see createFolder()})
+     */
+    public function isSystemLocation(DriveNode $folderNode, string $name, bool $isFolder): bool
+    {
+        return (bool)$folderNode->isSystem || ($isFolder && $folderNode->isRoot() && $this->isSystemFolderName($name));
+    }
+
+    /**
+     * Marks a node and everything below it (live or trashed) as system nodes, e.g. after a move into a system folder.
+     * Only ever sets `isSystem`: a file moved OUT of a system folder keeps it, because its content was never scanned.
+     */
+    public function markSubtreeAsSystem(DriveNode $driveNode): void
+    {
+        $tableName = DBDriveNodeModel::getTableName();
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'WITH RECURSIVE "subtree" AS (
+                 SELECT "id" FROM "' . $tableName . '" WHERE "id" = :nodeId
+                 UNION ALL
+                 SELECT "child"."id" FROM "' . $tableName . '" "child" JOIN "subtree" ON "child"."parentNodeId" = "subtree"."id"
+             )
+             UPDATE "' . $tableName . '" "marked" SET "isSystem" = TRUE FROM "subtree" WHERE "marked"."id" = "subtree"."id" AND "marked"."isSystem" = FALSE',
+            ['nodeId' => (int)$driveNode->id]
+        );
+        $driveNode->isSystem = true;
+        DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveNode::class, (int)$driveNode->id);
+        DoctrineEntityRegistry::getInstance()->forgetSetsOfRepoClass(DBDriveNodes::class);
+    }
+
+    /** True for a name configured as a system folder (`work`, `.agent`) at the root */
     public function isSystemFolderName(string $name): bool
     {
         $systemFolders = Config::get('CloudDrive.Server.settings.systemFolders');
-        return is_array($systemFolders) && isset($systemFolders[$name]);
+        return is_array($systemFolders) && array_key_exists($name, $systemFolders);
     }
 
     /**
