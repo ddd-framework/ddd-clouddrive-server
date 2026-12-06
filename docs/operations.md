@@ -26,7 +26,9 @@ collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (
 `DriveFileVersions (driveSpaceId, trashedAt)` and `DriveFileVersions (trashedAt)`: from 0.3.0 every read and write of
 a version uses these columns, so version histories, uploads, ingest and the maintenance fail until the apply has added
 them; 0.4.0 the nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind` on `DriveBlobs` and
-`DriveNodes`, without an index: until the apply every ingest and every file write fails).
+`DriveNodes`, without an index: until the apply every ingest and every file write fails; 0.5.0 the nullable
+`DriveBlobs.isScanSkipped`, without an index: until the apply every read and write of a blob fails, so uploads,
+ingest, file writes, copies, content reads and the maintenance).
 A destructive step always needs `--allowDestructive`.
 
 **Going back to an older image** (a rollback of the deployments): the old code ignores columns and indexes it does not
@@ -34,6 +36,14 @@ know, so switch the deployments back without touching the schema. Never run `app
 image on the newer schema: it wants to drop what the newer release added (0.2.1 on a 0.3.0 schema: the two
 `DriveFileVersions` columns and their indexes) and refuses without `--allowDestructive` — which would delete the trash
 state of versions.
+Back from 0.5.0 to 0.4.0: 0.4.0 ignores `DriveBlobs.isScanSkipped`, so while it runs unscanned `work/` blobs are
+reused for other writes of the same content again, and a move out of a system folder keeps the mark and scans nothing.
+
+**Before 0.5.0** (besides the schema): every host runs client `mgamadeus/ddd-clouddrive` 0.15.0 or later (it sends
+`includeSystem` on the searches C3 and C4, which from 0.5.0 show system nodes to a MANAGE caller that sends none), and
+a person's root folder named `work` or `.agent` is renamed: the first `app:drive:maintain` of 0.5.0 marks root folders
+of a `systemFolders` name as system folders (hidden) and trashes their files past the folder's `expiryDays`
+(`app:drive:maintain --dryRun` with the new image lists them).
 
 ## Environment of the service
 
@@ -201,6 +211,9 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
 - Columns of 0.4.0: `DriveBlobs.imageWidth`, `imageHeight`, `aiImageKind` and the same three on
   `DriveNodes` (nullable, no index; picture facts, `docs/api.md` 4.10), additive. Rows written before stay null; nothing
   backfills them.
+- Column of 0.5.0: `DriveBlobs.isScanSkipped` (boolean, nullable, no index; true = released without a scan in a
+  system folder without `scan`, false = scanned; `docs/api.md` 4.13), additive. Rows written before stay null (not
+  recorded); nothing backfills them.
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
 
 ## Pooler (PgBouncer, transaction mode)

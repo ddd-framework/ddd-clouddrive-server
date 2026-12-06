@@ -689,7 +689,8 @@ or a rename / move of a folder to the root under that name).
   (`DriveNodesService::isContentScannedAt()`); everywhere else always. A folder configured without `scan` is not
   scanned (the behaviour of 0.4.0), except `.agent`, which is scanned unless its entry says `'scan' => false`. A blob
   released without a scan carries `isScanSkipped` (server column, never answered) and is never reused for another
-  write of the same content (dedup, F1 by SHA-256, G6 copies): a copy out of `work/` gets its own blob and is scanned.
+  write of the same content (dedup, F1 by SHA-256, G6 copies): a copy out of `work/` gets its own blob and is scanned. A blob
+  ingested by 0.4.0 or older has `isScanSkipped` null (not recorded) and is still reused; nothing backfills it.
 - **Move out:** a node moved out of a system folder to an ordinary place loses `isSystem` with its whole subtree and
   its `expiresAt` (`DriveNodesService::unmarkSubtreeLeavingSystemFolder()`): shown in lists, never expired. Every blob
   of their versions released without a scan (`isScanSkipped` true, or not recorded: ingested by 0.4.0 or older) goes

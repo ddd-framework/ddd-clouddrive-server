@@ -70,7 +70,7 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveTransfersService` | the transfer records (QUEUED → PREPARED → FINALIZED / FAILED) |
 | `DriveWorkingCopiesService` | working copies of a sandbox: staged changes, commit, pull, restore grants |
 | `DriveTextMergeService` | three-way text merge with `git merge-file` |
-| `DriveSearchService` | search over every space the caller reads |
+| `DriveSearchService` | search over every space the caller reads; system nodes per space by `includeSystem` (`findSpaceIdsShowingSystemNodes()`: not given = the spaces the caller manages) |
 | `DriveTrashAcrossSpacesService` | C20: the trash over every space the caller reads, nodes and versions in one keyset page; `findCoveredSpaces()` answers `DriveTrashCoveredSpaces`, `findEntries()` a `DriveTrashEntriesPage`, cursors from / to `DriveTrashPagePosition`; areas `canEmpty` from EMPTY_TRASH; `withFileOrigins()` turns the client's entries into the server's `DriveTrashEntry` with a file's origins |
 | `DriveCopyOriginsService` | where a copy came from (internal audience only) |
 | `DriveActivityEventsService` | accesses (`VIEWED`, `DOWNLOADED`), host events, change contexts |

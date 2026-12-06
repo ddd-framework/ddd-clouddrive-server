@@ -2,12 +2,38 @@
 
 ## Unreleased
 
-**Upgrade order: hosts need client `mgamadeus/ddd-clouddrive` 0.15.0 or later first.** Update every host to client
-0.15.0, then roll out this server; with an older client a manager's search and the agent's `findFiles` show `work/`
-scratch and `.agent/` material. The host's client is another deployment, so this package's `composer.json` cannot
-declare it (its own `require` of the client is for the shared classes only). **Schema change:** a new column
-`DriveBlobs.isScanSkipped` (nullable, no default; existing rows stay null = not recorded): run
-`app:drive:schema:apply` with the new image before the rollout, as `docs/operations.md` describes for every release.
+### Upgrade order (binding)
+
+1. **Every host on client `mgamadeus/ddd-clouddrive` 0.15.0 or later first.** With an older client a manager's search
+   and the agent's `findFiles` show `work/` scratch and `.agent/` material (the searches now show system nodes to a
+   MANAGE caller that sends no `includeSystem`). The host's client is another deployment, so this package's
+   `composer.json` cannot declare it (its own `require` of the client is for the shared classes only).
+2. **Rename a person's root folder named `work` or `.agent`** before the update: the first `app:drive:maintain` of
+   0.5.0 marks it as a system folder (hidden) and trashes its files past the folder's `expiryDays` (`work`: 7 days).
+   `app:drive:maintain --dryRun` with the new image lists what it would mark (`would mark … node(s) in the system
+   folder …`).
+3. **Schema first:** `app:drive:schema:apply --dryRun`, then `app:drive:schema:apply`, both with the new image (one
+   new column `DriveBlobs.isScanSkipped`, boolean, nullable, no default, no index; existing rows stay null = not
+   recorded). **Until the apply has run every read and write of a blob fails** (the column is mapped: uploads, ingest,
+   file writes, copies, content reads, the maintenance), as with every release before (`docs/operations.md` ›
+   Rollout / Upgrade).
+4. Only then switch the deployments (web, workers, maintenance loop).
+
+**Going back to 0.4.0** leaves the column; 0.4.0 ignores it, so while it runs unscanned `work/` blobs are reused again
+and a move out of a system folder neither unmarks nor scans.
+
+### Breaking changes
+
+- **C3 and C4 answer system nodes to a MANAGE caller that sends no `includeSystem`** (before: never). A client below
+  0.15.0 does not send it (step 1 above).
+- **`app:drive:maintain` marks root folders of a `systemFolders` name as system folders** with everything below them,
+  including folders people made (step 2 above).
+- **A move out of a system folder unmarks the node** (shown, never expired) and puts its never-scanned content back
+  into the scan: the file has no content until the scan released it, also for other files that share the same blob.
+- **`systemFolders` entries take `scan`;** a host that mounts its own `settings.php` adds `.agent` itself (otherwise
+  `.agent` is an ordinary folder) and states `scan` per folder (missing: not scanned, except `.agent`).
+
+### Changes
 
 - **Added: `includeSystem` on the searches C3 and C4**, by the rule of the lists: true shows system nodes (`work/`,
   `.agent/`), false hides them for every caller, not given shows them only where the caller has MANAGE (C4 per
@@ -39,7 +65,9 @@ declare it (its own `require` of the client is for the shared classes only). **S
 - **Added: `DriveBlob::$isScanSkipped`** (server column, never answered): true for a blob released without a scan,
   false after a scan, null for blobs of 0.4.0 and older. **Fixed:** an unscanned blob of `work/` is no longer handed to
   another write of the same content (`findReleasedBlobBySha256()` skips it: F1 dedup, ingest dedup, G6 copies), so a
-  copy out of `work/` or an equal upload elsewhere is scanned instead of sharing the unscanned blob.
+  copy out of `work/` or an equal upload elsewhere is scanned instead of sharing the unscanned blob. A blob of 0.4.0
+  and older (null, not recorded) is still reused: the reuse skips only blobs recorded as unscanned (true); nothing
+  backfills the old rows.
 - **Changed: a move out of a system folder unmarks** the node and its subtree and clears their `expiresAt`
   (`DriveNodesService::unmarkSubtreeLeavingSystemFolder()`): shown in lists, never expired. Every blob of their versions
   released without a scan (`isScanSkipped` true or null) goes back to PENDING and into the ingest with the scan like a

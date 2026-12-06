@@ -58,7 +58,9 @@ docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<ver
 Never the other way round: from 0.2.0 the lists sort by the ICU collation `drive_natural` that the apply creates, and
 until it exists every list answers 500; from 0.3.0 every version read and write uses the columns
 `DriveFileVersions.trashedAt` / `trashedByPrincipalKey` that the apply adds; from 0.4.0 every ingest and file write
-sets the picture facts `imageWidth`, `imageHeight`, `aiImageKind` of `DriveBlobs` and `DriveNodes`. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
+sets the picture facts `imageWidth`, `imageHeight`, `aiImageKind` of `DriveBlobs` and `DriveNodes`; from 0.5.0 every
+read and write of a blob uses `DriveBlobs.isScanSkipped`. Before 0.5.0 also every host on client 0.15.0 or later, and a
+person's root folder named `work` or `.agent` renamed (the maintenance makes it a hidden system folder). [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, credentials, context keys, token secret, clamd, trusted proxies) and
 their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and credentials.

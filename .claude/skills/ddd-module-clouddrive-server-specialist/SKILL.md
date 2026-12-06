@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, server of ddd-clouddrive 0.11: image, clamd, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply before every rollout, workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, credentials, EdDSA contexts, operation keys, tokens, transfers, scanners, list sort/filters, file origins, picture facts, ZIP downloads, node copy G6, trash C20, version trash D6-D9, the canEmptyTrash grant. Use when deploying or upgrading it, lists answer 500 after a rollout, moving a 0.9 drive in, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, VERSION_TRASHED, INVALID_CURSOR or an unknown origin, a 404 CONTENT_OBJECT_MISSING, a writer may not empty the trash, schema diff wants DriveExternal*, a restore or a worker does not drain."
+description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, server of ddd-clouddrive: image, clamd, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply first, workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, credentials, EdDSA contexts, operation keys, tokens, transfers, scanners, list sort/filters, file origins, picture facts, system folders work/.agent, ZIP downloads, copy G6, trash C20, version trash, canEmptyTrash. Use when deploying or upgrading it, lists answer 500 after a rollout, moving a 0.9 drive in, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, VERSION_TRASHED, INVALID_CURSOR or an unknown origin, a 404 CONTENT_OBJECT_MISSING, a writer may not empty the trash, work/ in search, schema diff wants DriveExternal*, a restore or a worker does not drain."
 metadata:
   author: mgamadeus
   version: 0.4.0
@@ -11,7 +11,8 @@ metadata:
 
 The drive as its own HTTP service: metadata in its own PostgreSQL database, bytes in its own S3-compatible bucket,
 malware scan, Office renditions, SVG sanitising, ingest and maintenance. Hosts reach it through the client
-`mgamadeus/ddd-clouddrive` 0.11 (skill `ddd-module-clouddrive-specialist`). `docs/api.md` is the API (routes, access,
+`mgamadeus/ddd-clouddrive` (skill `ddd-module-clouddrive-specialist`; hosts on 0.15.0 or later from service 0.5.0,
+this package requires 0.11.3 for the shared classes). `docs/api.md` is the API (routes, access,
 tokens, data shapes, semantics; twin `docs/openapi.yaml`), `docs/operations.md` the operations sheet, `AGENTS.md` the
 code rules, [references/code-map.md](references/code-map.md) the classes.
 
@@ -36,7 +37,9 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
    `app:drive:schema:apply`, both **with the new image** (direct host, database owner); only then switch the
    deployments. Reversed, every list answers 500 from 0.2.0 on (the ICU collation `drive_natural` of the list order
    does not exist yet), and from 0.3.0 every version read and write fails (the columns `DriveFileVersions.trashedAt` /
-   `trashedByPrincipalKey` do not exist yet). Operations sheet › Rollout / Upgrade.
+   `trashedByPrincipalKey` do not exist yet), from 0.5.0 every blob read and write fails (`DriveBlobs.isScanSkipped`).
+   Before 0.5.0 also: every host on client 0.15.0 or later, and a person's root folder `work` or `.agent` renamed.
+   Operations sheet › Rollout / Upgrade.
 5. Start the consumers and the `drive-maintain` loop of `config/system/workers.yaml` (fixed replicas).
 6. Hand each host its credential, `hostId` and `kid`; its context public key goes into `CLOUDDRIVE_SERVER_CONTEXT_KEYS`.
 7. No ingress. Network policy admits the host's pods, the sandbox transfer proxy and monitoring to 8080. A host in
@@ -63,7 +66,7 @@ ignored by the diff, never dropped.
 
 | Topic | Where / what |
 |---|---|
-| Upgrade | new image → `app:drive:schema:apply --dryRun` → `app:drive:schema:apply` (new image) → only then the deployments; additive and idempotent (0.2.0: collation `drive_natural`, table `DriveArchives`, index `DriveNodes (driveSpaceId, createdByPrincipalKey)`; 0.3.0: nullable `DriveFileVersions.trashedAt` / `trashedByPrincipalKey`, indexes `DriveFileVersions (driveSpaceId, trashedAt)` and `(trashedAt)`; 0.4.0: nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind` on `DriveBlobs` and `DriveNodes`). Back to an older image: switch the deployments back and leave the schema; never the older image's schema apply on the newer schema (it wants to drop the newer columns, `--allowDestructive` would delete the version trash state) |
+| Upgrade | new image → `app:drive:schema:apply --dryRun` → `app:drive:schema:apply` (new image) → only then the deployments; additive and idempotent (0.2.0: collation `drive_natural`, table `DriveArchives`, index `DriveNodes (driveSpaceId, createdByPrincipalKey)`; 0.3.0: nullable `DriveFileVersions.trashedAt` / `trashedByPrincipalKey`, indexes `DriveFileVersions (driveSpaceId, trashedAt)` and `(trashedAt)`; 0.4.0: nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind` on `DriveBlobs` and `DriveNodes`; 0.5.0: nullable `DriveBlobs.isScanSkipped`, and before it every host on client 0.15.0 or later, a person's root folder `work` / `.agent` renamed). Back to an older image: switch the deployments back and leave the schema; never the older image's schema apply on the newer schema (it wants to drop the newer columns, `--allowDestructive` would delete the version trash state) |
 | Probes | `GET /healthz`, `GET /readyz` (database), JSON through nginx and FPM, no credential |
 | Metrics | `GET /metrics` (L4): Prometheus text, credential without context (READ_ONLY is enough); queues incl. `drive_failed`, scanner up and signature age, stale transfers |
 | Status | `GET /api/drive/system/status` (L1): credential plus SYSTEM context (the host's health section) |
@@ -183,5 +186,7 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | I10 (commit) answers 500 as a whole when one entry's content never arrived | a service below 0.3.1: the entry's rollback marked the request's transaction rollback-only. From 0.3.1 `DriveTransactionsService::runInTransaction()` sets a savepoint inside the open transaction; that entry is not committed, the others are |
 | F4, I16 or I17 answers 403 `TOKEN_*` or stores a part under the wrong number when the file's content is a JSON object | a service below 0.3.1 read the body as JSON when no `application/octet-stream` arrived. From 0.3.1 their request DTOs (`DriveUploadPartBytesRequestDto`, `DriveStagedBlobBytesRequestDto`) carry `#[RawRequestBody]` (Core 3.54.0) |
 | uploads, ingest and file writes fail right after a rollout, `imageWidth` / `aiImageKind` missing in the log | the deployments switched before `app:drive:schema:apply` of 0.4.0: run the apply with the new image now |
+| every upload, ingest, copy, content read and the maintenance fail right after a rollout to 0.5.0, `isScanSkipped` missing in the log | the deployments switched before `app:drive:schema:apply` of 0.5.0 (the column is mapped: every blob read and write uses it): run the apply with the new image now |
+| an unscanned file of `work/` shares its blob with an equal upload elsewhere | the blob was ingested by 0.4.0 or older (`isScanSkipped` null): the reuse skips only blobs recorded as unscanned; a move out of `work/` scans it |
 | a picture's node has `imageWidth` / `aiImageKind` null | written before the service measured pictures (no backfill; a new version or a copy into another space is measured), not a raster picture, a header the decoder refuses, no AI mark in its XMP, or (`aiImageKind`) larger than 25 MB |
 | `app:workers:check` reports `DEFINITION_FILE_MISSING` | an own kernel without `app/Common/Workers.php` `definitionFile` |
