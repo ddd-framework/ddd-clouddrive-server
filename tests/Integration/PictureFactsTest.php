@@ -28,6 +28,8 @@ class PictureFactsTest extends ServerApiTestCase
         $children = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/children', null, $claims));
         $items = array_column(static::elements($children['items'] ?? null), null, 'name');
         $this->assertSame(AIImageKind::GENERATED, $items['cover.png']['aiImageKind'] ?? null, 'the list item shows the AI mark');
+        $cards = static::json($this->callApi('POST', '/api/drive/cards', ['references' => ['drive/' . $first['id']]], $claims));
+        $this->assertSame(AIImageKind::GENERATED, static::elements($cards['cards'])[0]['aiImageKind'] ?? null, 'the card shows the AI mark');
 
         // a new version without a mark: the node follows the newest version
         $this->uploadFile((int)$space['id'], 'cover.png', DrivePictureFixtures::buildPng(30, 20), $claims, ['expectedLatestVersionId' => $first['latestVersionId']], 'second');

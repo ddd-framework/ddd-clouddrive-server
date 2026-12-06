@@ -7,7 +7,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentDelivery;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
-use DDD\Domain\CloudDrive\Entities\Content\DriveFileCard;
+use DDD\Domain\CloudDrive\Entities\Server\Content\DriveServerFileCard;
 use DDD\Domain\CloudDrive\Entities\Content\DriveFileCards;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
@@ -389,12 +389,14 @@ class DriveContentGrantsService extends Service
             if (!$driveNode instanceof DriveNode || $driveNode->isTrashed()) {
                 continue;
             }
-            $driveFileCard = new DriveFileCard();
+            $driveFileCard = new DriveServerFileCard();
             $driveFileCard->reference = $driveNode->buildReference();
             $driveFileCard->driveSpaceId = (int)$driveNode->driveSpaceId;
             $driveFileCard->name = (string)$driveNode->name;
             $driveFileCard->path = $this->getDriveNodesService()->buildPath($driveNode);
             $driveFileCard->isFolder = $driveNode->isFolder();
+            $driveFileCard->parentNodeId = $driveNode->parentNodeId !== null ? (int)$driveNode->parentNodeId : null;
+            $driveFileCard->aiImageKind = $driveNode->aiImageKind;
             $driveFileCard->sizeBytes = $driveNode->isFile() ? $driveNode->sizeBytes : null;
             $driveFileCard->contentType = $driveNode->contentType;
             $driveFileCard->modifiedAt = $driveNode->getLastEditTime();

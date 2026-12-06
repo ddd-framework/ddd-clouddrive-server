@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Added:** a file card (`POST /cards`, `DriveServerFileCard`) names the folder it sits in (`parentNodeId`) and a picture's AI mark (`aiImageKind`).
 - **Added: picture facts.** The ingest measures a blob it releases once, beside its content type: for a raster picture
   (JPEG, PNG, GIF, WebP, HEIC by its magic bytes) `imageWidth` / `imageHeight` of the first frame (a ping of Core's
   pinned `RasterImageDecoder`, header only, as stored) and, up to 25 MB, `aiImageKind` — the AI mark of its XMP

@@ -5355,6 +5355,21 @@ components:
           type:
           - string
           - 'null'
+        parentNodeId:
+          type:
+          - integer
+          - 'null'
+          description: The folder the item sits in (the space's root folder for a top-level item)
+        aiImageKind:
+          type:
+          - string
+          - 'null'
+          enum:
+          - GENERATED
+          - EDITED
+          - NOT_AI
+          - null
+          description: The AI mark of a picture (as on DriveNode); null = none found or not read
     DriveUploadReservation:
       type: object
       description: An upload with uploadUrl / partUploadUrlPrefix, which carry the upload token

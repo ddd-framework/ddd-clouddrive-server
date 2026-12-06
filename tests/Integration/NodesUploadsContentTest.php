@@ -87,6 +87,8 @@ class NodesUploadsContentTest extends ServerApiTestCase
         $this->assertSame((int)$file['id'], (int)$resolved['item']['id']);
         $cards = static::json($this->callApi('POST', '/api/drive/cards', ['references' => ['drive/' . $file['id'], 'drive/999999']], $claims));
         $this->assertCount(1, static::elements($cards['cards']));
+        $card = static::elements($cards['cards'])[0];
+        $this->assertSame((int)$resolved['item']['parentNodeId'], (int)$card['parentNodeId'], 'the card names the folder the file sits in');
     }
 
     public function testVersionsConflictsReplayCopyAndCancel(): void
