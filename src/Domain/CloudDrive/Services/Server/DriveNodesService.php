@@ -11,6 +11,10 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineQueryBuilder;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineEntityRegistry;
+use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSystemFolderSettingsList;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
+use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent;
@@ -406,8 +410,14 @@ class DriveNodesService extends EntitiesService
         $driveNode->nameSlot = $newName;
         $driveNode->nameFolded = DriveNode::foldName($newName);
         $driveNode->updatePartialIgnoringRights('parentNodeId', 'name', 'nameSlot', 'nameFolded');
-        if (!(bool)$driveNode->isSystem && $this->isSystemLocation($targetFolderNode, $newName, $driveNode->isFolder())) {
+        $isSystemTarget = $this->isSystemLocation($targetFolderNode, $newName, $driveNode->isFolder());
+        if (!(bool)$driveNode->isSystem && $isSystemTarget) {
             $this->markSubtreeAsSystem($driveNode);
+        } elseif ((bool)$driveNode->isSystem && !$isSystemTarget) {
+            $this->unmarkSubtreeLeavingSystemFolder($driveNode);
+        } elseif ((bool)$driveNode->isSystem && $this->isContentScannedAt($driveNode)) {
+            // from a system folder without the scan into one with it (`work/` → `.agent/`): the unscanned content is scanned now
+            $this->requeueUnscannedBlobsOfNodes($this->findSubtreeNodeIds($driveNode));
         }
         if ($previousParentNodeId !== (int)$targetFolderNode->id) {
             $this->adjustChildCount($previousParentNodeId, -1);
@@ -1690,7 +1700,7 @@ class DriveNodesService extends EntitiesService
 
     /**
      * Marks a node and everything below it (live or trashed) as system nodes, e.g. after a move into a system folder.
-     * Only ever sets `isSystem`: a file moved OUT of a system folder keeps it, because its content was never scanned.
+     * A move out of a system folder clears it again ({@see unmarkSubtreeLeavingSystemFolder()}).
      */
     public function markSubtreeAsSystem(DriveNode $driveNode): void
     {
@@ -1707,6 +1717,129 @@ class DriveNodesService extends EntitiesService
         $driveNode->isSystem = true;
         DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveNode::class, (int)$driveNode->id);
         DoctrineEntityRegistry::getInstance()->forgetSetsOfRepoClass(DBDriveNodes::class);
+    }
+
+    /**
+     * A node that left its system folder for an ordinary place: it and everything below it lose `isSystem` (shown in
+     * lists, never expired: the system folder's rule no longer applies and their `expiresAt` is cleared), and every blob of their versions that was released without a
+     * scan ({@see DriveBlob} `isScanSkipped` true, or unknown on a blob of 0.4.0 and older) goes back to PENDING and
+     * into the ingest like a fresh upload: nobody reads it until the scan released it ({@see requeueUnscannedBlobsOfNodes()}).
+     *
+     * @return int[] the ids of the unmarked nodes
+     */
+    public function unmarkSubtreeLeavingSystemFolder(DriveNode $driveNode): array
+    {
+        $tableName = DBDriveNodeModel::getTableName();
+        $unmarkedNodeIds = array_map('intval', EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
+            'WITH RECURSIVE "subtree" AS (
+                 SELECT "id" FROM "' . $tableName . '" WHERE "id" = :nodeId
+                 UNION ALL
+                 SELECT "child"."id" FROM "' . $tableName . '" "child" JOIN "subtree" ON "child"."parentNodeId" = "subtree"."id"
+             )
+             UPDATE "' . $tableName . '" "unmarked" SET "isSystem" = FALSE, "expiresAt" = NULL FROM "subtree" WHERE "unmarked"."id" = "subtree"."id" AND "unmarked"."isSystem" = TRUE
+             RETURNING "unmarked"."id"',
+            ['nodeId' => (int)$driveNode->id]
+        ));
+        $driveNode->isSystem = false;
+        $driveNode->expiresAt = null;
+        DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveNode::class, (int)$driveNode->id);
+        DoctrineEntityRegistry::getInstance()->forgetSetsOfRepoClass(DBDriveNodes::class);
+        $this->requeueUnscannedBlobsOfNodes($unmarkedNodeIds);
+        return $unmarkedNodeIds;
+    }
+
+    /**
+     * The ids of a node and everything below it (live or trashed)
+     *
+     * @return int[]
+     */
+    public function findSubtreeNodeIds(DriveNode $driveNode): array
+    {
+        $tableName = DBDriveNodeModel::getTableName();
+        return array_map('intval', EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
+            'WITH RECURSIVE "subtree" AS (
+                 SELECT "id" FROM "' . $tableName . '" WHERE "id" = :nodeId
+                 UNION ALL
+                 SELECT "child"."id" FROM "' . $tableName . '" "child" JOIN "subtree" ON "child"."parentNodeId" = "subtree"."id"
+             )
+             SELECT "id" FROM "subtree"',
+            ['nodeId' => (int)$driveNode->id]
+        ));
+    }
+
+    /**
+     * Puts every RELEASED blob of the versions of these nodes that was released without a scan (`isScanSkipped` true,
+     * or null: not recorded) back to PENDING and dispatches its ingest with the scan (one version per blob; the release
+     * of a blob serves every version on it). A blob another node still shows is unreadable there too until the scan
+     * released it: it was never checked.
+     *
+     * @param int[] $driveNodeIds
+     * @return int[] the ids of the blobs put back into the scan
+     */
+    public function requeueUnscannedBlobsOfNodes(array $driveNodeIds): array
+    {
+        if ($driveNodeIds === []) {
+            return [];
+        }
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $blobTableName = DBDriveBlobModel::getTableName();
+        $versionTableName = DBDriveFileVersionModel::getTableName();
+        $versionIdsByBlobId = [];
+        foreach (array_chunk(array_values(array_unique($driveNodeIds)), 500) as $driveNodeIdsChunk) {
+            $rows = $connection->fetchAllAssociative(
+                'SELECT "version"."driveBlobId", MIN("version"."id") AS "versionId" FROM "' . $versionTableName . '" "version"
+                    JOIN "' . $blobTableName . '" "blob" ON "blob"."id" = "version"."driveBlobId"
+                 WHERE "version"."driveNodeId" IN (' . implode(',', array_map('intval', $driveNodeIdsChunk)) . ')
+                    AND "blob"."state" = :releasedState AND ("blob"."isScanSkipped" IS NULL OR "blob"."isScanSkipped" = TRUE)
+                 GROUP BY "version"."driveBlobId"',
+                ['releasedState' => DriveBlob::STATE_RELEASED]
+            );
+            foreach ($rows as $row) {
+                $versionIdsByBlobId[(int)$row['driveBlobId']] = (int)$row['versionId'];
+            }
+        }
+        $requeuedBlobIds = [];
+        foreach ($versionIdsByBlobId as $driveBlobId => $driveFileVersionId) {
+            // compare and set: a blob another process changed meanwhile is left to it
+            $changedRows = $connection->executeStatement(
+                'UPDATE "' . $blobTableName . '" SET "state" = :pendingState WHERE "id" = :blobId AND "state" = :releasedState',
+                ['pendingState' => DriveBlob::STATE_PENDING, 'releasedState' => DriveBlob::STATE_RELEASED, 'blobId' => $driveBlobId]
+            );
+            if ($changedRows !== 1) {
+                continue;
+            }
+            DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveBlob::class, $driveBlobId);
+            $driveFileVersion = $this->getDriveVersionsService()->find($driveFileVersionId, false);
+            if ($driveFileVersion instanceof DriveFileVersion) {
+                $this->getDriveVersionsService()->ingestVersion($driveFileVersion, true, null, null, true);
+            }
+            $requeuedBlobIds[] = $driveBlobId;
+        }
+        return $requeuedBlobIds;
+    }
+
+    /**
+     * Whether a file written at this node (a folder, or the file itself) goes through the malware scan: always outside
+     * a system folder; inside one by the `scan` option of the root system folder it lies in (`work` false, `.agent`
+     * true; a system node below no configured folder: false, the behaviour before 0.5.0)
+     */
+    public function isContentScannedAt(?DriveNode $driveNode): bool
+    {
+        if (!$driveNode instanceof DriveNode || !(bool)$driveNode->isSystem) {
+            return true;
+        }
+        $tableName = DBDriveNodeModel::getTableName();
+        $systemFolderName = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'WITH RECURSIVE "ancestors" AS (
+                 SELECT "id", "parentNodeId", "name" FROM "' . $tableName . '" WHERE "id" = :nodeId
+                 UNION ALL
+                 SELECT "parent"."id", "parent"."parentNodeId", "parent"."name" FROM "' . $tableName . '" "parent" JOIN "ancestors" ON "parent"."id" = "ancestors"."parentNodeId"
+             )
+             SELECT "ancestors"."name" FROM "ancestors" JOIN "' . $tableName . '" "root" ON "root"."id" = "ancestors"."parentNodeId" WHERE "root"."parentNodeId" IS NULL LIMIT 1',
+            ['nodeId' => (int)$driveNode->id]
+        );
+        $driveSystemFolderSettings = is_string($systemFolderName) ? DriveSystemFolderSettingsList::fromConfig()->findByName($systemFolderName) : null;
+        return $driveSystemFolderSettings !== null && $driveSystemFolderSettings->scan;
     }
 
     /** True for a name configured as a system folder (`work`, `.agent`) at the root */

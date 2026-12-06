@@ -129,11 +129,14 @@ return [
         // than it uses, so not below 4 GiB; null = no cap
         'addressSpaceBytes' => 4 * 1024 * 1024 * 1024,
     ],
-    // system folders of an agent workspace: hidden, not scanned; their files expire after this many days
+    // system folders of an agent workspace (root folders of a space): hidden from people's lists; `scan` whether their
+    // files go through the malware scan (missing: not scanned, except `.agent`); their files expire after `expiryDays`
+    // (null = never)
     'systemFolders' => [
-        'work' => ['expiryDays' => 7],
-        // the agent's hidden material the owner need not see (saved web pages, notes for itself); null = never expires
-        '.agent' => ['expiryDays' => null],
+        // the sandbox's scratch: not scanned (released at once), 7 days
+        'work' => ['expiryDays' => 7, 'scan' => false],
+        // the agent's hidden material the owner need not see (saved web pages, foreign downloads): scanned, kept
+        '.agent' => ['expiryDays' => null, 'scan' => true],
     ],
     // paths never taken into a working copy commit (gitignore-like prefixes and names)
     'workingCopyExcludedNames' => ['.venv', 'node_modules', '__pycache__', '.git', '.runner', '.cache', 'mounts', 'drivespaces'],

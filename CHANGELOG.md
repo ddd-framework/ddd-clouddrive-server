@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+**Upgrade order: hosts need client `mgamadeus/ddd-clouddrive` 0.15.0 or later first.** Update every host to client
+0.15.0, then roll out this server; with an older client a manager's search and the agent's `findFiles` show `work/`
+scratch and `.agent/` material. The host's client is another deployment, so this package's `composer.json` cannot
+declare it (its own `require` of the client is for the shared classes only). **Schema change:** a new column
+`DriveBlobs.isScanSkipped` (nullable, no default; existing rows stay null = not recorded): run
+`app:drive:schema:apply` with the new image before the rollout, as `docs/operations.md` describes for every release.
+
 - **Added: `includeSystem` on the searches C3 and C4**, by the rule of the lists: true shows system nodes (`work/`,
   `.agent/`), false hides them for every caller, not given shows them only where the caller has MANAGE (C4 per
   searched space, one rights query: `DriveSearchService::findSpaceIdsShowingSystemNodes()`,
@@ -9,23 +16,36 @@
   (`DriveIncludeSystemDtoTrait`, new `DriveListCrossSpaceSearchGetRequestDto` for C4) until the server requires a
   client that carries it. **Behaviour change:** before, C3 and C4 never answered system nodes; a caller with MANAGE
   that sends no `includeSystem` now gets them. Client 0.15.0 sends it explicitly (agent `findFiles`, the screen's
-  search); update hosts to client 0.15.0 before (or with) this server, or a manager's search and an older agent's
-  `findFiles` show `work/` scratch. `docs/api.md` › C3, C4, 4.13; `docs/openapi.yaml`.
+  search). `docs/api.md` › C3, C4, 4.13; `docs/openapi.yaml`.
 - **Fixed: each system folder expires by its own `expiryDays`.** `DriveMaintenanceService::expireSystemFolderFiles()`
   used the `expiryDays` of the last configured folder for every system file; it now trashes the files below each root
   system folder by that folder's days, and `null` means no expiry. A system file outside a configured root folder
   (a folder removed from `systemFolders`, a file moved out) is no longer expired.
 - **Added: the system folder `.agent`** (`systemFolders`: `'.agent' => ['expiryDays' => null]`): a hidden place for
   agent material the owner need not see (saved web pages). A leading dot is a valid name (name rules, path parsing).
-  Like `work/` its files are **not scanned** on ingest. A host that mounts its own `settings.php` adds the entry itself.
+  Its files **are scanned** (foreign web downloads). A host that mounts its own `settings.php` adds the entry itself.
 - **Added: repair of unmarked system folders.** `app:drive:maintain` first marks a root folder of a `systemFolders`
   name that lacks `isSystem` and everything below it (`markUnmarkedSystemFolderNodes()`; folders made before the name
   was configured, by a 0.9 drive, or moved in; never in `externalDrive` spaces; only ever sets the mark; idempotent;
   `--dryRun` lists it). A person's root folder named `work` or `.agent` thereby becomes hidden and its files past the
-  folder's expiry go to the trash in that run: rename such a folder before the update. No schema change.
+  folder's expiry go to the trash in that run: rename such a folder before the update.
 - **Added: a move into a system folder marks the node** and its subtree (`DriveNodesService::isSystemLocation()`,
-  `markSubtreeAsSystem()`), also a folder moved or renamed to the root under a system folder name. A move out keeps
-  the mark (the content was never scanned).
+  `markSubtreeAsSystem()`), also a folder moved or renamed to the root under a system folder name.
+- **Added: `scan` per system folder** (`systemFolders.<name>.scan`, `DriveSystemFolderSettings::$scan`, L2
+  `systemFolders[].scan`): every ingest call site decides by the root system folder's own option
+  (`DriveNodesService::isContentScannedAt()`) instead of "not scanned in any system folder". Defaults: `work` false
+  (as before), `.agent` true. A configuration without `scan` keeps no scan, except `.agent`
+  (`DriveSystemFolderSettings::DEFAULT_SCANNED_FOLDER_NAMES`; `DriveSystemFolderSettingsList::fromSystemFoldersConfig()`).
+- **Added: `DriveBlob::$isScanSkipped`** (server column, never answered): true for a blob released without a scan,
+  false after a scan, null for blobs of 0.4.0 and older. **Fixed:** an unscanned blob of `work/` is no longer handed to
+  another write of the same content (`findReleasedBlobBySha256()` skips it: F1 dedup, ingest dedup, G6 copies), so a
+  copy out of `work/` or an equal upload elsewhere is scanned instead of sharing the unscanned blob.
+- **Changed: a move out of a system folder unmarks** the node and its subtree and clears their `expiresAt`
+  (`DriveNodesService::unmarkSubtreeLeavingSystemFolder()`): shown in lists, never expired. Every blob of their versions
+  released without a scan (`isScanSkipped` true or null) goes back to PENDING and into the ingest with the scan like a
+  fresh upload (`requeueUnscannedBlobsOfNodes()`); until the scan releases it the file is served like any file whose
+  scan is pending. A move from a folder without `scan` into one with it (`work` renamed to `.agent`) scans the same way
+  (`findSubtreeNodeIds()`). Before, a move out kept the mark and the file stayed hidden and expiring.
 - `DriveSystemFolderSettingsList::fromConfig()`, `getNames()`, `findByName()`; L2 builds its `systemFolders` from it.
 
 ## 0.4.0

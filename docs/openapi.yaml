@@ -6751,7 +6751,7 @@ components:
       - kind
     DriveSystemFolderSettings:
       type: object
-      description: A system folder (CloudDrive.Server systemFolders, e.g. work → 7 days, .agent → no expiry)
+      description: A system folder (CloudDrive.Server systemFolders, e.g. work → 7 days unscanned, .agent → no expiry, scanned)
       properties:
         name:
           type: string
@@ -6759,6 +6759,9 @@ components:
           type:
           - integer
           - 'null'
+        scan:
+          type: boolean
+          description: whether files written below the folder go through the malware scan
       required:
       - name
     DriveVersionsQueryRequestDto:

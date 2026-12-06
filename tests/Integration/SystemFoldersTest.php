@@ -10,8 +10,9 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 
 /**
- * System folders (`systemFolders`: `work` 7 days, `.agent` no expiry): `includeSystem` of the searches C3 and C4 by
- * the rule of the lists, the expiry per folder, the repair of unmarked system folders and a move into one.
+ * System folders (`systemFolders`: `work` 7 days unscanned, `.agent` no expiry scanned): `includeSystem` of the
+ * searches C3 and C4 by the rule of the lists, the expiry and the scan per folder, the repair of unmarked system
+ * folders, a move into one and out of one.
  */
 class SystemFoldersTest extends ServerApiTestCase
 {
@@ -159,7 +160,7 @@ class SystemFoldersTest extends ServerApiTestCase
         $this->assertContains(sprintf('trashed system file %d of space %d in "work" (unchanged for 7 days)', $scratch['id'], $space['id']), $resultLines);
     }
 
-    public function testMoveIntoASystemFolderMarksTheNodeAndMovingOutKeepsTheMark(): void
+    public function testMoveIntoASystemFolderMarksTheNode(): void
     {
         $space = $this->createSpace('library', ['library']);
         $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
@@ -171,14 +172,122 @@ class SystemFoldersTest extends ServerApiTestCase
         $moved = static::json($this->callApi('POST', '/api/drive/nodes/' . $folder['id'] . '/move', ['targetFolderNodeId' => $workFolder['id']], $writer, 'move-in'))['driveNode'];
         $this->assertTrue($moved['isSystem'], 'moved into work/: a system node');
         $this->assertTrue(static::json($this->callApi('GET', '/api/drive/nodes/' . $inner['id'], null, $writer))['driveNode']['isSystem'], 'with what lies below it');
-
-        $rootNodeId = (int)$space['rootNodeId'];
-        $movedOut = static::json($this->callApi('POST', '/api/drive/nodes/' . $inner['id'] . '/move', ['targetFolderNodeId' => $rootNodeId], $writer, 'move-out'))['driveNode'];
-        $this->assertTrue($movedOut['isSystem'], 'moved out: still a system node (its content was never scanned as a person\'s file)');
+        $this->assertFalse($this->findBlobOfNode((int)$inner['id'])['isScanSkipped'], 'its content was scanned before: nothing to do');
 
         $renamed = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'agent-notes'], $writer, 'folder-notes'))['driveNode'];
         $renamedToSystem = static::json($this->callApi('POST', '/api/drive/nodes/' . $renamed['id'] . '/move', ['name' => '.agent'], $writer, 'rename-agent'))['driveNode'];
         $this->assertTrue($renamedToSystem['isSystem'], 'a root folder renamed to a system folder name becomes one');
+    }
+
+    public function testEachSystemFolderScansByItsOwnOption(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $settings = static::json($this->callApi('GET', '/api/drive/settings', null, $writer));
+        $scanByName = [];
+        foreach (static::elements($settings['systemFolders']) as $systemFolder) {
+            $scanByName[$systemFolder['name']] = $systemFolder['scan'];
+        }
+        $this->assertSame(['work' => false, '.agent' => true], $scanByName, 'L2 names the scan option');
+
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $agentPath = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folderPaths', ['path' => '.agent/web/example.org'], $writer, 'path-agent'))['driveNode'];
+        $scratch = $this->uploadFile((int)$space['id'], 'scratch.txt', 'scratch', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $download = $this->uploadFile((int)$space['id'], 'download.html', 'download', $writer, ['folderNodeId' => $agentPath['id']])['driveNode'];
+        $plain = $this->uploadFile((int)$space['id'], 'plain.txt', 'plain', $writer)['driveNode'];
+
+        $this->assertTrue($this->findBlobOfNode((int)$scratch['id'])['isScanSkipped'], 'work/: released without a scan');
+        $this->assertFalse($this->findBlobOfNode((int)$download['id'])['isScanSkipped'], '.agent/ (any depth): scanned like a person\'s file');
+        $this->assertFalse($this->findBlobOfNode((int)$plain['id'])['isScanSkipped'], 'an ordinary place: scanned');
+        $this->assertTrue($download['isSystem'], 'scanned, still hidden');
+    }
+
+    public function testAnUnscannedBlobIsNeverReusedForTheSameContentElsewhere(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $scratch = $this->uploadFile((int)$space['id'], 'same.txt', 'the same bytes', $writer, ['folderNodeId' => $workFolder['id']], 'w')['driveNode'];
+        $plain = $this->uploadFile((int)$space['id'], 'same.txt', 'the same bytes', $writer, [], 'p')['driveNode'];
+        $scratchBlob = $this->findBlobOfNode((int)$scratch['id']);
+        $plainBlob = $this->findBlobOfNode((int)$plain['id']);
+        $this->assertNotSame($scratchBlob['id'], $plainBlob['id'], 'equal content: the person\'s file gets its own, scanned blob');
+        $this->assertFalse($plainBlob['isScanSkipped']);
+
+        $copy = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/nodes/copy', ['driveNodeIds' => [(int)$scratch['id']], 'targetFolderNodeId' => (int)$space['rootNodeId'], 'copyNameTemplate' => '%name% copy'], $writer, 'copy-out'));
+        $copiedNodeId = (int)static::elements($copy['result']['items'])[0]['driveNodeId'];
+        $copiedBlob = $this->findBlobOfNode($copiedNodeId);
+        $this->assertFalse($copiedBlob['isScanSkipped'], 'a copy out of work/ is scanned, never the unscanned blob');
+        $this->assertNotSame($scratchBlob['id'], $copiedBlob['id']);
+    }
+
+    public function testMoveOutOfASystemFolderUnmarksAndScansWhatWasNeverScanned(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $result = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'result', 'parentNodeId' => $workFolder['id']], $writer, 'folder-result'))['driveNode'];
+        $report = $this->uploadFile((int)$space['id'], 'report.txt', 'the report', $writer, ['folderNodeId' => $result['id']])['driveNode'];
+        $loose = $this->uploadFile((int)$space['id'], 'loose.txt', 'a loose file', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $this->assertTrue($report['isSystem']);
+        $this->assertTrue($this->findBlobOfNode((int)$report['id'])['isScanSkipped']);
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('UPDATE "DriveNodes" SET "expiresAt" = NOW() + INTERVAL \'7 days\' WHERE "id" = ?', [(int)$report['id']]);
+        // a blob ingested by 0.4.0 or older: not recorded, treated as unscanned
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "isScanSkipped" = NULL WHERE "id" = ?', [$this->findBlobOfNode((int)$loose['id'])['id']]);
+
+        $moved = static::json($this->callApi('POST', '/api/drive/nodes/' . $result['id'] . '/move', ['targetFolderNodeId' => (int)$space['rootNodeId']], $writer, 'move-out'))['driveNode'];
+        $this->assertFalse($moved['isSystem'], 'moved out: an ordinary folder');
+        $movedReport = static::json($this->callApi('GET', '/api/drive/nodes/' . $report['id'], null, $writer))['driveNode'];
+        $this->assertFalse($movedReport['isSystem'], 'with what lies below it');
+        $this->assertNull($movedReport['expiresAt'] ?? null, 'it no longer expires');
+        $reportBlob = $this->findBlobOfNode((int)$report['id']);
+        $this->assertFalse($reportBlob['isScanSkipped'], 'its content went through the scan (synchronous ingest in the suite)');
+        $this->assertSame('RELEASED', $reportBlob['state']);
+        $releasedEvents = (int)$connection->fetchOne('SELECT COUNT(*) FROM "DriveChangeEvents" WHERE "driveNodeId" = ? AND "eventType" = \'RELEASED\'', [(int)$report['id']]);
+        $this->assertSame(2, $releasedEvents, 'released again after the scan, like a fresh upload');
+        $writerSearch = array_column(static::elements(static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?query=report', null, $writer))['driveNodes']), 'name');
+        $this->assertSame(['report.txt'], $writerSearch, 'shown in a search without MANAGE');
+
+        $movedLoose = static::json($this->callApi('POST', '/api/drive/nodes/' . $loose['id'] . '/move', ['targetFolderNodeId' => (int)$space['rootNodeId']], $writer, 'move-loose'))['driveNode'];
+        $this->assertFalse($movedLoose['isSystem']);
+        $this->assertFalse($this->findBlobOfNode((int)$loose['id'])['isScanSkipped'], 'an unrecorded blob is scanned too');
+
+        $expiredLines = static::getDriveMaintenanceService()->expireSystemFolderFiles(false);
+        $this->assertSame([], $expiredLines);
+    }
+
+    public function testRenamingWorkToAgentScansItsContent(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $scratch = $this->uploadFile((int)$space['id'], 'page.html', 'page', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $this->assertTrue($this->findBlobOfNode((int)$scratch['id'])['isScanSkipped']);
+
+        $renamed = static::json($this->callApi('POST', '/api/drive/nodes/' . $workFolder['id'] . '/move', ['name' => '.agent'], $writer, 'rename-agent'))['driveNode'];
+        $this->assertTrue($renamed['isSystem'], 'still a system folder');
+        $this->assertFalse($this->findBlobOfNode((int)$scratch['id'])['isScanSkipped'], 'into a folder with `scan`: its content is scanned now');
+    }
+
+    /**
+     * The row of the blob the node's newest version lies on
+     *
+     * @return array<string, mixed>
+     */
+    protected function findBlobOfNode(int $driveNodeId): array
+    {
+        $row = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+            'SELECT "blob"."id", "blob"."state", "blob"."isScanSkipped" FROM "DriveBlobs" "blob"
+                JOIN "DriveFileVersions" "version" ON "version"."driveBlobId" = "blob"."id"
+                JOIN "DriveNodes" "node" ON "node"."latestVersionId" = "version"."id"
+             WHERE "node"."id" = ?',
+            [$driveNodeId]
+        );
+        $this->assertIsArray($row, 'the node has a blob');
+        $row['id'] = (int)$row['id'];
+        $row['isScanSkipped'] = $row['isScanSkipped'] === null ? null : (bool)$row['isScanSkipped'];
+        return $row;
     }
 
     /**

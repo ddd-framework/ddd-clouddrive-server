@@ -605,7 +605,7 @@ class DriveWorkingCopiesService extends EntitiesService
             return;
         }
         if ($driveFileWriteResult->driveFileVersion !== null) {
-            $isScanned = !($driveFileWriteResult->driveNode?->isSystem ?? false);
+            $isScanned = $this->getDriveNodesService()->isContentScannedAt($driveFileWriteResult->driveNode);
             $this->getDriveVersionsService()->ingestVersion($driveFileWriteResult->driveFileVersion, $isScanned, $driveWorkingCopy->workingCopyKey);
         } elseif ($driveFileWriteResult->isUnchanged && $stagedBlob->state !== DriveBlob::STATE_RELEASED) {
             $this->getDriveBlobsService()->markForPurge($stagedBlob);

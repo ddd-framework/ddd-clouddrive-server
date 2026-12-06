@@ -592,7 +592,7 @@ class DriveMaintenanceService extends Service
             }
             try {
                 $driveNode = $this->getDriveNodesService()->find((int)$driveFileVersion->driveNodeId, false);
-                $this->getDriveVersionsService()->ingestVersion($driveFileVersion, !($driveNode instanceof DriveNode && $driveNode->isSystem), null, true, true);
+                $this->getDriveVersionsService()->ingestVersion($driveFileVersion, $this->getDriveNodesService()->isContentScannedAt($driveNode instanceof DriveNode ? $driveNode : null), null, true, true);
                 $resultLines[] = sprintf('dispatched the ingest of version %d of node %d: %s', $versionId, (int)$driveFileVersion->driveNodeId, $reason);
                 $dispatchedCount++;
             } catch (Throwable $throwable) {

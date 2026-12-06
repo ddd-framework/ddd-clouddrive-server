@@ -442,7 +442,7 @@ persisted entity and set and binds its database repository there). What the serv
 | `DriveWorkingCopyFile` (value object) | `blobState`, `blobStateReasonCode`, `blobCreatedAt` (of the staged blob, else of `driveBlobId`) |
 | `DriveStagedUpload` (I8) | `stagedBlob` of the type `DriveStagedBlobUpload` (I16/I17/I18 URLs, part facts, `workingCopyToken`) |
 | `DriveRestoreGrant` (I14) | `driveBlobId`, `fileName`, size, type, hash, `url` (I19 path), `workingCopyToken`, `expiresAt` |
-| `DriveSpaceKindSettings`, `DriveSystemFolderSettings` (L2) | typed sets: `kind`, `label`, `quotaBytes`, `maxFileSizeBytes`, `keptVersions`, `versionRetentionDays`, `trashRetentionDays`; `name`, `expiryDays` |
+| `DriveSpaceKindSettings`, `DriveSystemFolderSettings` (L2) | typed sets: `kind`, `label`, `quotaBytes`, `maxFileSizeBytes`, `keptVersions`, `versionRetentionDays`, `trashRetentionDays`; `name`, `expiryDays`, `scan` |
 | `DriveFileVersionState` (value object, D5) | `driveFileVersion`, `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt` |
 | `DriveFileWriteFields` (request part of F5, F7) | the caller-settable write fields plus `isBulk`; blob from the path, author from the context; `copiedFromNodeId` / `copiedFromVersionId` honoured only on F5 in SYSTEM |
 | `DriveNodeListItem` | `aiImageKind`: the node's AI mark of the file's picture (null for folders and other files), so a file manager shows an AI badge without reading bytes; `origin` / `currentVersionOrigin`: the file's and its shown version's origin (4.11; null for folders and links), on C1, C3, C4, C5, C7 (`item`) and every other answer with list items |
@@ -680,11 +680,23 @@ the grant degrades to MANAGE there.
 ### 4.13 System folders (`systemFolders`, `includeSystem`)
 
 A root folder of a space whose name is a key of `CloudDrive.Server.settings.systemFolders` is a system folder; by
-default `work` (the sandbox's scratch, `expiryDays` 7) and `.agent` (the agent's material the owner need not see, such
-as saved web pages; `expiryDays` null). Names compare exactly; a leading dot is a valid name. The folder and every
+default `work` (the sandbox's scratch, `expiryDays` 7, `scan` false) and `.agent` (the agent's material the owner
+need not see, such as saved web pages and foreign downloads; `expiryDays` null, `scan` true). Names compare exactly; a leading dot is a valid name. The folder and every
 node written, created or moved below it carry `isSystem` (a folder created at the root under such a name, also by C9
-or a rename / move of a folder to the root under that name). A system node is not scanned on ingest. Moving a node
-out of a system folder keeps the mark: its content was never scanned as a person's file.
+or a rename / move of a folder to the root under that name).
+
+- **Scan:** a file written below a system folder goes through the malware scan by THAT folder's `scan` option
+  (`DriveNodesService::isContentScannedAt()`); everywhere else always. A folder configured without `scan` is not
+  scanned (the behaviour of 0.4.0), except `.agent`, which is scanned unless its entry says `'scan' => false`. A blob
+  released without a scan carries `isScanSkipped` (server column, never answered) and is never reused for another
+  write of the same content (dedup, F1 by SHA-256, G6 copies): a copy out of `work/` gets its own blob and is scanned.
+- **Move out:** a node moved out of a system folder to an ordinary place loses `isSystem` with its whole subtree and
+  its `expiresAt` (`DriveNodesService::unmarkSubtreeLeavingSystemFolder()`): shown in lists, never expired. Every blob
+  of their versions released without a scan (`isScanSkipped` true, or not recorded: ingested by 0.4.0 or older) goes
+  back to PENDING and into the ingest like a fresh upload (`requeueUnscannedBlobsOfNodes()`); until the scan released
+  it the file is served like any other file whose scan is pending (no content, copies skip it as `NOT_RELEASED`). A
+  move between system folders into one with `scan` (`work` renamed to `.agent`) scans the same way and keeps the mark.
+  Before 0.5.0 a move out kept the mark.
 
 - **Lists and searches:** C1, C2, C3, C18, C19, E5 take `includeSystem`: true shows system nodes, false hides them for
   every caller, not given shows them only to a caller with MANAGE on the space. C4 applies the same per searched space.
@@ -698,4 +710,4 @@ out of a system folder keeps the mark: its content was never scanned as a person
   (`externalDrive`) are left out. It only ever sets the mark (never reveals an unscanned file) and is idempotent.
   Consequence: a person's root folder of such a name becomes hidden, and its files older than the folder's expiry go to
   the trash in that run (restorable while the trash keeps them).
-- L2 `systemFolders` lists the folders with their `expiryDays` (a null `expiryDays` is left out of the JSON).
+- L2 `systemFolders` lists the folders with their `expiryDays` (a null `expiryDays` is left out of the JSON) and `scan`.

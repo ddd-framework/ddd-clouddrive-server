@@ -255,7 +255,7 @@ class DriveVersionsService extends EntitiesService
 
     /**
      * Runs the ingest of a new version's blob and releases the version (synchronously; a host may move it to a
-     * worker). A file in a system folder is not scanned.
+     * worker). A file in a system folder is scanned by that folder's `scan` option (`DriveNodesService::isContentScannedAt()`).
      *
      * @throws InternalErrorException
      */
@@ -317,7 +317,7 @@ class DriveVersionsService extends EntitiesService
                 $driveFileWriteResult->driveNode->expiresAt = $expiresAt;
                 $driveFileWriteResult->driveNode->updatePartialIgnoringRights('expiresAt');
             }
-            $this->ingestVersion($driveFileWriteResult->driveFileVersion, !(bool)$folderNode->isSystem, $driveFileWrite->workingCopyKey, $asyncIngest, $driveFileWrite->isBulk);
+            $this->ingestVersion($driveFileWriteResult->driveFileVersion, $this->getDriveNodesService()->isContentScannedAt($folderNode), $driveFileWrite->workingCopyKey, $asyncIngest, $driveFileWrite->isBulk);
             $freshNode = $this->getDriveNodesService()->find((int)$driveFileWriteResult->driveNode->id, false);
             $driveFileWriteResult->driveNode = $freshNode instanceof DriveNode ? $freshNode : $driveFileWriteResult->driveNode;
         }

@@ -413,12 +413,14 @@ class DriveBlobsService extends EntitiesService
             $driveBlob->stateReason = $driveScanResult->detail;
             $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
             $driveBlob->scanLimitBytes = $isScanned ? ($driveScanResult->scanLimitBytes ?? $driveMalwareScannersService->findMaxScannableFileBytes()) : null;
+            // released unscanned (a system folder without `scan`): never reused for another write, scanned before it leaves the folder
+            $driveBlob->isScanSkipped = !$isScanned;
             $driveBlob->expiresAt = null;
             // a picture people may read is measured once, here, from the local copy (never before the scan released it)
             if ($driveBlob->state === DriveBlob::STATE_RELEASED) {
                 static::measurePictureOfFile($driveBlob, $temporaryFilePath);
             }
-            $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
+            $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'isScanSkipped', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
             return $driveBlob;
         } finally {
             @unlink($temporaryFilePath);
@@ -517,11 +519,12 @@ class DriveBlobsService extends EntitiesService
         $driveBlob->stateReason = $driveScanResult->detail;
         $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
         $driveBlob->scanLimitBytes = $driveScanResult->scanLimitBytes ?? $this->getDriveMalwareScannersService()->findMaxScannableFileBytes();
+        $driveBlob->isScanSkipped = false;
         $driveBlob->expiresAt = null;
         if ($driveBlob->state === DriveBlob::STATE_RELEASED) {
             $this->measurePictureOfStoredBlob($driveBlob, $headBytes, $storedBytes);
         }
-        $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
+        $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'isScanSkipped', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
         return $driveBlob;
     }
 
@@ -1237,13 +1240,14 @@ class DriveBlobsService extends EntitiesService
      * The oldest released blob of the space with this SHA-256. `$isForReuse` (default) takes its row FOR SHARE: until
      * the caller's transaction ends the purge cannot mark it ({@see markForPurge()} takes it FOR UPDATE), and a blob
      * marked meanwhile is no longer RELEASED and not answered. Without an open transaction the lock ends with the
-     * statement: a caller that reuses the blob opens one ({@see reuseReleasedBlobFor()}).
+     * statement: a caller that reuses the blob opens one ({@see reuseReleasedBlobFor()}). A blob released without a
+     * scan (`isScanSkipped`, a system folder without `scan`) is never answered.
      */
     public function findReleasedBlobBySha256(int $driveSpaceId, string $sha256, bool $isForReuse = true): ?DriveBlob
     {
         if ($isForReuse) {
             $lockedBlobId = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
-                'SELECT "id" FROM "' . DBDriveBlobModel::getTableName() . '" WHERE "driveSpaceId" = ? AND "sha256" = ? AND "state" = ? ORDER BY "id" ASC LIMIT 1 FOR SHARE',
+                'SELECT "id" FROM "' . DBDriveBlobModel::getTableName() . '" WHERE "driveSpaceId" = ? AND "sha256" = ? AND "state" = ? AND ("isScanSkipped" IS NULL OR "isScanSkipped" = FALSE) ORDER BY "id" ASC LIMIT 1 FOR SHARE',
                 [$driveSpaceId, $sha256, DriveBlob::STATE_RELEASED]
             );
             $driveBlob = $lockedBlobId !== false ? $this->find((int)$lockedBlobId, false) : null;
@@ -1255,6 +1259,8 @@ class DriveBlobsService extends EntitiesService
         $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
             ->andWhere("{$alias}.sha256 = :sha256")
             ->andWhere("{$alias}.state = :state")
+            // a blob released without a scan (a system folder) is never handed to another write
+            ->andWhere("({$alias}.isScanSkipped IS NULL OR {$alias}.isScanSkipped = false)")
             ->setParameter('driveSpaceId', $driveSpaceId)
             ->setParameter('sha256', $sha256)
             ->setParameter('state', DriveBlob::STATE_RELEASED)

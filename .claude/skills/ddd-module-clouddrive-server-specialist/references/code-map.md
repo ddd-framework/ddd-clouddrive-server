@@ -53,7 +53,7 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveCallContextsService` | registered contexts of A1 (`X-Drive-Context-Id`) |
 | `DriveSpacesService` | spaces, root folder, rights check, quota and counters (atomic statements) |
 | `DriveSpaceScopeKeysService` | scope keys of the spaces, matched against a context's `scopeGrants` |
-| `DriveNodesService` | folders, files, links: lookup by path, listing (natural order `DRIVE_NATURAL`, families as SQL by `Server\Nodes\DriveFileFamily`, status / uploader / kind / extension orders, `findUploaders()`), rename, move, tags, trash, restore |
+| `DriveNodesService` | folders, files, links: lookup by path, listing (natural order `DRIVE_NATURAL`, families as SQL by `Server\Nodes\DriveFileFamily`, status / uploader / kind / extension orders, `findUploaders()`), rename, move, tags, trash, restore; system folders (`isSystemLocation()`, `markSubtreeAsSystem()`, `unmarkSubtreeLeavingSystemFolder()`, `findSubtreeNodeIds()`, `requeueUnscannedBlobsOfNodes()`, `isContentScannedAt()`) |
 | `DriveNodeCopiesService` | G6: copies files and folders (with their live subtree) into a folder of the same or another space; read right on the source, write on the target; only released files, the rest skipped with a code (`DriveNodeSkipReason`); a taken name gets the host's copy name (`DriveNodeCopyNameTemplates`); same space shares the released blob, another space copies, scans and charges quota |
 | `DriveArchivesService` | ZIP downloads: prepares an archive row (rights, subtree, released only, limits `archives`, paths, collisions), the archive token, streams the ZIP with `maennchen/zipstream-php` (stored, exact size), deletes expired rows |
 | `DriveVersionsService` | writes (compare and swap on `latestVersionId`; the write head and the release carry the blob's picture facts onto the node), release after ingest, `ingestVersion()`, `readVersionContent()` (D4: returns the bytes or throws `CONTENT_TOO_LARGE` / `CONTENT_OBJECT_MISSING`); the version trash: `trashVersion()` (D6, compare and set on the row), `restoreTrashedVersion()` (D7), `findTrashedVersions()` / `buildTrashedVersionItems()` (D8), `findTrashRefusalCode()` (D1's `isTrashable` / `trashRefusalCode`, D6's 400); `findVersionsOfNode(…, $includeTrashed)` leaves trashed versions out by default |
@@ -104,7 +104,7 @@ and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `dr
 
 ## Entities and value objects (`src/Domain/CloudDrive/Entities/Server/`)
 
-Every persisted entity of the client has a server class here (e.g. `DriveBlob`, `DriveWorkingCopyEntry`, `DriveFileWrite`)
+Every persisted entity of the client has a server class here (e.g. `DriveBlob` with its own `isScanSkipped`, `DriveWorkingCopyEntry`, `DriveFileWrite`)
 that repeats the client class's attributes and binds it to the service's database; `DriveServerEntityTrait` makes it the
 persisted class of its table. `config/services.yaml` maps the client class to it, `ServerEntityParityTest` checks the map.
 
@@ -115,7 +115,7 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 | Operation keys | `DriveOperationClaim`, `DriveRunningOperation`, `DriveStoredOperation` |
 | Feed | `DriveFeedCursor`, `DriveRestoreGeneration`, `DriveRestoreGenerations` |
 | Uploads and versions | `DriveUploadObject`, `DriveFileVersionStates`, `DriveTransferSettings` |
-| Spaces and settings | `DriveSpaceListItem` (the client's item with `canEmptyTrash`), `DriveSpaceEnsureResult` (K1), `DriveSpaceKindSettingsList`, `DriveSystemFolderSettingsList`, `DriveOfficeRenditionSettings` |
+| Spaces and settings | `DriveSpaceListItem` (the client's item with `canEmptyTrash`), `DriveSpaceEnsureResult` (K1), `DriveSpaceKindSettingsList`, `DriveSystemFolderSettingsList` (`fromConfig()`, `fromSystemFoldersConfig()`; `DriveSystemFolderSettings::DEFAULT_SCANNED_FOLDER_NAMES`), `DriveOfficeRenditionSettings` |
 | Transactions | `DriveAfterCommitWork` |
 | Content (`Content\`) | `DriveServerFileCard` (C16 `POST /cards`: the client's `DriveFileCard` with `parentNodeId` and `aiImageKind`, built by `DriveContentGrantsService`; a client that does not know a field ignores it) |
 | ZIP downloads (`Archives\`) | `DriveArchive`, `DriveArchives` (the prepared row), `DriveArchiveSettings`, `DriveArchiveEntry`, `DriveArchiveEntries` (stored JSON), `DriveArchiveBlobEntry`, `DriveArchiveBlobEntries` (K18), `DriveArchiveSkippedItem`, `DriveArchiveSkippedItems`, `DriveArchiveSummary`, `DriveArchiveNodeFile`, `DriveArchiveNodeFiles` (E5: a node and its path before its blob is resolved), `DriveArchiveStreamEntry`, `DriveArchiveStreamEntries` (E7: an entry and its blob); `DriveArchiveToken` (`Tokens\`) |

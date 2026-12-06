@@ -442,7 +442,7 @@ class DriveSpaceTransfersService extends Service
                 return false;
             }
             if ($driveFileWriteResult->driveFileVersion !== null) {
-                $this->getDriveVersionsService()->ingestVersion($driveFileWriteResult->driveFileVersion, !(bool)$targetFolderNode->isSystem);
+                $this->getDriveVersionsService()->ingestVersion($driveFileWriteResult->driveFileVersion, $this->getDriveNodesService()->isContentScannedAt($targetFolderNode));
             }
         } catch (Throwable $throwable) {
             DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, static::findTransferFailureCode($throwable), 'not moved: ' . mb_substr($throwable->getMessage(), 0, 300));
