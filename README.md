@@ -22,7 +22,7 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 
 ## Requirements
 
-- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 3.54.0 or later (`#[RawRequestBody]` for the byte routes; from 3.53.2
+- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 3.58.0 or later (the picture facts of the ingest; `#[RawRequestBody]` for the byte routes; from 3.53.2
   no warning floods in an image with a read-only `vendor/`), `mgamadeus/ddd-clouddrive` 0.11.3 or later (its entity classes check the import
   origin of a write by its form only and carry the version trash, `DriveFileVersion::$trashedAt`)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
@@ -57,7 +57,8 @@ docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<ver
 `app:drive:schema:apply` with the new image, and only then switch the deployments (web, workers, maintenance loop).
 Never the other way round: from 0.2.0 the lists sort by the ICU collation `drive_natural` that the apply creates, and
 until it exists every list answers 500; from 0.3.0 every version read and write uses the columns
-`DriveFileVersions.trashedAt` / `trashedByPrincipalKey` that the apply adds. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
+`DriveFileVersions.trashedAt` / `trashedByPrincipalKey` that the apply adds; from 0.4.0 every ingest and file write
+sets the picture facts `imageWidth`, `imageHeight`, `aiImageKind` of `DriveBlobs` and `DriveNodes`. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, credentials, context keys, token secret, clamd, trusted proxies) and
 their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and credentials.

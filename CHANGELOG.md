@@ -41,7 +41,11 @@
 - **Upgrade (additive DDL): run `app:drive:schema:apply --dryRun` with the new image, then `app:drive:schema:apply`,
   before the deployments switch.** It adds six nullable columns without an index: `DriveBlobs.imageWidth`,
   `imageHeight`, `aiImageKind` and `DriveNodes.imageWidth`, `imageHeight`, `aiImageKind`. Until the apply every ingest
-  and every write of a node fails (the columns are written with the content type).
+  and every write of a node fails (the columns are written with the content type). Nothing else changes on deploy: no new environment
+  variable, configuration file, worker or transport; the image's lock carries Core 3.58.1. Back to 0.3.2: switch the
+  deployments back and leave the columns (the older code ignores them); never the older image's schema apply. Hosts see
+  `parentNodeId`, `aiImageKind`, the origins and `canEmptyTrash` from `mgamadeus/ddd-clouddrive` 0.13.0 on; an older
+  client keeps working and ignores them.
 
 ## 0.3.2
 

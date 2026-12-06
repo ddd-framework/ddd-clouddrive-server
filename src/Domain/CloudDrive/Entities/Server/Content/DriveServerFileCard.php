@@ -16,6 +16,6 @@ class DriveServerFileCard extends DriveFileCard
     /** @var int|null The folder the file or folder sits in (the space's root folder for a top-level item) */
     public ?int $parentNodeId = null;
 
-    /** @var string|null The AI mark of a picture (`AIImageDigitalSourceType`), null when the file carries none */
+    /** @var string|null The AI mark of a picture (`AIImageKind`: GENERATED or EDITED), null when the file carries none */
     public ?string $aiImageKind = null;
 }

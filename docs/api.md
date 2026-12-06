@@ -449,6 +449,7 @@ persisted entity and set and binds its database repository there). What the serv
 | `DriveSpaceListItem` | `canEmptyTrash`: the caller may empty the space's trash and purge trashed entries (4.12); `canManage` implies it |
 | `DriveTrashEntry` (C20) | `origin` / `currentVersionOrigin` of a trashed file (4.11) |
 | `DriveNodeListItem`, `DriveChangeEventListItem`, `DriveFileVersionListItem`, `DriveFileCopyOrigin`, `DriveNodeListQuery` | principal keys (`…PrincipalKey`); every `…Name` beside them is null in the service's answer and filled by the client |
+| `DriveServerFileCard` (C16) | the client's `DriveFileCard` plus `parentNodeId` (the folder the item sits in) and `aiImageKind` (the node's AI mark, 4.10) |
 | `DriveContentGrant`, `DriveFileCard`, `DriveNodeListItem.thumbnailUrl` | `url` / `…Url` empty in the service's answer; the client mints host URLs |
 | `DriveUploadReservation` | `uploadUrl`, `partUploadUrlPrefix`, `uploadUrlExpiresAt` (no presigned store request) |
 | `DriveSpaceTransferResult` | `driveTransferId`, `state` (`QUEUED`, `PREPARED`, `FINALIZED`, `FAILED`); `isQueued` (= `state QUEUED`) |
