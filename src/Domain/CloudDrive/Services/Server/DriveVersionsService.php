@@ -45,6 +45,7 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Untrusted\UntrustedContentHeaders;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\ParameterType;
 use Throwable;
 
 /**
@@ -181,6 +182,13 @@ class DriveVersionsService extends EntitiesService
             ->set('node.contentType', ':contentType')
             ->setParameter('contentType', $releasedBlob->contentType)
             ->set('node.sha256', 'CASE WHEN node.latestVersionId = :versionId THEN :sha256 ELSE node.sha256 END')
+            // the picture facts the ingest measured follow the newest version, like its SHA-256
+            ->set('node.imageWidth', 'CASE WHEN node.latestVersionId = :versionId THEN :imageWidth ELSE node.imageWidth END')
+            ->set('node.imageHeight', 'CASE WHEN node.latestVersionId = :versionId THEN :imageHeight ELSE node.imageHeight END')
+            ->set('node.aiImageKind', 'CASE WHEN node.latestVersionId = :versionId THEN :aiImageKind ELSE node.aiImageKind END')
+            ->setParameter('imageWidth', $releasedBlob->imageWidth ?? null, ParameterType::INTEGER)
+            ->setParameter('imageHeight', $releasedBlob->imageHeight ?? null, ParameterType::INTEGER)
+            ->setParameter('aiImageKind', $releasedBlob->aiImageKind ?? null, ParameterType::STRING)
             ->where('node.id = :nodeId')
             ->andWhere('(node.currentVersionId IS NULL OR node.currentVersionId < :versionId)')
             // a version in the trash never becomes the one the file shows (checked in the same statement: no race)
@@ -908,12 +916,18 @@ class DriveVersionsService extends EntitiesService
             ->set('node.sizeBytes', ':sizeBytes')
             ->set('node.contentType', ':contentType')
             ->set('node.sha256', ':sha256')
+            ->set('node.imageWidth', ':imageWidth')
+            ->set('node.imageHeight', ':imageHeight')
+            ->set('node.aiImageKind', ':aiImageKind')
             ->where('node.id = :nodeId')
             ->setParameter('versionId', (int)$driveFileVersion->id)
             ->setParameter('versionNumber', (int)$driveFileVersion->versionNumber)
             ->setParameter('sizeBytes', (int)$driveBlob->sizeBytes)
             ->setParameter('contentType', $driveBlob->contentType)
             ->setParameter('sha256', $driveBlob->sha256)
+            ->setParameter('imageWidth', $driveBlob->imageWidth ?? null, ParameterType::INTEGER)
+            ->setParameter('imageHeight', $driveBlob->imageHeight ?? null, ParameterType::INTEGER)
+            ->setParameter('aiImageKind', $driveBlob->aiImageKind ?? null, ParameterType::STRING)
             ->setParameter('nodeId', (int)$driveNode->id);
         if ($baseVersionId === null) {
             $queryBuilder->andWhere('node.latestVersionId IS NULL');
@@ -938,6 +952,9 @@ class DriveVersionsService extends EntitiesService
         $driveNode->sizeBytes = (int)$driveBlob->sizeBytes;
         $driveNode->contentType = $driveBlob->contentType;
         $driveNode->sha256 = $driveBlob->sha256;
+        $driveNode->imageWidth = $driveBlob->imageWidth ?? null;
+        $driveNode->imageHeight = $driveBlob->imageHeight ?? null;
+        $driveNode->aiImageKind = $driveBlob->aiImageKind ?? null;
         return true;
     }
 

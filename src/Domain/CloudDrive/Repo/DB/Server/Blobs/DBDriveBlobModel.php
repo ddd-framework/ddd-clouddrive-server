@@ -21,6 +21,15 @@ class DBDriveBlobModel extends DoctrineModel
 
 	public const string ENTITY_CLASS = 'DDD\Domain\CloudDrive\Entities\Server\Blobs\DriveBlob';
 
+	#[ORM\Column(type: 'integer')]
+	public ?int $imageWidth;
+
+	#[ORM\Column(type: 'integer')]
+	public ?int $imageHeight;
+
+	#[ORM\Column(type: 'string')]
+	public ?string $aiImageKind;
+
 	#[ORM\Column(type: 'datetime')]
 	public ?DateTime $uploadAttemptsSweepAfter;
 

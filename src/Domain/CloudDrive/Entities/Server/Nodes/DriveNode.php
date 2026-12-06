@@ -12,6 +12,8 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode as ClientDriveNode;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNode;
 use DDD\Infrastructure\Traits\Serializer\Attributes\HideProperty;
 use DDD\Presentation\Base\OpenApi\Attributes\Ignore;
+use DDD\Domain\Common\Entities\MediaItems\AIImageKind;
+use Symfony\Component\Validator\Constraints\Choice;
 use Symfony\Component\Validator\Constraints\Length;
 
 /**
@@ -45,6 +47,23 @@ class DriveNode extends ClientDriveNode
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     #[DatabaseColumn(sqlType: DatabaseColumn::SQL_TYPE_BIGINT)]
     public ?int $lockedByDriveTransferId = null;
+
+    /**
+     * @var int|null The newest version's width in pixels, from its blob ({@see \DDD\Domain\CloudDrive\Entities\Server\Blobs\DriveBlob::$imageWidth});
+     *     declared here as well until the server requires a client that carries it
+     */
+    #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
+    public ?int $imageWidth = null;
+
+    /** @var int|null The newest version's height in pixels, from its blob */
+    #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
+    public ?int $imageHeight = null;
+
+    /** @var string|null The AI mark of the newest version's bytes (`AIImageKind::GENERATED` or `EDITED`), from its blob; null = none found or not read */
+    #[Choice(choices: AIImageKind::ALL_KINDS)]
+    #[Length(max: 16)]
+    #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
+    public ?string $aiImageKind = null;
 
     #[DatabaseColumn(ignoreProperty: true)]
     #[HideProperty]

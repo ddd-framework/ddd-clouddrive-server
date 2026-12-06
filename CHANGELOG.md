@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Added: picture facts.** The ingest measures a blob it releases once, beside its content type: for a raster picture
+  (JPEG, PNG, GIF, WebP, HEIC by its magic bytes) `imageWidth` / `imageHeight` of the first frame (a ping of Core's
+  pinned `RasterImageDecoder`, header only, as stored) and, up to 25 MB, `aiImageKind` — the AI mark of its XMP
+  (`GENERATED` / `EDITED`, Core's `AIImageDigitalSourceType`); null for other files, a header the decoder refuses, and
+  a picture without a mark (`DriveBlobsService::measurePictureOfFile()`, `PICTURE_AI_MARK_MAX_BYTES`). With a streaming
+  scanner a picture up to 25 MB is read once more from the store, a larger one measured from its first 64 KiB. The node
+  carries the facts of its newest version like `sizeBytes` / `contentType` / `sha256` (write head, release, version
+  restore D2; copies F7 / G6 carry them with the blob); C1 / C3 / C7 list items carry `aiImageKind`. A host's file
+  source reads them (client `CloudDriveFileSourceService`: `FileFacts::$width`, `$height`, `$aiImageKind`), so Core's
+  pixel cap refuses a huge picture before its bytes are read and a Files screen shows the AI mark. Blobs and nodes
+  written before stay null (no backfill). `docs/api.md` › 3.1, 4.10; `docs/openapi.yaml` (`DriveNode`, `DriveBlob`,
+  `DriveNodeListItem`). Needs `mgamadeus/ddd` `^3.58.0`.
+- **Upgrade (additive DDL): run `app:drive:schema:apply --dryRun` with the new image, then `app:drive:schema:apply`,
+  before the deployments switch.** It adds six nullable columns without an index: `DriveBlobs.imageWidth`,
+  `imageHeight`, `aiImageKind` and `DriveNodes.imageWidth`, `imageHeight`, `aiImageKind`. Until the apply every ingest
+  and every write of a node fails (the columns are written with the content type).
+
 ## 0.3.2
 
 - **Added:** K5 (`POST /system/spaces/query`) takes `scopeKeys` (B4 answers 400 for it: a USER answer never tells scope keys): the spaces that carry one of these scope keys (≤ 5000; a whole key, no `:*` prefix; case and accents ignored as on every text column), so a host whose own anchor row is gone still finds the space of a scope (`agentDrive:location:42`) and erases it (K8). No schema change.

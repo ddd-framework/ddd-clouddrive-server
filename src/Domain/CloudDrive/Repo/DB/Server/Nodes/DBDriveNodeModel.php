@@ -32,6 +32,15 @@ class DBDriveNodeModel extends DoctrineModel
 	public ?int $lockedByDriveTransferId;
 
 	#[ORM\Column(type: 'integer')]
+	public ?int $imageWidth;
+
+	#[ORM\Column(type: 'integer')]
+	public ?int $imageHeight;
+
+	#[ORM\Column(type: 'string')]
+	public ?string $aiImageKind;
+
+	#[ORM\Column(type: 'integer')]
 	public int $driveSpaceId;
 
 	#[ORM\Column(type: 'integer')]

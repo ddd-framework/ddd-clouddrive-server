@@ -4523,6 +4523,26 @@ components:
           type:
           - string
           - 'null'
+        imageWidth:
+          type:
+          - integer
+          - 'null'
+          description: The newest version's width in pixels, measured by the ingest from a released raster picture (JPEG, PNG, GIF, WebP, HEIC; header only, first frame, before any EXIF rotation); null for other files, a picture that could not be measured, and files written before the service measured pictures
+        imageHeight:
+          type:
+          - integer
+          - 'null'
+          description: The newest version's height in pixels (as imageWidth)
+        aiImageKind:
+          type:
+          - string
+          - 'null'
+          enum:
+          - GENERATED
+          - EDITED
+          - NOT_AI
+          - null
+          description: The AI mark the newest version's bytes carry (IPTC digital source type in the XMP; GENERATED or EDITED), read by the ingest from pictures up to 25 MB; null = no mark found, not read, or written before the service read marks
         tags:
           type:
           - string
@@ -4729,6 +4749,16 @@ components:
           type:
           - string
           - 'null'
+        aiImageKind:
+          type:
+          - string
+          - 'null'
+          enum:
+          - GENERATED
+          - EDITED
+          - NOT_AI
+          - null
+          description: The node's aiImageKind (the AI mark of the file's picture); null for folders, other files and pictures without a known mark
     DriveNodeListItems:
       type: array
       items:
@@ -5014,6 +5044,26 @@ components:
           type:
           - integer
           - 'null'
+        imageWidth:
+          type:
+          - integer
+          - 'null'
+          description: Width in pixels of a released raster picture, measured once by the ingest (header only); null otherwise
+        imageHeight:
+          type:
+          - integer
+          - 'null'
+          description: Height in pixels (as imageWidth)
+        aiImageKind:
+          type:
+          - string
+          - 'null'
+          enum:
+          - GENERATED
+          - EDITED
+          - NOT_AI
+          - null
+          description: The AI mark of a released picture up to 25 MB (GENERATED or EDITED); null = none found or not read
         expiresAt:
           type:
           - string

@@ -1303,6 +1303,7 @@ class DriveNodesService extends EntitiesService
             $driveNodeListItem->family = DriveFileFamily::findFamily($driveNode->contentType, (string)$driveNode->name);
             $driveNodeListItem->contentType = $driveNode->contentType;
             $driveNodeListItem->sizeBytes = $driveNode->sizeBytes;
+            $driveNodeListItem->aiImageKind = $driveNode->aiImageKind ?? null;
             $driveNodeListItem->versionNumber = $driveNode->versionNumber;
             $shownVersion = $driveFileVersionsById[(int)($driveNode->currentVersionId ?? $driveNode->latestVersionId)] ?? null;
             $shownBlob = $shownVersion !== null ? ($driveBlobsById[(int)$shownVersion->driveBlobId] ?? null) : null;

@@ -19,6 +19,8 @@ use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaceUsage;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaceUsages;
 use DDD\Domain\CloudDrive\Entities\TypePolicies\DriveTypePolicy;
+use DDD\Domain\Common\Entities\MediaItems\AIImageDigitalSourceType;
+use DDD\Domain\Common\Entities\MediaItems\AIImageKind;
 use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveTransferSettings;
 use DDD\Domain\CloudDrive\Entities\Uploads\DriveUploadRequest;
 use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveUploadReservation;
@@ -69,6 +71,15 @@ class DriveBlobsService extends EntitiesService
 
     /** @var int The first bytes the type rules read of a blob that is not fetched whole */
     public const int CONTENT_HEAD_BYTES = 65536;
+
+    /**
+     * @var int The largest picture whose bytes the ingest reads for the AI mark ({@see measurePictureOfFile()}); a
+     *     larger one keeps `aiImageKind` null (a reader falls back to the bytes it reads anyway)
+     */
+    public const int PICTURE_AI_MARK_MAX_BYTES = 25 * 1024 * 1024;
+
+    /** @var string[] The blob columns {@see measurePictureOfFile()} sets, written with the ingest's other columns */
+    public const array PICTURE_FACT_COLUMNS = ['imageWidth', 'imageHeight', 'aiImageKind'];
 
     public const DEFAULT_ENTITY_CLASS = DriveBlob::class;
 
@@ -403,7 +414,11 @@ class DriveBlobsService extends EntitiesService
             $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
             $driveBlob->scanLimitBytes = $isScanned ? ($driveScanResult->scanLimitBytes ?? $driveMalwareScannersService->findMaxScannableFileBytes()) : null;
             $driveBlob->expiresAt = null;
-            $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt');
+            // a picture people may read is measured once, here, from the local copy (never before the scan released it)
+            if ($driveBlob->state === DriveBlob::STATE_RELEASED) {
+                static::measurePictureOfFile($driveBlob, $temporaryFilePath);
+            }
+            $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
             return $driveBlob;
         } finally {
             @unlink($temporaryFilePath);
@@ -503,8 +518,97 @@ class DriveBlobsService extends EntitiesService
         $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
         $driveBlob->scanLimitBytes = $driveScanResult->scanLimitBytes ?? $this->getDriveMalwareScannersService()->findMaxScannableFileBytes();
         $driveBlob->expiresAt = null;
-        $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt');
+        if ($driveBlob->state === DriveBlob::STATE_RELEASED) {
+            $this->measurePictureOfStoredBlob($driveBlob, $headBytes, $storedBytes);
+        }
+        $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
         return $driveBlob;
+    }
+
+    /**
+     * The picture facts of a released blob the streaming ingest never held whole ({@see measurePictureOfFile()}): only
+     * for a raster picture by its first bytes; up to {@see PICTURE_AI_MARK_MAX_BYTES} the object is read once more into
+     * a local file (dimensions and AI mark), above it the dimensions come from the first bytes alone (a header the
+     * decoder cannot read there leaves them null) and the AI mark stays null. A store that fails the read leaves all
+     * three null: the facts never stop a release.
+     */
+    protected function measurePictureOfStoredBlob(DriveBlob $driveBlob, string $headBytes, int $storedBytes): void
+    {
+        static::clearPictureFacts($driveBlob);
+        if (RasterImageDecoder::detectMimeType($headBytes) === null) {
+            return;
+        }
+        $pictureFilePath = tempnam(sys_get_temp_dir(), 'drive-picture-');
+        try {
+            if ($storedBytes <= static::PICTURE_AI_MARK_MAX_BYTES) {
+                if (!$this->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $pictureFilePath)) {
+                    return;
+                }
+                static::measurePictureOfFile($driveBlob, $pictureFilePath);
+                return;
+            }
+            file_put_contents($pictureFilePath, $headBytes);
+            static::measurePictureOfFile($driveBlob, $pictureFilePath, false);
+        } catch (Throwable) {
+            static::clearPictureFacts($driveBlob);
+        } finally {
+            @unlink($pictureFilePath);
+        }
+    }
+
+    /**
+     * Sets a blob's picture facts from a local file of its bytes: for a raster picture (JPEG, PNG, GIF, WebP, HEIC by
+     * its magic bytes) the width and height of the first frame by a ping of the pinned decoder (header only, no pixel
+     * decode, as stored: an EXIF rotation is not applied), and for a file of at most {@see PICTURE_AI_MARK_MAX_BYTES}
+     * the AI mark its XMP carries (`AIImageKind::GENERATED` / `EDITED`, {@see AIImageDigitalSourceType}). Anything else,
+     * or a picture the decoder refuses, leaves the facts null; never throws.
+     *
+     * @param string $filePath server-generated
+     * @param bool $isWholeContent false when the file holds only the first bytes: dimensions only, no AI mark
+     */
+    public static function measurePictureOfFile(DriveBlob $driveBlob, string $filePath, bool $isWholeContent = true): void
+    {
+        static::clearPictureFacts($driveBlob);
+        try {
+            if (RasterImageDecoder::detectMimeType(RasterImageDecoder::readHead($filePath)) === null) {
+                return;
+            }
+        } catch (Throwable) {
+            return;
+        }
+        $imagick = null;
+        try {
+            $imagick = RasterImageDecoder::readFirstFrameOfFile($filePath, null, true);
+            $imageWidth = (int)$imagick->getImageWidth();
+            $imageHeight = (int)$imagick->getImageHeight();
+            if ($imageWidth > 0 && $imageHeight > 0) {
+                $driveBlob->imageWidth = $imageWidth;
+                $driveBlob->imageHeight = $imageHeight;
+            }
+        } catch (Throwable) {
+            // a header the decoder cannot read: no dimensions, the reader's decoder measures after its read
+        } finally {
+            $imagick?->clear();
+        }
+        $fileBytes = @filesize($filePath);
+        if (!$isWholeContent || !is_int($fileBytes) || $fileBytes > static::PICTURE_AI_MARK_MAX_BYTES) {
+            return;
+        }
+        try {
+            $pictureBytes = file_get_contents($filePath);
+            $aiImageKind = is_string($pictureBytes) ? AIImageDigitalSourceType::findAIImageKindOfImageBytes($pictureBytes) : null;
+            $driveBlob->aiImageKind = AIImageKind::isKnownAIImageKind($aiImageKind) ? $aiImageKind : null;
+        } catch (Throwable) {
+            // unreadable XMP (a broken compressed chunk): no mark known
+        }
+    }
+
+    /** Sets the picture facts to unknown (before a measurement, for a blob that is no picture) */
+    public static function clearPictureFacts(DriveBlob $driveBlob): void
+    {
+        $driveBlob->imageWidth = null;
+        $driveBlob->imageHeight = null;
+        $driveBlob->aiImageKind = null;
     }
 
     /**
@@ -655,6 +759,10 @@ class DriveBlobsService extends EntitiesService
         $copiedBlob->contentType = $sourceBlob->contentType;
         $copiedBlob->contentMd5 = $sourceBlob->contentMd5;
         $copiedBlob->sha256 = $sourceBlob->sha256;
+        // the same bytes: the picture facts travel with them (the copy's ingest measures them again on its release)
+        $copiedBlob->imageWidth = $sourceBlob->imageWidth ?? null;
+        $copiedBlob->imageHeight = $sourceBlob->imageHeight ?? null;
+        $copiedBlob->aiImageKind = $sourceBlob->aiImageKind ?? null;
         $copiedBlob->storageKey = 'pending/' . bin2hex(random_bytes(16));
         try {
             /** @var DriveBlob $copiedBlob */

@@ -432,7 +432,8 @@ persisted entity and set and binds its database repository there). What the serv
 |---|---|
 | `DriveSpace` | `ownerPrincipalKey`; `spaceKey` (unique, ≤ 191 chars), `changeSeq` (int, the space's sequence); answers to SYSTEM carry `scopeKeys` (string[]), USER never |
 | `DriveSpaceScopeKey` (service table `DriveSpaceScopeKeys`) | `driveSpaceId`, `scopeKey` |
-| `DriveNode` | `createdByPrincipalKey`, `trashedByPrincipalKey`; `lockedByDriveTransferId` (null unless a PREPARED transfer holds it) |
+| `DriveNode` | `createdByPrincipalKey`, `trashedByPrincipalKey`; `lockedByDriveTransferId` (null unless a PREPARED transfer holds it); the picture facts of the newest version like `sizeBytes` / `contentType` / `sha256`: `imageWidth`, `imageHeight` (pixels of a released raster picture) and `aiImageKind` (`GENERATED` / `EDITED`), from its blob (4.10) |
+| `DriveBlob` | `imageWidth`, `imageHeight`, `aiImageKind`: measured once by the ingest of a released picture (4.10) |
 | `DriveFileVersion` | `authorPrincipalKey`, `onBehalfOfPrincipalKey`; `importAgentConnectionId` is a host id the service only stores |
 | `DriveChangeEvent` | `actorPrincipalKey`; `spaceSeq` (int), `txid` (string of an `xid8`), `payload` (`DriveChangeEventPayload`, only on `TRANSFER_PREPARED` and `SPACE_ERASED`) |
 | `DriveActivityEvent` | `actorPrincipalKey`, `onBehalfOfPrincipalKey` |
@@ -443,6 +444,7 @@ persisted entity and set and binds its database repository there). What the serv
 | `DriveSpaceKindSettings`, `DriveSystemFolderSettings` (L2) | typed sets: `kind`, `label`, `quotaBytes`, `maxFileSizeBytes`, `keptVersions`, `versionRetentionDays`, `trashRetentionDays`; `name`, `expiryDays` |
 | `DriveFileVersionState` (value object, D5) | `driveFileVersion`, `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt` |
 | `DriveFileWriteFields` (request part of F5, F7) | the caller-settable write fields plus `isBulk`; blob from the path, author from the context; `copiedFromNodeId` / `copiedFromVersionId` honoured only on F5 in SYSTEM |
+| `DriveNodeListItem` | `aiImageKind`: the node's AI mark of the file's picture (null for folders and other files), so a file manager shows an AI badge without reading bytes |
 | `DriveNodeListItem`, `DriveChangeEventListItem`, `DriveFileVersionListItem`, `DriveFileCopyOrigin`, `DriveNodeListQuery` | principal keys (`…PrincipalKey`); every `…Name` beside them is null in the service's answer and filled by the client |
 | `DriveContentGrant`, `DriveFileCard`, `DriveNodeListItem.thumbnailUrl` | `url` / `…Url` empty in the service's answer; the client mints host URLs |
 | `DriveUploadReservation` | `uploadUrl`, `partUploadUrlPrefix`, `uploadUrlExpiresAt` (no presigned store request) |
@@ -621,3 +623,24 @@ Limits (`archives` of the settings): `maxFiles` 5000, `maxTotalBytes` 10 GiB (en
 The ZIP is stored without compression (most files are compressed already), so its size is known before the first
 byte: `Content-Length` is exact and a download can show its progress. The host fetches it exactly like a file (E6 on
 every request of its own URL, then `stream` or `x-accel`).
+
+### 4.10 Picture facts (`imageWidth`, `imageHeight`, `aiImageKind`)
+
+- **Measured once, by the ingest, from the stored bytes** of a blob it releases, beside its content type; never taken
+  from a writer. Only a raster picture by its magic bytes (JPEG, PNG, GIF, WebP, HEIC) is measured; a blocked, failed or
+  pending blob is not.
+- **Width and height:** the first frame's, by a ping of the pinned decoder (`RasterImageDecoder`, header only, no pixel
+  decode), as stored (an EXIF rotation is not applied). A header the decoder refuses leaves both null. With a streaming
+  scanner (clamd) the ingest holds no local copy: a picture up to 25 MB is read once more from the store, a larger one is
+  measured from its first 64 KiB (a header beyond them leaves the size null).
+- **`aiImageKind`:** the IPTC digital source type in the picture's XMP (`GENERATED` = `trainedAlgorithmicMedia`,
+  `EDITED` = `compositeWithTrainedAlgorithmicMedia`), read from pictures up to 25 MB
+  (`DriveBlobsService::PICTURE_AI_MARK_MAX_BYTES`). Null = no mark found, not read (a larger picture) or unknown; the
+  service never answers `NOT_AI` from the bytes.
+- **The node** carries the facts of its newest version, written with `sizeBytes`, `contentType` and `sha256` (the write
+  head, and the release of the newest version after its ingest); a version restore (D2) and a copy (F7, G6, transfers)
+  carry them with the blob. A host's pixel cap reads them before it reads bytes (Core's file sources: `FileFacts::$width`
+  / `$height`); while a newer version waits for its scan, the node's facts are that version's, and a client that reads
+  the shown version treats them as unknown.
+- **Old rows** keep null until their blob is ingested again (no backfill); every reader treats null as "unknown".
+

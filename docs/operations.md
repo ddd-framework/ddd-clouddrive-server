@@ -25,7 +25,8 @@ collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (
 0.3.0 the nullable columns `DriveFileVersions.trashedAt` / `trashedByPrincipalKey` and two indexes,
 `DriveFileVersions (driveSpaceId, trashedAt)` and `DriveFileVersions (trashedAt)`: from 0.3.0 every read and write of
 a version uses these columns, so version histories, uploads, ingest and the maintenance fail until the apply has added
-them).
+them; the release after 0.3.2 the nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind` on `DriveBlobs` and
+`DriveNodes`, without an index: until the apply every ingest and every file write fails).
 A destructive step always needs `--allowDestructive`.
 
 **Going back to an older image** (a rollback of the deployments): the old code ignores columns and indexes it does not
@@ -197,6 +198,9 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
 - Columns of 0.3.0: `DriveFileVersions.trashedAt`, `DriveFileVersions.trashedByPrincipalKey` (nullable) and
   the index `DriveFileVersions (driveSpaceId, trashedAt)` (versions in the trash on their own, D6–D9), additive:
   `app:drive:schema:apply --dryRun` with the new image shows exactly these, then apply, then switch the deployments.
+- Columns of the release after 0.3.2: `DriveBlobs.imageWidth`, `imageHeight`, `aiImageKind` and the same three on
+  `DriveNodes` (nullable, no index; picture facts, `docs/api.md` 4.10), additive. Rows written before stay null; nothing
+  backfills them.
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
 
 ## Pooler (PgBouncer, transaction mode)

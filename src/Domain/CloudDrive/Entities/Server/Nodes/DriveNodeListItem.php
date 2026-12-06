@@ -21,4 +21,11 @@ class DriveNodeListItem extends ClientDriveNodeListItem
 
     /** @var string|null Who trashed it (principal key); the client resolves the name */
     public ?string $trashedByPrincipalKey = null;
+
+    /**
+     * @var string|null The AI mark of the file's picture (`AIImageKind::GENERATED` or `EDITED`) from the node; null for
+     *     folders, other files and pictures without a known mark. Declared here until the server requires a client
+     *     that carries it
+     */
+    public ?string $aiImageKind = null;
 }
