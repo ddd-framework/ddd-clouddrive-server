@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - **Added: file origins on list items, and an `origin` filter.** Every file item (C1 with and without `recursive`,
   C3, C4, C5, C7's `item`) carries `origin` — the node's `DriveNode::ORIGIN_*` (UPLOAD, AGENT, COPY, IMPORT,
