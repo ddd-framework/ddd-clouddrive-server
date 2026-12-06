@@ -61,7 +61,7 @@ worker.
 | `onBehalfOfPrincipalKey` | the operator behind an agent, else absent |
 | `audience` | `INTERNAL` \| `SHARED` (a mount shared with outside users) |
 | `unrestrictedRights` | the rights the caller holds on **every** space: a subset of `[READ, WRITE, MANAGE]`, empty = none; ignored in SYSTEM |
-| `scopeGrants` | `[{scopeKeys: [...], rights: [READ, WRITE, MANAGE]}]`; a key ending in `:*` matches by prefix |
+| `scopeGrants` | `[{scopeKeys: [...], rights: [READ, WRITE, MANAGE], canEmptyTrash?: bool}]`; a key ending in `:*` matches by prefix; `canEmptyTrash` (optional, default false; not a bool → 401 `CONTEXT_INVALID`) adds EMPTY_TRASH beside WRITE (4.12); a right name outside the three → 401 |
 | `cb` | call binding: lowercase hex SHA-256 of `"<METHOD> <path>"` in canonical form — method in upper case, the percent-decoded path from the service's root (with `/api/drive` or `/drive-content`), no query — of the call that carries the context; mismatch → 401 `CONTEXT_BINDING_MISMATCH`. A context taken from one call cannot be replayed on another route inside its 60 s |
 
 Registration of a large context: a context whose header line (`X-Drive-Context: <jws>`, measured whole) reaches
@@ -136,7 +136,8 @@ The client builds every context through one port, `DriveCallContextProvider`, an
 | Any other account | the own-drive grant: `agentDrive:account:<accountId>` with READ, WRITE |
 | No account | no grants |
 
-A host overrides the provider to map its own roles to grants. `DriveCallContextProviderContractTestCase` (client) checks
+A host overrides the provider to map its own roles to grants; `DriveScopeGrant::create($scopeKeys, [WRITE], canEmptyTrash: true)` gives
+a caller the right to empty a space's trash without MANAGE (4.12). `DriveCallContextProviderContractTestCase` (client) checks
 a provider per right: an account without rights gets no grant matching the space's scope keys; WRITE implies READ and
 not the reverse; MANAGE implies WRITE and not the reverse; `unrestrictedRights` is a closed subset; a USER context never
 carries the scope keys of SYSTEM-only actions; the own-drive key of the default resolver matches the default grant.
@@ -259,7 +260,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | C17 | `GET /nodes/{folderNodeId}/freeName` | U/S, R | `DriveFreeNameGetRequestDto` → `DriveFreeNameResponseDto` | – | a free name in a folder |
 | C18 | `GET /spaces/{driveSpaceId}/uploaders` | U/S, R | `DriveUploadersGetRequestDto` → `DriveUploadersGetResponseDto` | – | who created the live nodes of the space, of a folder's children (`folderNodeId`) or of its subtree (`recursive`): `principalKey`, `nodeCount`, `fileCount`, most nodes first, ≤ 500 + `isTruncated`; `name` null (the client fills it and sorts by it); 404 folder |
 | C19 | `GET /spaces/{driveSpaceId}/familyCounts` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveFamilyCountsGetResponseDto` | – | the numbers of a type filter: per family of `DriveFileFamily::FAMILIES` (that order, 0 included) how many files the list of C1's parameters (with `recursive` and `folderNodeId`: the folder's subtree) holds under every filter except `family` / `families` (order, cursor, limit ignored), plus `fileCount` (their sum) and `folderCount`; one aggregate query with the conditions of the families filter, so a count is exactly the list with that family alone; 404 space or folder; 400 bad date |
-| C20 | `GET /trash` | U/S | `DriveTrashOverviewGetRequestDto` → `DriveTrashOverviewGetResponseDto` | – | the trash over every readable space (or those of `spaceIds`, comma-separated; never an external space, ≤ 500): files and folders trashed on their own (C5) and older versions of live files (D8), most recently trashed first (`trashedAt`, then kind, id), keyset pages (`limit` ≤ 1000, `nextCursor` = `k:` cursor of the last entry, only when a next entry exists; 400 `INVALID_CURSOR`); more than 500 readable spaces: `isCut` (the first 500 by id); `driveSpaceId` narrows the entries, `areas` stay every space asked about with `entryCount` (the whole trash), `canRestore` (WRITE), `canEmpty` (MANAGE), `trashRetentionDays`; each entry with `originPath` / `isOriginFolderGone` and `trashedByPrincipalKey` (the client fills names); 400 bad `spaceIds`; a partner (SHARED) gets only its spaces |
+| C20 | `GET /trash` | U/S | `DriveTrashOverviewGetRequestDto` → `DriveTrashOverviewGetResponseDto` | – | the trash over every readable space (or those of `spaceIds`, comma-separated; never an external space, ≤ 500): files and folders trashed on their own (C5) and older versions of live files (D8), most recently trashed first (`trashedAt`, then kind, id), keyset pages (`limit` ≤ 1000, `nextCursor` = `k:` cursor of the last entry, only when a next entry exists; 400 `INVALID_CURSOR`); more than 500 readable spaces: `isCut` (the first 500 by id); `driveSpaceId` narrows the entries, `areas` stay every space asked about with `entryCount` (the whole trash), `canRestore` (WRITE), `canEmpty` (EMPTY_TRASH: MANAGE, or WRITE with `canEmptyTrash`, 4.12), `trashRetentionDays`; each entry with `originPath` / `isOriginFolderGone`, `trashedByPrincipalKey` (the client fills names), `canPurge` as `canEmpty`, and for a trashed file `origin` / `currentVersionOrigin` (4.11; null for folders and versions); 400 bad `spaceIds`; a partner (SHARED) gets only its spaces |
 
 ### D. Versions (9)
 
@@ -273,7 +274,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | D6 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/trash` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveFileVersionsGetResponseDto` | yes | an older version into the trash on its own (the file's history without it is the answer); 400 `VERSION_IS_CURRENT` / `VERSION_IS_LATEST` / `VERSION_IS_PENDING` (newer than the shown version, still to be released); 409 `NODE_LOCKED_BY_TRANSFER`; compare and set (a version that became current, newest or pending meanwhile is refused with that reason); a trashed version never becomes the shown one on release; a trashed version again changes nothing; VERSION_TRASHED |
 | D7 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/trash/restore` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveFileVersionsGetResponseDto` | yes | back into the history under its number, never as the current version (D2 makes it current afterwards); VERSION_RESTORED |
 | D8 | `GET /spaces/{driveSpaceId}/trash/versions` | U/S, R | `DriveTrashGetRequestDto` → `DriveTrashedVersionsGetResponseDto` | – | versions of live files in the trash on their own, most recently trashed first: file name and path, version number and date, `trashedByPrincipalKey`, `purgeAfter` (trash retention of the space); offset pages, `nextCursor` only when a next entry exists |
-| D9 | `POST /spaces/{driveSpaceId}/versions/purge` | U/S, M | `DriveVersionsBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 trashed versions for good (`versionCount`; `skipped` carries version ids: NOT_FOUND, NOT_TRASHED); the space's unreferenced blobs are swept at once (quota free); VERSION_PURGED each |
+| D9 | `POST /spaces/{driveSpaceId}/versions/purge` | U/S, M or W + `canEmptyTrash` (4.12) | `DriveVersionsBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 trashed versions for good (`versionCount`; `skipped` carries version ids: NOT_FOUND, NOT_TRASHED); the space's unreferenced blobs are swept at once (quota free); VERSION_PURGED each |
 
 A version in the trash on its own (D6) stays out of D1, E1–E3 answer 404 for it and D2 400 `VERSION_TRASHED`, until D7
 puts it back; its file stays live. It counts in the space's quota as trash (`trashedBytes`) until it is purged: by D9, by G5 (after the
@@ -303,9 +304,9 @@ exist.
 | F2 | `POST /uploads/{driveBlobId}/parts` | U/S, W | `DriveUploadPartsRequestDto` → `DriveUploadReservationResponseDto` | – | 404; resume state with a fresh upload token; a blob of an EXTERNAL space answers 400 `EXTERNAL_SPACE_BLOB` (SYSTEM uses K17) |
 | F3 | `PUT /drive-content/uploads/content` (`X-Drive-Token`) | credential + token (READ_ONLY 403) | bytes → `DriveUploadBytesResponseDto` | – (a second PUT replaces) | 400 no `Content-Length`, MD5 mismatch; 403 token; 409 `UPLOAD_COMPLETED`: the upload was completed or given up while the bytes arrived, they were discarded. Every PUT writes an object of its own (`<space>/uploads/<blob>-<random>`) and only then points the blob at it, while the blob is still UPLOADING; every completion holds the blob row, so bytes that land after it never become the content. A PUT on a blob reserved for parts drops the multipart upload (as I16) |
 | F4 | `PUT /drive-content/uploads/parts/{partNumber}` (`X-Drive-Token`) | credential + token (READ_ONLY 403) | bytes → `DriveUploadBytesResponseDto` | – | as F3; answers `etag`. `DriveUploadPartBytesRequestDto` carries `#[RawRequestBody]`: the body is never read as JSON, whatever `Content-Type` arrives |
-| F5 | `POST /uploads/{driveBlobId}/complete` | U/S, W | `DriveUploadCompleteRequestDto` → `DriveNodeGetResponseDto` | yes | 404 folder/upload; 400 not written; 200 + `isConflict` when a newer version exists; 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (target folder or file held), `BLOB_PURGED` (the content-known blob was purged meanwhile: reserve again); write fields `DriveFileWriteFields` (`origin`, `isContentUntrusted`, `conversationKey`, `workingCopyKey`, `ignoresExpectedVersion`, `isBulk` → `drive_ingest_bulk`, `copiedFrom*` honoured only in SYSTEM, the import fields: `importSourceName` and `importProvider` are the host's names, checked by their form only — a letter, then letters, digits, `_`, `.`, `-`, at most 32 — since the service knows neither the host's file sources nor its connection providers) |
+| F5 | `POST /uploads/{driveBlobId}/complete` | U/S, W | `DriveUploadCompleteRequestDto` → `DriveNodeGetResponseDto` | yes | 404 folder/upload; 400 not written; 200 + `isConflict` when a newer version exists; 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (target folder or file held), `BLOB_PURGED` (the content-known blob was purged meanwhile: reserve again); write fields `DriveFileWriteFields` (`origin`: one of the five of 4.11, else 400, default `UPLOAD`; `isContentUntrusted`, `conversationKey`, `workingCopyKey`, `ignoresExpectedVersion`, `isBulk` → `drive_ingest_bulk`, `copiedFrom*` honoured only in SYSTEM, the import fields: `importSourceName` and `importProvider` are the host's names, checked by their form only — a letter, then letters, digits, `_`, `.`, `-`, at most 32 — since the service knows neither the host's file sources nor its connection providers) |
 | F6 | `GET /spaces/{driveSpaceId}/releasedBlobs/{sha256}` | U/S, R | `DriveReleasedBlobGetRequestDto` → `DriveReleasedBlobResponseDto` | – | 404 |
-| F7 | `POST /spaces/{driveSpaceId}/copies` | U/S, R on the source, W on the target space | `DriveFileCopyRequestDto` → `DriveNodeGetResponseDto` | yes | 409 as F5; server copy Drive → Drive in one call: source version (default the current released one), target folder (id or path, created when missing), name, CAS `expectedLatestVersionId`, `DriveFileWriteFields` (`copiedFrom*` always set by the service from the source), `scanWaitSeconds`; quota reserved in the target; 404 source not readable; 404 `CONTENT_OBJECT_MISSING` (the source's blob has no object in the store; nothing reserved or written; a released blob of the target with the same SHA-256 is reused without reading the store); 400 quota, type policy, size; 200 + `isConflict` on a lost CAS |
+| F7 | `POST /spaces/{driveSpaceId}/copies` | U/S, R on the source, W on the target space | `DriveFileCopyRequestDto` → `DriveNodeGetResponseDto` | yes | 409 as F5; server copy Drive → Drive in one call: source version (default the current released one), target folder (id or path, created when missing), name, CAS `expectedLatestVersionId`, `DriveFileWriteFields` (`copiedFrom*` always set by the service from the source; `origin` default `COPY`), `scanWaitSeconds`; quota reserved in the target; 404 source not readable; 404 `CONTENT_OBJECT_MISSING` (the source's blob has no object in the store; nothing reserved or written; a released blob of the target with the same SHA-256 is reused without reading the store); 400 quota, type policy, size; 200 + `isConflict` on a lost CAS |
 | F8 | `DELETE /uploads/{driveBlobId}` | U/S, W | — → `DriveUploadCancelResponseDto` | yes | an UPLOADING blob becomes FAILED, its multipart upload is aborted, its reserved bytes are given back at once; 400 `UPLOAD_NOT_CANCELLABLE` in any other state; repeatable |
 
 ### G. Bulk (6)
@@ -315,9 +316,9 @@ exist.
 | G1 | `POST /spaces/{driveSpaceId}/nodes/move` | U/S, W | `DriveNodesBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200; skips with `reasonCode` and `reason` (`skipped[]`; codes below the table) |
 | G2 | `POST /spaces/{driveSpaceId}/nodes/trash` | U/S, W | same | yes | |
 | G3 | `POST /spaces/{driveSpaceId}/nodes/restore` | U/S, W | same | yes | |
-| G4 | `POST /spaces/{driveSpaceId}/nodes/purge` | U/S, M | same | yes | trashed nodes only; a trashed folder that holds a live node (moved in after the trash) or a node held by a transfer is skipped with its reason |
-| G5 | `POST /spaces/{driveSpaceId}/trash/empty` | U/S, M | `DriveSpaceGetRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 per call (nodes, then trashed versions: `versionCount`), `hasMore`; skips as G4 |
-| G6 | `POST /spaces/{driveSpaceId}/nodes/copy` | U/S, R on the source, W on the target | `DriveNodesCopyRequestDto` → `DriveNodesCopyResponseDto` | yes | ≤ 500 nodes, ≤ 5000 with their subtrees (400 before anything is written); into `targetFolderNodeId` (default the root) of `targetDriveSpaceId` (default the same space); folders with their live subtree (empty folders too), links not; only files whose current content is RELEASED, the rest left out with `reasonCode` (`NOT_FOUND`, `TRASHED`, `NOT_RELEASED`, `BLOCKED`, `CONTENT_MISSING`, `INTO_ITSELF`, `QUOTA_EXCEEDED`, `TOO_LARGE`, `TYPE_POLICY`, `INVALID`); `result.items` one per node asked for (`isCopied`, the copy's `driveNodeId` and `name`, `isPending` while a copy in another space waits for its scan), `result.skippedInside` (inside copied folders, with `path`), counts and `skipped` as G1; a name taken in the target folder becomes `copyNameTemplate` (default `%name% (copy)`, then `copyNameTemplateNumbered`, default `%name% (copy %number%)`; the extension of a file kept; the host sends them in its language); no common transaction (what was copied stays); content: in the same space the copy shares the source's released blob (no store copy, no scan, no quota bytes), into another space the object is copied inside the store with the target's quota reserved and scanned there (a released blob of the target with the same SHA-256 is reused); 404 target folder |
+| G4 | `POST /spaces/{driveSpaceId}/nodes/purge` | U/S, M or W + `canEmptyTrash` (4.12) | same | yes | trashed nodes only; a trashed folder that holds a live node (moved in after the trash) or a node held by a transfer is skipped with its reason |
+| G5 | `POST /spaces/{driveSpaceId}/trash/empty` | U/S, M or W + `canEmptyTrash` (4.12) | `DriveSpaceGetRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 per call (nodes, then trashed versions: `versionCount`), `hasMore`; skips as G4 |
+| G6 | `POST /spaces/{driveSpaceId}/nodes/copy` | U/S, R on the source, W on the target | `DriveNodesCopyRequestDto` → `DriveNodesCopyResponseDto` | yes | ≤ 500 nodes, ≤ 5000 with their subtrees (400 before anything is written); into `targetFolderNodeId` (default the root) of `targetDriveSpaceId` (default the same space); folders with their live subtree (empty folders too), links not; only files whose current content is RELEASED, the rest left out with `reasonCode` (`NOT_FOUND`, `TRASHED`, `NOT_RELEASED`, `BLOCKED`, `CONTENT_MISSING`, `INTO_ITSELF`, `QUOTA_EXCEEDED`, `TOO_LARGE`, `TYPE_POLICY`, `INVALID`); `result.items` one per node asked for (`isCopied`, the copy's `driveNodeId` and `name`, `isPending` while a copy in another space waits for its scan), `result.skippedInside` (inside copied folders, with `path`), counts and `skipped` as G1; a name taken in the target folder becomes `copyNameTemplate` (default `%name% (copy)`, then `copyNameTemplateNumbered`, default `%name% (copy %number%)`; the extension of a file kept; the host sends them in its language); no common transaction (what was copied stays); each copied file has the origin `COPY`; content: in the same space the copy shares the source's released blob (no store copy, no scan, no quota bytes), into another space the object is copied inside the store with the target's quota reserved and scanned there (a released blob of the target with the same SHA-256 is reused); 404 target folder |
 
 `reasonCode` of a bulk skip (G1–G6, K7, transfers and their preview; G6 also in `items` and `skippedInside`):
 
@@ -369,7 +370,7 @@ runner works for. A blob of another space answers 403 `TOKEN_INVALID`; I16–I18
 | I7 | `GET /workingCopies/{driveWorkingCopyId}/entries` | `?currentOnly&path` → `DriveWorkingCopyEntriesResponseDto` | – | |
 | I8 | `POST /workingCopies/{driveWorkingCopyId}/stage` | `DriveStageRequestDto` → `DriveStagedUploadsResponseDto` | yes | ≤ 1000; each upload carries a `DriveStagedBlobUpload` (I16/I17/I18 URLs, part facts, the working-copy token of its blob for `X-Drive-Token`); the operation record keeps paths and blob ids only, a replay mints fresh tokens |
 | I9 | `POST /workingCopies/{driveWorkingCopyId}/discard` | `DriveDiscardRequestDto` → `DriveWorkingCopyGetResponseDto` | yes | |
-| I10 | `POST /workingCopies/{driveWorkingCopyId}/commit` | `DriveCommitRequestDto` → `DriveCommitResultResponseDto` | yes | a repeat with the same key returns the stored result, not CAS conflicts; each entry runs in a savepoint of the request's transaction, so an entry that fails (e.g. its content never arrived) is not committed and the others are |
+| I10 | `POST /workingCopies/{driveWorkingCopyId}/commit` | `DriveCommitRequestDto` → `DriveCommitResultResponseDto` | yes | `origin` default `AGENT`, one of the five of 4.11 (400 otherwise); a repeat with the same key returns the stored result, not CAS conflicts; each entry runs in a savepoint of the request's transaction, so an entry that fails (e.g. its content never arrived) is not committed and the others are |
 | I11 | `GET /workingCopies/{driveWorkingCopyId}/changes` | `?after=<spaceSeq>&limit` → `DriveWorkingCopyChangesResponseDto` | – | cursor = `spaceSeq` |
 | I12 | `GET /workingCopies/{driveWorkingCopyId}/ownChanges` | `?eventTypes&limit` → `DriveChangeEventsListResponseDto` | – | |
 | I13 | `POST /workingCopies/{driveWorkingCopyId}/acknowledge` | `DriveAcknowledgeRequestDto` → `DriveWorkingCopyGetResponseDto` | yes | |
@@ -417,7 +418,7 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 | # | Route | Mode | Response | Notes |
 |---|---|---|---|---|
 | L1 | `GET /system/status` | S | `DriveServiceStatusResponseDto` | scanner name and reachability, signature age, ingest backlog per transport, renditions enabled and routed, transfers PREPARED for longer than one hour |
-| L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults, `versionTrashEnabled` (D6–D9 exist), `trashAcrossSpacesEnabled` (C20 exists) |
+| L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults, `versionTrashEnabled` (D6–D9 exist), `trashAcrossSpacesEnabled` (C20 exists), `originFilterEnabled` (list items carry origins, C1 / C3 take `origin`, 4.11), `emptyTrashGrantEnabled` (scope grants take `canEmptyTrash`, 4.12) |
 | L3 | `GET /healthz`, `GET /readyz` (outside `/api/drive`) | none | 200 / 503 (JSON) | probes without a credential: alive = the process answers; ready = the database is reachable. No data in the answer |
 | L4 | `GET /metrics` (outside `/api/drive`) | credential, no context | Prometheus text 0.0.4 | the monitoring's scrape (READ_ONLY suffices): `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` (waiting messages of every queue, `drive_failed` included, 0 when empty), `drive_scanner_up`, `drive_scanner_signature_age_hours` (absent without a date), `drive_scanner_problem`, `drive_transfers_stale` (PREPARED longer than `preparedTransferWarningMinutes`), `drive_renditions_problem` |
 
@@ -444,7 +445,9 @@ persisted entity and set and binds its database repository there). What the serv
 | `DriveSpaceKindSettings`, `DriveSystemFolderSettings` (L2) | typed sets: `kind`, `label`, `quotaBytes`, `maxFileSizeBytes`, `keptVersions`, `versionRetentionDays`, `trashRetentionDays`; `name`, `expiryDays` |
 | `DriveFileVersionState` (value object, D5) | `driveFileVersion`, `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt` |
 | `DriveFileWriteFields` (request part of F5, F7) | the caller-settable write fields plus `isBulk`; blob from the path, author from the context; `copiedFromNodeId` / `copiedFromVersionId` honoured only on F5 in SYSTEM |
-| `DriveNodeListItem` | `aiImageKind`: the node's AI mark of the file's picture (null for folders and other files), so a file manager shows an AI badge without reading bytes |
+| `DriveNodeListItem` | `aiImageKind`: the node's AI mark of the file's picture (null for folders and other files), so a file manager shows an AI badge without reading bytes; `origin` / `currentVersionOrigin`: the file's and its shown version's origin (4.11; null for folders and links), on C1, C3, C4, C5, C7 (`item`) and every other answer with list items |
+| `DriveSpaceListItem` | `canEmptyTrash`: the caller may empty the space's trash and purge trashed entries (4.12); `canManage` implies it |
+| `DriveTrashEntry` (C20) | `origin` / `currentVersionOrigin` of a trashed file (4.11) |
 | `DriveNodeListItem`, `DriveChangeEventListItem`, `DriveFileVersionListItem`, `DriveFileCopyOrigin`, `DriveNodeListQuery` | principal keys (`…PrincipalKey`); every `…Name` beside them is null in the service's answer and filled by the client |
 | `DriveContentGrant`, `DriveFileCard`, `DriveNodeListItem.thumbnailUrl` | `url` / `…Url` empty in the service's answer; the client mints host URLs |
 | `DriveUploadReservation` | `uploadUrl`, `partUploadUrlPrefix`, `uploadUrlExpiresAt` (no presigned store request) |
@@ -547,7 +550,7 @@ same database) in one transaction. A 5xx after the commit is answered from the o
 
 ### 4.4 Rights answer
 
-404 when the caller cannot read the space or the node, 403 when it reads but lacks WRITE / MANAGE, or the audience is
+404 when the caller cannot read the space or the node, 403 when it reads but lacks WRITE / MANAGE / EMPTY_TRASH, or the audience is
 SHARED and the space is write-locked or the action is a manage action. A node of another space than the path's: 404.
 
 ### 4.5 Paging
@@ -605,6 +608,7 @@ ones skipped).
 | `uploadedBy` | only nodes created by this principal key (C18 lists them) |
 | `uploaderOrder` | with `orderBy=uploader`: the principal keys in the order of their names (≤ 500; the client sends it) |
 | `createdByMe` | as before; together with `uploadedBy` both must match |
+| `origin` | only files of these node origins (4.11), one or comma-separated, case ignored: `UPLOAD`, `AGENT`, `COPY`, `IMPORT`, `MIGRATED`; unknown: 400. A recursive list (C3 always) then holds files only; a folder listing keeps its folders. Order, paging and `query` as without it; like every filter, the list then carries no `approximateTotalCount` |
 
 `items[].family` carries the same families; C19 counts them for the type filter. Index: `DriveNodes (driveSpaceId, createdByPrincipalKey)` (service-only);
 the collation and the index are created by `app:drive:schema:apply` (additive).
@@ -644,3 +648,30 @@ every request of its own URL, then `stream` or `x-accel`).
   the shown version treats them as unknown.
 - **Old rows** keep null until their blob is ingested again (no backfill); every reader treats null as "unknown".
 
+### 4.11 File origins (`origin`, `currentVersionOrigin`)
+
+Every file node has an origin, set by its first write and never changed by later versions; every version has its own.
+A list item carries both (`origin` of the node, `currentVersionOrigin` of the version the file shows: the current one,
+while none is released the newest); folders, links and the files of a connected drive carry null. The `origin` filter
+of C1 / C3 (4.8) matches the node's origin. What the routes write:
+
+| Origin | Written by |
+|---|---|
+| `UPLOAD` | F5 without an origin (a person's upload, the chat composer's upload into its upload folder), D2 version restore (the version), `writeFileContent` by default |
+| `AGENT` | I10 working-copy commit by default (the agent's own drive, the sandbox commit); F5 with `fileWrite.origin` `AGENT` (a saved browser download of the client) |
+| `COPY` | G6 node copy, F7 server copy (unless the caller names another origin), transfers (H) |
+| `IMPORT` | F5 with `fileWrite.origin` `IMPORT` (the client's import from another file source or a connected drive) |
+| `MIGRATED` | the legacy import keeps the stored origin; a sandbox migration commits with it |
+
+A caller's origin (F5 / F7 `fileWrite.origin`, I10 `origin`) must be one of the five: any other value answers 400.
+The service does not tell who writes: a host that forwards a browser's `fileWrite` decides which origin it lets through.
+
+### 4.12 Emptying the trash without MANAGE (`canEmptyTrash`)
+
+EMPTY_TRASH empties a space's trash (G5) and purges trashed entries (G4 nodes, D9 versions), whoever trashed them.
+MANAGE implies it; a scope grant gives it beside WRITE with `canEmptyTrash: true` (a grant without WRITE ignores the
+flag; `unrestrictedRights` give it through MANAGE only). It opens nothing else of MANAGE: B3 settings, the default of
+`includeSystem`, limits and releases stay as they are. The audience rule is WRITE's (a SHARED caller may empty where
+it may write). C20 answers it as `canEmpty` per area and `canPurge` per entry, B2 / B4 as the space item's
+`canEmptyTrash`. A client before it sends no key and keeps needing MANAGE; a service before it ignores the key, so
+the grant degrades to MANAGE there.

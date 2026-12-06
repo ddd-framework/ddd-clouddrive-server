@@ -202,6 +202,8 @@ class DriveNodeCopiesService extends Service
             return static::buildSkippedItem((int)$fileNode->id, DriveNodeCopyResult::REASON_QUOTA_EXCEEDED, $quotaException->getMessage());
         }
         $driveFileWriteFields = new DriveFileWriteFields();
+        // a copy is a copy, whoever copies (the upload path would write UPLOAD)
+        $driveFileWriteFields->origin = DriveNode::ORIGIN_COPY;
         $driveFileWriteFields->copiedFromNodeId = (int)$fileNode->id;
         $driveFileWriteFields->copiedFromVersionId = (int)$sourceVersion->id;
         try {

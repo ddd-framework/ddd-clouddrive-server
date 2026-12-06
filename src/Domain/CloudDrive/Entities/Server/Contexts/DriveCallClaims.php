@@ -23,6 +23,13 @@ class DriveCallClaims extends ValueObject
     public const string RIGHT_WRITE = 'WRITE';
     public const string RIGHT_MANAGE = 'MANAGE';
 
+    /**
+     * @var string Empty a space's trash and purge its trashed entries (G4, G5, D9): implied by MANAGE, or given beside
+     *     WRITE by a scope grant's `canEmptyTrash` ({@see DriveScopeGrant::hasRight()}). No rank of its own in
+     *     {@see RIGHTS_IN_ORDER}: a claim never names it in `rights`
+     */
+    public const string RIGHT_EMPTY_TRASH = 'EMPTY_TRASH';
+
     /** @var string[] Lowest first: a right implies every right before it */
     public const array RIGHTS_IN_ORDER = [self::RIGHT_READ, self::RIGHT_WRITE, self::RIGHT_MANAGE];
 
@@ -155,12 +162,16 @@ class DriveCallClaims extends ValueObject
     }
 
     /**
-     * Whether a list of rights implies `$right`: MANAGE implies WRITE, WRITE implies READ.
+     * Whether a list of rights implies `$right`: MANAGE implies EMPTY_TRASH and WRITE, WRITE implies READ.
      *
      * @param string[] $rights
      */
     public static function rightsImply(array $rights, string $right): bool
     {
+        if ($right === self::RIGHT_EMPTY_TRASH) {
+            // a list of rights gives EMPTY_TRASH through MANAGE only; the grant's flag adds it beside WRITE
+            $right = self::RIGHT_MANAGE;
+        }
         $wantedRank = array_search($right, self::RIGHTS_IN_ORDER, true);
         if ($wantedRank === false) {
             return false;

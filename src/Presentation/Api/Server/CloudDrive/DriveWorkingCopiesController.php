@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Server\Versions\DriveFileWriteFields;
 use DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveCommitResolution;
 use DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveCommitResolutions;
 use DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveStagedChange;
@@ -209,7 +210,7 @@ class DriveWorkingCopiesController extends DriveServiceController
             $requestDto->paths !== null ? array_map('strval', $requestDto->paths) : null,
             $driveCommitResolutions,
             $requestDto->conversationKey,
-            $requestDto->origin !== null && $requestDto->origin !== '' ? $requestDto->origin : DriveNode::ORIGIN_AGENT
+            DriveFileWriteFields::requireKnownOrigin($requestDto->origin) ?? DriveNode::ORIGIN_AGENT
         );
         $driveWorkingCopiesService->applyBlobFacts([...($responseDto->result->committedFiles?->getElements() ?? []), ...($responseDto->result->conflictedFiles?->getElements() ?? [])]);
         return $responseDto;

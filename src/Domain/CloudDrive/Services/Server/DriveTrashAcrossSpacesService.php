@@ -15,7 +15,9 @@ use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces;
 use DDD\Domain\CloudDrive\Entities\Trash\DriveTrashArea;
 use DDD\Domain\CloudDrive\Entities\Trash\DriveTrashAreas;
 use DDD\Domain\CloudDrive\Entities\Trash\DriveTrashEntries;
-use DDD\Domain\CloudDrive\Entities\Trash\DriveTrashEntry;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListItem as ServerDriveNodeListItem;
+use DDD\Domain\CloudDrive\Entities\Server\Trash\DriveTrashEntry;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersions;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
@@ -139,7 +141,8 @@ class DriveTrashAcrossSpacesService extends Service
         $driveSpacesService = $this->getDriveSpacesService();
         $driveSpaceIds = static::spaceIdsOf($coveredSpaces);
         $writableSpaceIds = array_flip($driveSpacesService->findSpaceIdsWithRight($driveSpaceIds, DBDriveSpace::RIGHT_WRITE));
-        $managedSpaceIds = array_flip($driveSpacesService->findSpaceIdsWithRight($driveSpaceIds, DBDriveSpace::RIGHT_MANAGE));
+        // emptying and purging: MANAGE, or WRITE with a grant's `canEmptyTrash` (the entries' `canPurge` follows it)
+        $trashEmptyingSpaceIds = array_flip($driveSpacesService->findSpaceIdsWithRight($driveSpaceIds, DBDriveSpace::RIGHT_EMPTY_TRASH));
         $entryCounts = $this->countEntriesBySpace($driveSpaceIds);
         $driveTrashAreas = new DriveTrashAreas();
         foreach ($coveredSpaces->getElements() as $driveSpace) {
@@ -149,7 +152,7 @@ class DriveTrashAcrossSpacesService extends Service
             $driveTrashArea->displayName = $driveSpacesService->buildSpaceDisplayName($driveSpace);
             $driveTrashArea->entryCount = $entryCounts[$driveSpaceId] ?? 0;
             $driveTrashArea->canRestore = isset($writableSpaceIds[$driveSpaceId]);
-            $driveTrashArea->canEmpty = isset($managedSpaceIds[$driveSpaceId]);
+            $driveTrashArea->canEmpty = isset($trashEmptyingSpaceIds[$driveSpaceId]);
             $driveTrashArea->trashRetentionDays = $driveSpace->getTrashRetentionDays();
             $driveTrashAreas->add($driveTrashArea);
         }
@@ -241,13 +244,38 @@ class DriveTrashAcrossSpacesService extends Service
         $areaOfSpace = $driveTrashAreas->getByUniqueKey(DriveTrashArea::uniqueKeyStatic((string)(int)$driveSpace->id));
         // a working copy: the assembly counts what it adds, the area keeps the count of the whole trash
         $assemblyArea = clone $areaOfSpace;
-        $spaceEntries = new DriveTrashEntries();
+        $assembledEntries = new DriveTrashEntries();
+        $trashedItems = new DriveNodeListItems();
         if ($nodeIds !== []) {
             $trashedNodes = $this->findNodesByIds($nodeIds);
-            $driveTrashOverviewService->addNodeEntries($spaceEntries, $assemblyArea, $this->getDriveNodesService()->buildListItems($trashedNodes, $driveSpace), $this->buildOriginFolderPaths($trashedNodes));
+            $trashedItems = $this->getDriveNodesService()->buildListItems($trashedNodes, $driveSpace);
+            $driveTrashOverviewService->addNodeEntries($assembledEntries, $assemblyArea, $trashedItems, $this->buildOriginFolderPaths($trashedNodes));
         }
         if ($versionIds !== []) {
-            $driveTrashOverviewService->addVersionEntries($spaceEntries, $assemblyArea, $this->getDriveVersionsService()->buildTrashedVersionItems($driveSpace, $this->findVersionsByIds($versionIds)));
+            $driveTrashOverviewService->addVersionEntries($assembledEntries, $assemblyArea, $this->getDriveVersionsService()->buildTrashedVersionItems($driveSpace, $this->findVersionsByIds($versionIds)));
+        }
+        return static::withFileOrigins($assembledEntries, $trashedItems);
+    }
+
+    /**
+     * The entries as the server's {@see DriveTrashEntry} with the origins of each trashed file (its node's, its shown
+     * version's) from its list item; folders and versions trashed on their own keep them null
+     */
+    public static function withFileOrigins(DriveTrashEntries $assembledEntries, DriveNodeListItems $trashedItems): DriveTrashEntries
+    {
+        $trashedItemsById = [];
+        foreach ($trashedItems->getElements() as $trashedItem) {
+            $trashedItemsById[$trashedItem->id] = $trashedItem;
+        }
+        $spaceEntries = new DriveTrashEntries();
+        foreach ($assembledEntries->getElements() as $assembledEntry) {
+            $driveTrashEntry = DriveTrashEntry::fromClientEntry($assembledEntry);
+            $trashedItem = $driveTrashEntry->kind === static::KIND_NODE ? ($trashedItemsById[$driveTrashEntry->id] ?? null) : null;
+            if ($trashedItem instanceof ServerDriveNodeListItem) {
+                $driveTrashEntry->origin = $trashedItem->origin;
+                $driveTrashEntry->currentVersionOrigin = $trashedItem->currentVersionOrigin;
+            }
+            $spaceEntries->add($driveTrashEntry);
         }
         return $spaceEntries;
     }

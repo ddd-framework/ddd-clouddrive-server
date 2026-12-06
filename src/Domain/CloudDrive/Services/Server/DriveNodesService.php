@@ -630,6 +630,7 @@ class DriveNodesService extends EntitiesService
         }
         static::applyFamiliesFilter($queryBuilder, $alias, $driveNodeListQuery->findFamilies());
         static::applyKindsFilter($queryBuilder, $alias, $driveNodeListQuery->kinds);
+        static::applyOriginsFilter($queryBuilder, $alias, $driveNodeListQuery->origins, !$driveNodeListQuery->isRecursive);
         static::applyCreationFilters($queryBuilder, $alias, $driveNodeListQuery);
         static::applySearchFilters(
             $queryBuilder,
@@ -992,6 +993,28 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
+     * Files whose node origin is one of `$origins` (none: no filter); the node's origin is set by its first write and
+     * never changes. `$keepsFolders`: a folder listing keeps its folders (to go deeper), a recursive list is a flat
+     * file list. A node without a stored origin matches none.
+     *
+     * @param string[] $origins
+     */
+    public static function applyOriginsFilter(DoctrineQueryBuilder $queryBuilder, string $alias, array $origins, bool $keepsFolders): void
+    {
+        if ($origins === []) {
+            return;
+        }
+        $originCondition = "({$alias}.nodeType = :originFileNodeType AND {$alias}.origin IN (:listOrigins))";
+        $queryBuilder->setParameter('originFileNodeType', DriveNode::NODE_TYPE_FILE)
+            ->setParameter('listOrigins', array_values(array_unique($origins)));
+        if ($keepsFolders) {
+            $originCondition = "({$alias}.nodeType = :originFolderNodeType OR {$originCondition})";
+            $queryBuilder->setParameter('originFolderNodeType', DriveNode::NODE_TYPE_FOLDER);
+        }
+        $queryBuilder->andWhere($originCondition);
+    }
+
+    /**
      * Files of any of the families (none: no filter), as one OR condition.
      *
      * @param string[] $families
@@ -1307,6 +1330,11 @@ class DriveNodesService extends EntitiesService
             $driveNodeListItem->versionNumber = $driveNode->versionNumber;
             $shownVersion = $driveFileVersionsById[(int)($driveNode->currentVersionId ?? $driveNode->latestVersionId)] ?? null;
             $shownBlob = $shownVersion !== null ? ($driveBlobsById[(int)$shownVersion->driveBlobId] ?? null) : null;
+            // the file's origin (first write) and the shown version's; a connected drive's space carries neither
+            if ($driveNode->isFile() && !$driveSpace->isExternal()) {
+                $driveNodeListItem->origin = $driveNode->origin ?? null;
+                $driveNodeListItem->currentVersionOrigin = $shownVersion?->origin;
+            }
             $driveNodeListItem->scanStatus = $shownBlob?->findScanStatus();
             $latestVersion = $driveFileVersionsById[(int)$driveNode->latestVersionId] ?? null;
             $latestBlob = $latestVersion !== null ? ($driveBlobsById[(int)$latestVersion->driveBlobId] ?? null) : null;

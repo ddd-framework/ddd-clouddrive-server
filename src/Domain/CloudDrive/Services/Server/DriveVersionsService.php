@@ -380,8 +380,10 @@ class DriveVersionsService extends EntitiesService
             $this->getDriveBlobsService()->getObjectStorage()->putObjectIfAbsent((string)$driveBlob->storageKey, $content, $contentType);
         }
         $existingNode = $this->getDriveNodesService()->findChildByName($folderNode, $fileName);
+        $driveFileWriteFields = new DriveFileWriteFields();
+        $driveFileWriteFields->origin = $origin;
         // the content is wanted at once (a seed): its ingest runs here
-        return $this->writeUploadedFile($driveBlob, $folderNode, $fileName, $comment, $existingNode?->latestVersionId, $existingNode !== null, false);
+        return $this->writeUploadedFile($driveBlob, $folderNode, $fileName, $comment, $existingNode?->latestVersionId, $existingNode !== null, false, $driveFileWriteFields);
     }
 
     /**

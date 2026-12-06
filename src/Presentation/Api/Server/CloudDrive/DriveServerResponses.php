@@ -75,7 +75,9 @@ class DriveServerResponses
         $responseDto->item = $driveSpacesService->buildSpaceListItem(
             $driveSpace,
             $driveSpacesService->hasRightOnSpace($driveSpace, DBDriveSpace::RIGHT_WRITE),
-            $driveSpacesService->hasRightOnSpace($driveSpace, DBDriveSpace::RIGHT_MANAGE)
+            $driveSpacesService->hasRightOnSpace($driveSpace, DBDriveSpace::RIGHT_MANAGE),
+            null,
+            $driveSpacesService->hasRightOnSpace($driveSpace, DBDriveSpace::RIGHT_EMPTY_TRASH)
         );
         return $responseDto;
     }

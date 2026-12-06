@@ -415,6 +415,11 @@ class DriveNodesController extends DriveServiceController
         }
         $driveNodeListQuery->uploadedByPrincipalKey = $requestDto->uploadedBy !== null && trim($requestDto->uploadedBy) !== '' ? trim($requestDto->uploadedBy) : null;
         $driveNodeListQuery->uploaderOrder = static::parseDriveListValues($requestDto->uploaderOrder, false);
+        $driveNodeListQuery->origins = static::parseDriveListValues($requestDto->origin, true);
+        $unknownOrigins = array_values(array_diff($driveNodeListQuery->origins, DriveNodeListQuery::ORIGINS));
+        if ($unknownOrigins !== []) {
+            throw new BadRequestException(sprintf('Unknown origin "%s"; one of %s.', $unknownOrigins[0], implode(', ', DriveNodeListQuery::ORIGINS)));
+        }
         if ($requestDto->orderBy !== null && $requestDto->orderBy !== '') {
             $driveNodeListQuery->orderBy = strtolower($requestDto->orderBy);
         }

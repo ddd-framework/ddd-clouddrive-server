@@ -18,9 +18,21 @@ class DriveScopeGrant extends ValueObject
     /** @var string[] READ, WRITE, MANAGE */
     public array $rights = [];
 
-    /** Whether the grant carries `$right`: MANAGE implies WRITE, WRITE implies READ */
+    /**
+     * @var bool The claim's `canEmptyTrash`: with WRITE, the grant also gives {@see DriveCallClaims::RIGHT_EMPTY_TRASH}
+     *     (empty the trash, purge trashed entries) without MANAGE; ignored without WRITE
+     */
+    public bool $canEmptyTrash = false;
+
+    /**
+     * Whether the grant carries `$right`: MANAGE implies EMPTY_TRASH and WRITE, WRITE implies READ; EMPTY_TRASH is
+     * MANAGE, or WRITE with `canEmptyTrash`
+     */
     public function hasRight(string $right): bool
     {
+        if ($right === DriveCallClaims::RIGHT_EMPTY_TRASH && $this->canEmptyTrash && DriveCallClaims::rightsImply($this->rights, DriveCallClaims::RIGHT_WRITE)) {
+            return true;
+        }
         return DriveCallClaims::rightsImply($this->rights, $right);
     }
 }

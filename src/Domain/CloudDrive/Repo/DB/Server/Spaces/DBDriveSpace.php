@@ -8,13 +8,15 @@ use DDD\Domain\Base\Entities\DefaultObject;
 use DDD\Domain\Base\Repo\DB\DBEntity;
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineModel;
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineQueryBuilder;
+use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Entities\Server\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpaceScopeKeyModel;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 
 /**
  * The one place that knows who may do what in the drive service (docs/api.md 1.3, 1.4): read, write
- * (upload, organise, trash, restore, commit) and manage (settings, purge). Write implies read, manage implies write.
+ * (upload, organise, trash, restore, commit) and manage (settings, purge). Write implies read, manage implies write;
+ * EMPTY_TRASH (empty the trash, purge trashed entries) is implied by manage or given beside write by a grant's flag.
  * Every drive table filters through {@see applyRightsToSpaceQuery()}.
  *
  * Rights travel as data: a space carries scope keys (DriveSpaceScopeKeys), the call's context names the keys the
@@ -33,6 +35,9 @@ class DBDriveSpace extends DBEntity
     public const string RIGHT_READ = 'READ';
     public const string RIGHT_WRITE = 'WRITE';
     public const string RIGHT_MANAGE = 'MANAGE';
+
+    /** @var string Empty the trash and purge trashed entries: MANAGE, or WRITE with a grant's `canEmptyTrash` */
+    public const string RIGHT_EMPTY_TRASH = DriveCallClaims::RIGHT_EMPTY_TRASH;
 
     /** @var string The alias of the scope key rows inside the rights subquery */
     public const string SCOPE_KEY_ALIAS = 'rightsScopeKey';

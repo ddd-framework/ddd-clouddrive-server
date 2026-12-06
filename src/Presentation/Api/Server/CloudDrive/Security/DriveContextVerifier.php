@@ -143,6 +143,12 @@ class DriveContextVerifier
             }
             $driveScopeGrant->scopeKeys = array_values(array_unique($scopeKeys));
             $driveScopeGrant->rights = array_values(array_unique($rights));
+            // optional (clients from 0.13 on): EMPTY_TRASH beside WRITE; an older client sends no key
+            $canEmptyTrash = $scopeGrantData['canEmptyTrash'] ?? false;
+            if (!is_bool($canEmptyTrash)) {
+                throw static::refuse(DriveReasonCodes::CONTEXT_INVALID, 'canEmptyTrash of a scope grant is true or false.');
+            }
+            $driveScopeGrant->canEmptyTrash = $canEmptyTrash;
             $driveCallClaims->scopeGrants->add($driveScopeGrant);
         }
         return $driveCallClaims;

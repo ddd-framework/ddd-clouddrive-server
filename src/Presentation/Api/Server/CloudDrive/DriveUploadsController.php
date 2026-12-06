@@ -155,6 +155,8 @@ class DriveUploadsController extends DriveServiceController
         $folderNode = static::findTargetFolder($targetSpace, $requestDto->targetFolderNodeId, $requestDto->targetFolderPath, $driveNodesService);
         $copiedBlob = $driveBlobsService->copyBlobIntoSpace($sourceBlob, $targetSpace);
         $driveFileWriteFields = DriveFileWriteFields::fromRequestArray($requestDto->fileWrite) ?? new DriveFileWriteFields();
+        // F7 is a copy: COPY unless the caller names an origin (the upload path would write UPLOAD)
+        $driveFileWriteFields->origin ??= DriveNode::ORIGIN_COPY;
         $driveFileWriteFields->copiedFromNodeId = (int)$sourceNode->id;
         $driveFileWriteFields->copiedFromVersionId = (int)$sourceVersion->id;
         $name = $requestDto->name !== null && trim($requestDto->name) !== '' ? trim($requestDto->name) : (string)$sourceNode->name;

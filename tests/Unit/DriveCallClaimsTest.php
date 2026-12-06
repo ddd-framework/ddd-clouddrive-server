@@ -46,6 +46,33 @@ class DriveCallClaimsTest extends TestCase
         $this->assertTrue(DriveCallClaims::forSystem('job')->hasRightOnScopeKeys([], 'MANAGE'));
     }
 
+    public function testTheEmptyTrashGrantGivesEmptyTrashBesideWriteAndNothingOfManage(): void
+    {
+        $claims = new DriveCallClaims();
+        $claims->mode = DriveCallClaims::MODE_USER;
+        $emptyingGrant = static::grant(['library'], ['READ', 'WRITE']);
+        $emptyingGrant->canEmptyTrash = true;
+        $readingGrant = static::grant(['archive'], ['READ']);
+        $readingGrant->canEmptyTrash = true;
+        $claims->scopeGrants->add($emptyingGrant);
+        $claims->scopeGrants->add($readingGrant);
+        $writingGrant = static::grant(['team'], ['WRITE']);
+        $managingGrant = static::grant(['managed'], ['MANAGE']);
+        $claims->scopeGrants->add($writingGrant);
+        $claims->scopeGrants->add($managingGrant);
+        $this->assertTrue($claims->hasRightOnScopeKeys(['library'], DriveCallClaims::RIGHT_EMPTY_TRASH));
+        $this->assertFalse($claims->hasRightOnScopeKeys(['library'], 'MANAGE'), 'nothing else of MANAGE');
+        $this->assertFalse($claims->hasRightOnScopeKeys(['archive'], DriveCallClaims::RIGHT_EMPTY_TRASH), 'the flag needs WRITE');
+        $this->assertFalse($claims->hasRightOnScopeKeys(['team'], DriveCallClaims::RIGHT_EMPTY_TRASH), 'WRITE alone: as before');
+        $this->assertTrue($claims->hasRightOnScopeKeys(['managed'], DriveCallClaims::RIGHT_EMPTY_TRASH), 'MANAGE implies it');
+        $unrestrictedClaims = new DriveCallClaims();
+        $unrestrictedClaims->mode = DriveCallClaims::MODE_USER;
+        $unrestrictedClaims->unrestrictedRights = ['READ', 'WRITE'];
+        $this->assertFalse($unrestrictedClaims->hasRightOnScopeKeys(['any'], DriveCallClaims::RIGHT_EMPTY_TRASH));
+        $unrestrictedClaims->unrestrictedRights = ['MANAGE'];
+        $this->assertTrue($unrestrictedClaims->hasRightOnScopeKeys(['any'], DriveCallClaims::RIGHT_EMPTY_TRASH));
+    }
+
     /**
      * @param string[] $scopeKeys
      * @param string[] $rights

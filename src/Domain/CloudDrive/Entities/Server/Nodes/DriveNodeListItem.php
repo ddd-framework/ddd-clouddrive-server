@@ -28,4 +28,17 @@ class DriveNodeListItem extends ClientDriveNodeListItem
      *     that carries it
      */
     public ?string $aiImageKind = null;
+
+    /**
+     * @var string|null A file's origin (`DriveNode::ORIGIN_*`: UPLOAD, AGENT, COPY, IMPORT, MIGRATED): how the file came
+     *     into being, set by its first write and never changed by later versions; null for folders and links. Declared
+     *     here until the server requires a client that carries it
+     */
+    public ?string $origin = null;
+
+    /**
+     * @var string|null The origin of the version the file shows (`DriveFileVersion::$origin`: the current version, while
+     *     none is released the newest); null for folders and links
+     */
+    public ?string $currentVersionOrigin = null;
 }

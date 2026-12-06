@@ -763,8 +763,8 @@ class DriveMaintenanceService extends Service
     /**
      * Deletes trashed nodes of a space for good, now: each with its subtree and versions, a PURGED change each; then
      * the space's blobs nothing references any more are deleted from the store and their bytes given back to the
-     * quota. Needs the manage right on the space. A node that is not in the trash, or was trashed with its folder, is
-     * skipped with its reason.
+     * quota. Needs the EMPTY_TRASH right on the space (MANAGE, or WRITE with a grant's `canEmptyTrash`). A node that
+     * is not in the trash, or was trashed with its folder, is skipped with its reason.
      *
      * @param int[] $driveNodeIds
      * @throws BadRequestException
@@ -773,7 +773,7 @@ class DriveMaintenanceService extends Service
      */
     public function purgeTrashedNodes(DriveSpace $driveSpace, array $driveNodeIds): DriveNodeBulkResult
     {
-        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_MANAGE);
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_EMPTY_TRASH);
         $driveNodeIds = DriveNodesService::normalizeBulkNodeIds($driveNodeIds);
         $driveNodeBulkResult = new DriveNodeBulkResult();
         $trashedNodes = new DriveNodes();
@@ -804,7 +804,7 @@ class DriveMaintenanceService extends Service
      */
     public function emptyTrash(DriveSpace $driveSpace): DriveNodeBulkResult
     {
-        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_MANAGE);
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_EMPTY_TRASH);
         $driveNodeBulkResult = new DriveNodeBulkResult();
         $trashedNodes = $this->getDriveNodesService()->findTrashedNodes($driveSpace, 0, self::MAX_NODES_PER_EMPTY_TRASH + 1);
         $trashedNodesToPurge = new DriveNodes();
@@ -843,7 +843,7 @@ class DriveMaintenanceService extends Service
     /**
      * Deletes versions a space holds in its trash on their own for good, now (at most 200): each a VERSION_PURGED
      * change; then the space's blobs nothing references any more are deleted from the store and their bytes given back
-     * to the quota at once. Needs the manage right on the space (the right that deletes trashed files for good). A
+     * to the quota at once. Needs the EMPTY_TRASH right on the space (the right that deletes trashed files for good). A
      * version that is not in the trash is skipped with its reason (`skipped` carries the version ids).
      *
      * @param int[] $driveFileVersionIds
@@ -853,7 +853,7 @@ class DriveMaintenanceService extends Service
      */
     public function purgeTrashedVersions(DriveSpace $driveSpace, array $driveFileVersionIds): DriveNodeBulkResult
     {
-        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_MANAGE);
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_EMPTY_TRASH);
         $driveFileVersionIds = DriveNodesService::normalizeBulkNodeIds($driveFileVersionIds);
         $driveNodeBulkResult = new DriveNodeBulkResult();
         $trashedVersionsToPurge = new DriveFileVersions();

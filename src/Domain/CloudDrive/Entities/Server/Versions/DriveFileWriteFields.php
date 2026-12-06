@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Entities\Server\Versions;
 
 use DDD\Domain\Base\Entities\ValueObject;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
+use DDD\Infrastructure\Exceptions\BadRequestException;
 
 /**
  * The write fields of a version a caller may name (F5 / F7 / I10; pending client change). `copiedFrom*`
@@ -62,7 +64,10 @@ class DriveFileWriteFields extends ValueObject
         }
     }
 
-    /** @param array<string, mixed>|null $data the JSON object of a request */
+    /**
+     * @param array<string, mixed>|null $data the JSON object of a request
+     * @throws BadRequestException an `origin` that is none of the five
+     */
     public static function fromRequestArray(?array $data): ?static
     {
         if ($data === null) {
@@ -72,6 +77,7 @@ class DriveFileWriteFields extends ValueObject
         foreach (['origin', 'conversationKey', 'workingCopyKey', 'importSourceName', 'importSourceReference', 'importProvider'] as $textField) {
             $driveFileWriteFields->$textField = isset($data[$textField]) && is_scalar($data[$textField]) ? mb_substr((string)$data[$textField], 0, 512) : null;
         }
+        $driveFileWriteFields->origin = static::requireKnownOrigin($driveFileWriteFields->origin);
         foreach (['copiedFromNodeId', 'copiedFromVersionId', 'importAgentConnectionId'] as $idField) {
             $driveFileWriteFields->$idField = isset($data[$idField]) && is_numeric($data[$idField]) ? (int)$data[$idField] : null;
         }
@@ -79,6 +85,22 @@ class DriveFileWriteFields extends ValueObject
         $driveFileWriteFields->ignoresExpectedVersion = (bool)($data['ignoresExpectedVersion'] ?? false);
         $driveFileWriteFields->isBulk = (bool)($data['isBulk'] ?? false);
         return $driveFileWriteFields;
+    }
+
+    /**
+     * `$origin` when it is one of {@see DriveNodeListQuery::ORIGINS} (or null / empty: none named)
+     *
+     * @throws BadRequestException any other value (the column holds 32 characters, lists filter by the five)
+     */
+    public static function requireKnownOrigin(?string $origin): ?string
+    {
+        if ($origin === null || $origin === '') {
+            return null;
+        }
+        if (!in_array($origin, DriveNodeListQuery::ORIGINS, true)) {
+            throw new BadRequestException(sprintf('Unknown origin "%s"; one of %s.', mb_substr($origin, 0, 40), implode(', ', DriveNodeListQuery::ORIGINS)));
+        }
+        return $origin;
     }
 
     public function uniqueKey(): string

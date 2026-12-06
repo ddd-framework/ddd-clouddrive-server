@@ -54,8 +54,26 @@ class DriveContextVerifierTest extends TestCase
             'no mode' => [$valid(['mode' => 'ADMIN']), 'CONTEXT_INVALID'],
             'bad audience' => [$valid(['audience' => 'PUBLIC']), 'CONTEXT_INVALID'],
             'bad right' => [$valid(['mode' => 'USER', 'unrestrictedRights' => ['OWN']]), 'CONTEXT_INVALID'],
+            'canEmptyTrash not a bool' => [$valid(['mode' => 'USER', 'scopeGrants' => [['scopeKeys' => ['a'], 'rights' => ['WRITE'], 'canEmptyTrash' => 'yes']]]), 'CONTEXT_INVALID'],
+            'EMPTY_TRASH named as a right' => [$valid(['mode' => 'USER', 'scopeGrants' => [['scopeKeys' => ['a'], 'rights' => ['EMPTY_TRASH']]]]), 'CONTEXT_INVALID'],
             'too many grants' => [$valid(['mode' => 'USER', 'scopeGrants' => array_fill(0, 201, ['scopeKeys' => ['a'], 'rights' => ['READ']])]), 'CONTEXT_INVALID'],
         ];
+    }
+
+    public function testTheEmptyTrashFlagOfAGrantTravelsAndIsOptional(): void
+    {
+        $grants = [['scopeKeys' => ['a:1'], 'rights' => ['READ', 'WRITE'], 'canEmptyTrash' => true], ['scopeKeys' => ['a:2'], 'rights' => ['READ', 'WRITE']]];
+        $claims = DriveContextVerifier::verify(
+            ServerApiTestCase::signContext('GET', '/x', ServerApiTestCase::userClaims('account:7', $grants)),
+            ServerTestEnvironment::HOST_ID,
+            DriveCallClaims::CREDENTIAL_NORMAL,
+            DriveCallBinding::hashOfCall('GET', '/x')
+        );
+        [$emptyingGrant, $writingGrant] = $claims->scopeGrants->getElements();
+        $this->assertTrue($emptyingGrant->canEmptyTrash);
+        $this->assertFalse($writingGrant->canEmptyTrash, 'a client before the grant sends no key');
+        $this->assertTrue($claims->hasRightOnScopeKeys(['a:1'], DriveCallClaims::RIGHT_EMPTY_TRASH));
+        $this->assertFalse($claims->hasRightOnScopeKeys(['a:2'], DriveCallClaims::RIGHT_EMPTY_TRASH));
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('refusedContexts')]

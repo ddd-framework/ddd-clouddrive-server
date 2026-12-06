@@ -103,25 +103,25 @@ class DriveBulkAndTransfersController extends DriveServiceController
         return $responseDto;
     }
 
-    /** G4: deletes trashed nodes for good, now (at most 200; MANAGE) */
+    /** G4: deletes trashed nodes for good, now (at most 200; EMPTY_TRASH: MANAGE, or WRITE with a grant's `canEmptyTrash`) */
     #[Post('/spaces/{driveSpaceId}/nodes/purge')]
     #[Summary('DriveNodes Purge')]
     #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
     public function purgeDriveNodes(DriveNodesBulkRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveMaintenanceService $driveMaintenanceService): DriveNodesBulkResponseDto
     {
-        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_MANAGE);
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_EMPTY_TRASH);
         $responseDto = new DriveNodesBulkResponseDto();
         $responseDto->result = $driveMaintenanceService->purgeTrashedNodes($driveSpace, $requestDto->driveNodeIds);
         return $responseDto;
     }
 
-    /** G5: empties the trash for good, at most 200 per call (`hasMore`; MANAGE) */
+    /** G5: empties the trash for good, at most 200 per call (`hasMore`; EMPTY_TRASH, as G4) */
     #[Post('/spaces/{driveSpaceId}/trash/empty')]
     #[Summary('DriveTrash Empty')]
     #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
     public function emptyDriveTrash(DriveSpaceGetRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveMaintenanceService $driveMaintenanceService): DriveNodesBulkResponseDto
     {
-        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_MANAGE);
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_EMPTY_TRASH);
         $responseDto = new DriveNodesBulkResponseDto();
         $responseDto->result = $driveMaintenanceService->emptyTrash($driveSpace);
         return $responseDto;

@@ -31,4 +31,11 @@ trait DriveListFiltersDtoTrait
     /** @var string|null `orderBy=uploader`: the creators in the host's order (by their names), comma-separated principal keys, at most 500 */
     #[Parameter(in: Parameter::QUERY, required: false)]
     public ?string $uploaderOrder = null;
+
+    /**
+     * @var string|null Only files of these node origins, one or a comma list: UPLOAD, AGENT, COPY, IMPORT, MIGRATED (an
+     *     unknown value answers 400); a recursive list then leaves folders out, a folder listing keeps its folders
+     */
+    #[Parameter(in: Parameter::QUERY, required: false)]
+    public ?string $origin = null;
 }

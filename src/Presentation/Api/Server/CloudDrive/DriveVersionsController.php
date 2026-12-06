@@ -127,13 +127,13 @@ class DriveVersionsController extends DriveServiceController
         return $responseDto;
     }
 
-    /** D9: deletes trashed versions for good, now (at most 200; MANAGE, like G4); `skipped` names version ids */
+    /** D9: deletes trashed versions for good, now (at most 200; EMPTY_TRASH, like G4); `skipped` names version ids */
     #[Post('/spaces/{driveSpaceId}/versions/purge')]
     #[Summary('DriveFileVersions Purge')]
     #[DriveRoute(mutating: true, operationKey: true, resultKind: DriveRoute::RESULT_RAW)]
     public function purgeTrashedDriveFileVersions(DriveVersionsBulkRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveMaintenanceService $driveMaintenanceService): DriveNodesBulkResponseDto
     {
-        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_MANAGE);
+        $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId, DBDriveSpace::RIGHT_EMPTY_TRASH);
         $responseDto = new DriveNodesBulkResponseDto();
         $responseDto->result = $driveMaintenanceService->purgeTrashedVersions($driveSpace, $requestDto->driveFileVersionIds);
         return $responseDto;

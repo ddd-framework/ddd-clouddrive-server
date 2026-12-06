@@ -269,6 +269,12 @@ paths:
         schema:
           type: string
         description: With orderBy=uploader, comma list of principal keys in the order of their names (at most 500; the client sends it)
+      - name: origin
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'Only files of these node origins, one or a comma list, case ignored: UPLOAD, AGENT, COPY, IMPORT, MIGRATED (400 otherwise); a recursive list then holds files only, a folder listing keeps its folders; no approximateTotalCount (docs/api.md 4.8, 4.11)'
       - name: orderBy
         in: query
         required: false
@@ -447,6 +453,12 @@ paths:
         schema:
           type: string
         description: With orderBy=uploader, comma list of principal keys in the order of their names (at most 500; the client sends it)
+      - name: origin
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'Only files of these node origins, one or a comma list, case ignored: UPLOAD, AGENT, COPY, IMPORT, MIGRATED (400 otherwise); a recursive list then holds files only, a folder listing keeps its folders; no approximateTotalCount (docs/api.md 4.8, 4.11)'
       - name: orderBy
         in: query
         required: false
@@ -1339,7 +1351,7 @@ paths:
     post:
       operationId: purgeTrashedDriveFileVersions
       summary: D9 DriveFileVersions Purge
-      description: 'At most 200 trashed versions for good (versionCount; skipped carries version ids); the unreferenced blobs are swept at once; MANAGE'
+      description: 'At most 200 trashed versions for good (versionCount; skipped carries version ids); the unreferenced blobs are swept at once; EMPTY_TRASH (MANAGE, or WRITE with canEmptyTrash)'
       tags:
       - Versions
       x-drive-mode: USER|SYSTEM
@@ -1744,6 +1756,12 @@ paths:
         schema:
           type: string
         description: With orderBy=uploader, comma list of principal keys in the order of their names (at most 500; the client sends it)
+      - name: origin
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'Only files of these node origins, one or a comma list, case ignored: UPLOAD, AGENT, COPY, IMPORT, MIGRATED (400 otherwise); a recursive list then holds files only, a folder listing keeps its folders; no approximateTotalCount (docs/api.md 4.8, 4.11)'
       - name: orderBy
         in: query
         required: false
@@ -2341,7 +2359,7 @@ paths:
       - Bulk
       x-drive-mode: USER|SYSTEM
       x-drive-operation-key: true
-      description: MANAGE right; at most 200 nodes
+      description: 'EMPTY_TRASH right (MANAGE, or WRITE with the grant canEmptyTrash); at most 200 nodes'
       parameters:
       - $ref: '#/components/parameters/driveSpaceId'
       - $ref: '#/components/parameters/OperationKey'
@@ -2382,7 +2400,7 @@ paths:
       - Bulk
       x-drive-mode: USER|SYSTEM
       x-drive-operation-key: true
-      description: 'MANAGE right; at most 200 per call (trashed nodes, then versions in the trash on their own: versionCount), hasMore'
+      description: 'EMPTY_TRASH right (MANAGE, or WRITE with the grant canEmptyTrash); at most 200 per call (trashed nodes, then versions in the trash on their own: versionCount), hasMore'
       parameters:
       - $ref: '#/components/parameters/driveSpaceId'
       - $ref: '#/components/parameters/OperationKey'
@@ -4242,6 +4260,9 @@ components:
             - READ
             - WRITE
             - MANAGE
+        canEmptyTrash:
+          type: boolean
+          description: 'Optional, default false: with WRITE also EMPTY_TRASH (empty the trash, purge trashed entries) without MANAGE; ignored without WRITE; not a bool answers 401 CONTEXT_INVALID (docs/api.md 4.12)'
       required:
       - scopeKeys
       - rights
@@ -4471,6 +4492,9 @@ components:
           type: boolean
         canManage:
           type: boolean
+        canEmptyTrash:
+          type: boolean
+          description: The caller may empty the trash and purge trashed entries (MANAGE, or WRITE with the grant canEmptyTrash; docs/api.md 4.12)
     DriveSpaceListItems:
       type: array
       items:
@@ -4759,6 +4783,18 @@ components:
           - NOT_AI
           - null
           description: The node's aiImageKind (the AI mark of the file's picture); null for folders, other files and pictures without a known mark
+        origin:
+          type:
+          - string
+          - 'null'
+          enum: [UPLOAD, AGENT, COPY, IMPORT, MIGRATED, null]
+          description: The file's origin, set by its first write and never changed by later versions; null for folders, links and connected-drive files (docs/api.md 4.11)
+        currentVersionOrigin:
+          type:
+          - string
+          - 'null'
+          enum: [UPLOAD, AGENT, COPY, IMPORT, MIGRATED, null]
+          description: The origin of the version the file shows (current, else the newest); null where origin is null
     DriveNodeListItems:
       type: array
       items:
@@ -6281,7 +6317,9 @@ components:
         trashedByName: {type: [string, 'null'], description: 'Empty; the client fills it'}
         purgeAfter: {type: [string, 'null'], format: date-time}
         canRestore: {type: boolean}
-        canPurge: {type: boolean}
+        canPurge: {type: boolean, description: 'EMPTY_TRASH: MANAGE, or WRITE with the grant canEmptyTrash (docs/api.md 4.12)'}
+        origin: {type: [string, 'null'], description: 'A trashed file''s origin (docs/api.md 4.11); null for folders and versions'}
+        currentVersionOrigin: {type: [string, 'null'], description: The origin of the version the trashed file shows}
     DriveTrashArea:
       type: object
       properties:
@@ -6291,7 +6329,7 @@ components:
         entryCount: {type: integer}
         isCut: {type: boolean}
         canRestore: {type: boolean}
-        canEmpty: {type: boolean}
+        canEmpty: {type: boolean, description: 'EMPTY_TRASH: MANAGE, or WRITE with the grant canEmptyTrash (docs/api.md 4.12)'}
         trashRetentionDays: {type: integer}
     DriveTrashOverviewGetResponseDto:
       type: object
@@ -7302,3 +7340,9 @@ components:
         trashAcrossSpacesEnabled:
           type: boolean
           description: The trash over spaces in one call (C20)
+        originFilterEnabled:
+          type: boolean
+          description: List items carry origin / currentVersionOrigin and C1 / C3 take the origin filter
+        emptyTrashGrantEnabled:
+          type: boolean
+          description: Scope grants take canEmptyTrash (emptying the trash with WRITE, without MANAGE)

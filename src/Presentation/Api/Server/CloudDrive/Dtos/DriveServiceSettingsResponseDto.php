@@ -44,4 +44,12 @@ class DriveServiceSettingsResponseDto extends RestResponseDto
     /** @var bool The service answers the trash over spaces in one call (C20 `GET /trash`); a client asks space by space without it */
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public bool $trashAcrossSpacesEnabled = true;
+
+    /** @var bool List items carry `origin` / `currentVersionOrigin` and C1 / C3 take the `origin` filter; a client offers the filter only then */
+    #[Parameter(in: Parameter::RESPONSE, required: true)]
+    public bool $originFilterEnabled = true;
+
+    /** @var bool Scope grants take `canEmptyTrash` (emptying the trash with WRITE, without MANAGE); an older service needs MANAGE */
+    #[Parameter(in: Parameter::RESPONSE, required: true)]
+    public bool $emptyTrashGrantEnabled = true;
 }

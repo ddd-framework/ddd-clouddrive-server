@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Entities\Server\Nodes;
 
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode as ClientDriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListQuery as ClientDriveNodeListQuery;
 
 /**
@@ -52,6 +53,19 @@ class DriveNodeListQuery extends ClientDriveNodeListQuery
     /** @var string[] The host's order of creators for `orderBy=uploader` (its sorted display names, as principal keys) */
     public array $uploaderOrder = [];
 
+    /**
+     * @var string[] Only files whose node origin is one of these ({@see \DDD\Domain\CloudDrive\Entities\Nodes\DriveNode}
+     *     `ORIGIN_*`, {@see ORIGINS}); empty = every origin. A recursive list then leaves folders out, a folder listing
+     *     keeps its folders
+     */
+    public array $origins = [];
+
+    /** @var string[] Every origin the `origin` filter takes */
+    public const array ORIGINS = [
+        ClientDriveNode::ORIGIN_UPLOAD, ClientDriveNode::ORIGIN_AGENT, ClientDriveNode::ORIGIN_COPY,
+        ClientDriveNode::ORIGIN_IMPORT, ClientDriveNode::ORIGIN_MIGRATED,
+    ];
+
     /** @return string[] `families` and `family` together, upper case, without repeats */
     public function findFamilies(): array
     {
@@ -64,11 +78,11 @@ class DriveNodeListQuery extends ClientDriveNodeListQuery
 
     public function isUnfiltered(): bool
     {
-        return parent::isUnfiltered() && $this->families === [] && $this->uploadedByPrincipalKey === null;
+        return parent::isUnfiltered() && $this->families === [] && $this->uploadedByPrincipalKey === null && $this->origins === [];
     }
 
     public function isPlainFolderListing(): bool
     {
-        return parent::isPlainFolderListing() && $this->families === [] && $this->uploadedByPrincipalKey === null;
+        return parent::isPlainFolderListing() && $this->families === [] && $this->uploadedByPrincipalKey === null && $this->origins === [];
     }
 }

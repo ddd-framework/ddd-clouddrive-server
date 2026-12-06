@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Added: file origins on list items, and an `origin` filter.** Every file item (C1 with and without `recursive`,
+  C3, C4, C5, C7's `item`) carries `origin` — the node's `DriveNode::ORIGIN_*` (UPLOAD, AGENT, COPY, IMPORT,
+  MIGRATED), set by its first write, never changed by later versions — and `currentVersionOrigin`, the origin of the
+  version it shows; folders, links and connected-drive files carry null. C20 entries of trashed files carry both too
+  (`Entities\Server\Trash\DriveTrashEntry`). C1 and C3 take `origin` (one value or a comma list, case ignored; 400 on
+  an unknown value), matched against the node's origin: a recursive list then holds files only, a folder listing keeps
+  its folders; order, paging and `query` as without it, and like every filter the list carries no
+  `approximateTotalCount`. Declared on the server's `DriveNodeListItem` / `DriveNodeListQuery` until the server
+  requires a client that carries them. L2 `originFilterEnabled`. No schema change (the columns exist).
+  `docs/api.md` › 4.8, 4.11; `docs/openapi.yaml`.
+- **Added: emptying the trash without MANAGE.** A scope grant takes `canEmptyTrash: true` beside WRITE
+  (`DriveScopeGrant::$canEmptyTrash`, read by `DriveContextVerifier`; not a bool → 401 `CONTEXT_INVALID`). It gives
+  the new right EMPTY_TRASH (`DriveCallClaims::RIGHT_EMPTY_TRASH`, `DBDriveSpace::RIGHT_EMPTY_TRASH`): G5 empties the
+  trash, G4 and D9 purge trashed nodes and versions, whoever trashed them; C20 answers it as `canEmpty` / `canPurge`,
+  B2 / B4 as the space item's `canEmptyTrash` (`Entities\Server\Spaces\DriveSpaceListItem`). MANAGE implies it; it
+  opens nothing else of MANAGE (B3 settings, `includeSystem`'s default; limits and releases stay SYSTEM); its
+  audience rule is WRITE's. Without the flag nothing changes: emptying stays MANAGE. A client before it sends no key.
+  L2 `emptyTrashGrantEnabled`. `docs/api.md` › 1.3, 4.12.
+- **Fixed: copies were written as UPLOAD.** G6 node copies now have the origin COPY, F7 server copies COPY unless the
+  caller names another origin; `DriveVersionsService::writeFileContent()` passes its `$origin` on (it was ignored).
+- **Changed: a caller's origin is checked.** F5 / F7 `fileWrite.origin` and I10 `origin` must be one of UPLOAD, AGENT,
+  COPY, IMPORT, MIGRATED (`DriveFileWriteFields::requireKnownOrigin()`); any other value answers 400 (it was stored
+  as sent, up to the 32 characters of the column).
 - **Added:** a file card (`POST /cards`, `DriveServerFileCard`) names the folder it sits in (`parentNodeId`) and a picture's AI mark (`aiImageKind`).
 - **Added: picture facts.** The ingest measures a blob it releases once, beside its content type: for a raster picture
   (JPEG, PNG, GIF, WebP, HEIC by its magic bytes) `imageWidth` / `imageHeight` of the first frame (a ping of Core's

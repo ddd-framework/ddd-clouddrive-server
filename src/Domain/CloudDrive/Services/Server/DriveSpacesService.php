@@ -9,7 +9,8 @@ use DDD\Domain\CloudDrive\Entities\Server\Spaces\DriveSpaceEnsureResult;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
-use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaceListItem;
+use DDD\Domain\CloudDrive\Entities\Server\Spaces\DriveSpaceListItem;
+use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaceListItem as ClientDriveSpaceListItem;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaceListItems;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaceQuota;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces;
@@ -92,12 +93,15 @@ class DriveSpacesService extends EntitiesService implements WorkerStateResetterI
         return !(bool)$driveSpace->isAudienceWriteLocked;
     }
 
-    /** Whether `$audience` may hold `$right` on the space: READ always, WRITE per {@see isWriteAllowedForAudience()}, MANAGE only the staff */
+    /**
+     * Whether `$audience` may hold `$right` on the space: READ always, WRITE and EMPTY_TRASH (emptying the trash is a
+     * write of the trash) per {@see isWriteAllowedForAudience()}, MANAGE only the staff
+     */
     public function isRightAllowedForAudience(DriveSpace $driveSpace, string $right, string $audience): bool
     {
         return match ($right) {
             DBDriveSpace::RIGHT_READ => true,
-            DBDriveSpace::RIGHT_WRITE => $this->isWriteAllowedForAudience($driveSpace, $audience),
+            DBDriveSpace::RIGHT_WRITE, DBDriveSpace::RIGHT_EMPTY_TRASH => $this->isWriteAllowedForAudience($driveSpace, $audience),
             default => $audience === DriveSpace::AUDIENCE_INTERNAL,
         };
     }
@@ -520,6 +524,7 @@ class DriveSpacesService extends EntitiesService implements WorkerStateResetterI
         }
         $writableSpaceIds = array_flip($this->findSpaceIdsWithRight($driveSpaceIds, DBDriveSpace::RIGHT_WRITE));
         $managedSpaceIds = array_flip($this->findSpaceIdsWithRight($driveSpaceIds, DBDriveSpace::RIGHT_MANAGE));
+        $trashEmptyingSpaceIds = array_flip($this->findSpaceIdsWithRight($driveSpaceIds, DBDriveSpace::RIGHT_EMPTY_TRASH));
         $driveSpaceUsages = $this->getDriveBlobsService()->findSpaceUsages($driveSpaceIds);
         $driveSpaceListItems = new DriveSpaceListItems();
         foreach ($driveSpaces->getElements() as $driveSpace) {
@@ -528,7 +533,8 @@ class DriveSpacesService extends EntitiesService implements WorkerStateResetterI
                 isset($writableSpaceIds[(int)$driveSpace->id]),
                 isset($managedSpaceIds[(int)$driveSpace->id]),
                 // a space without released blobs has no usage row: its split is all pending, no second query
-                $driveSpaceUsages->getByUniqueKey(DriveSpaceUsage::uniqueKeyStatic((string)(int)$driveSpace->id)) ?? new DriveSpaceUsage()
+                $driveSpaceUsages->getByUniqueKey(DriveSpaceUsage::uniqueKeyStatic((string)(int)$driveSpace->id)) ?? new DriveSpaceUsage(),
+                isset($trashEmptyingSpaceIds[(int)$driveSpace->id])
             );
             $driveSpaceListItems->add($driveSpaceListItem);
         }
@@ -536,8 +542,11 @@ class DriveSpacesService extends EntitiesService implements WorkerStateResetterI
         return $driveSpaceListItems;
     }
 
-    /** One space as a picker shows it; without `$driveSpaceUsage` the split of its used bytes is read for it alone */
-    public function buildSpaceListItem(DriveSpace $driveSpace, bool $canWrite, bool $canManage, ?DriveSpaceUsage $driveSpaceUsage = null): DriveSpaceListItem
+    /**
+     * One space as a picker shows it; without `$driveSpaceUsage` the split of its used bytes is read for it alone;
+     * `$canEmptyTrash` null = `$canManage` (the manage right empties the trash)
+     */
+    public function buildSpaceListItem(DriveSpace $driveSpace, bool $canWrite, bool $canManage, ?DriveSpaceUsage $driveSpaceUsage = null, ?bool $canEmptyTrash = null): DriveSpaceListItem
     {
         $driveSpaceListItem = new DriveSpaceListItem();
         $driveSpaceListItem->id = (int)$driveSpace->id;
@@ -551,6 +560,7 @@ class DriveSpacesService extends EntitiesService implements WorkerStateResetterI
         $driveSpaceListItem->quota = $this->buildSpaceQuota($driveSpace, $driveSpaceUsage);
         $driveSpaceListItem->canWrite = $canWrite;
         $driveSpaceListItem->canManage = $canManage;
+        $driveSpaceListItem->canEmptyTrash = $canEmptyTrash ?? $canManage;
         return $driveSpaceListItem;
     }
 
@@ -588,7 +598,7 @@ class DriveSpacesService extends EntitiesService implements WorkerStateResetterI
      * code, then the display name (case-insensitive, natural), then the id. Override the rank for the application's
      * group order, or this comparison for a different order altogether.
      */
-    public function compareSpaceListItems(DriveSpaceListItem $driveSpaceListItem, DriveSpaceListItem $otherDriveSpaceListItem): int
+    public function compareSpaceListItems(ClientDriveSpaceListItem $driveSpaceListItem, ClientDriveSpaceListItem $otherDriveSpaceListItem): int
     {
         return [
                 $this->getSpaceDisplayGroupRank($driveSpaceListItem->displayGroup),
