@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade (host steps)
+
+None: no schema change, no configuration change. **What hosts see:** a new or changed node name with a control,
+text-direction or invisible character is refused with 400 `reasonCode` `NAME_UNSAFE_CHARACTERS` (in G6 `items`,
+`skippedInside` and `skipped` as the skip's `reasonCode`). A host that shows the drive's 400 message to people shows
+it with those characters written as `<U+202E>`. Names stored before keep working; a client below 0.15.8 sends such a
+name and gets this 400 instead of a node (client 0.15.8 refuses it before the call, and before any consent card).
+
+### Changes
+
+- **Fixed: names with text-direction and invisible characters are refused (`NAME_UNSAFE_CHARACTERS`).** A name such
+  as `Invoice<U+202E>fdp.exe` showed as `Invoiceexe.pdf` in every listing and on an owner's consent card. One rule now
+  checks every new or changed name: folders (C8, the folders of C9 and of the folder paths of F5, F7, I10), renames
+  (C10, also the I10 "both" resolution), new files (F5 incl. imports, I10), copies (F7, G6 and the nodes inside a
+  copied folder, refused before the store copy and the quota) and C17. Refused besides the rules before (empty, `.`,
+  `..`, `/`, 255 characters): C0 and C1 controls and DEL, U+200E, U+200F, U+061C, U+202A–U+202E, U+2066–U+2069,
+  U+200B–U+200D, U+2060, U+FEFF, U+180E, and a name that is no valid UTF-8 (`DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN`
+  of the server's `DriveNode`, `findUnsafeNameCharactersReason()`, `escapeUnsafeNameCharacters()`,
+  `DriveNodesService::requireNameWithoutUnsafeCharacters()`; `DriveReasonCodes::NAME_UNSAFE_CHARACTERS`,
+  `DriveNodeBulkSkipWithCode::REASON_NAME_UNSAFE_CHARACTERS`, `DriveNodeCopyResult::REASON_NAME_UNSAFE_CHARACTERS`).
+  The message names the characters as `<U+XXXX>` and never repeats them raw. **Stored names are left alone:** they
+  list, download, move (C10 and G1 without a new name), restore from the trash (also as `name (2)`), transfer between
+  spaces (H: `createFolder()` / `writeFile()` with `isNameCarriedOver`) and take new versions; renaming them to a clean
+  name works. ZIP entries (E5, K18) write the characters as `_`. `docs/api.md` 4.14, `docs/openapi.yaml` (error and
+  skip codes).
+
 ## 0.5.2
 
 ### Upgrade (host steps)

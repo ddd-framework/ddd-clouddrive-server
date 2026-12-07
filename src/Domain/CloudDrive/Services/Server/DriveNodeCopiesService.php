@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode as ServerDriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeBulkSkipWithCode;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeCopyItem;
@@ -22,8 +23,10 @@ use DDD\Infrastructure\Exceptions\NotFoundException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceNotFoundException;
+use Throwable;
 
 /**
  * G6: copies files and folders of a space into a folder of the same or another space (docs/api.md G6).
@@ -129,7 +132,7 @@ class DriveNodeCopiesService extends Service
         try {
             $copiedFolder = $driveNodesService->createFolder($targetSpace, $targetFolderNode, $copyName);
         } catch (BadRequestException|DriveServiceConflictException $refusal) {
-            return static::buildSkippedItem((int)$folderNode->id, DriveNodeCopyResult::REASON_INVALID, $refusal->getMessage());
+            return static::buildSkippedItem((int)$folderNode->id, static::findReasonCodeOfWriteRefusal($refusal), $refusal->getMessage());
         }
         $driveNodeCopyResult->folderCount++;
         /** @var array<int, DriveNode> $copiedFolderBySourceId */
@@ -145,7 +148,7 @@ class DriveNodeCopiesService extends Service
                     $copiedFolderBySourceId[(int)$childNode->id] = $driveNodesService->createFolder($targetSpace, $copiedParent, (string)$childNode->name);
                     $driveNodeCopyResult->folderCount++;
                 } catch (BadRequestException|DriveServiceConflictException $refusal) {
-                    $this->addSkippedInside($driveNodeCopyResult, $childNode, DriveNodeCopyResult::REASON_INVALID, $refusal->getMessage());
+                    $this->addSkippedInside($driveNodeCopyResult, $childNode, static::findReasonCodeOfWriteRefusal($refusal), $refusal->getMessage());
                 }
                 continue;
             }
@@ -186,6 +189,12 @@ class DriveNodeCopiesService extends Service
         if ($sizeBytes > $targetSpace->getEffectiveMaxFileSizeBytes()) {
             return static::buildSkippedItem((int)$fileNode->id, DriveNodeCopyResult::REASON_TOO_LARGE, sprintf('larger than the largest file the target takes (%d bytes)', $targetSpace->getEffectiveMaxFileSizeBytes()));
         }
+        // the copy is a new name: checked before the store copy and the quota (a copy of a stored name that breaks the
+        // character rule is left out; the source keeps its name)
+        $unsafeNameCharactersReason = ServerDriveNode::findUnsafeNameCharactersReason($copyName);
+        if ($unsafeNameCharactersReason !== null) {
+            return static::buildSkippedItem((int)$fileNode->id, DriveNodeCopyResult::REASON_NAME_UNSAFE_CHARACTERS, $unsafeNameCharactersReason);
+        }
         $policyRefusal = $typePolicy->findFileNameRefusalReason($copyName)
             ?? $typePolicy->findSizeRefusalReason($sizeBytes)
             ?? $typePolicy->findAnnouncedContentTypeRefusalReason($sourceBlob->contentType);
@@ -213,7 +222,7 @@ class DriveNodeCopiesService extends Service
         try {
             $driveFileWriteResult = $this->getDriveVersionsService()->writeUploadedFile($copiedBlob, $targetFolderNode, $copyName, null, null, false, null, $driveFileWriteFields, null, true);
         } catch (BadRequestException|DriveServiceConflictException $refusal) {
-            return static::buildSkippedItem((int)$fileNode->id, DriveNodeCopyResult::REASON_INVALID, $refusal->getMessage());
+            return static::buildSkippedItem((int)$fileNode->id, static::findReasonCodeOfWriteRefusal($refusal), $refusal->getMessage());
         }
         $copiedNode = $driveFileWriteResult->driveNode;
         if ($driveFileWriteResult->isConflict || $copiedNode === null) {
@@ -358,6 +367,14 @@ class DriveNodeCopiesService extends Service
         $driveNodeCopyItem = static::buildSkippedItem($driveNodeId, $reasonCode, $reason);
         $driveNodeCopyResult->items->add($driveNodeCopyItem);
         DriveNodeBulkSkipWithCode::addTo($driveNodeCopyResult->skipped, $driveNodeId, $reasonCode, $reason);
+    }
+
+    /** The copy's `reasonCode` of a refused folder or file write: NAME_UNSAFE_CHARACTERS passes through, the rest is INVALID */
+    protected static function findReasonCodeOfWriteRefusal(Throwable $refusal): string
+    {
+        return $refusal instanceof DriveServiceBadRequestException && $refusal->reasonCode === DriveReasonCodes::NAME_UNSAFE_CHARACTERS
+            ? DriveNodeCopyResult::REASON_NAME_UNSAFE_CHARACTERS
+            : DriveNodeCopyResult::REASON_INVALID;
     }
 
     protected static function buildSkippedItem(int $driveNodeId, string $reasonCode, string $reason): DriveNodeCopyItem

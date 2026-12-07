@@ -15,6 +15,7 @@ use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode as ServerDriveNode;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\TypePolicies\DriveTypePolicy;
 use DDD\Domain\CloudDrive\Entities\Uploads\DriveUploadRequest;
@@ -80,12 +81,21 @@ class DriveVersionsService extends EntitiesService
      * Writes a file at `$name` in a folder: a new node when none is live there (and none is expected), else a new
      * version on top of `expectedLatestVersionId`. A moved write head or a taken name is a conflict, not an error.
      *
+     * The character rule of new names ({@see DriveNodesService::requireNameWithoutUnsafeCharacters()}) applies when
+     * the write makes a new node, not to a new version of a live file of that name, nor with `$isNameCarriedOver`
+     * (the name is a stored node's: a transfer between spaces).
+     *
      * @throws BadRequestException
+     * @throws DriveServiceBadRequestException NAME_UNSAFE_CHARACTERS
      * @throws InternalErrorException
      */
-    public function writeFile(DriveSpace $driveSpace, DriveNode $folderNode, string $name, DriveFileWrite $driveFileWrite): DriveFileWriteResult
+    public function writeFile(DriveSpace $driveSpace, DriveNode $folderNode, string $name, DriveFileWrite $driveFileWrite, bool $isNameCarriedOver = false): DriveFileWriteResult
     {
         $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveSpace->id, DBDriveSpace::RIGHT_WRITE);
+        // the folder is looked up only for a name that breaks the rule: a stored name of a live file takes new versions
+        if (!$isNameCarriedOver && ServerDriveNode::findUnsafeNameCharactersReason($name) !== null && $this->getDriveNodesService()->findChildByName($folderNode, $name) === null) {
+            DriveNodesService::requireNameWithoutUnsafeCharacters($name);
+        }
         $invalidNameReason = DriveNode::findInvalidNameReason($name);
         if ($invalidNameReason !== null) {
             throw new BadRequestException(sprintf('"%s": %s.', $name, $invalidNameReason));

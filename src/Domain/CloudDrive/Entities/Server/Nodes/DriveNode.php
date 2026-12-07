@@ -79,4 +79,44 @@ class DriveNode extends ClientDriveNode
     {
         return ($this->lockedByDriveTransferId ?? null) !== null;
     }
+
+    /**
+     * @var string Characters a new or changed name never takes (docs/api.md 4.14): C0 and C1 controls and DEL, the
+     *     text-direction controls (U+200E, U+200F, U+061C, U+202A–U+202E, U+2066–U+2069) and the invisible characters
+     *     (U+200B–U+200D, U+2060, U+FEFF, U+180E). They make `Invoice<U+202E>fdp.exe` show as `Invoiceexe.pdf`.
+     *     The client mirrors this list in `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` (client 0.15.8).
+     */
+    public const string UNSAFE_NAME_CHARACTERS_PATTERN = '/[\x{0000}-\x{001F}\x{007F}-\x{009F}\x{061C}\x{180E}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}\x{2066}-\x{2069}\x{FEFF}]/u';
+
+    /**
+     * Why a new or changed name is refused for its characters ({@see UNSAFE_NAME_CHARACTERS_PATTERN}), the name and
+     * the characters shown as `<U+202E>`; null when it holds none. A name that is no valid UTF-8 is refused as well.
+     */
+    public static function findUnsafeNameCharactersReason(string $name): ?string
+    {
+        $matchResult = preg_match_all(static::UNSAFE_NAME_CHARACTERS_PATTERN, $name, $unsafeCharacterMatches);
+        if ($matchResult === false) {
+            return 'a name must be valid UTF-8';
+        }
+        if ($matchResult === 0) {
+            return null;
+        }
+        $unsafeCharacters = array_values(array_unique($unsafeCharacterMatches[0]));
+        return sprintf(
+            '"%s": a name cannot contain control, text-direction or invisible characters (%s)',
+            static::escapeUnsafeNameCharacters($name),
+            implode(', ', array_map(static fn (string $unsafeCharacter): string => sprintf('U+%04X', mb_ord($unsafeCharacter, 'UTF-8')), $unsafeCharacters))
+        );
+    }
+
+    /** The text with every character of {@see UNSAFE_NAME_CHARACTERS_PATTERN} written visibly as `<U+202E>` */
+    public static function escapeUnsafeNameCharacters(string $text): string
+    {
+        $escapedText = preg_replace_callback(
+            static::UNSAFE_NAME_CHARACTERS_PATTERN,
+            static fn (array $characterMatch): string => sprintf('<U+%04X>', mb_ord($characterMatch[0], 'UTF-8')),
+            $text
+        );
+        return is_string($escapedText) ? $escapedText : (string)mb_convert_encoding($text, 'UTF-8', 'UTF-8');
+    }
 }

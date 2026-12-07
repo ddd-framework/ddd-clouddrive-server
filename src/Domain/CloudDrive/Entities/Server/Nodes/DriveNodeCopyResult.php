@@ -36,6 +36,8 @@ class DriveNodeCopyResult extends DriveNodeBulkResult
     public const string REASON_TOO_LARGE = 'TOO_LARGE';
     /** @var string The type rules of the target space refuse the file */
     public const string REASON_TYPE_POLICY = 'TYPE_POLICY';
+    /** @var string The copy's name holds a control, text-direction or invisible character (docs/api.md 4.14) */
+    public const string REASON_NAME_UNSAFE_CHARACTERS = 'NAME_UNSAFE_CHARACTERS';
     /** @var string Any other refusal (a link, a name the target refuses, a conflict) */
     public const string REASON_INVALID = 'INVALID';
 

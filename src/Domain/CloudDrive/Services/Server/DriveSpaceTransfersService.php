@@ -385,7 +385,7 @@ class DriveSpaceTransfersService extends Service
         $targetName = $this->getDriveNodesService()->findFreeName($targetFolderNode, (string)$driveNode->name);
         if ($driveNode->isFolder()) {
             try {
-                $targetSubfolderNode = $this->getDriveNodesService()->createFolder($targetDriveSpace, $targetFolderNode, $targetName);
+                $targetSubfolderNode = $this->getDriveNodesService()->createFolder($targetDriveSpace, $targetFolderNode, $targetName, isNameCarriedOver: true);
             } catch (Throwable $throwable) {
                 DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, DriveNodeBulkSkipWithCode::REASON_INVALID, 'the folder could not be created in the target: ' . $throwable->getMessage());
                 return false;
@@ -436,7 +436,7 @@ class DriveSpaceTransfersService extends Service
             $driveFileWrite->onBehalfOfPrincipalKey = $driveChangesService->findOnBehalfOfPrincipalKeyOfCurrentCaller();
             $driveFileWrite->copiedFromNodeId = (int)$driveNode->id;
             $driveFileWrite->copiedFromVersionId = (int)$sourceVersion->id;
-            $driveFileWriteResult = $this->getDriveVersionsService()->writeFile($targetDriveSpace, $targetFolderNode, $targetName, $driveFileWrite);
+            $driveFileWriteResult = $this->getDriveVersionsService()->writeFile($targetDriveSpace, $targetFolderNode, $targetName, $driveFileWrite, isNameCarriedOver: true);
             if ($driveFileWriteResult->isConflict || $driveFileWriteResult->driveNode === null) {
                 DriveNodeBulkSkipWithCode::addTo($driveSpaceTransferResult->skipped, (int)$driveNode->id, DriveNodeBulkSkipWithCode::REASON_INVALID, (string)($driveFileWriteResult->conflictReason ?? 'not written in the target'));
                 return false;

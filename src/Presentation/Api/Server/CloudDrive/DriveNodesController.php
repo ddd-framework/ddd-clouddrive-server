@@ -353,6 +353,7 @@ class DriveNodesController extends DriveServiceController
         if (!$folderNode->isFolder()) {
             throw new BadRequestException('The node is no folder.');
         }
+        DriveNodesService::requireNameWithoutUnsafeCharacters(trim($requestDto->name));
         $invalidNameReason = DriveNode::findInvalidNameReason(trim($requestDto->name));
         if ($invalidNameReason !== null) {
             throw new BadRequestException(sprintf('"%s": %s.', $requestDto->name, $invalidNameReason));

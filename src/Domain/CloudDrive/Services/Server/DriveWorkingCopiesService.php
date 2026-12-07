@@ -556,6 +556,7 @@ class DriveWorkingCopiesService extends EntitiesService
             if ($bothName === '' || DriveNode::findInvalidNameReason($bothName) !== null) {
                 throw new BadRequestException('resolution "both" needs a valid file name for your version');
             }
+            DriveNodesService::requireNameWithoutUnsafeCharacters($bothName);
             $targetPath = (dirname($path) !== '.' ? dirname($path) . '/' : '') . $bothName;
             $baseNode = null;
         }

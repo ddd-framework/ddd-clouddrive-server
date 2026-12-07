@@ -8,6 +8,7 @@ use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode as ServerDriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\Archives\DriveArchive;
 use DDD\Domain\CloudDrive\Entities\Server\Archives\DriveArchiveBlobEntries;
 use DDD\Domain\CloudDrive\Entities\Server\Archives\DriveArchiveBlobEntry;
@@ -525,7 +526,9 @@ class DriveArchivesService extends EntitiesService
 
     /**
      * A name as one path segment: Unicode kept (NFC), characters a file system refuses (`/ \ : * ? " < > |`, control
-     * characters) replaced by `_`, no trailing dots or blanks, never empty, `.` or `..`, at most 200 characters
+     * characters) and the text-direction and invisible characters of a stored name
+     * ({@see ServerDriveNode::UNSAFE_NAME_CHARACTERS_PATTERN}: an unpacked `Invoice<U+202E>fdp.exe` would show as
+     * `Invoiceexe.pdf`) replaced by `_`, no trailing dots or blanks, never empty, `.` or `..`, at most 200 characters
      */
     public static function sanitizeName(string $name): string
     {
@@ -533,6 +536,7 @@ class DriveArchivesService extends EntitiesService
             $name = (string)(\Normalizer::normalize($name, \Normalizer::FORM_C) ?: $name);
         }
         $name = (string)preg_replace(self::FORBIDDEN_NAME_CHARACTERS_PATTERN, '_', $name);
+        $name = (string)preg_replace(ServerDriveNode::UNSAFE_NAME_CHARACTERS_PATTERN, '_', $name);
         $name = rtrim(trim($name), '. ');
         if ($name === '' || $name === '.' || $name === '..') {
             return '_';

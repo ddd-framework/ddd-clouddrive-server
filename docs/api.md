@@ -248,16 +248,16 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | C5 | `GET /spaces/{driveSpaceId}/trash` | U/S, R | `DriveTrashGetRequestDto` → `DriveNodesGetResponseDto` | – | 404 |
 | C6 | `GET /spaces/{driveSpaceId}/resolve` | U/S, R | `DriveLocationResolveRequestDto` → `DriveLocationResolveResponseDto` | – | 404 `DriveLocationNotFoundException` (`missingSegment`, `path`, `deepestFolder`); a mount path is resolved to a space by the client first; `adminLink` filled by the client |
 | C7 | `GET /nodes/{driveNodeId}` | U/S, R | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | – | 404; `copyOrigin` is the version snapshot, the client completes it |
-| C8 | `POST /spaces/{driveSpaceId}/folders` | U/S, W | `DriveFolderCreateRequestDto` → `DriveNodeGetResponseDto` | yes | 404 parent; 400 name taken/invalid; 403; 409 `FOLDER_TRASHED` / `NODE_LOCKED_BY_TRANSFER` (parent) |
+| C8 | `POST /spaces/{driveSpaceId}/folders` | U/S, W | `DriveFolderCreateRequestDto` → `DriveNodeGetResponseDto` | yes | 404 parent; 400 name taken/invalid, `NAME_UNSAFE_CHARACTERS` (4.14); 403; 409 `FOLDER_TRASHED` / `NODE_LOCKED_BY_TRANSFER` (parent) |
 | C9 | `POST /spaces/{driveSpaceId}/folderPaths` | U/S, W | `DriveFolderPathRequestDto` → `DriveNodeGetResponseDto` | yes | find or create a folder path; 400 depth > 64; 409 `NODE_LOCKED_BY_TRANSFER` when a folder to create into is held |
-| C10 | `POST /nodes/{driveNodeId}/move` | U/S, W | `DriveNodeMoveRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400; 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (node or target folder held) |
+| C10 | `POST /nodes/{driveNodeId}/move` | U/S, W | `DriveNodeMoveRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 (`NAME_UNSAFE_CHARACTERS` for a changed name, 4.14); 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (node or target folder held) |
 | C11 | `POST /nodes/{driveNodeId}/metadata` | U/S, W | `DriveNodeMetadataRequestDto` → `DriveNodeGetResponseDto` | yes | 404 |
 | C12 | `POST /nodes/{driveNodeId}/trash` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 root; 409 `NODE_LOCKED_BY_TRANSFER` |
 | C13 | `POST /nodes/{driveNodeId}/restore` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 name taken; content without a scan record is scanned where the restored node lies (4.13 "Restore") |
 | C14 | `GET /nodes/{driveNodeId}/events` | U/S, R | `DriveNodeEventsGetRequestDto` → `DriveChangeEventsGetResponseDto` | – | `actorName` / `onBehalfOfName` empty, the client fills them |
 | C15 | `POST /nodes/{driveNodeId}/hostEvents` | U/S, R | `DriveHostEventRequestDto` → `DriveHostEventResponseDto` | yes | 400 type is a drive type (`DRIVE_EVENT_TYPES`) |
 | C16 | `POST /cards` | U/S | `DriveFileCardsRequestDto` → `DriveFileCardsResponseDto` | – | ≤ 100 references; `inlineUrl`, `downloadUrl`, `thumbnailUrl`, `adminLink` empty: the client mints host URLs; each card names its folder (`parentNodeId`) and a picture's AI mark (`aiImageKind`) |
-| C17 | `GET /nodes/{folderNodeId}/freeName` | U/S, R | `DriveFreeNameGetRequestDto` → `DriveFreeNameResponseDto` | – | a free name in a folder |
+| C17 | `GET /nodes/{folderNodeId}/freeName` | U/S, R | `DriveFreeNameGetRequestDto` → `DriveFreeNameResponseDto` | – | a free name in a folder; 400 `NAME_UNSAFE_CHARACTERS` (4.14) |
 | C18 | `GET /spaces/{driveSpaceId}/uploaders` | U/S, R | `DriveUploadersGetRequestDto` → `DriveUploadersGetResponseDto` | – | who created the live nodes of the space, of a folder's children (`folderNodeId`) or of its subtree (`recursive`): `principalKey`, `nodeCount`, `fileCount`, most nodes first, ≤ 500 + `isTruncated`; `name` null (the client fills it and sorts by it); 404 folder |
 | C19 | `GET /spaces/{driveSpaceId}/familyCounts` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveFamilyCountsGetResponseDto` | – | the numbers of a type filter: per family of `DriveFileFamily::FAMILIES` (that order, 0 included) how many files the list of C1's parameters (with `recursive` and `folderNodeId`: the folder's subtree) holds under every filter except `family` / `families` (order, cursor, limit ignored), plus `fileCount` (their sum) and `folderCount`; one aggregate query with the conditions of the families filter, so a count is exactly the list with that family alone; 404 space or folder; 400 bad date |
 | C20 | `GET /trash` | U/S | `DriveTrashOverviewGetRequestDto` → `DriveTrashOverviewGetResponseDto` | – | the trash over every readable space (or those of `spaceIds`, comma-separated; never an external space, ≤ 500): files and folders trashed on their own (C5) and older versions of live files (D8), most recently trashed first (`trashedAt`, then kind, id), keyset pages (`limit` ≤ 1000, `nextCursor` = `k:` cursor of the last entry, only when a next entry exists; 400 `INVALID_CURSOR`); more than 500 readable spaces: `isCut` (the first 500 by id); `driveSpaceId` narrows the entries, `areas` stay every space asked about with `entryCount` (the whole trash), `canRestore` (WRITE), `canEmpty` (EMPTY_TRASH: MANAGE, or WRITE with `canEmptyTrash`, 4.12), `trashRetentionDays`; each entry with `originPath` / `isOriginFolderGone`, `trashedByPrincipalKey` (the client fills names), `canPurge` as `canEmpty`, and for a trashed file `origin` / `currentVersionOrigin` (4.11; null for folders and versions); 400 bad `spaceIds`; a partner (SHARED) gets only its spaces |
@@ -340,6 +340,7 @@ exist.
 | `TOO_LARGE` | G6, transfers | larger than the target space takes |
 | `TYPE_POLICY` | G6, transfers | the target's type rules refuse its name or type |
 | `TOO_MANY` | transfers | more files than one transfer takes |
+| `NAME_UNSAFE_CHARACTERS` | G6 | a new name (a copy's, inside a copied folder too) holds a control, text-direction or invisible character (4.14) |
 | `INVALID` | all | any other refusal (invalid name, target no folder, a write that failed) |
 
 ### H. Transfer in two steps (4)
@@ -585,7 +586,7 @@ folder's recursive subtree (no counter is kept for it).
 | Changes page | ≤ 5000 |
 | Staged changes per call, base map | ≤ 1000, ≤ 50 000 |
 | Upload parts | part 16 MiB (≥ 5 MiB), single PUT ≤ 16 MiB, ≤ 10 000 parts |
-| Path depth, name | ≤ 64, ≤ 255 chars |
+| Path depth, name | ≤ 64, ≤ 255 chars; no control, text-direction or invisible character in a new or changed name (4.14) |
 | Quota, largest file, versions, trash | per space kind (`CloudDrive.Server.spaceKinds`), per-space override |
 
 ### 4.7 Asynchronous jobs (transfer, ingest, rendition)
@@ -619,7 +620,7 @@ the collation and the index are created by `app:drive:schema:apply` (additive).
 Prepared once, streamed many times: E5 / K18 resolve the selection under the caller's rights (folders with their whole
 subtree, system folders only with `includeSystem`), keep released files only and store the result as a row of
 `DriveArchives` (the token names only the row). Paths: every segment keeps its Unicode (NFC); `/ \ : * ? " < > |` and
-control characters become `_`, no trailing dots or blanks; two entries whose paths differ only in case get
+control characters, and the text-direction and invisible characters of 4.14, become `_`, no trailing dots or blanks; two entries whose paths differ only in case get
 `name (2).ext`, `name (3).ext` …; folders appear as entries (an empty folder too). What is left out (`PENDING`,
 `BLOCKED`, `INFECTED`, `FAILED`, `NO_CONTENT`, `NOT_FOUND`, `LINK`, or the host's own codes on K18) is answered in
 `skippedItems` and listed in a text file at the root of the ZIP (`archives.skippedListFileName`, `_not-included.txt`).
@@ -770,3 +771,29 @@ or a rename / move of a folder to the root under that name).
   Consequence: a person's root folder of such a name becomes hidden, and its files older than the folder's expiry go to
   the trash in that run (restorable while the trash keeps them).
 - L2 `systemFolders` lists the folders with their `expiryDays` (a null `expiryDays` is left out of the JSON) and `scan`.
+
+### 4.14 Node names (`NAME_UNSAFE_CHARACTERS`)
+
+One rule for every name a caller gives or a write makes: a folder (C8, the folders C9 and F5 / F7 / I10 create on a
+path), a rename (C10, G1 never renames), an upload or agent write of a new file (F5, I10, its "both" resolution), a
+server copy (F7, G6, also of the files and folders inside a copied folder), an import (F5 with the import fields) and
+C17. Besides the rules before (not empty, `.` or `..`, no `/`, at most 255 characters) a name holds none of:
+
+| Characters | Code points |
+|---|---|
+| C0 and C1 controls, DEL | U+0000–U+001F, U+007F–U+009F |
+| text-direction controls | U+200E, U+200F, U+061C, U+202A–U+202E, U+2066–U+2069 |
+| zero-width and invisible characters | U+200B–U+200D, U+2060, U+FEFF, U+180E |
+
+Such a name answers 400 with `reasonCode` `NAME_UNSAFE_CHARACTERS`; the message writes the name and each character
+visibly as `<U+202E>` (`Invoice<U+202E>fdp.exe` would otherwise show as `Invoiceexe.pdf`). In bulk and copy answers
+(G6 `items`, `skippedInside`, `skipped`) it is the skip's `reasonCode`; a copy is refused before its content is
+copied or quota reserved. A name that is no valid UTF-8: refused the same way.
+
+**Stored names keep working.** A name written before 0.5.3 that holds such characters lists, searches, downloads and
+goes into a ZIP as it is; it moves (C10, G1 without a new name), restores from the trash (C13, G3, also as
+`name (2)` when its slot is taken), transfers between spaces (H) and takes new versions (F5, I10 onto the live file of
+that name). Only a new or changed name is refused: renaming such a node to a clean name works. Its copy (F7, G6) is a
+new name and is refused. A ZIP entry (E5, K18) replaces these characters with `_` (4.9). The service never rewrites a
+stored name. The rule lives in `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` of the service; the client 0.15.8 checks the
+same list before it calls (`DriveNode::findUnsafeNameCharactersReason()`).

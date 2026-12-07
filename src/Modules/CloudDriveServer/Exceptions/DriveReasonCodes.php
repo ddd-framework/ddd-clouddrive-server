@@ -69,4 +69,10 @@ class DriveReasonCodes
 
     /** E5, K18: none of the selected files can go into an archive (not released, not found). 400 */
     public const string ARCHIVE_EMPTY = 'ARCHIVE_EMPTY';
+
+    /**
+     * C8, C9, C10, C17, F5, F7, G1, G6, I10, H: a new or changed name holds a control, text-direction or invisible
+     * character (`DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN`). 400; a stored name keeps working
+     */
+    public const string NAME_UNSAFE_CHARACTERS = 'NAME_UNSAFE_CHARACTERS';
 }

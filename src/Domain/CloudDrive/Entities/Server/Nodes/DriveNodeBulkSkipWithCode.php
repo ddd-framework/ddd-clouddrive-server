@@ -62,6 +62,9 @@ class DriveNodeBulkSkipWithCode extends DriveNodeBulkSkip
     /** More files than one action takes */
     public const string REASON_TOO_MANY = 'TOO_MANY';
 
+    /** A new or changed name holds a control, text-direction or invisible character (docs/api.md 4.14) */
+    public const string REASON_NAME_UNSAFE_CHARACTERS = 'NAME_UNSAFE_CHARACTERS';
+
     /** Any other refusal (an invalid name, a target that is no folder, a write that failed) */
     public const string REASON_INVALID = 'INVALID';
 

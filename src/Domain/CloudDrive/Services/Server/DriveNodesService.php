@@ -26,6 +26,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveLocationReference;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveLocationResolution;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode as ServerDriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeBulkResult;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeCounts;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListItem;
@@ -247,12 +248,32 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
-     * A new folder in a folder.
+     * The one character rule of every new or changed node name (docs/api.md 4.14): 400 `NAME_UNSAFE_CHARACTERS` for a
+     * control, text-direction or invisible character ({@see ServerDriveNode::UNSAFE_NAME_CHARACTERS_PATTERN}). Stored
+     * names are never checked by it: they list, download, move, restore and transfer as they are.
+     *
+     * @throws DriveServiceBadRequestException NAME_UNSAFE_CHARACTERS
+     */
+    public static function requireNameWithoutUnsafeCharacters(string $name): void
+    {
+        $unsafeNameCharactersReason = ServerDriveNode::findUnsafeNameCharactersReason($name);
+        if ($unsafeNameCharactersReason !== null) {
+            throw DriveServiceBadRequestException::withReason(DriveReasonCodes::NAME_UNSAFE_CHARACTERS, $unsafeNameCharactersReason . '.');
+        }
+    }
+
+    /**
+     * A new folder in a folder. `$isNameCarriedOver`: the name is a stored node's (a transfer between spaces), so the
+     * character rule of new names ({@see requireNameWithoutUnsafeCharacters()}) does not apply to it.
      *
      * @throws BadRequestException
+     * @throws DriveServiceBadRequestException NAME_UNSAFE_CHARACTERS
      */
-    public function createFolder(DriveSpace $driveSpace, DriveNode $parentNode, string $name, ?string $actorPrincipalKey = null, ?string $workingCopyKey = null): DriveNode
+    public function createFolder(DriveSpace $driveSpace, DriveNode $parentNode, string $name, ?string $actorPrincipalKey = null, ?string $workingCopyKey = null, bool $isNameCarriedOver = false): DriveNode
     {
+        if (!$isNameCarriedOver) {
+            static::requireNameWithoutUnsafeCharacters($name);
+        }
         $invalidNameReason = DriveNode::findInvalidNameReason($name);
         if ($invalidNameReason !== null) {
             throw new BadRequestException(sprintf('"%s": %s.', $name, $invalidNameReason));
@@ -402,6 +423,10 @@ class DriveNodesService extends EntitiesService
         }
         static::requireWritableFolder($targetFolderNode);
         $newName ??= (string)$driveNode->name;
+        if ($newName !== $driveNode->name) {
+            // only a changed name meets the character rule: a stored name that breaks it still moves
+            static::requireNameWithoutUnsafeCharacters($newName);
+        }
         $invalidNameReason = DriveNode::findInvalidNameReason($newName);
         if ($invalidNameReason !== null) {
             throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_INVALID, sprintf('"%s": %s.', $newName, $invalidNameReason));
