@@ -130,7 +130,7 @@ DQL functions of the list orders (`src/Domain/CloudDrive/Repo/DB/Server/Query/`)
 ## Exceptions (`src/Modules/CloudDriveServer/Exceptions/`)
 
 `DriveReasonCodes` holds every `reasonCode` of `docs/api.md`. The answer is Core's exception body plus `reasonCode`:
-`DriveServiceBadRequestException` (400; `ARCHIVE_LIMIT_EXCEEDED`, `ARCHIVE_EMPTY` from E5 / K18), `DriveServiceUnauthorizedException` (401, `CREDENTIAL_*`, `CONTEXT_*`),
+`DriveServiceBadRequestException` (400; `ARCHIVE_LIMIT_EXCEEDED`, `ARCHIVE_EMPTY` from E5 / K18; `DriveReasonCodes::NAME_UNSAFE_CHARACTERS` for a new or changed name with a control, text-direction or invisible character, in bulk and copy answers `DriveNodeBulkSkipWithCode::REASON_NAME_UNSAFE_CHARACTERS` and `DriveNodeCopyResult::REASON_NAME_UNSAFE_CHARACTERS`; the message writes the characters as `<U+202E>` by `DriveNode::escapeUnsafeNameCharacters()`), `DriveServiceUnauthorizedException` (401, `CREDENTIAL_*`, `CONTEXT_*`),
 `DriveServiceForbiddenException` (403, READ_ONLY on a write, USER on a SYSTEM route, invalid token, missing right),
 `DriveServiceNotFoundException` (404 with a reason: `CONTENT_OBJECT_MISSING` from D4, F7, K15 when the store lacks a
 released blob's object, `CONTENT_TOO_LARGE` from D4; built by `DriveVersionsService::buildContentObjectMissingException()` /
