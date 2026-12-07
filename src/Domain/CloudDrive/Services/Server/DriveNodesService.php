@@ -531,6 +531,11 @@ class DriveNodesService extends EntitiesService
      * Restores a trashed node (and what was trashed with it) to its folder; under a new name when the old one is taken,
      * and to the root when its folder is gone.
      *
+     * Locks in the order of a move ({@see writeMovedNode()}), so a move and a restore over nodes sharing a blob never
+     * wait for each other in a circle: the node rows first ({@see writeRestoredNodeRows()}, with the unmark of a node
+     * leaving its system folder), then the blobs to scan in the order of their ids
+     * ({@see applyScanDecisionToRestoredNode()}), then the folder's child count, the space's counters and the change.
+     *
      * @throws BadRequestException
      */
     public function restoreNode(DriveNode $driveNode, ?string $workingCopyKey = null): DriveNode
@@ -539,6 +544,21 @@ class DriveNodesService extends EntitiesService
         if (!$driveNode->isTrashed()) {
             return $driveNode;
         }
+        $restoredCounts = new DriveNodeCounts();
+        $parentNode = $this->writeRestoredNodeRows($driveNode, $restoredCounts);
+        $this->applyScanDecisionToRestoredNode($driveNode, $parentNode);
+        $this->writeCountersAndChangeOfRestoredNode($driveNode, $restoredCounts, $workingCopyKey);
+        return $driveNode;
+    }
+
+    /**
+     * The node rows of a restore: the node (and what was trashed with it) back under its folder, or under the root when
+     * its folder is gone, with a free name; counts what came back into `$restoredCounts`. Returns the folder it lies in.
+     *
+     * @throws BadRequestException
+     */
+    protected function writeRestoredNodeRows(DriveNode $driveNode, DriveNodeCounts $restoredCounts): ?DriveNode
+    {
         $parentNode = $this->find((int)$driveNode->parentNodeId, false);
         if (!$parentNode instanceof DriveNode || $parentNode->isTrashed()) {
             $driveSpace = $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveNode->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
@@ -546,13 +566,16 @@ class DriveNodesService extends EntitiesService
             $driveNode->parentNodeId = (int)$parentNode?->id;
         }
         $restoredName = $this->findFreeName($parentNode, (string)$driveNode->name);
-        $restoredCounts = new DriveNodeCounts();
         $this->markRestored($driveNode, (int)$driveNode->id, $restoredName, $restoredCounts);
+        return $parentNode;
+    }
+
+    /** The rows a restore changes after its node rows and blobs: the folder's child count, the space's counters, the change event */
+    protected function writeCountersAndChangeOfRestoredNode(DriveNode $driveNode, DriveNodeCounts $restoredCounts, ?string $workingCopyKey): void
+    {
         $this->adjustChildCount((int)$driveNode->parentNodeId, 1);
         $this->getDriveSpacesService()->adjustCounters((int)$driveNode->driveSpaceId, $restoredCounts->fileCount, $restoredCounts->folderCount);
-        $this->applyScanDecisionToRestoredNode($driveNode, $parentNode);
         $this->getDriveChangesService()->recordChange($driveNode, DriveChangeEvent::EVENT_RESTORED, path: $this->buildPath($driveNode), workingCopyKey: $workingCopyKey);
-        return $driveNode;
     }
 
     /**
@@ -561,18 +584,30 @@ class DriveNodesService extends EntitiesService
      * and what has no scan record is scanned ({@see unmarkSubtreeLeavingSystemFolder()}); restored where content is
      * scanned (an ordinary folder, `.agent/`) every blob of its subtree without a scan record is scanned
      * ({@see requeueUnscannedBlobsOfNodes()}: a blob of 0.4.0 the trash kept out of the maintenance's pass); restored
-     * into a system folder without the scan (`work/`) nothing changes. The ingest is sent after the commit.
+     * into a system folder without the scan (`work/`) nothing changes. Runs right after the node rows
+     * ({@see writeRestoredNodeRows()}) and before the counters, as a move does. The ingest is sent after the commit.
      */
     protected function applyScanDecisionToRestoredNode(DriveNode $driveNode, ?DriveNode $parentNode): void
     {
+        $this->requeueUnscannedBlobsOfNodes($this->writeScanDecisionOfRestoredNode($driveNode, $parentNode));
+    }
+
+    /**
+     * The node rows of {@see applyScanDecisionToRestoredNode()} (the unmark of a node restored out of its system folder)
+     * and the ids of the nodes whose blobs without a scan record go back into the scan; locks no blob.
+     *
+     * @return int[]
+     */
+    protected function writeScanDecisionOfRestoredNode(DriveNode $driveNode, ?DriveNode $parentNode): array
+    {
         $isSystemTarget = $parentNode instanceof DriveNode && $this->isSystemLocation($parentNode, (string)$driveNode->name, $driveNode->isFolder());
         if ((bool)$driveNode->isSystem && !$isSystemTarget) {
-            $this->unmarkSubtreeLeavingSystemFolder($driveNode);
-            return;
+            return $this->writeUnmarkOfSubtreeLeavingSystemFolder($driveNode);
         }
         if ($this->isContentScannedAt($driveNode)) {
-            $this->requeueUnscannedBlobsOfNodes($this->findSubtreeNodeIds($driveNode));
+            return $this->findSubtreeNodeIds($driveNode);
         }
+        return [];
     }
 
     /** The name, or `name (2).ext`, `name (3).ext` … when it is taken in the folder */
@@ -1533,6 +1568,11 @@ class DriveNodesService extends EntitiesService
         $driveNodeIds = static::normalizeBulkNodeIds($driveNodeIds);
         $driveNodeBulkResult = new DriveNodeBulkResult();
         $connection = EntityManagerFactory::getInstance()->getConnection();
+        // a bulk restore locks in the order of a single restore and a move, over all its nodes: every node row first,
+        // then the blobs to scan of all of them in one pass in the order of their ids, then the counters and changes
+        $restoredNodesById = [];
+        $restoredCountsByNodeId = [];
+        $nodeIdsToScanAfterRestore = [];
         $connection->beginTransaction();
         try {
             foreach ($driveNodeIds as $driveNodeId) {
@@ -1542,11 +1582,22 @@ class DriveNodesService extends EntitiesService
                     continue;
                 }
                 try {
-                    $this->applyBulkActionToNode($driveNode, $bulkAction, $targetFolderNode, $driveNodeBulkResult);
+                    if ($bulkAction === self::BULK_ACTION_RESTORE) {
+                        $restoredCounts = new DriveNodeCounts();
+                        array_push($nodeIdsToScanAfterRestore, ...$this->writeRestoredNodeRowsOfBulk($driveNode, $restoredCounts, $driveNodeBulkResult));
+                        $restoredNodesById[$driveNodeId] = $driveNode;
+                        $restoredCountsByNodeId[$driveNodeId] = $restoredCounts;
+                    } else {
+                        $this->applyBulkActionToNode($driveNode, $bulkAction, $targetFolderNode, $driveNodeBulkResult);
+                    }
                 } catch (BadRequestException|DriveServiceConflictException $refusal) {
                     // a refused node (a taken name, a node held by a transfer) is skipped with its reason and code
                     DriveNodeBulkSkipWithCode::addTo($driveNodeBulkResult->skipped, $driveNodeId, static::findBulkReasonCode($refusal), $refusal->getMessage());
                 }
+            }
+            $this->requeueUnscannedBlobsOfNodes(array_values(array_unique($nodeIdsToScanAfterRestore)));
+            foreach ($restoredNodesById as $driveNodeId => $restoredNode) {
+                $this->writeCountersAndChangeOfRestoredNode($restoredNode, $restoredCountsByNodeId[$driveNodeId], null);
             }
             $connection->commit();
         } catch (Throwable $throwable) {
@@ -1585,16 +1636,45 @@ class DriveNodesService extends EntitiesService
             }
             $this->trashNode($driveNode);
         } else {
-            if (!$driveNode->isTrashed()) {
-                throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_NOT_TRASHED, 'not in the trash');
-            }
-            if ($driveNode->trashedWithNodeId !== null) {
-                throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_TRASHED_WITH_FOLDER, 'trashed with its folder: restore the folder');
-            }
+            static::requireRestorableInBulk($driveNode);
             $this->restoreNode($driveNode);
         }
         $driveNodeBulkResult->processedCount++;
         $isFolder ? $driveNodeBulkResult->folderCount++ : $driveNodeBulkResult->fileCount++;
+    }
+
+    /**
+     * The node rows and scan decision of one node of a bulk restore ({@see writeRestoredNodeRows()},
+     * {@see writeScanDecisionOfRestoredNode()}); its blobs, counters and change follow after all nodes
+     * ({@see applyBulkAction()}). Returns the ids of the nodes whose blobs without a scan record go back into the scan.
+     *
+     * @return int[]
+     * @throws BadRequestException
+     */
+    protected function writeRestoredNodeRowsOfBulk(DriveNode $driveNode, DriveNodeCounts $restoredCounts, DriveNodeBulkResult $driveNodeBulkResult): array
+    {
+        static::requireRestorableInBulk($driveNode);
+        $this->requireWriteRight($driveNode);
+        $parentNode = $this->writeRestoredNodeRows($driveNode, $restoredCounts);
+        $nodeIdsToScan = $this->writeScanDecisionOfRestoredNode($driveNode, $parentNode);
+        $driveNodeBulkResult->processedCount++;
+        $driveNode->isFolder() ? $driveNodeBulkResult->folderCount++ : $driveNodeBulkResult->fileCount++;
+        return $nodeIdsToScan;
+    }
+
+    /**
+     * A node a bulk restore takes: in the trash on its own (one trashed with its folder comes back with the folder)
+     *
+     * @throws BadRequestException
+     */
+    protected static function requireRestorableInBulk(DriveNode $driveNode): void
+    {
+        if (!$driveNode->isTrashed()) {
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_NOT_TRASHED, 'not in the trash');
+        }
+        if ($driveNode->trashedWithNodeId !== null) {
+            throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_TRASHED_WITH_FOLDER, 'trashed with its folder: restore the folder');
+        }
     }
 
     /** Moves the live child counter of a folder */
@@ -1800,6 +1880,19 @@ class DriveNodesService extends EntitiesService
      */
     public function unmarkSubtreeLeavingSystemFolder(DriveNode $driveNode): array
     {
+        $unmarkedNodeIds = $this->writeUnmarkOfSubtreeLeavingSystemFolder($driveNode);
+        $this->requeueUnscannedBlobsOfNodes($unmarkedNodeIds);
+        return $unmarkedNodeIds;
+    }
+
+    /**
+     * The node rows of {@see unmarkSubtreeLeavingSystemFolder()}: `isSystem` and `expiresAt` cleared on the node and its
+     * subtree; locks no blob (a bulk restore puts the blobs of all its nodes back into the scan in one pass)
+     *
+     * @return int[] the ids of the unmarked nodes
+     */
+    protected function writeUnmarkOfSubtreeLeavingSystemFolder(DriveNode $driveNode): array
+    {
         $tableName = DBDriveNodeModel::getTableName();
         $unmarkedNodeIds = array_map('intval', EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
             'WITH RECURSIVE "subtree" AS (
@@ -1815,7 +1908,6 @@ class DriveNodesService extends EntitiesService
         $driveNode->expiresAt = null;
         DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveNode::class, (int)$driveNode->id);
         DoctrineEntityRegistry::getInstance()->forgetSetsOfRepoClass(DBDriveNodes::class);
-        $this->requeueUnscannedBlobsOfNodes($unmarkedNodeIds);
         return $unmarkedNodeIds;
     }
 
@@ -1850,33 +1942,26 @@ class DriveNodesService extends EntitiesService
      * record (also a PENDING one) is locked FOR UPDATE until the caller's transaction ends, the lock an ingest takes
      * before it checks a release without the scan ({@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()}).
      *
+     * `$onlyBlobIds` (the recheck of {@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()}) restricts it to
+     * blobs the caller locked already in the order of their ids: a blob outside them is left to its own check and the
+     * maintenance's pass, never locked after the others.
+     *
      * @param int[] $driveNodeIds
+     * @param int[]|null $onlyBlobIds
      * @return int[] the ids of the blobs put back into the scan
      */
-    public function requeueUnscannedBlobsOfNodes(array $driveNodeIds): array
+    public function requeueUnscannedBlobsOfNodes(array $driveNodeIds, ?array $onlyBlobIds = null): array
     {
         if ($driveNodeIds === []) {
             return [];
         }
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $blobTableName = DBDriveBlobModel::getTableName();
-        $versionTableName = DBDriveFileVersionModel::getTableName();
         $notRecordedCondition = 'NOT (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ')';
-        // every blob of these nodes without a scan record, in ANY state: a PENDING one may be released without the scan
-        // by an ingest that runs right now
-        $versionIdsByBlobId = [];
-        foreach (array_chunk(array_values(array_unique($driveNodeIds)), 500) as $driveNodeIdsChunk) {
-            $rows = $connection->fetchAllAssociative(
-                'SELECT "version"."driveBlobId", MIN("version"."id") AS "versionId" FROM "' . $versionTableName . '" "version"
-                    JOIN "' . $blobTableName . '" "blob" ON "blob"."id" = "version"."driveBlobId"
-                 WHERE "version"."driveNodeId" IN (' . implode(',', array_map('intval', $driveNodeIdsChunk)) . ') AND ' . $notRecordedCondition . '
-                 GROUP BY "version"."driveBlobId"'
-            );
-            foreach ($rows as $row) {
-                $versionIdsByBlobId[(int)$row['driveBlobId']] = (int)$row['versionId'];
-            }
+        $versionIdsByBlobId = $this->findUnrecordedBlobVersionIdsOfNodes($driveNodeIds);
+        if ($onlyBlobIds !== null) {
+            $versionIdsByBlobId = array_intersect_key($versionIdsByBlobId, array_flip(array_map('intval', $onlyBlobIds)));
         }
-        ksort($versionIdsByBlobId);
         // locked in the order of their ids (two moves never wait for each other in a circle), then read again: an
         // ingest that releases a blob without the scan checks where the blob is shown under the same lock
         // ({@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()}), so either this transaction sees its
@@ -1921,8 +2006,10 @@ class DriveNodesService extends EntitiesService
      * a scan record and a node shows it where scanning is required now
      * ({@see findNodeIdsShowingBlobWhereContentIsScanned()}), it goes back to PENDING and its ingest with the scan is
      * sent after the commit ({@see requeueUnscannedBlobsOfNodes()}). The blob's row is locked FOR UPDATE before the
-     * nodes are read: a move or a restore that changes where the blob is shown holds that lock until it commits, so the
-     * nodes read here are its committed ones, or it reads this release itself. Runs in a transaction of its own (a
+     * nodes are read, together with the other blobs without a scan record of the nodes showing it and in the order of
+     * their ids, as a move and a restore lock them (never the blob first): a move or a restore that changes where the
+     * blob is shown holds that lock until it commits, so the nodes read here are its committed ones, or it reads this
+     * release itself. Runs in a transaction of its own (a
      * savepoint inside an open one); without an open transaction the ingest is sent right after the commit.
      *
      * @return bool true when the blob was put back into the scan
@@ -1940,12 +2027,29 @@ class DriveNodesService extends EntitiesService
         return $isRequeued;
     }
 
-    /** {@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()} inside its transaction: the blob locked first */
+    /**
+     * {@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()} inside its transaction. The blob is never locked
+     * on its own before the others: the blob and every blob without a scan record of the nodes that show it are locked
+     * together in the order of their ids (the order of {@see requeueUnscannedBlobsOfNodes()}, which a move and a restore
+     * take), and only then are its state and the nodes showing it read. A blob those nodes gained after the lock (a new
+     * upload, a restored version) is left to its own check.
+     */
     protected function writeRequeueOfReleasedUnscannedBlob(int $driveBlobId): bool
     {
-        $lockedRow = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $lockedBlobIds = array_keys($this->findUnrecordedBlobVersionIdsOfNodes($this->findNodeIdsShowingBlob($driveBlobId)));
+        $lockedBlobIds[] = $driveBlobId;
+        $lockedBlobIds = array_values(array_unique($lockedBlobIds));
+        sort($lockedBlobIds);
+        foreach (array_chunk($lockedBlobIds, 500) as $driveBlobIdsChunk) {
+            $connection->fetchFirstColumn(
+                'SELECT "blob"."id" FROM "' . DBDriveBlobModel::getTableName() . '" "blob"
+                 WHERE "blob"."id" IN (' . implode(',', array_map('intval', $driveBlobIdsChunk)) . ') ORDER BY "blob"."id" FOR UPDATE OF "blob"'
+            );
+        }
+        $lockedRow = $connection->fetchAssociative(
             'SELECT "blob"."state", (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ') AS "isScanRecorded"
-             FROM "' . DBDriveBlobModel::getTableName() . '" "blob" WHERE "blob"."id" = :blobId FOR UPDATE',
+             FROM "' . DBDriveBlobModel::getTableName() . '" "blob" WHERE "blob"."id" = :blobId',
             ['blobId' => $driveBlobId]
         );
         if (!is_array($lockedRow) || $lockedRow['state'] !== DriveBlob::STATE_RELEASED || (bool)$lockedRow['isScanRecorded']) {
@@ -1955,7 +2059,50 @@ class DriveNodesService extends EntitiesService
         if ($scannedNodeIds === []) {
             return false;
         }
-        return in_array($driveBlobId, $this->requeueUnscannedBlobsOfNodes($scannedNodeIds), true);
+        return in_array($driveBlobId, $this->requeueUnscannedBlobsOfNodes($scannedNodeIds, $lockedBlobIds), true);
+    }
+
+    /**
+     * Every blob without a scan record (`scanLimitBytes` null, {@see DriveBlobsService::buildRecordedScanCondition()})
+     * of the versions of these nodes, in ANY state (a PENDING one may be released without the scan by an ingest that
+     * runs right now), with the first version on it; ordered by the blob's id. Reads, locks nothing.
+     *
+     * @param int[] $driveNodeIds
+     * @return int[] the version id by blob id
+     */
+    protected function findUnrecordedBlobVersionIdsOfNodes(array $driveNodeIds): array
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $blobTableName = DBDriveBlobModel::getTableName();
+        $notRecordedCondition = 'NOT (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ')';
+        $versionIdsByBlobId = [];
+        foreach (array_chunk(array_values(array_unique($driveNodeIds)), 500) as $driveNodeIdsChunk) {
+            $rows = $connection->fetchAllAssociative(
+                'SELECT "version"."driveBlobId", MIN("version"."id") AS "versionId" FROM "' . DBDriveFileVersionModel::getTableName() . '" "version"
+                    JOIN "' . $blobTableName . '" "blob" ON "blob"."id" = "version"."driveBlobId"
+                 WHERE "version"."driveNodeId" IN (' . implode(',', array_map('intval', $driveNodeIdsChunk)) . ') AND ' . $notRecordedCondition . '
+                 GROUP BY "version"."driveBlobId"'
+            );
+            foreach ($rows as $row) {
+                $versionIdsByBlobId[(int)$row['driveBlobId']] = (int)$row['versionId'];
+            }
+        }
+        ksort($versionIdsByBlobId);
+        return $versionIdsByBlobId;
+    }
+
+    /**
+     * The ids of the nodes a version not in the trash shows the blob in, wherever they lie (live or trashed nodes)
+     *
+     * @return int[]
+     */
+    protected function findNodeIdsShowingBlob(int $driveBlobId): array
+    {
+        return array_map('intval', EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
+            'SELECT DISTINCT "version"."driveNodeId" FROM "' . DBDriveFileVersionModel::getTableName() . '" "version"
+             WHERE "version"."driveBlobId" = :driveBlobId AND "version"."trashedAt" IS NULL',
+            ['driveBlobId' => $driveBlobId]
+        ));
     }
 
     /**

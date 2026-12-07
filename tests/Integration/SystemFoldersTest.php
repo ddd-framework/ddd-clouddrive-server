@@ -720,6 +720,131 @@ class SystemFoldersTest extends ServerApiTestCase
         }
     }
 
+    /**
+     * A restore locks like a move: its node rows, then the blobs without a scan record in the order of their ids, then
+     * the child count and the space row. Another process holds the blob as a move does (the blob first) and, once the
+     * restore waits for it, takes the space row as the move's counters and change event do. Had the restore taken the
+     * space row before the blob (as up to the knowledge pass of 0.5.1), PostgreSQL would fail one of them with
+     * "deadlock detected"; now the restore waits for the move's commit and then scans the blob.
+     */
+    public function testARestoreAndAMoveOverAnUnscannedBlobNeverDeadlock(): void
+    {
+        $this->assertRestoreWaitsForAMoveHoldingTheBlob(false);
+    }
+
+    /** {@see testARestoreAndAMoveOverAnUnscannedBlobNeverDeadlock()} for a bulk restore (G3): all node rows, then the blobs of all nodes, then the counters */
+    public function testABulkRestoreAndAMoveOverAnUnscannedBlobNeverDeadlock(): void
+    {
+        $this->assertRestoreWaitsForAMoveHoldingTheBlob(true);
+    }
+
+    /**
+     * The worker's check after a release without the scan never holds its own blob before the others: it locks the
+     * blob together with the other blobs without a scan record of the nodes showing it, in the order of their ids. Another
+     * process holds the lower blob (as a move over both does) and, once the check waits, takes the check's own blob.
+     * Had the check locked its blob first, the two would wait for each other in a circle.
+     */
+    public function testTheWorkersCheckLocksItsBlobInTheOrderOfTheOthers(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $first = $this->uploadFile((int)$space['id'], 'plan.txt', 'one', $writer)['driveNode'];
+        $second = $this->uploadFile((int)$space['id'], 'plan.txt', 'two-2', $writer, ['expectedLatestVersionId' => $first['latestVersionId']], 'second')['driveNode'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $lowerBlobId = (int)$connection->fetchOne('SELECT "driveBlobId" FROM "DriveFileVersions" WHERE "id" = ?', [(int)$first['latestVersionId']]);
+        $ownBlobId = (int)$connection->fetchOne('SELECT "driveBlobId" FROM "DriveFileVersions" WHERE "id" = ?', [(int)$second['latestVersionId']]);
+        $this->assertLessThan($ownBlobId, $lowerBlobId);
+        // both blobs of 0.4.0: released, nothing records their scan
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "scanLimitBytes" = NULL WHERE "id" IN (?, ?)', [$lowerBlobId, $ownBlobId]);
+
+        $lockHolder = $this->startBlobLockHolder($lowerBlobId, 'SELECT "id" FROM "DriveBlobs" WHERE "id" = :rowId FOR UPDATE', $ownBlobId);
+        $driveNodesService = static::getDriveNodesService();
+        $isRequeued = DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('test'), fn (): bool => $driveNodesService->requeueReleasedUnscannedBlobIfShownWhereContentIsScanned($ownBlobId));
+        $lockHolder->wait();
+        $this->assertSame(0, $lockHolder->getExitCode(), $lockHolder->getOutput() . $lockHolder->getErrorOutput());
+        $this->assertStringContainsString('COMMITTED', $lockHolder->getOutput());
+        $this->assertTrue($isRequeued, 'the file shows the blob outside work/: put back into the scan');
+        $this->assertNotNull($connection->fetchOne('SELECT "scanLimitBytes" FROM "DriveBlobs" WHERE "id" = ?', [$ownBlobId]), 'scanned (synchronous ingest in the suite)');
+    }
+
+    /** A folder with a file on a blob of 0.4.0 in the trash, restored (alone or in a bulk) while another process holds the blob */
+    protected function assertRestoreWaitsForAMoveHoldingTheBlob(bool $isBulk): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $loose = $this->uploadFile((int)$space['id'], 'loose.txt', 'a file of its own', $writer)['driveNode'];
+        $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'papers'], $writer, 'folder-papers'))['driveNode'];
+        $plain = $this->uploadFile((int)$space['id'], 'plain.txt', 'released by 0.4.0', $writer, ['folderNodeId' => $folder['id']], 'plain')['driveNode'];
+        $plainBlobId = $this->findBlobOfNode((int)$plain['id'])['id'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "scanLimitBytes" = NULL WHERE "id" = ?', [$plainBlobId]);
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $loose['id'] . '/trash', null, $writer, 'trash-loose')->getStatusCode());
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $folder['id'] . '/trash', null, $writer, 'trash-papers')->getStatusCode());
+
+        $lockHolder = $this->startBlobLockHolder($plainBlobId, 'UPDATE "DriveSpaces" SET "id" = "id" WHERE "id" = :rowId', (int)$space['id']);
+        $restore = $isBulk
+            // the file without a blob to scan first: a bulk that finished node by node would hold the space row by then
+            ? $this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/nodes/restore', ['driveNodeIds' => [$loose['id'], $folder['id']]], $writer, 'bulk-restore')
+            : $this->callApi('POST', '/api/drive/nodes/' . $folder['id'] . '/restore', null, $writer, 'restore-papers');
+        $lockHolder->wait();
+        $this->assertSame(0, $lockHolder->getExitCode(), $lockHolder->getOutput() . $lockHolder->getErrorOutput());
+        $this->assertStringContainsString('COMMITTED', $lockHolder->getOutput());
+        $this->assertSame(200, $restore->getStatusCode(), (string)$restore->getContent());
+        if ($isBulk) {
+            $this->assertSame(2, static::json($restore)['result']['processedCount'] ?? null, (string)$restore->getContent());
+        }
+        $this->assertTrue($this->findBlobOfNode((int)$plain['id'])['isScanRecorded'], 'restored where content is scanned: scanned');
+        $spaceRow = $connection->fetchAssociative('SELECT "fileCount", "folderCount" FROM "DriveSpaces" WHERE "id" = ?', [(int)$space['id']]);
+        $this->assertSame([$isBulk ? 2 : 1, 1], [(int)$spaceRow['fileCount'], (int)$spaceRow['folderCount']], 'the counters count what came back (the loose file only in the bulk)');
+    }
+
+    /**
+     * Another process (a plain PDO connection) that locks the blob's row FOR UPDATE in a transaction, waits until a
+     * backend of the test database waits for a lock (at most 30 s), then runs `$thenSql` with `:rowId` and commits.
+     * Prints `LOCKED` once it holds the blob and `COMMITTED` at the end; exit 1 on a database error (a deadlock).
+     */
+    protected function startBlobLockHolder(int $lockedBlobId, string $thenSql, int $thenRowId): Process
+    {
+        $script = <<<'PHP'
+            [, $dsn, $user, $password, $lockedBlobId, $thenSql, $thenRowId] = $argv;
+            try {
+                $pdo = new PDO($dsn, $user, $password, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                $pdo->beginTransaction();
+                $pdo->prepare('SELECT "id" FROM "DriveBlobs" WHERE "id" = ? FOR UPDATE')->execute([(int)$lockedBlobId]);
+                fwrite(STDOUT, "LOCKED\n");
+                $deadline = microtime(true) + 30;
+                $isOtherWaiting = false;
+                while (!$isOtherWaiting && microtime(true) < $deadline) {
+                    $isOtherWaiting = (int)$pdo->query('SELECT count(*) FROM pg_stat_activity WHERE "datname" = current_database() AND "wait_event_type" = \'Lock\' AND "pid" <> pg_backend_pid()')->fetchColumn() > 0;
+                    if (!$isOtherWaiting) {
+                        usleep(50000);
+                    }
+                }
+                if (!$isOtherWaiting) {
+                    fwrite(STDOUT, "NOBODY_WAITED\n");
+                }
+                $pdo->prepare($thenSql)->execute(['rowId' => (int)$thenRowId]);
+                $pdo->commit();
+                fwrite(STDOUT, "COMMITTED\n");
+            } catch (Throwable $throwable) {
+                fwrite(STDOUT, 'FAILED: ' . $throwable->getMessage() . "\n");
+                exit(1);
+            }
+            PHP;
+        $dsn = sprintf('pgsql:host=%s;port=%d;dbname=%s', $_ENV['DB_DEFAULT_DIRECT_HOST'], (int)$_ENV['DB_DEFAULT_DIRECT_PORT'], $_ENV['DB_DEFAULT_CONNECTION_DB_NAME']);
+        $lockHolder = new Process(
+            [PHP_BINARY, '-r', $script, '--', $dsn, $_ENV['DB_DEFAULT_CONNECTION_USER'], $_ENV['DB_DEFAULT_CONNECTION_PASSWORD'], (string)$lockedBlobId, $thenSql, (string)$thenRowId],
+            null,
+            null,
+            null,
+            60
+        );
+        $lockHolder->start();
+        $lockHolder->waitUntil(fn (string $type, string $output): bool => str_contains($lockHolder->getOutput(), 'LOCKED') || str_contains($lockHolder->getOutput(), 'FAILED'));
+        $this->assertStringContainsString('LOCKED', $lockHolder->getOutput(), $lockHolder->getErrorOutput());
+        return $lockHolder;
+    }
+
     /** `messenger:consume` of the ingest transport for one message, as its own process (a worker) */
     protected function startIngestWorker(): Process
     {

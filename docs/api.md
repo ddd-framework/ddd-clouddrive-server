@@ -709,9 +709,14 @@ or a rename / move of a folder to the root under that name).
   as `work (2)`, an ordinary folder: its whole subtree is unmarked (shown in lists, no expiry) and scanned. Like a move
   out, the restore has no size bound: one statement unmarks the subtree and every blob of it without a scan record is
   locked until the request commits; the ingests are sent after the commit. A version made current from the history
-  (D2) is not decided again: it was readable in the history already, the maintenance pass covers it. A move or
-  restore that runs at the same time as another one sharing a blob of 0.4.0 without a scan record can meet it in a
-  deadlock that PostgreSQL resolves by failing one of them; repeating it succeeds. The maintenance pass over released
+  (D2) is not decided again: it was readable in the history already, the maintenance pass covers it. A move and a
+  restore lock in one order: the node rows, then the blobs without a scan record in the order of their ids, then the
+  child counts and the space row; a bulk restore (G3) writes the node rows of all its nodes before it locks their
+  blobs in one pass, and the worker's check after a release without the scan locks its blob together with the other
+  blobs of the nodes showing it, in id order (never its own first). Two of them sharing a blob of 0.4.0 therefore wait
+  for each other instead of failing. A bulk move (G1) still moves node by node: its second node's blobs are locked
+  after the first node's child counts and space row, so it can meet a concurrent move or restore over a shared blob of
+  0.4.0 in a deadlock that PostgreSQL resolves by failing one of them (nothing half done); repeating it succeeds. The maintenance pass over released
   blobs without a scan record (`docs/operations.md` › Rollout) stays the backstop; with a scanner that reports no
   limit up front it does not run.
   **Content of a third party is always scanned:** a version with `isContentUntrusted` (F5 `fileWrite.isContentUntrusted`,

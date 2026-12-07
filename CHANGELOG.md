@@ -33,6 +33,12 @@
   trash kept out of the maintenance's pass); a restore into `work/` changes nothing. A version restored from the trash
   (D7) is scanned when its blob has no scan record and a node shows it where scanning is required. Until the scan
   released it, such a file answers as scan pending. `docs/api.md` 4.13 "Restore".
+- **Fixed: a restore and a move over a shared blob without a scan record no longer deadlock.** A restore (C13, G3) now
+  locks in the order of a move: the node rows, then the blobs without a scan record in id order, then the child count
+  and the space row (before, it took the space row first); a bulk restore writes the node rows of all its nodes before
+  it locks their blobs in one pass. The worker's check after a release without the scan (also after D7) locks its blob
+  together with the other blobs of the nodes showing it in id order instead of its own first. A bulk move (G1) still
+  moves node by node (`docs/api.md` 4.13 "Restore").
 - **Added: the index `DriveBlobs (state, scanLimitBytes, id)`** for the maintenance's pass over RELEASED blobs without
   a scan record (`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`, 200 per run, compare and set from
   RELEASED), declared on the server's `DriveBlob` with `#[DatabaseIndex]`. A composite index: the framework declares
