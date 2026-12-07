@@ -550,8 +550,29 @@ class DriveNodesService extends EntitiesService
         $this->markRestored($driveNode, (int)$driveNode->id, $restoredName, $restoredCounts);
         $this->adjustChildCount((int)$driveNode->parentNodeId, 1);
         $this->getDriveSpacesService()->adjustCounters((int)$driveNode->driveSpaceId, $restoredCounts->fileCount, $restoredCounts->folderCount);
+        $this->applyScanDecisionToRestoredNode($driveNode, $parentNode);
         $this->getDriveChangesService()->recordChange($driveNode, DriveChangeEvent::EVENT_RESTORED, path: $this->buildPath($driveNode), workingCopyKey: $workingCopyKey);
         return $driveNode;
+    }
+
+    /**
+     * The scan decision of an ingest, applied to a node that came back from the trash, as a move applies it: restored
+     * out of its system folder (to the root, because that folder is in the trash) it loses `isSystem` with its subtree
+     * and what has no scan record is scanned ({@see unmarkSubtreeLeavingSystemFolder()}); restored where content is
+     * scanned (an ordinary folder, `.agent/`) every blob of its subtree without a scan record is scanned
+     * ({@see requeueUnscannedBlobsOfNodes()}: a blob of 0.4.0 the trash kept out of the maintenance's pass); restored
+     * into a system folder without the scan (`work/`) nothing changes. The ingest is sent after the commit.
+     */
+    protected function applyScanDecisionToRestoredNode(DriveNode $driveNode, ?DriveNode $parentNode): void
+    {
+        $isSystemTarget = $parentNode instanceof DriveNode && $this->isSystemLocation($parentNode, (string)$driveNode->name, $driveNode->isFolder());
+        if ((bool)$driveNode->isSystem && !$isSystemTarget) {
+            $this->unmarkSubtreeLeavingSystemFolder($driveNode);
+            return;
+        }
+        if ($this->isContentScannedAt($driveNode)) {
+            $this->requeueUnscannedBlobsOfNodes($this->findSubtreeNodeIds($driveNode));
+        }
     }
 
     /** The name, or `name (2).ext`, `name (3).ext` … when it is taken in the folder */
@@ -1825,7 +1846,9 @@ class DriveNodesService extends EntitiesService
      * version per blob; the release of a blob serves every version on it). A blob another node still shows is
      * unreadable there too until the scan released it. The state change belongs to the caller's transaction; the
      * ingest is sent after the commit ({@see DriveAfterCommitService}): a failed send leaves the blob PENDING for the
-     * maintenance's lost-ingest pass, and a rolled back move sends nothing.
+     * maintenance's lost-ingest pass, and a rolled back move sends nothing. Every blob of these nodes without a scan
+     * record (also a PENDING one) is locked FOR UPDATE until the caller's transaction ends, the lock an ingest takes
+     * before it checks a release without the scan ({@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()}).
      *
      * @param int[] $driveNodeIds
      * @return int[] the ids of the blobs put back into the scan
@@ -1838,23 +1861,42 @@ class DriveNodesService extends EntitiesService
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $blobTableName = DBDriveBlobModel::getTableName();
         $versionTableName = DBDriveFileVersionModel::getTableName();
+        $notRecordedCondition = 'NOT (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ')';
+        // every blob of these nodes without a scan record, in ANY state: a PENDING one may be released without the scan
+        // by an ingest that runs right now
         $versionIdsByBlobId = [];
         foreach (array_chunk(array_values(array_unique($driveNodeIds)), 500) as $driveNodeIdsChunk) {
             $rows = $connection->fetchAllAssociative(
                 'SELECT "version"."driveBlobId", MIN("version"."id") AS "versionId" FROM "' . $versionTableName . '" "version"
                     JOIN "' . $blobTableName . '" "blob" ON "blob"."id" = "version"."driveBlobId"
-                 WHERE "version"."driveNodeId" IN (' . implode(',', array_map('intval', $driveNodeIdsChunk)) . ')
-                    AND "blob"."state" = :releasedState AND NOT (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ')
-                 GROUP BY "version"."driveBlobId"',
-                ['releasedState' => DriveBlob::STATE_RELEASED]
+                 WHERE "version"."driveNodeId" IN (' . implode(',', array_map('intval', $driveNodeIdsChunk)) . ') AND ' . $notRecordedCondition . '
+                 GROUP BY "version"."driveBlobId"'
             );
             foreach ($rows as $row) {
                 $versionIdsByBlobId[(int)$row['driveBlobId']] = (int)$row['versionId'];
             }
         }
+        ksort($versionIdsByBlobId);
+        // locked in the order of their ids (two moves never wait for each other in a circle), then read again: an
+        // ingest that releases a blob without the scan checks where the blob is shown under the same lock
+        // ({@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()}), so either this transaction sees its
+        // release, or the ingest sees this transaction's committed move — never neither (write skew)
+        $releasedBlobIds = [];
+        foreach (array_chunk(array_keys($versionIdsByBlobId), 500) as $driveBlobIdsChunk) {
+            $lockedRows = $connection->fetchAllAssociative(
+                'SELECT "blob"."id", "blob"."state" FROM "' . $blobTableName . '" "blob"
+                 WHERE "blob"."id" IN (' . implode(',', array_map('intval', $driveBlobIdsChunk)) . ') AND ' . $notRecordedCondition . '
+                 ORDER BY "blob"."id" FOR UPDATE OF "blob"'
+            );
+            foreach ($lockedRows as $lockedRow) {
+                if ($lockedRow['state'] === DriveBlob::STATE_RELEASED) {
+                    $releasedBlobIds[(int)$lockedRow['id']] = (int)$lockedRow['id'];
+                }
+            }
+        }
         $requeuedBlobIds = [];
         $requeuedVersionIds = [];
-        foreach ($versionIdsByBlobId as $driveBlobId => $driveFileVersionId) {
+        foreach (array_intersect_key($versionIdsByBlobId, $releasedBlobIds) as $driveBlobId => $driveFileVersionId) {
             // compare and set: a blob another process changed meanwhile is left to it; `updated` starts the wait the
             // lost-ingest pass measures
             $changedRows = $connection->executeStatement(
@@ -1872,6 +1914,48 @@ class DriveNodesService extends EntitiesService
             $this->getDriveBlobsService()->getDriveAfterCommitService()->runAfterCommit($this->sendIngestOfRequeuedVersions(...), $requeuedVersionIds);
         }
         return $requeuedBlobIds;
+    }
+
+    /**
+     * The check after a release without the scan, and after a restore of a version: when the blob is RELEASED without
+     * a scan record and a node shows it where scanning is required now
+     * ({@see findNodeIdsShowingBlobWhereContentIsScanned()}), it goes back to PENDING and its ingest with the scan is
+     * sent after the commit ({@see requeueUnscannedBlobsOfNodes()}). The blob's row is locked FOR UPDATE before the
+     * nodes are read: a move or a restore that changes where the blob is shown holds that lock until it commits, so the
+     * nodes read here are its committed ones, or it reads this release itself. Runs in a transaction of its own (a
+     * savepoint inside an open one); without an open transaction the ingest is sent right after the commit.
+     *
+     * @return bool true when the blob was put back into the scan
+     */
+    public function requeueReleasedUnscannedBlobIfShownWhereContentIsScanned(int $driveBlobId): bool
+    {
+        if ($this->getDriveBlobsService()->isScanSwitchedOff()) {
+            return false;
+        }
+        $isOutermostTransaction = !EntityManagerFactory::getInstance()->getConnection()->isTransactionActive();
+        $isRequeued = (bool)$this->getDriveTransactionsService()->runInTransaction($this->writeRequeueOfReleasedUnscannedBlob(...), $driveBlobId);
+        if ($isOutermostTransaction) {
+            $this->getDriveBlobsService()->getDriveAfterCommitService()->runPending();
+        }
+        return $isRequeued;
+    }
+
+    /** {@see requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()} inside its transaction: the blob locked first */
+    protected function writeRequeueOfReleasedUnscannedBlob(int $driveBlobId): bool
+    {
+        $lockedRow = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+            'SELECT "blob"."state", (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ') AS "isScanRecorded"
+             FROM "' . DBDriveBlobModel::getTableName() . '" "blob" WHERE "blob"."id" = :blobId FOR UPDATE',
+            ['blobId' => $driveBlobId]
+        );
+        if (!is_array($lockedRow) || $lockedRow['state'] !== DriveBlob::STATE_RELEASED || (bool)$lockedRow['isScanRecorded']) {
+            return false;
+        }
+        $scannedNodeIds = $this->findNodeIdsShowingBlobWhereContentIsScanned($driveBlobId);
+        if ($scannedNodeIds === []) {
+            return false;
+        }
+        return in_array($driveBlobId, $this->requeueUnscannedBlobsOfNodes($scannedNodeIds), true);
     }
 
     /**

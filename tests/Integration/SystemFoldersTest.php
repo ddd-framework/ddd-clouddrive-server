@@ -23,7 +23,10 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\FailingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\LimitReportingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
+use Symfony\Component\Process\Process;
 
 /**
  * System folders (`systemFolders`: `work` 7 days unscanned, `.agent` no expiry scanned): `includeSystem` of the
@@ -559,6 +562,169 @@ class SystemFoldersTest extends ServerApiTestCase
         EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "DriveBlobs" SET "updated" = NOW() - INTERVAL \'1 hour\' WHERE "id" = ?', [$scratchBlob['id']]);
         $resultLines = implode("\n", static::getDriveMaintenanceService()->reingestStaleVersions(false));
         $this->assertStringContainsString('dispatched the ingest of version', $resultLines);
+    }
+
+    /**
+     * The write skew of a move out: a blob of 0.4.0 shared by two files in `work/`; the worker ingests it for one of
+     * them without the scan while the other is moved out. The move reads the blob as PENDING (nothing to put back),
+     * the worker reads both files as still in `work/` (no scan) and releases: neither sees the other's write, and the
+     * moved file would show an unscanned blob outside `work/`. The move locks the rows of its blobs without a scan
+     * record (also a PENDING one) and the worker's check after a release without the scan takes the same lock: the
+     * worker (its own process) waits for the move's commit, then sees the moved file and puts the blob back into the scan.
+     * The move is held at the moment it decided what to put back (before its change event, whose lock of the space row
+     * would otherwise make the worker wait as well, but only for the rest of the move: the window between the two).
+     */
+    public function testAMoveOutCommittingWhileTheWorkerReleasesNeverLeavesTheBlobUnscanned(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $writeResult = $this->writeIntoFolderWithAsynchronousIngest((int)$space['id'], (int)$workFolder['id'], 'scratch.txt', 'the shared bytes of 0.4.0');
+        $this->assertFalse($this->findQueuedIngestMessage((int)$writeResult->driveFileVersion->id)->isScanned, 'the write in work/ asked for no scan');
+        $sharedBlobId = (int)$writeResult->driveFileVersion->driveBlobId;
+        $other = $this->uploadFile((int)$space['id'], 'other.txt', 'another scratch file', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        // as 0.4.0's dedup left it: the other file of work/ shows the same (not yet ingested) blob
+        $connection->executeStatement('UPDATE "DriveFileVersions" SET "driveBlobId" = ? WHERE "driveNodeId" = ?', [$sharedBlobId, (int)$other['id']]);
+        $driveNodesService = static::getDriveNodesService();
+        $observerConnection = static::createDirectConnection();
+        $worker = null;
+
+        $connection->beginTransaction();
+        try {
+            // the move up to its decision what goes back into the scan (`writeMovedNode()`: the node, then the unmark)
+            $connection->executeStatement('UPDATE "DriveNodes" SET "parentNodeId" = ? WHERE "id" = ?', [(int)$space['rootNodeId'], (int)$other['id']]);
+            $otherNode = $driveNodesService->find((int)$other['id'], false);
+            $this->assertInstanceOf(DriveNode::class, $otherNode);
+            $driveNodesService->unmarkSubtreeLeavingSystemFolder($otherNode);
+            $this->assertSame('PENDING', $this->findBlobOfNode((int)$other['id'])['state'], 'the move found the blob PENDING: nothing to put back');
+            $worker = $this->startIngestWorker();
+            $this->assertTrue(static::waitForABackendWaitingForALock($observerConnection, $worker), 'the worker\'s release waits for the move\'s lock of the blob: ' . $worker->getOutput() . $worker->getErrorOutput());
+        } finally {
+            $connection->commit();
+            static::getDriveAfterCommitService()->runPending();
+            $observerConnection->close();
+        }
+        $worker->wait();
+        $this->assertSame(0, $worker->getExitCode(), $worker->getOutput() . $worker->getErrorOutput());
+        $sharedBlob = $this->findBlobOfNode((int)$other['id']);
+        $this->assertSame($sharedBlobId, $sharedBlob['id']);
+        $this->assertFalse($sharedBlob['state'] === 'RELEASED' && !$sharedBlob['isScanRecorded'], 'never readable unscanned outside work/');
+        $this->assertSame('PENDING', $sharedBlob['state'], 'the worker\'s check put it back into the scan');
+        $otherVersionId = (int)$connection->fetchOne('SELECT "latestVersionId" FROM "DriveNodes" WHERE "id" = ?', [(int)$other['id']]);
+        $this->assertTrue($this->findQueuedIngestMessage($otherVersionId)->isScanned, 'its ingest with the scan (by the moved file\'s version) waits in the queue');
+    }
+
+    public function testAFileOfWorkRestoredToTheRootLeavesTheSystemFolderAndIsScanned(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $scratch = $this->uploadFile((int)$space['id'], 'scratch.txt', 'scratch of the agent', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $this->assertFalse($this->findBlobOfNode((int)$scratch['id'])['isScanRecorded']);
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $scratch['id'] . '/trash', null, $writer, 'trash-scratch')->getStatusCode());
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $workFolder['id'] . '/trash', null, $writer, 'trash-work')->getStatusCode());
+
+        $restore = $this->callApi('POST', '/api/drive/nodes/' . $scratch['id'] . '/restore', null, $writer, 'restore-scratch');
+        $this->assertSame(200, $restore->getStatusCode(), (string)$restore->getContent());
+        $restored = static::json($restore)['driveNode'];
+        $this->assertSame((int)$space['rootNodeId'], (int)$restored['parentNodeId'], 'its folder is in the trash: restored to the root');
+        $this->assertFalse($restored['isSystem'], 'out of its system folder: an ordinary file');
+        $this->assertNull($restored['expiresAt'] ?? null);
+        $this->assertTrue($this->findBlobOfNode((int)$scratch['id'])['isScanRecorded'], 'scanned like after a move out (synchronous ingest in the suite)');
+    }
+
+    public function testARestoreScansABlobWithoutAScanRecordWhereContentIsScannedAndLeavesWorkAlone(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'papers'], $writer, 'folder-papers'))['driveNode'];
+        $plain = $this->uploadFile((int)$space['id'], 'plain.txt', 'released by 0.4.0', $writer, ['folderNodeId' => $folder['id']])['driveNode'];
+        $scratch = $this->uploadFile((int)$space['id'], 'scratch.txt', 'scratch of the agent', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        // a blob of 0.4.0: released, nothing records its scan; the trash keeps it out of the maintenance's pass
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "scanLimitBytes" = NULL WHERE "id" = ?', [$this->findBlobOfNode((int)$plain['id'])['id']]);
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $folder['id'] . '/trash', null, $writer, 'trash-papers')->getStatusCode());
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $scratch['id'] . '/trash', null, $writer, 'trash-scratch')->getStatusCode());
+        $this->assertSame([], static::getDriveMaintenanceService()->scanReleasedBlobsWithoutScanRecord(true), 'in the trash: no live node shows it');
+
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $folder['id'] . '/restore', null, $writer, 'restore-papers')->getStatusCode());
+        $this->assertTrue($this->findBlobOfNode((int)$plain['id'])['isScanRecorded'], 'restored with its folder where content is scanned: scanned');
+        $restoredScratch = static::json($this->callApi('POST', '/api/drive/nodes/' . $scratch['id'] . '/restore', null, $writer, 'restore-scratch'))['driveNode'];
+        $this->assertTrue($restoredScratch['isSystem'], 'back in work/');
+        $scratchBlob = $this->findBlobOfNode((int)$scratch['id']);
+        $this->assertSame('RELEASED', $scratchBlob['state']);
+        $this->assertFalse($scratchBlob['isScanRecorded'], 'work/ without the scan: unchanged');
+    }
+
+    public function testAVersionRestoredFromTheTrashIsScannedWhenItsBlobHasNoScanRecord(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $first = $this->uploadFile((int)$space['id'], 'plan.txt', 'one', $writer)['driveNode'];
+        $second = $this->uploadFile((int)$space['id'], 'plan.txt', 'two-2', $writer, ['expectedLatestVersionId' => $first['latestVersionId']], 'second')['driveNode'];
+        $third = $this->uploadFile((int)$space['id'], 'plan.txt', 'three-3', $writer, ['expectedLatestVersionId' => $second['latestVersionId']], 'third')['driveNode'];
+        $middleVersionId = (int)$second['latestVersionId'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $middleBlobId = (int)$connection->fetchOne('SELECT "driveBlobId" FROM "DriveFileVersions" WHERE "id" = ?', [$middleVersionId]);
+        $trash = $this->callApi('POST', '/api/drive/nodes/' . $third['id'] . '/versions/' . $middleVersionId . '/trash', null, $writer, 'trash-v2');
+        $this->assertSame(200, $trash->getStatusCode(), (string)$trash->getContent());
+        // a blob of 0.4.0 that only the trashed version shows
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "scanLimitBytes" = NULL WHERE "id" = ?', [$middleBlobId]);
+
+        $restore = $this->callApi('POST', '/api/drive/nodes/' . $third['id'] . '/versions/' . $middleVersionId . '/trash/restore', null, $writer, 'untrash-v2');
+        $this->assertSame(200, $restore->getStatusCode(), (string)$restore->getContent());
+        $this->assertNotNull($connection->fetchOne('SELECT "scanLimitBytes" FROM "DriveBlobs" WHERE "id" = ?', [$middleBlobId]), 'scanned on its way back into the history');
+    }
+
+    /** `messenger:consume` of the ingest transport for one message, as its own process (a worker) */
+    protected function startIngestWorker(): Process
+    {
+        $environment = ['CLOUDDRIVE_ASYNC_INGEST' => '1'];
+        foreach ($_ENV as $variableName => $value) {
+            if (is_string($value)) {
+                $environment[$variableName] ??= $value;
+            }
+        }
+        $worker = new Process(
+            [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', 'messenger:consume', DriveIngestVersionHandler::TRANSPORT, '--limit=1', '--time-limit=60', '--no-ansi'],
+            null,
+            $environment,
+            null,
+            120
+        );
+        $worker->start();
+        return $worker;
+    }
+
+    /** True once another backend of the test database waits for a lock; false when the worker ended first or after 60 s */
+    protected static function waitForABackendWaitingForALock(Connection $observerConnection, Process $worker): bool
+    {
+        $deadline = microtime(true) + 60;
+        while (microtime(true) < $deadline && $worker->isRunning()) {
+            $waitingCount = (int)$observerConnection->fetchOne(
+                'SELECT count(*) FROM pg_stat_activity WHERE "datname" = current_database() AND "wait_event_type" = \'Lock\' AND "pid" <> pg_backend_pid()'
+            );
+            if ($waitingCount > 0) {
+                return true;
+            }
+            usleep(100000);
+        }
+        return false;
+    }
+
+    /** A connection of its own to the test database (another backend than the kernel's) */
+    protected static function createDirectConnection(): Connection
+    {
+        return DriverManager::getConnection([
+            'driver' => 'pdo_pgsql',
+            'host' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
+            'port' => (int)$_ENV['DB_DEFAULT_DIRECT_PORT'],
+            'dbname' => $_ENV['DB_DEFAULT_CONNECTION_DB_NAME'],
+            'user' => $_ENV['DB_DEFAULT_CONNECTION_USER'],
+            'password' => $_ENV['DB_DEFAULT_CONNECTION_PASSWORD'],
+        ]);
     }
 
     /**
