@@ -678,6 +678,48 @@ class SystemFoldersTest extends ServerApiTestCase
         $this->assertNotNull($connection->fetchOne('SELECT "scanLimitBytes" FROM "DriveBlobs" WHERE "id" = ?', [$middleBlobId]), 'scanned on its way back into the history');
     }
 
+    /**
+     * The maintenance's pass over released blobs without a scan record (200 per run, oldest first) has its index
+     * `(state, scanLimitBytes, id)`, which the pass's condition uses; the pass works the same before the index exists.
+     */
+    public function testTheUnrecordedBlobPassHasItsIndexAndWorksWithoutIt(): void
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $indexRow = $connection->fetchAssociative(
+            'SELECT "indexname", "indexdef" FROM pg_indexes WHERE "tablename" = \'DriveBlobs\' AND "indexdef" LIKE \'%(state, "scanLimitBytes", id)%\''
+        );
+        $this->assertIsArray($indexRow, 'the index is part of the schema');
+        $connection->beginTransaction();
+        try {
+            // on the near-empty table of the suite the planner would pick any index on `state`: those are left out
+            // for this plan (dropped inside the transaction, rolled back)
+            foreach (['DriveBlobs_idx_state', 'DriveBlobs_idx_sta_exp'] as $otherIndexName) {
+                $connection->executeStatement('DROP INDEX IF EXISTS "' . $otherIndexName . '"');
+            }
+            $connection->executeStatement('SET LOCAL enable_seqscan = off');
+            $plan = implode("\n", $connection->fetchFirstColumn(
+                'EXPLAIN SELECT "blob"."id" FROM "DriveBlobs" "blob" WHERE "blob"."state" = \'RELEASED\' AND NOT ("blob"."scanLimitBytes" IS NOT NULL) ORDER BY "blob"."id" LIMIT 200'
+            ));
+        } finally {
+            $connection->rollBack();
+        }
+        $this->assertStringContainsString((string)$indexRow['indexname'], $plan, 'the pass\'s condition is served by the index');
+        $this->assertMatchesRegularExpression('/Index Cond: .*"scanLimitBytes" IS NULL/', $plan, 'NOT (… IS NOT NULL) is an index condition, not a filter');
+
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $plain = $this->uploadFile((int)$space['id'], 'plain.txt', 'released by 0.4.0', $writer)['driveNode'];
+        $plainBlob = $this->findBlobOfNode((int)$plain['id']);
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "scanLimitBytes" = NULL WHERE "id" = ?', [$plainBlob['id']]);
+        $connection->executeStatement('DROP INDEX "' . $indexRow['indexname'] . '"');
+        try {
+            $runLines = implode("\n", static::getDriveMaintenanceService()->scanReleasedBlobsWithoutScanRecord(false));
+            $this->assertStringContainsString(sprintf('put blob %d of space %d back into the scan', $plainBlob['id'], $space['id']), $runLines, 'before the schema apply created the index');
+        } finally {
+            $connection->executeStatement((string)$indexRow['indexdef']);
+        }
+    }
+
     /** `messenger:consume` of the ingest transport for one message, as its own process (a worker) */
     protected function startIngestWorker(): Process
     {

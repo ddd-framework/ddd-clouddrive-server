@@ -23,9 +23,13 @@ use Symfony\Component\Validator\Constraints\Length;
  * server code never uses `new`. One column is the server's own: `uploadAttemptsSweepAfter`; the picture facts
  * (`imageWidth`, `imageHeight`, `aiImageKind`) are repeated from the client class. Whether a released blob was scanned
  * is read from `scanLimitBytes` (the record of its scan; null = no scan recorded), see
- * {@see \DDD\Domain\CloudDrive\Services\Server\DriveBlobsService::buildRecordedScanCondition()}.
+ * {@see \DDD\Domain\CloudDrive\Services\Server\DriveBlobsService::buildRecordedScanCondition()}. The index over
+ * `(state, scanLimitBytes, id)` serves the maintenance's pass over RELEASED blobs without a scan record, oldest first
+ * ({@see \DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()}); the
+ * framework has no partial index on both databases, so it is a composite one. The pass works without it (slower).
  */
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_UNIQUE, indexColumns: ['storageKey'])]
+#[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['state', 'scanLimitBytes', 'id'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'sha256'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['state', 'expiresAt'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'idempotencyKey'])]
