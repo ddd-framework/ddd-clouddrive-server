@@ -253,7 +253,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | C10 | `POST /nodes/{driveNodeId}/move` | U/S, W | `DriveNodeMoveRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400; 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (node or target folder held) |
 | C11 | `POST /nodes/{driveNodeId}/metadata` | U/S, W | `DriveNodeMetadataRequestDto` → `DriveNodeGetResponseDto` | yes | 404 |
 | C12 | `POST /nodes/{driveNodeId}/trash` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 root; 409 `NODE_LOCKED_BY_TRANSFER` |
-| C13 | `POST /nodes/{driveNodeId}/restore` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 name taken |
+| C13 | `POST /nodes/{driveNodeId}/restore` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 name taken; content without a scan record is scanned where the restored node lies (4.13 "Restore") |
 | C14 | `GET /nodes/{driveNodeId}/events` | U/S, R | `DriveNodeEventsGetRequestDto` → `DriveChangeEventsGetResponseDto` | – | `actorName` / `onBehalfOfName` empty, the client fills them |
 | C15 | `POST /nodes/{driveNodeId}/hostEvents` | U/S, R | `DriveHostEventRequestDto` → `DriveHostEventResponseDto` | yes | 400 type is a drive type (`DRIVE_EVENT_TYPES`) |
 | C16 | `POST /cards` | U/S | `DriveFileCardsRequestDto` → `DriveFileCardsResponseDto` | – | ≤ 100 references; `inlineUrl`, `downloadUrl`, `thumbnailUrl`, `adminLink` empty: the client mints host URLs; each card names its folder (`parentNodeId`) and a picture's AI mark (`aiImageKind`) |
@@ -272,7 +272,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | D4 | `GET /nodes/{driveNodeId}/bytes` | U/S, R | `DriveNodeBytesGetRequestDto` → `application/octet-stream` | – | released current or named version, at most `maxBytes`; 404 not released; 404 `CONTENT_TOO_LARGE` (larger than `maxBytes`, nothing read); 404 `CONTENT_OBJECT_MISSING` (the released blob has no object in the store: a restore or an object import that has not reached it); records READ_BY_AGENT when `recordsAgentRead`, never under a READ_ONLY credential (it writes nothing) |
 | D5 | `POST /versions/query` | U/S, R | `DriveVersionsQueryRequestDto` → `DriveFileVersionStatesResponseDto` | – | versions by id (≤ 500) across nodes and spaces, each with `driveNodeId`, `blobState`, `blobStateReasonCode`, `blobCreatedAt`; versions of spaces the caller cannot read are left out; optional `driveSpaceId` narrows |
 | D6 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/trash` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveFileVersionsGetResponseDto` | yes | an older version into the trash on its own (the file's history without it is the answer); 400 `VERSION_IS_CURRENT` / `VERSION_IS_LATEST` / `VERSION_IS_PENDING` (newer than the shown version, still to be released); 409 `NODE_LOCKED_BY_TRANSFER`; compare and set (a version that became current, newest or pending meanwhile is refused with that reason); a trashed version never becomes the shown one on release; a trashed version again changes nothing; VERSION_TRASHED |
-| D7 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/trash/restore` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveFileVersionsGetResponseDto` | yes | back into the history under its number, never as the current version (D2 makes it current afterwards); VERSION_RESTORED |
+| D7 | `POST /nodes/{driveNodeId}/versions/{driveFileVersionId}/trash/restore` | U/S, W | `DriveVersionRestoreRequestDto` → `DriveFileVersionsGetResponseDto` | yes | back into the history under its number, never as the current version (D2 makes it current afterwards); VERSION_RESTORED; a blob without a scan record is scanned where the file lies (4.13 "Restore") |
 | D8 | `GET /spaces/{driveSpaceId}/trash/versions` | U/S, R | `DriveTrashGetRequestDto` → `DriveTrashedVersionsGetResponseDto` | – | versions of live files in the trash on their own, most recently trashed first: file name and path, version number and date, `trashedByPrincipalKey`, `purgeAfter` (trash retention of the space); offset pages, `nextCursor` only when a next entry exists |
 | D9 | `POST /spaces/{driveSpaceId}/versions/purge` | U/S, M or W + `canEmptyTrash` (4.12) | `DriveVersionsBulkRequestDto` → `DriveNodesBulkResponseDto` | yes | ≤ 200 trashed versions for good (`versionCount`; `skipped` carries version ids: NOT_FOUND, NOT_TRASHED); the space's unreferenced blobs are swept at once (quota free); VERSION_PURGED each |
 
@@ -695,13 +695,18 @@ or a rename / move of a folder to the root under that name).
   lies where scanning is required at that moment (`DriveNodesService::findNodeIdsShowingBlobWhereContentIsScanned()`):
   a file moved out of `work/` while its ingest waited in the queue is scanned, and so is a blob of 0.4.0 that `work/`
   shares with an ordinary folder. A release without the scan that a move out overtook while it ran is put back into
-  the scan right after it. Not covered by the ingest, left to `app:drive:maintain` (its pass over released blobs
-  without a scan record, `docs/operations.md` › Rollout; until that run the file is readable without a scan): a move
-  out whose transaction commits only after the worker released the blob and checked again (the move read the blob as
-  PENDING, the worker read the node as still in `work/`; with the move inside a request's transaction the window lasts
-  until that request ends); a file of `work/` restored to the root because its folder is in the trash (it keeps
-  `isSystem`); a trashed file or version outside `work/` that shows a blob of 0.4.0 and is restored. With a scanner that
-  reports no limit up front the maintenance pass does not run.
+  the scan right after it, under the lock of the blob's row
+  (`DriveNodesService::requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()`): a move locks every blob of the moved
+  nodes that has no scan record, also a PENDING one, until it commits (`requeueUnscannedBlobsOfNodes()`), so either the
+  move sees the release and puts the blob back, or the worker's check waits for the move's commit and sees where the
+  node lies now (before 0.5.1 a move that committed after that check left the blob released without a scan).
+  **Restore:** a node restored from the trash is decided like a move: restored to the root because its system folder is
+  in the trash, it loses `isSystem` with its subtree and what has no scan record is scanned; restored where content is
+  scanned, every blob of its subtree without a scan record is scanned (a blob of 0.4.0 the trash kept from the
+  maintenance's pass); restored into `work/`, nothing changes. A version restored from the trash (D7) is scanned when
+  its blob has no scan record and a node shows it where scanning is required. Until such a scan released it, the file
+  answers as scan pending. The maintenance pass over released blobs without a scan record (`docs/operations.md` ›
+  Rollout) stays the backstop; with a scanner that reports no limit up front it does not run.
   **Content of a third party is always scanned:** a version with `isContentUntrusted` (F5 `fileWrite.isContentUntrusted`,
   sent by the client's browser file sink with every web download; every file of a shared space) goes through the scan
   in every folder, also in `work/`, below a folder removed from `systemFolders`, or where a client with stale settings

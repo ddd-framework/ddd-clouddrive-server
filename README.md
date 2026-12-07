@@ -60,7 +60,8 @@ until it exists every list answers 500; from 0.3.0 every version read and write 
 `DriveFileVersions.trashedAt` / `trashedByPrincipalKey` that the apply adds; from 0.4.0 every ingest and file write
 sets the picture facts `imageWidth`, `imageHeight`, `aiImageKind` of `DriveBlobs` and `DriveNodes`. 0.5.0 changes no
 table (its image runs before the apply; on a database of an unreleased 0.5.0 build the apply drops the withdrawn
-column `DriveBlobs.isScanSkipped`). Before 0.5.0 also every host on client 0.15.0 or later, and a
+column `DriveBlobs.isScanSkipped`); 0.5.1 adds the index `DriveBlobs (state, scanLimitBytes, id)` (the code runs before
+it exists). Before 0.5.0 also every host on client 0.15.0 or later, and a
 person's root folder named `work` or `.agent` renamed (the maintenance makes it a hidden system folder). [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, credentials, context keys, token secret, clamd, trusted proxies) and

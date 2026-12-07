@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade (host steps)
+
+1. **Index (additive):** `app:drive:schema:apply --dryRun`, then `app:drive:schema:apply`, with the new image (direct
+   host, database owner). It creates the index `DriveBlobs (state, scanLimitBytes, id)` (`DriveBlobs_idx_sta_sca_id`);
+   `php app/bin/console app:entity:show-sql DriveBlob` prints its DDL. The code does not need it: the image may run
+   before the apply (the maintenance's pass over blobs without a scan record is only slower on a large table until
+   then), so the order of apply and switch is free this time. No other table changes; no migration.
+2. Switch the deployments. Nothing else to do for hosts or clients; no API shape changes.
+
+**Going back to 0.5.0** needs no schema step (0.5.0 ignores the index).
+
+### Changes
+
+- **Fixed: a move out of a system folder can no longer skip the scan decided at ingest (write skew).** The move read a
+  blob as PENDING and put nothing back, while the worker, ingesting the blob for another file in `work/`, read the
+  moved file as still in `work/`, released without the scan and checked again before the move committed: the moved file
+  showed an unscanned blob until the next maintenance run. The move now locks every blob of the moved nodes without a
+  scan record FOR UPDATE, also a PENDING one, in id order until it commits (`DriveNodesService::requeueUnscannedBlobsOfNodes()`),
+  and the worker's check after a release without the scan takes the same row lock before it reads where the blob is
+  shown (`DriveNodesService::requeueReleasedUnscannedBlobIfShownWhereContentIsScanned()`): either the move sees the
+  release and puts the blob back, or the check waits for the move's commit and puts it back itself. The blob's existing
+  `FOR UPDATE` pattern, no new lock kind.
+- **Fixed: a restore from the trash runs through the scan decision of an ingest.** A file of `work/` restored to the
+  root because its folder is in the trash kept `isSystem` and its unscanned blob; it now leaves the system folder like
+  a move out (unmarked with its subtree, `expiresAt` cleared, what has no scan record scanned). A node restored where
+  content is scanned (C13, G3) puts every blob of its subtree without a scan record into the scan (a blob of 0.4.0 the
+  trash kept out of the maintenance's pass); a restore into `work/` changes nothing. A version restored from the trash
+  (D7) is scanned when its blob has no scan record and a node shows it where scanning is required. Until the scan
+  released it, such a file answers as scan pending. `docs/api.md` 4.13 "Restore".
+- **Added: the index `DriveBlobs (state, scanLimitBytes, id)`** for the maintenance's pass over RELEASED blobs without
+  a scan record (`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`, 200 per run, compare and set from
+  RELEASED), declared on the server's `DriveBlob` with `#[DatabaseIndex]`. A composite index: the framework declares
+  no partial index on both MariaDB and PostgreSQL. Host step above.
+- **Fixed: the dry run of `app:drive:schema:apply` reports the lock timeout of the withdrawn-column drop.** Inside the
+  dry run's transaction the failed `ALTER TABLE` aborted the transaction, and the statement that set `lock_timeout`
+  back then failed with "current transaction is aborted", which replaced the cause. The drop now runs behind a savepoint
+  (`DriveSchemaApply::WITHDRAWN_COLUMN_DROP_SAVEPOINT`); a failure rolls back to it and the drop's own error is reported.
+
 ## 0.5.0
 
 - **Image lock:** renewed for this release: mgamadeus/ddd 3.59.0 and mgamadeus/ddd-clouddrive 0.11.4 (the shared classes this service uses).

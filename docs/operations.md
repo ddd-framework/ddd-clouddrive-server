@@ -27,14 +27,19 @@ collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (
 a version uses these columns, so version histories, uploads, ingest and the maintenance fail until the apply has added
 them; 0.4.0 the nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind` on `DriveBlobs` and
 `DriveNodes`, without an index: until the apply every ingest and every file write fails; 0.5.0 changes no table: its
-image runs before the apply and on a database of 0.4.0 without errors).
+image runs before the apply and on a database of 0.4.0 without errors; 0.5.1 adds the index
+`DriveBlobs (state, scanLimitBytes, id)` (`DriveBlobs_idx_sta_sca_id`) for the maintenance's pass over released blobs
+without a scan record: the code runs before the index exists, the pass is only slower on a large table;
+`php app/bin/console app:entity:show-sql DriveBlob` prints its DDL).
 A development database of an unreleased 0.5.0 build has the column `DriveBlobs.isScanSkipped`, which no release maps:
 the apply drops it before the diff (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, no `--allowDestructive`). It
 reads `information_schema.columns` first and issues the `ALTER TABLE … DROP COLUMN` only where the column exists, so on
 a released database the apply takes no lock of `DriveBlobs`. Where it exists, the drop (ACCESS EXCLUSIVE lock) waits at
 most `DriveSchemaApply::WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT` (5 s, `SET LOCAL lock_timeout`) for open transactions on
 the table instead of queueing every query on it behind the drop; past it the job fails with a lock timeout and is run
-again once the long transaction ended.
+again once the long transaction ended. `--dryRun` runs that drop as well (inside its transaction, behind a savepoint,
+`DriveSchemaApply::WITHDRAWN_COLUMN_DROP_SAVEPOINT`) and reports the same lock timeout (before 0.5.1 it reported
+"current transaction is aborted" instead).
 A destructive step always needs `--allowDestructive`.
 
 **Going back to an older image** (a rollback of the deployments): the old code ignores columns and indexes it does not
@@ -64,8 +69,11 @@ scans record nothing, every run would scan the same blobs again). The step asks 
 (`DriveScanResult::$scanLimitBytes`) is skipped as well. **Host step for such a scanner:** the leftovers then stay
 readable without a scan; implement `DriveSizeLimitedMalwareScanner` before the update (the step then runs), or check
 them another way. Size the bulk workers for the backlog: the first runs after the update queue up to 200 scans each.
-The same step is the backstop of the narrow cases the ingest cannot see (`docs/api.md` 4.13 "Scan"): a blob such a case
-leaves released without a scan record outside `work/` is scanned by the next maintenance run.
+The same step is the backstop of anything else that leaves a blob released without a scan record outside `work/`
+(`docs/api.md` 4.13 "Scan"): the next maintenance run scans it. From 0.5.1 a move out of `work/` that runs while a
+worker releases, a restore to the root out of a trashed `work/` folder, and a restore of a trashed file or version are
+decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
+of 0.5.1.
 
 ## Environment of the service
 
@@ -240,6 +248,11 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   a system folder scans them again: report the limit (`DriveScanResult::$scanLimitBytes`, `DriveSizeLimitedMalwareScanner`).
   The apply drops the withdrawn development column `DriveBlobs.isScanSkipped` where a 0.5.0 build before the release
   created it (only where `information_schema.columns` lists it, under a 5 s `lock_timeout`).
+- Index of 0.5.1: `DriveBlobs (state, scanLimitBytes, id)` (`DriveBlobs_idx_sta_sca_id`), additive; it serves the
+  maintenance's pass over RELEASED blobs without a scan record, oldest first, 200 per run
+  (`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`). A composite index: the framework declares no partial
+  index on both databases. The code does not need it (the pass reads the table without it, slower). DDL:
+  `app:entity:show-sql DriveBlob`; created by `app:drive:schema:apply`, before or after the switch of the deployments.
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
 
 ## Pooler (PgBouncer, transaction mode)
