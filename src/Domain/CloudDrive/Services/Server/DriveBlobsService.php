@@ -1591,37 +1591,42 @@ class DriveBlobsService extends EntitiesService
     }
 
     /**
-     * Deletes the object and the row of a blob the sweep found: marked PURGING, or an unfinished upload, staged or failed
-     * blob past its expiry; never while something references it. Runs only outside a transaction: inside one it waits
-     * for the outermost commit ({@see DriveAfterCommitService}), so a rolled back purge finds its objects. The row is
-     * locked and checked again; the objects go first and the row last, so a crash in between leaves a marked row the
-     * next sweep finishes. Answers whether it was purged.
+     * Deletes the object and the row of a blob the sweep found: marked PURGING, an unfinished upload, staged or failed
+     * blob past its expiry, or an abandoned PENDING blob ({@see buildAbandonedPendingCondition()}); never while
+     * something references it. Runs only outside a transaction: inside one it waits for the outermost commit
+     * ({@see DriveAfterCommitService}), so a rolled back purge finds its objects. The row is locked and checked again;
+     * the objects go first and the row last, so a crash in between leaves a row the next sweep finishes.
+     * `$isSkippedWhenLocked` takes the row `FOR UPDATE SKIP LOCKED`: a row a write holds right now (a version being
+     * written on the blob holds it FOR SHARE, {@see lockBlobForUse()}) is left for the next run instead of waited for.
+     * Answers whether it was purged.
      */
-    public function purgeBlob(DriveBlob $driveBlob): bool
+    public function purgeBlob(DriveBlob $driveBlob, bool $isSkippedWhenLocked = false): bool
     {
         $connection = EntityManagerFactory::getInstance()->getConnection();
         if ($connection->isTransactionActive()) {
-            $this->getDriveAfterCommitService()->runAfterCommit($this->purgeBlob(...), $driveBlob);
+            $this->getDriveAfterCommitService()->runAfterCommit($this->purgeBlob(...), $driveBlob, $isSkippedWhenLocked);
             return false;
         }
-        return (bool)$this->getDriveTransactionsService()->runInTransaction($this->purgeLockedBlob(...), $driveBlob);
+        return (bool)$this->getDriveTransactionsService()->runInTransaction($this->purgeLockedBlob(...), $driveBlob, $isSkippedWhenLocked);
     }
 
     /** {@see purgeBlob()} inside its transaction: the row locked and checked again, objects first, the row last */
-    protected function purgeLockedBlob(DriveBlob $driveBlob): bool
+    protected function purgeLockedBlob(DriveBlob $driveBlob, bool $isSkippedWhenLocked = false): bool
     {
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $row = $connection->fetchAssociative(
             'SELECT "state", "stateReasonCode", "storageKey", "multipartUploadId", "sizeBytes", "driveSpaceId", ("expiresAt" < NOW()) AS "isExpired",
-                    ("uploadAttemptsSweepAfter" IS NOT NULL) AS "hasUploadAttempts"
-             FROM "' . DBDriveBlobModel::getTableName() . '" WHERE "id" = ? FOR UPDATE',
+                    ("uploadAttemptsSweepAfter" IS NOT NULL) AS "hasUploadAttempts",
+                    (' . $this->buildAbandonedPendingCondition('"blob"') . ') AS "isAbandonedPending"
+             FROM "' . DBDriveBlobModel::getTableName() . '" "blob" WHERE "id" = ? FOR UPDATE' . ($isSkippedWhenLocked ? ' SKIP LOCKED' : ''),
             [(int)$driveBlob->id]
         );
         if ($row === false) {
             return false;
         }
         $isSweepable = $row['state'] === DriveBlob::STATE_PURGING
-            || (in_array($row['state'], [DriveBlob::STATE_UPLOADING, DriveBlob::STATE_STAGED, DriveBlob::STATE_FAILED], true) && $row['isExpired']);
+            || (in_array($row['state'], [DriveBlob::STATE_UPLOADING, DriveBlob::STATE_STAGED, DriveBlob::STATE_FAILED], true) && $row['isExpired'])
+            || $row['isAbandonedPending'];
         if (!$isSweepable || $this->isBlobReferenced((int)$driveBlob->id)) {
             return false;
         }
@@ -1753,6 +1758,41 @@ class DriveBlobsService extends EntitiesService
     public static function buildUploadAttemptStorageKey(int $driveSpaceId, int $driveBlobId): string
     {
         return static::buildUploadAttemptBlobPrefix($driveSpaceId, $driveBlobId) . bin2hex(random_bytes(8));
+    }
+
+    /**
+     * The SQL condition (PostgreSQL) of an abandoned PENDING blob over the blob row `$blobAlias`: PENDING and no activity
+     * (`created`, `updated`, last ingest sent or handled) for `unfinishedUploadExpiryHours`. A completed upload whose
+     * file was never written (F5 or a copy, F7, G6, K15, a space transfer, answered with a conflict) or an EXTERNAL
+     * blob whose K11 broke off stays PENDING without a version; the caller adds that no version and no working-copy
+     * entry uses it ({@see findAbandonedPendingBlobs()}, and {@see isBlobReferenced()} under the row's lock).
+     */
+    public function buildAbandonedPendingCondition(string $blobAlias): string
+    {
+        return $blobAlias . '."state" = \'' . DriveBlob::STATE_PENDING . '\'
+            AND GREATEST(' . $blobAlias . '."created", ' . $blobAlias . '."updated", ' . $blobAlias . '."ingestDispatchedAt", ' . $blobAlias . '."ingestHandledAt")
+                < NOW() - make_interval(hours => ' . $this->getUnfinishedUploadExpiryHours() . ')';
+    }
+
+    /**
+     * Abandoned PENDING blobs ({@see buildAbandonedPendingCondition()}) that no version and no working-copy entry (its
+     * staged blob, or the blob of its base version) uses, oldest first, at most `$limit`. Blobs have no read rights.
+     */
+    public function findAbandonedPendingBlobs(int $limit): DriveBlobs
+    {
+        $versionTableName = DBDriveFileVersionModel::getTableName();
+        $entryTableName = DBDriveWorkingCopyEntryModel::getTableName();
+        $driveBlobIds = EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
+            'SELECT "blob"."id" FROM "' . DBDriveBlobModel::getTableName() . '" "blob"
+             WHERE ' . $this->buildAbandonedPendingCondition('"blob"') . '
+               AND NOT EXISTS (SELECT 1 FROM "' . $versionTableName . '" "version" WHERE "version"."driveBlobId" = "blob"."id")
+               AND NOT EXISTS (SELECT 1 FROM "' . $entryTableName . '" "entry" WHERE "entry"."stagedDriveBlobId" = "blob"."id")
+               AND NOT EXISTS (SELECT 1 FROM "' . $entryTableName . '" "baseEntry"
+                               JOIN "' . $versionTableName . '" "baseVersion" ON "baseVersion"."id" = "baseEntry"."baseVersionId"
+                               WHERE "baseVersion"."driveBlobId" = "blob"."id")
+             ORDER BY "blob"."id" LIMIT ' . max(1, $limit)
+        );
+        return $this->findBlobsByIds($driveBlobIds);
     }
 
     /** Hours an unfinished upload is kept (`unfinishedUploadExpiryHours`, 24); also the age of a sweepable attempt */

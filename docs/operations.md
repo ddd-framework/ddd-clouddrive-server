@@ -75,6 +75,22 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**0.5.2** (no schema change, no host step): `app:drive:maintain` also sweeps abandoned PENDING blobs
+(`DriveMaintenanceService::sweepAbandonedPendingBlobs()`). A completed upload is PENDING until its file is written;
+when the write never happens (F5 or a server copy, F7, G6, K15, a space transfer, answered with a conflict such as a
+taken name, or broken off; an EXTERNAL blob whose K11 broke off), the blob stayed PENDING without a version for good,
+with its object and the bytes it reserved in the space's quota: the blob sweep takes only unfinished, staged and failed
+blobs past their `expiresAt`, and a completed upload has none. From 0.5.2 such a blob is removed when it is PENDING, no
+version and no working-copy entry (staged blob or base version) uses it, and its last activity (`created`, `updated`,
+the ingest marks) is older than `unfinishedUploadExpiryHours` (24 h), at most 500 per run, oldest first. Each row is
+taken `FOR UPDATE SKIP LOCKED` and checked again under the lock (`DriveBlobsService::purgeBlob()`): a write holding the
+blob is left for the next run; a write after the sweep finds no blob (F5 404, a write 409 `BLOB_PURGED`, K11 409
+`BLOB_PURGED`). The object, its derived objects and attempt objects go first, the row last (a failure leaves a row the
+next run retries), and the reserved bytes go back to the quota. **The first run after the update** deletes every such
+leftover older than a day, across all spaces, and frees their quota; `app:drive:maintain --dryRun` with the new image
+lists them first (`would sweep abandoned pending blob <id> (<bytes> bytes) of space <id>` and a total line). Nothing a
+file shows is touched: a file's blob always has a version.
+
 ## Environment of the service
 
 | Variable | Required | Meaning |
@@ -324,7 +340,7 @@ proxy and monitoring to port 8080; nothing else.
 | Command | Purpose |
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
-| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans, released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`) |
+| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans, released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`) |
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |
 | `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s; the summary counts blobs and objects apart (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |
@@ -488,6 +504,7 @@ versioning.
 |---|---|
 | `transfer.partBytes` / `multipartThresholdBytes` | 16 MiB / 64 MiB |
 | `maxBytesRead` (D4; a larger version answers 404 `CONTENT_TOO_LARGE`) | 16 MiB |
+| `unfinishedUploadExpiryHours` (unfinished uploads, unreferenced staged blobs, upload attempts, multipart uploads; abandoned PENDING blobs after their last activity) | 24 |
 | context `maxLifetimeSeconds` / `clockSkewSeconds` / `registrationThresholdBytes` | 60 s / 5 s / 6 KiB |
 | operation `leaseSeconds` / `retentionDays` | 300 / 7 |
 | delivery token lifetime | 60 s, then 403 `TOKEN_EXPIRED` (the host asks for a fresh one per request) |

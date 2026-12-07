@@ -139,7 +139,14 @@ class DriveSystemBlobsController extends DriveServiceController
         $driveBlob = $driveBlobsService->completeUpload($driveBlob);
         $fileName = $requestDto->fileName !== null && trim($requestDto->fileName) !== '' ? trim($requestDto->fileName) : null;
         $driveTypePolicy = $driveTypePoliciesService->buildTypePolicyForSpace($driveSpace, $driveSpacesService->getCurrentAudience());
-        return DriveServerResponses::buildBlobResponse($driveBlobsService->ingestBlob($driveBlob, true, $driveTypePolicy, $fileName));
+        $ingestedBlob = $driveBlobsService->ingestBlob($driveBlob, true, $driveTypePolicy, $fileName);
+        // the maintenance may have swept the blob as an abandoned PENDING one while it was ingested: then the answer
+        // would name a row that is gone (held FOR SHARE until the call commits, so it cannot go after this check)
+        $ingestedBlobState = $driveBlobsService->lockBlobForUse((int)$ingestedBlob->id);
+        if ($ingestedBlobState === null || ($ingestedBlobState === DriveBlob::STATE_PURGING && $ingestedBlob->state !== DriveBlob::STATE_PURGING)) {
+            throw DriveServiceConflictException::withReason(DriveReasonCodes::BLOB_PURGED, sprintf('Blob %d was purged while it was ingested: reserve the upload again.', (int)$ingestedBlob->id));
+        }
+        return DriveServerResponses::buildBlobResponse($ingestedBlob);
     }
 
     /** K12: the bytes of a RELEASED blob (Range) */

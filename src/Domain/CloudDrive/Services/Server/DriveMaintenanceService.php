@@ -103,6 +103,7 @@ class DriveMaintenanceService extends Service
                 ...$this->scanReleasedBlobsWithoutScanRecord($isDryRun),
                 ...$this->reingestStaleVersions($isDryRun),
                 ...$this->sweepBlobs($isDryRun),
+                ...$this->sweepAbandonedPendingBlobs($isDryRun),
                 ...$this->sweepUploadAttempts($isDryRun),
                 ...$this->abortUnfinishedMultipartUploads($isDryRun),
                 ...$this->purgeAccessEventsBeyondRetention($isDryRun),
@@ -832,6 +833,51 @@ class DriveMaintenanceService extends Service
                     $resultLines[] = sprintf('blob %d could not be swept: %s', (int)$sweptBlob->id, $throwable->getMessage());
                 }
             }
+        }
+        return $resultLines;
+    }
+
+    /**
+     * Removes abandoned PENDING blobs: a completed upload or a server copy whose file was never written (F5, F7, G6,
+     * K15 or a space transfer answered with a conflict or broke off; the client may send F5 again with the blob for a
+     * while), or an EXTERNAL blob whose K11 broke off. Such a blob holds its object and its reserved bytes, and no other
+     * pass takes it (the blob sweep takes only unfinished, staged and failed blobs past their expiry; a completed
+     * upload has none). Swept when it is PENDING, no version and no working-copy entry uses it, and nothing touched it
+     * for `unfinishedUploadExpiryHours` ({@see DriveBlobsService::findAbandonedPendingBlobs()}), at most
+     * {@see BATCH_SIZE} per run, oldest first. Each is taken `FOR UPDATE SKIP LOCKED` and checked again under the lock
+     * ({@see DriveBlobsService::purgeBlob()}): a write that holds the blob right now keeps it, and a write that comes
+     * after the sweep finds no blob (F5 404, a write 409 `BLOB_PURGED`, K11 409 `BLOB_PURGED`). Object (and its derived
+     * objects and upload attempts) first, row last; the reserved bytes go back to the space's quota.
+     *
+     * @return string[]
+     */
+    public function sweepAbandonedPendingBlobs(bool $isDryRun): array
+    {
+        $driveBlobsService = $this->getDriveBlobsService();
+        $abandonedBlobs = $driveBlobsService->findAbandonedPendingBlobs(self::BATCH_SIZE);
+        $resultLines = [];
+        $sweptCount = 0;
+        $sweptBytes = 0;
+        foreach ($abandonedBlobs->getElements() as $abandonedBlob) {
+            if ($isDryRun) {
+                $resultLines[] = sprintf('would sweep abandoned pending blob %d (%d bytes) of space %d', (int)$abandonedBlob->id, (int)$abandonedBlob->sizeBytes, (int)$abandonedBlob->driveSpaceId);
+                $sweptCount++;
+                $sweptBytes += (int)$abandonedBlob->sizeBytes;
+                continue;
+            }
+            try {
+                if ($driveBlobsService->purgeBlob($abandonedBlob, true)) {
+                    $resultLines[] = sprintf('swept abandoned pending blob %d (%d bytes) of space %d', (int)$abandonedBlob->id, (int)$abandonedBlob->sizeBytes, (int)$abandonedBlob->driveSpaceId);
+                    $sweptCount++;
+                    $sweptBytes += (int)$abandonedBlob->sizeBytes;
+                }
+            } catch (Throwable $throwable) {
+                // one blob never blocks the batch; its row stays for the next run
+                $resultLines[] = sprintf('abandoned pending blob %d could not be swept: %s', (int)$abandonedBlob->id, $throwable->getMessage());
+            }
+        }
+        if ($sweptCount > 0) {
+            $resultLines[] = sprintf('%s %d abandoned pending blobs (%d bytes)', $isDryRun ? 'would sweep' : 'swept', $sweptCount, $sweptBytes);
         }
         return $resultLines;
     }

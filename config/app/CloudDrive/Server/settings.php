@@ -32,7 +32,8 @@ return [
     // upload in parts
     'uploadUrlLifetimeSeconds' => 3600,
     'multipartThresholdBytes' => 64 * 1024 * 1024,
-    // an unfinished upload or an unreferenced staged blob is swept after this many hours
+    // an unfinished upload or an unreferenced staged blob is swept after this many hours; a completed upload whose file
+    // was never written (PENDING, no version) after this many hours without activity
     'unfinishedUploadExpiryHours' => 24,
     // the ingest of a new version (hash, scan, release) in a worker: DriveIngestVersionMessage on the transport
     // `drive_ingest` (its consumer is in docs/operations.md); env CLOUDDRIVE_ASYNC_INGEST=0 = inside the request (tests)

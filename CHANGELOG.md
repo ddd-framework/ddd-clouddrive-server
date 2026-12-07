@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade (host steps)
+
+None: no schema change, no configuration change. **What the first run does:** the first `app:drive:maintain` after the
+update deletes every abandoned PENDING blob older than `unfinishedUploadExpiryHours` (24 h) across all spaces, object
+and row, and gives its reserved bytes back to the space's quota (at most 500 per run; a larger backlog goes over the
+next runs). `app:drive:maintain --dryRun` with the new image lists them first (`would sweep abandoned pending blob <id>
+(<bytes> bytes) of space <id>` and a total line). No file loses content: a blob a file shows always has a version.
+
+### Changes
+
+- **Fixed: completed uploads whose file was never written are swept (abandoned PENDING blobs).** A completed upload
+  (F5) or a server copy (F7, G6, K15, a space transfer) is PENDING until its file is written; a write answered with a
+  conflict (a taken name, a newer version) or broken off left it PENDING without a version for good, with its object and
+  its reserved quota bytes, because the blob sweep takes only unfinished, staged and failed blobs past their expiry and
+  a completed upload has none (`F5`'s "a conflict leaves the blob for the sweep" never held). The same for an EXTERNAL
+  blob whose K11 broke off. `app:drive:maintain` now removes a blob that is PENDING, used by no version and no
+  working-copy entry, and untouched (`created`, `updated`, ingest marks) for `unfinishedUploadExpiryHours`
+  (`DriveMaintenanceService::sweepAbandonedPendingBlobs()`, `DriveBlobsService::findAbandonedPendingBlobs()`,
+  `buildAbandonedPendingCondition()`), at most 500 per run, with `--dryRun`. Each row is taken `FOR UPDATE SKIP LOCKED`
+  and checked again under the lock (`DriveBlobsService::purgeBlob($driveBlob, $isSkippedWhenLocked)`): a write that
+  holds the blob keeps it, a write after the sweep fails cleanly (F5 404 or 409 `BLOB_PURGED`; K11 now answers 409
+  `BLOB_PURGED` instead of a blob row that is gone). Object, derived objects and attempt objects first, the row last.
+
 ## 0.5.1
 
 ### Upgrade (host steps)
