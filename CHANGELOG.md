@@ -8,7 +8,9 @@
    host, database owner). It creates the index `DriveBlobs (state, scanLimitBytes, id)` (`DriveBlobs_idx_sta_sca_id`);
    `php app/bin/console app:entity:show-sql DriveBlob` prints its DDL. The code does not need it: the image may run
    before the apply (the maintenance's pass over blobs without a scan record is only slower on a large table until
-   then), so the order of apply and switch is free this time. No other table changes; no migration.
+   then), so the order of apply and switch is free this time. No other table changes; no migration. The build blocks
+   writes to `DriveBlobs` while it runs (a plain `CREATE INDEX`): on a large table at a quiet time, or built by hand
+   with `CREATE INDEX CONCURRENTLY` first (`docs/operations.md` › Database "Index of 0.5.1").
 2. Switch the deployments. Nothing else to do for hosts or clients; no API shape changes.
 
 **Going back to 0.5.0** needs no schema step (0.5.0 ignores the index).

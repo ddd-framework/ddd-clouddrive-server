@@ -253,6 +253,10 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   (`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`). A composite index: the framework declares no partial
   index on both databases. The code does not need it (the pass reads the table without it, slower). DDL:
   `app:entity:show-sql DriveBlob`; created by `app:drive:schema:apply`, before or after the switch of the deployments.
+  The apply builds it with a plain `CREATE INDEX` (the large-table guard does not stop an index on PostgreSQL), which
+  blocks writes to `DriveBlobs` (uploads, ingest releases) while it builds: on a large table run the apply at a quiet
+  time, or build the index first by hand with `CREATE INDEX CONCURRENTLY` under the same name and columns (the DDL of
+  `app:entity:show-sql DriveBlob`); `--dryRun` then lists no change for `DriveBlobs`.
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
 
 ## Pooler (PgBouncer, transaction mode)

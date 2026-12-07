@@ -705,8 +705,15 @@ or a rename / move of a folder to the root under that name).
   scanned, every blob of its subtree without a scan record is scanned (a blob of 0.4.0 the trash kept from the
   maintenance's pass); restored into `work/`, nothing changes. A version restored from the trash (D7) is scanned when
   its blob has no scan record and a node shows it where scanning is required. Until such a scan released it, the file
-  answers as scan pending. The maintenance pass over released blobs without a scan record (`docs/operations.md` ›
-  Rollout) stays the backstop; with a scanner that reports no limit up front it does not run.
+  answers as scan pending. A trashed system root folder restored while a live folder of its name exists comes back
+  as `work (2)`, an ordinary folder: its whole subtree is unmarked (shown in lists, no expiry) and scanned. Like a move
+  out, the restore has no size bound: one statement unmarks the subtree and every blob of it without a scan record is
+  locked until the request commits; the ingests are sent after the commit. A version made current from the history
+  (D2) is not decided again: it was readable in the history already, the maintenance pass covers it. A move or
+  restore that runs at the same time as another one sharing a blob of 0.4.0 without a scan record can meet it in a
+  deadlock that PostgreSQL resolves by failing one of them; repeating it succeeds. The maintenance pass over released
+  blobs without a scan record (`docs/operations.md` › Rollout) stays the backstop; with a scanner that reports no
+  limit up front it does not run.
   **Content of a third party is always scanned:** a version with `isContentUntrusted` (F5 `fileWrite.isContentUntrusted`,
   sent by the client's browser file sink with every web download; every file of a shared space) goes through the scan
   in every folder, also in `work/`, below a folder removed from `systemFolders`, or where a client with stale settings
