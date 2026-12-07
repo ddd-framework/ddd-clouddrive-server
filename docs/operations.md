@@ -54,12 +54,18 @@ of a `systemFolders` name as system folders (hidden) and trashes their files pas
 copy out of `work/` shared it). 0.5.0 no longer reuses it, and `app:drive:maintain` scans these leftovers: every run
 puts at most 200 RELEASED blobs without a scan record (`scanLimitBytes` null) that a live node shows outside a system
 folder without `scan` back to PENDING and sends their ingest with the scan as bulk ingests
-(`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`, oldest first; `--dryRun` lists them as
+(`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`, oldest first; each blob by a compare and set from
+RELEASED to PENDING, so two maintenance runs at once send one ingest per blob; `--dryRun` lists them as
 `would put blob … back into the scan`). Until a worker scanned it, such a file answers as scan pending. A blob only
 `work/` shows stays as it is. Blobs that 0.4.0 or older scanned without storing the limit are scanned once more the
 same way. The step is skipped with the scanner `none` (development) and with a scanner that announces no limit (its
-scans record nothing, every run would scan the same blobs again). Size the bulk workers for the backlog: the first runs
-after the update queue up to 200 scans each.
+scans record nothing, every run would scan the same blobs again). The step asks the scanner for its limit up front
+(`DriveSizeLimitedMalwareScanner::findMaxScannableFileBytes()`); a host scanner that reports its limit only per result
+(`DriveScanResult::$scanLimitBytes`) is skipped as well. **Host step for such a scanner:** the leftovers then stay
+readable without a scan; implement `DriveSizeLimitedMalwareScanner` before the update (the step then runs), or check
+them another way. Size the bulk workers for the backlog: the first runs after the update queue up to 200 scans each.
+The same step is the backstop of the narrow cases the ingest cannot see (`docs/api.md` 4.13 "Scan"): a blob such a case
+leaves released without a scan record outside `work/` is scanned by the next maintenance run.
 
 ## Environment of the service
 

@@ -695,7 +695,13 @@ or a rename / move of a folder to the root under that name).
   lies where scanning is required at that moment (`DriveNodesService::findNodeIdsShowingBlobWhereContentIsScanned()`):
   a file moved out of `work/` while its ingest waited in the queue is scanned, and so is a blob of 0.4.0 that `work/`
   shares with an ordinary folder. A release without the scan that a move out overtook while it ran is put back into
-  the scan right after it.
+  the scan right after it. Not covered by the ingest, left to `app:drive:maintain` (its pass over released blobs
+  without a scan record, `docs/operations.md` › Rollout; until that run the file is readable without a scan): a move
+  out whose transaction commits only after the worker released the blob and checked again (the move read the blob as
+  PENDING, the worker read the node as still in `work/`; with the move inside a request's transaction the window lasts
+  until that request ends); a file of `work/` restored to the root because its folder is in the trash (it keeps
+  `isSystem`); a trashed file or version outside `work/` that shows a blob of 0.4.0 and is restored. With a scanner that
+  reports no limit up front the maintenance pass does not run.
   **Content of a third party is always scanned:** a version with `isContentUntrusted` (F5 `fileWrite.isContentUntrusted`,
   sent by the client's browser file sink with every web download; every file of a shared space) goes through the scan
   in every folder, also in `work/`, below a folder removed from `systemFolders`, or where a client with stale settings

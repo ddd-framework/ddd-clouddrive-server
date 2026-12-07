@@ -110,7 +110,10 @@ of a system folder neither unmarks nor scans.
   that a live node shows outside a system folder without `scan` back to PENDING and sends their ingest with the scan
   as bulk ingests (`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`, at most
   `MAX_UNRECORDED_BLOB_SCANS_PER_RUN` = 200 per run, oldest first, compare and set; `--dryRun` lists them; idempotent:
-  the scan records the limit). Skipped with the scanner `none` and with a scanner that announces no limit.
+  the scan records the limit). Skipped with the scanner `none` and with a scanner that announces no limit
+  (`DriveSizeLimitedMalwareScanner`): with such a host scanner the leftovers stay readable unscanned
+  (`docs/operations.md` › Rollout "Before 0.5.0", host step). The pass is also the backstop of the races the ingest
+  cannot see (`docs/api.md` 4.13 "Scan").
 - **Changed: a system node below a folder removed from `systemFolders` is scanned** (`isContentScannedAt()`; before:
   not scanned). The safer default: nothing configures that folder's `scan` any more.
 - **Fixed: a copy keeps the third-party mark of its source.** F7 and the node copy G6 carry the source version's
