@@ -254,13 +254,28 @@ class DriveVersionsService extends EntitiesService
     }
 
     /**
+     * True for a version whose content must go through the malware scan in every folder: content a third party wrote
+     * (`isContentUntrusted`, set by the writer's field, e.g. the client's browser file sink, or by a shared space). A
+     * folder whose `scan` is off (`work/`), a client's stale settings and a folder removed from `systemFolders` whose
+     * files stay system never release such content unscanned.
+     */
+    public static function isScanRequiredForVersion(DriveFileVersion $driveFileVersion): bool
+    {
+        return (bool)($driveFileVersion->isContentUntrusted ?? false);
+    }
+
+    /**
      * Runs the ingest of a new version's blob and releases the version (synchronously; a host may move it to a
-     * worker). A file in a system folder is scanned by that folder's `scan` option (`DriveNodesService::isContentScannedAt()`).
+     * worker). A file in a system folder is scanned by that folder's `scan` option (`DriveNodesService::isContentScannedAt()`),
+     * except a version written by a third party ({@see DriveFileVersion::$isContentUntrusted}: a web download of the
+     * agent's browser, a file of a shared space): it is always scanned, whatever folder it lies in and whatever the
+     * caller's settings say ({@see isScanRequiredForVersion()}).
      *
      * @throws InternalErrorException
      */
     public function ingestAndReleaseVersion(DriveFileVersion $driveFileVersion, bool $isScanned = true, ?string $workingCopyKey = null): DriveBlob
     {
+        $isScanned = $isScanned || static::isScanRequiredForVersion($driveFileVersion);
         $driveBlob = $this->getDriveBlobsService()->find((int)$driveFileVersion->driveBlobId, false);
         if (!$driveBlob instanceof DriveBlob) {
             throw new InternalErrorException(sprintf('Version %d has no blob.', (int)$driveFileVersion->id));

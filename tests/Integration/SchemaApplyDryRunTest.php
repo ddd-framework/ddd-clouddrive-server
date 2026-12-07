@@ -68,6 +68,50 @@ class SchemaApplyDryRunTest extends TestCase
         }
     }
 
+    public function testAnApplyOnADatabaseOfAnUnreleasedBuildDropsItsWithdrawnColumnWithoutAllowDestructive(): void
+    {
+        $serverConnection = $this->createDirectConnection('postgres');
+        $serverConnection->executeStatement('DROP DATABASE IF EXISTS ' . self::DATABASE_NAME);
+        $serverConnection->executeStatement('CREATE DATABASE ' . self::DATABASE_NAME);
+        try {
+            $firstApply = $this->runSchemaApply();
+            $this->assertSame(0, $firstApply->getExitCode(), $firstApply->getOutput() . $firstApply->getErrorOutput());
+            // a database of a 0.5.0 build before its release: the column `DriveBlobs.isScanSkipped`, which no release maps
+            $databaseConnection = $this->createDirectConnection(self::DATABASE_NAME);
+            $databaseConnection->executeStatement('ALTER TABLE "DriveBlobs" ADD COLUMN "isScanSkipped" BOOLEAN');
+
+            $secondApply = $this->runSchemaApply();
+            $this->assertSame(0, $secondApply->getExitCode(), $secondApply->getOutput() . $secondApply->getErrorOutput());
+            $this->assertSame(0, (int)$databaseConnection->fetchOne(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'DriveBlobs' AND column_name = 'isScanSkipped'"
+            ), 'the withdrawn column is gone, no --allowDestructive needed');
+            $thirdApply = $this->runSchemaApply();
+            $this->assertSame(0, $thirdApply->getExitCode(), 'idempotent: ' . $thirdApply->getOutput() . $thirdApply->getErrorOutput());
+            $databaseConnection->close();
+        } finally {
+            $serverConnection->executeStatement('DROP DATABASE IF EXISTS ' . self::DATABASE_NAME . ' WITH (FORCE)');
+            $serverConnection->close();
+        }
+    }
+
+    /** `app:drive:schema:apply` (no dry run) on the test's own database, as its own process */
+    protected function runSchemaApply(): Process
+    {
+        $process = new Process(
+            [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', DriveSchemaApply::COMMAND_NAME, '--no-ansi'],
+            null,
+            [
+                'DB_DEFAULT_CONNECTION_HOST' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
+                'DB_DEFAULT_CONNECTION_HOST_PORT' => $_ENV['DB_DEFAULT_DIRECT_PORT'],
+                'DB_DEFAULT_CONNECTION_DB_NAME' => self::DATABASE_NAME,
+            ] + $this->getKernelEnvironment(),
+            null,
+            300
+        );
+        $process->run();
+        return $process;
+    }
+
     protected function createDirectConnection(string $databaseName): Connection
     {
         return DriverManager::getConnection([

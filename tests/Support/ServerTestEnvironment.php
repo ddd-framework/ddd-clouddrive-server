@@ -69,10 +69,11 @@ class ServerTestEnvironment
             'OBJECT_STORAGE_CLOUDDRIVE_PATH' => sys_get_temp_dir() . '/ddd-clouddrive-server-test-store-' . getmypid(),
             // one bucket for several workspaces (dev): the service works below its prefix only
             'OBJECT_STORAGE_CLOUDDRIVE_PREFIX' => self::STORE_PREFIX,
-            // the suite ingests inside the request and scans with no scanner (clamd is an integration of the image)
+            // the suite ingests inside the request and scans with its own scanner (CLEAN, the limit recorded like
+            // clamd's: LimitReportingTestDriveMalwareScanner; clamd is an integration of the image)
             'CLOUDDRIVE_ASYNC_INGEST' => '0',
             'CLOUDDRIVE_ASYNC_TRANSFER' => '0',
-            'CLOUDDRIVE_MALWARE_SCANNER' => 'none',
+            'CLOUDDRIVE_MALWARE_SCANNER' => LimitReportingTestDriveMalwareScanner::SCANNER_NAME,
             'APP_SECRET' => 'test-app-secret-not-used-for-tokens',
         ];
         foreach ($values as $variableName => $value) {

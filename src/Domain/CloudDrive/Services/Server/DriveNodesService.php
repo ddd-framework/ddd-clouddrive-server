@@ -376,6 +376,12 @@ class DriveNodesService extends EntitiesService
 
     /**
      * Renames and/or moves a node inside its space. A folder is never moved into itself or one of its descendants.
+     * Its writes run in one transaction (a savepoint inside the request's): the node, the system mark of its subtree
+     * (set on a move into a system folder, cleared on a move out), the expiry clock of a subtree that enters a system
+     * folder ({@see restartSystemFolderExpiryOfSubtree()}), the blobs a move puts back into the scan, the child counts
+     * and the change event. The ingest messages of those blobs are sent after the commit (the request's, or this one's
+     * when none is open); a failed send is logged and never fails the saved move: the blob stays PENDING and the maintenance's lost-ingest pass sends it again
+     * ({@see DriveMaintenanceService::reingestStaleVersions()}).
      *
      * @throws BadRequestException
      */
@@ -404,6 +410,20 @@ class DriveNodesService extends EntitiesService
         if ($existingNode !== null && $existingNode->id !== $driveNode->id) {
             throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_NAME_TAKEN, sprintf('"%s" exists already in "%s".', $newName, $this->buildPath($targetFolderNode)));
         }
+        $isOutermostTransaction = !EntityManagerFactory::getInstance()->getConnection()->isTransactionActive();
+        $this->getDriveTransactionsService()->runInTransaction($this->writeMovedNode(...), $driveNode, $targetFolderNode, $newName, $previousPath, $workingCopyKey);
+        if ($isOutermostTransaction) {
+            // committed here (no request transaction around it): the ingest of what the move put back into the scan is
+            // sent now; inside a request it is sent after the request's commit
+            $this->getDriveBlobsService()->getDriveAfterCommitService()->runPending();
+        }
+        return $driveNode;
+    }
+
+    /** {@see moveNode()} inside its transaction, after every check */
+    protected function writeMovedNode(DriveNode $driveNode, DriveNode $targetFolderNode, string $newName, string $previousPath, ?string $workingCopyKey): void
+    {
+        $previousSystemFolderName = (bool)$driveNode->isSystem ? $this->findSystemFolderNameOf($driveNode) : null;
         $previousParentNodeId = (int)$driveNode->parentNodeId;
         $driveNode->parentNodeId = (int)$targetFolderNode->id;
         $driveNode->name = $newName;
@@ -419,13 +439,43 @@ class DriveNodesService extends EntitiesService
             // from a system folder without the scan into one with it (`work/` → `.agent/`): the unscanned content is scanned now
             $this->requeueUnscannedBlobsOfNodes($this->findSubtreeNodeIds($driveNode));
         }
+        if ($isSystemTarget) {
+            $systemFolderName = $this->findSystemFolderNameOf($driveNode);
+            $driveSystemFolderSettings = $systemFolderName !== null ? DriveSystemFolderSettingsList::fromConfig()->findByName($systemFolderName) : null;
+            if ($driveSystemFolderSettings?->expiryDays !== null && $systemFolderName !== $previousSystemFolderName) {
+                // entered a system folder with an expiry (from outside, or from another system folder): its age there starts now
+                $this->restartSystemFolderExpiryOfSubtree($driveNode);
+            }
+        }
         if ($previousParentNodeId !== (int)$targetFolderNode->id) {
             $this->adjustChildCount($previousParentNodeId, -1);
             $this->adjustChildCount((int)$targetFolderNode->id, 1);
         }
         $eventType = $previousParentNodeId === (int)$targetFolderNode->id ? DriveChangeEvent::EVENT_RENAMED : DriveChangeEvent::EVENT_MOVED;
         $this->getDriveChangesService()->recordChange($driveNode, $eventType, path: $this->buildPath($driveNode), previousPath: $previousPath, workingCopyKey: $workingCopyKey);
-        return $driveNode;
+    }
+
+    /**
+     * Restarts the expiry clock of a node and everything below it that entered a system folder with an expiry
+     * (`systemFolders.<name>.expiryDays`, e.g. `work/`): their `updated` is set
+     * to now, because the folder's expiry ({@see DriveMaintenanceService::expireSystemFolderFiles()}) counts from a
+     * file's last change, `COALESCE(updated, created)`. Without it an old file moved into `work/` would be trashed by
+     * the next maintenance run instead of after the folder's `expiryDays`.
+     */
+    public function restartSystemFolderExpiryOfSubtree(DriveNode $driveNode): void
+    {
+        $tableName = DBDriveNodeModel::getTableName();
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'WITH RECURSIVE "subtree" AS (
+                 SELECT "id" FROM "' . $tableName . '" WHERE "id" = :nodeId
+                 UNION ALL
+                 SELECT "child"."id" FROM "' . $tableName . '" "child" JOIN "subtree" ON "child"."parentNodeId" = "subtree"."id"
+             )
+             UPDATE "' . $tableName . '" "entered" SET "updated" = NOW() FROM "subtree" WHERE "entered"."id" = "subtree"."id"',
+            ['nodeId' => (int)$driveNode->id]
+        );
+        DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveNode::class, (int)$driveNode->id);
+        DoctrineEntityRegistry::getInstance()->forgetSetsOfRepoClass(DBDriveNodes::class);
     }
 
     /**
@@ -1721,8 +1771,8 @@ class DriveNodesService extends EntitiesService
 
     /**
      * A node that left its system folder for an ordinary place: it and everything below it lose `isSystem` (shown in
-     * lists, never expired: the system folder's rule no longer applies and their `expiresAt` is cleared), and every blob of their versions that was released without a
-     * scan ({@see DriveBlob} `isScanSkipped` true, or unknown on a blob of 0.4.0 and older) goes back to PENDING and
+     * lists, never expired: the system folder's rule no longer applies and their `expiresAt` is cleared), and every blob
+     * of their versions that was released without a scan, or whose scan nothing records (a blob of 0.4.0 and older), goes back to PENDING and
      * into the ingest like a fresh upload: nobody reads it until the scan released it ({@see requeueUnscannedBlobsOfNodes()}).
      *
      * @return int[] the ids of the unmarked nodes
@@ -1768,10 +1818,13 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
-     * Puts every RELEASED blob of the versions of these nodes that was released without a scan (`isScanSkipped` true,
-     * or null: not recorded) back to PENDING and dispatches its ingest with the scan (one version per blob; the release
-     * of a blob serves every version on it). A blob another node still shows is unreadable there too until the scan
-     * released it: it was never checked.
+     * Puts every RELEASED blob of the versions of these nodes whose scan is not recorded (`scanLimitBytes` null: released
+     * without a scan in a system folder, or ingested by 0.4.0 or older without the record, see
+     * {@see DriveBlobsService::buildRecordedScanCondition()}) back to PENDING and sends its ingest with the scan (one
+     * version per blob; the release of a blob serves every version on it). A blob another node still shows is
+     * unreadable there too until the scan released it. The state change belongs to the caller's transaction; the
+     * ingest is sent after the commit ({@see DriveAfterCommitService}): a failed send leaves the blob PENDING for the
+     * maintenance's lost-ingest pass, and a rolled back move sends nothing.
      *
      * @param int[] $driveNodeIds
      * @return int[] the ids of the blobs put back into the scan
@@ -1790,7 +1843,7 @@ class DriveNodesService extends EntitiesService
                 'SELECT "version"."driveBlobId", MIN("version"."id") AS "versionId" FROM "' . $versionTableName . '" "version"
                     JOIN "' . $blobTableName . '" "blob" ON "blob"."id" = "version"."driveBlobId"
                  WHERE "version"."driveNodeId" IN (' . implode(',', array_map('intval', $driveNodeIdsChunk)) . ')
-                    AND "blob"."state" = :releasedState AND ("blob"."isScanSkipped" IS NULL OR "blob"."isScanSkipped" = TRUE)
+                    AND "blob"."state" = :releasedState AND "blob"."scanLimitBytes" IS NULL
                  GROUP BY "version"."driveBlobId"',
                 ['releasedState' => DriveBlob::STATE_RELEASED]
             );
@@ -1799,23 +1852,50 @@ class DriveNodesService extends EntitiesService
             }
         }
         $requeuedBlobIds = [];
+        $requeuedVersionIds = [];
         foreach ($versionIdsByBlobId as $driveBlobId => $driveFileVersionId) {
-            // compare and set: a blob another process changed meanwhile is left to it
+            // compare and set: a blob another process changed meanwhile is left to it; `updated` starts the wait the
+            // lost-ingest pass measures
             $changedRows = $connection->executeStatement(
-                'UPDATE "' . $blobTableName . '" SET "state" = :pendingState WHERE "id" = :blobId AND "state" = :releasedState',
+                'UPDATE "' . $blobTableName . '" SET "state" = :pendingState, "updated" = NOW() WHERE "id" = :blobId AND "state" = :releasedState',
                 ['pendingState' => DriveBlob::STATE_PENDING, 'releasedState' => DriveBlob::STATE_RELEASED, 'blobId' => $driveBlobId]
             );
             if ($changedRows !== 1) {
                 continue;
             }
             DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveBlob::class, $driveBlobId);
-            $driveFileVersion = $this->getDriveVersionsService()->find($driveFileVersionId, false);
-            if ($driveFileVersion instanceof DriveFileVersion) {
-                $this->getDriveVersionsService()->ingestVersion($driveFileVersion, true, null, null, true);
-            }
             $requeuedBlobIds[] = $driveBlobId;
+            $requeuedVersionIds[] = $driveFileVersionId;
+        }
+        if ($requeuedVersionIds !== []) {
+            $this->getDriveBlobsService()->getDriveAfterCommitService()->runAfterCommit($this->sendIngestOfRequeuedVersions(...), $requeuedVersionIds);
         }
         return $requeuedBlobIds;
+    }
+
+    /**
+     * Sends the ingest with the scan of the versions {@see requeueUnscannedBlobsOfNodes()} put back (after the commit).
+     * A version whose send fails is left to the maintenance (its blob stays PENDING); the others are still sent.
+     *
+     * @param int[] $driveFileVersionIds
+     */
+    protected function sendIngestOfRequeuedVersions(array $driveFileVersionIds): void
+    {
+        $failure = null;
+        foreach ($driveFileVersionIds as $driveFileVersionId) {
+            try {
+                $driveFileVersion = $this->getDriveVersionsService()->find($driveFileVersionId, false);
+                if ($driveFileVersion instanceof DriveFileVersion) {
+                    $this->getDriveVersionsService()->ingestVersion($driveFileVersion, true, null, null, true);
+                }
+            } catch (Throwable $throwable) {
+                $failure ??= $throwable;
+            }
+        }
+        if ($failure !== null) {
+            // logged by the after-commit work as a warning; the lost-ingest pass of the maintenance sends it again
+            throw $failure;
+        }
     }
 
     /**
@@ -1828,8 +1908,19 @@ class DriveNodesService extends EntitiesService
         if (!$driveNode instanceof DriveNode || !(bool)$driveNode->isSystem) {
             return true;
         }
+        $systemFolderName = $this->findSystemFolderNameOf($driveNode);
+        $driveSystemFolderSettings = $systemFolderName !== null ? DriveSystemFolderSettingsList::fromConfig()->findByName($systemFolderName) : null;
+        return $driveSystemFolderSettings !== null && $driveSystemFolderSettings->scan;
+    }
+
+    /**
+     * The name of the root folder the node lies in (the node itself when it is a root folder), as stored now; null for
+     * the root. For a system node it is the name of its system folder.
+     */
+    public function findSystemFolderNameOf(DriveNode $driveNode): ?string
+    {
         $tableName = DBDriveNodeModel::getTableName();
-        $systemFolderName = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+        $rootFolderName = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
             'WITH RECURSIVE "ancestors" AS (
                  SELECT "id", "parentNodeId", "name" FROM "' . $tableName . '" WHERE "id" = :nodeId
                  UNION ALL
@@ -1838,8 +1929,7 @@ class DriveNodesService extends EntitiesService
              SELECT "ancestors"."name" FROM "ancestors" JOIN "' . $tableName . '" "root" ON "root"."id" = "ancestors"."parentNodeId" WHERE "root"."parentNodeId" IS NULL LIMIT 1',
             ['nodeId' => (int)$driveNode->id]
         );
-        $driveSystemFolderSettings = is_string($systemFolderName) ? DriveSystemFolderSettingsList::fromConfig()->findByName($systemFolderName) : null;
-        return $driveSystemFolderSettings !== null && $driveSystemFolderSettings->scan;
+        return is_string($rootFolderName) ? $rootFolderName : null;
     }
 
     /** True for a name configured as a system folder (`work`, `.agent`) at the root */
@@ -1979,6 +2069,13 @@ class DriveNodesService extends EntitiesService
         /** @var DriveVersionsService $driveVersionsService */
         $driveVersionsService = DDDService::instance()->getService(DriveVersionsService::class);
         return $driveVersionsService;
+    }
+
+    protected function getDriveTransactionsService(): DriveTransactionsService
+    {
+        /** @var DriveTransactionsService $driveTransactionsService */
+        $driveTransactionsService = DDDService::instance()->getService(DriveTransactionsService::class);
+        return $driveTransactionsService;
     }
 
     protected function getDriveBlobsService(): DriveBlobsService

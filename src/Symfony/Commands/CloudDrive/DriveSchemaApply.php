@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Symfony\Commands\CloudDrive;
 
+use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Query\DriveDqlFunctions;
 use DDD\Domain\Base\Repo\DB\Dialect\Schema\DdlStatement;
 use DDD\Domain\Base\Repo\DB\Dialect\Schema\DdlStatements;
@@ -26,7 +27,8 @@ use Throwable;
  * role on the direct (non-pooled) host. In order: the PostgreSQL extensions, collation and `ddd_*` functions (Core's
  * statements, idempotent); the diff of the entity-derived schema against the live one (Core's schema diff; the three
  * `DriveExternal*` tables are left out by `Base.Repo.database.excludedTables`), applied when it only adds or changes —
- * a diff that drops a table or a column stops the job unless `--allowDestructive`; the Messenger table of the jobs.
+ * a diff that drops a table or a column stops the job unless `--allowDestructive` (columns only unreleased builds
+ * created are dropped before the diff: {@see WITHDRAWN_DEVELOPMENT_COLUMNS}); the Messenger table of the jobs.
  * `--dryRun` prints the statements only: it runs the ensure statements and the diff inside one transaction that it
  * rolls back (PostgreSQL DDL is transactional), so on an empty database the diff sees the collation and functions it
  * would get, and nothing stays behind.
@@ -38,6 +40,14 @@ class DriveSchemaApply extends Command
 
     /** The extensions the drive's schema needs: `unaccent` for `ddd_unaccent` / `ddd_fold` and the text search configurations, `pg_trgm` for Core's NAME-mode search. Both are trusted extensions. */
     public const array REQUIRED_EXTENSIONS = ['pg_trgm', 'unaccent'];
+
+    /**
+     * Columns that only unreleased builds created and no release maps, by the Doctrine model of their table: dropped when present before the diff
+     * (`DROP COLUMN IF EXISTS`), so a development database of such a build passes the job without `--allowDestructive`.
+     * Nothing reads them; a released database never had them. `DriveBlobs.isScanSkipped`: builds of 0.5.0 before its
+     * release (the scan of a blob is recorded by `scanLimitBytes`).
+     */
+    public const array WITHDRAWN_DEVELOPMENT_COLUMNS = [DBDriveBlobModel::class => ['isScanSkipped']];
 
     protected function configure(): void
     {
@@ -74,6 +84,23 @@ class DriveSchemaApply extends Command
         return DdlStatements::fromStatements(...$keptStatements)->sortedByPhase();
     }
 
+    /**
+     * The drops of {@see WITHDRAWN_DEVELOPMENT_COLUMNS}, each `IF EXISTS` (a no-op on a released database)
+     *
+     * @return string[]
+     */
+    public static function buildWithdrawnColumnDropStatements(): array
+    {
+        $dropStatements = [];
+        foreach (static::WITHDRAWN_DEVELOPMENT_COLUMNS as $modelClass => $columnNames) {
+            $tableName = $modelClass::getTableName();
+            foreach ($columnNames as $columnName) {
+                $dropStatements[] = 'ALTER TABLE IF EXISTS "' . $tableName . '" DROP COLUMN IF EXISTS "' . $columnName . '"';
+            }
+        }
+        return $dropStatements;
+    }
+
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         set_time_limit(0);
@@ -108,6 +135,13 @@ class DriveSchemaApply extends Command
                     throw $throwable;
                 }
                 $symfonyStyle->text(sprintf('%d statements: extensions %s, collation, ddd_* functions.', $ensureStatements->count(), implode(', ', self::REQUIRED_EXTENSIONS)));
+            }
+
+            foreach (static::buildWithdrawnColumnDropStatements() as $withdrawnColumnDropSql) {
+                if ($isDryRun) {
+                    $output->writeln($withdrawnColumnDropSql . ';');
+                }
+                $connection->executeStatement($withdrawnColumnDropSql);
             }
 
             /** @var DatabaseSchemaDiffService $databaseSchemaDiffService */

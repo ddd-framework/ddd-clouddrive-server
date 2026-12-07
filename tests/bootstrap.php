@@ -8,7 +8,10 @@ declare(strict_types=1);
  * The compiled container goes below the system temp directory, keyed by the package source.
  */
 
+use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Kernel\CloudDriveServerKernel;
+use DDD\Tests\CloudDriveServer\Support\LimitReportingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use DDD\Tests\CloudDriveServer\Support\TestKernelDirectories;
 use DDD\Tests\CloudDriveServer\Support\TestKernelRegistry;
@@ -23,3 +26,7 @@ ServerTestEnvironment::apply();
 $kernel = new CloudDriveServerKernel('test', false);
 $kernel->boot();
 TestKernelRegistry::set($kernel);
+// the suite's scanner (CLOUDDRIVE_MALWARE_SCANNER=test-clean): CLEAN with a recorded limit, beside the module's own
+/** @var DriveMalwareScannersService $driveMalwareScannersService */
+$driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
+$driveMalwareScannersService->setDriveMalwareScanners([new LimitReportingTestDriveMalwareScanner()]);

@@ -30,9 +30,6 @@ class DBDriveBlobModel extends DoctrineModel
 	#[ORM\Column(type: 'string')]
 	public ?string $aiImageKind;
 
-	#[ORM\Column(type: 'boolean')]
-	public ?bool $isScanSkipped;
-
 	#[ORM\Column(type: 'datetime')]
 	public ?DateTime $uploadAttemptsSweepAfter;
 

@@ -412,15 +412,15 @@ class DriveBlobsService extends EntitiesService
             };
             $driveBlob->stateReason = $driveScanResult->detail;
             $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
+            // the record of the scan ({@see buildRecordedScanCondition()}): the scanner's limit; null = released without a
+            // scan (a system folder without `scan`), never reused for another write and scanned before it leaves the folder
             $driveBlob->scanLimitBytes = $isScanned ? ($driveScanResult->scanLimitBytes ?? $driveMalwareScannersService->findMaxScannableFileBytes()) : null;
-            // released unscanned (a system folder without `scan`): never reused for another write, scanned before it leaves the folder
-            $driveBlob->isScanSkipped = !$isScanned;
             $driveBlob->expiresAt = null;
             // a picture people may read is measured once, here, from the local copy (never before the scan released it)
             if ($driveBlob->state === DriveBlob::STATE_RELEASED) {
                 static::measurePictureOfFile($driveBlob, $temporaryFilePath);
             }
-            $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'isScanSkipped', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
+            $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
             return $driveBlob;
         } finally {
             @unlink($temporaryFilePath);
@@ -519,12 +519,11 @@ class DriveBlobsService extends EntitiesService
         $driveBlob->stateReason = $driveScanResult->detail;
         $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
         $driveBlob->scanLimitBytes = $driveScanResult->scanLimitBytes ?? $this->getDriveMalwareScannersService()->findMaxScannableFileBytes();
-        $driveBlob->isScanSkipped = false;
         $driveBlob->expiresAt = null;
         if ($driveBlob->state === DriveBlob::STATE_RELEASED) {
             $this->measurePictureOfStoredBlob($driveBlob, $headBytes, $storedBytes);
         }
-        $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'isScanSkipped', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
+        $driveBlob->updatePartialIgnoringRights('sha256', 'contentType', 'state', 'stateReason', 'stateReasonCode', 'scanLimitBytes', 'expiresAt', ...self::PICTURE_FACT_COLUMNS);
         return $driveBlob;
     }
 
@@ -1237,37 +1236,48 @@ class DriveBlobsService extends EntitiesService
     }
 
     /**
-     * The oldest released blob of the space with this SHA-256. `$isForReuse` (default) takes its row FOR SHARE: until
-     * the caller's transaction ends the purge cannot mark it ({@see markForPurge()} takes it FOR UPDATE), and a blob
-     * marked meanwhile is no longer RELEASED and not answered. Without an open transaction the lock ends with the
-     * statement: a caller that reuses the blob opens one ({@see reuseReleasedBlobFor()}). A blob released without a
-     * scan (`isScanSkipped`, a system folder without `scan`) is never answered.
+     * The oldest released blob of the space with this SHA-256 that carries the record of a scan
+     * ({@see buildRecordedScanCondition()}): a blob released without a scan (a system folder without `scan`), or one
+     * whose scan nothing records (ingested before the scanner's limit was stored, or by a scanner that reports no
+     * limit), is never answered, so it is never reused for another write. `$isForReuse` (default) takes its row FOR
+     * SHARE: until the caller's transaction ends the purge cannot mark it ({@see markForPurge()} takes it FOR UPDATE),
+     * and a blob marked meanwhile is no longer RELEASED and not answered. Without an open transaction the lock ends
+     * with the statement: a caller that reuses the blob opens one ({@see reuseReleasedBlobFor()}).
      */
     public function findReleasedBlobBySha256(int $driveSpaceId, string $sha256, bool $isForReuse = true): ?DriveBlob
     {
-        if ($isForReuse) {
-            $lockedBlobId = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
-                'SELECT "id" FROM "' . DBDriveBlobModel::getTableName() . '" WHERE "driveSpaceId" = ? AND "sha256" = ? AND "state" = ? AND ("isScanSkipped" IS NULL OR "isScanSkipped" = FALSE) ORDER BY "id" ASC LIMIT 1 FOR SHARE',
-                [$driveSpaceId, $sha256, DriveBlob::STATE_RELEASED]
-            );
-            $driveBlob = $lockedBlobId !== false ? $this->find((int)$lockedBlobId, false) : null;
-            return $driveBlob instanceof DriveBlob ? $driveBlob : null;
-        }
-        $repoClass = $this->getEntityRepoClassInstance();
-        $queryBuilder = $repoClass::createQueryBuilder();
-        $alias = $repoClass::getBaseModelAlias();
-        $queryBuilder->andWhere("{$alias}.driveSpaceId = :driveSpaceId")
-            ->andWhere("{$alias}.sha256 = :sha256")
-            ->andWhere("{$alias}.state = :state")
-            // a blob released without a scan (a system folder) is never handed to another write
-            ->andWhere("({$alias}.isScanSkipped IS NULL OR {$alias}.isScanSkipped = false)")
-            ->setParameter('driveSpaceId', $driveSpaceId)
-            ->setParameter('sha256', $sha256)
-            ->setParameter('state', DriveBlob::STATE_RELEASED)
-            ->orderBy("{$alias}.id", 'ASC')
-            ->setMaxResults(1);
-        $driveBlob = $repoClass->find($queryBuilder, false);
+        $foundBlobId = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT "blob"."id" FROM "' . DBDriveBlobModel::getTableName() . '" "blob"
+             WHERE "blob"."driveSpaceId" = ? AND "blob"."sha256" = ? AND "blob"."state" = ? AND ' . $this->buildRecordedScanCondition('blob') . '
+             ORDER BY "blob"."id" ASC LIMIT 1' . ($isForReuse ? ' FOR SHARE' : ''),
+            [$driveSpaceId, $sha256, DriveBlob::STATE_RELEASED]
+        );
+        $driveBlob = $foundBlobId !== false ? $this->find((int)$foundBlobId, false) : null;
         return $driveBlob instanceof DriveBlob ? $driveBlob : null;
+    }
+
+    /**
+     * The SQL condition (PostgreSQL, on the blob table under `$blobAlias`) of a blob whose scan is recorded: the ingest
+     * stored the limit of the scanner that checked it (`scanLimitBytes`). Every scanned release stores it (clamd always
+     * reports its limit); a release without a scan (a system folder without `scan`) stores null, and so did blobs
+     * ingested before the limit was stored and scanners that report no limit: those prove nothing and count as
+     * unscanned. Only blobs with the record are reused by their SHA-256 ({@see findReleasedBlobBySha256()}); a move out
+     * of a system folder scans the others ({@see DriveNodesService::requeueUnscannedBlobsOfNodes()}). With the scanner
+     * `none` (development only) nothing is scanned and a fresh write is released unchecked as well: every released
+     * blob counts.
+     */
+    public function buildRecordedScanCondition(string $blobAlias): string
+    {
+        if ($this->isScanSwitchedOff()) {
+            return 'TRUE';
+        }
+        return '"' . $blobAlias . '"."scanLimitBytes" IS NOT NULL';
+    }
+
+    /** True while the setting `malwareScanner` is `none` (development only): the ingest scans nothing */
+    public function isScanSwitchedOff(): bool
+    {
+        return $this->getDriveMalwareScannersService()->findConfiguredScannerName() === DriveMalwareScannersService::SCANNER_NONE;
     }
 
     /**

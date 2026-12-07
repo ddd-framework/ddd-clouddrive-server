@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Integration;
 
+use DDD\Tests\CloudDriveServer\Support\LimitReportingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 
 /** Routes G1-G5, H1-H4, I1-I19, J1, K6-K17, L1, L2 */
@@ -182,7 +183,7 @@ class BulkTransfersWorkingCopiesSystemTest extends ServerApiTestCase
         $this->assertSame(400, $this->callApi('POST', '/api/drive/system/blobs/' . $copy['driveBlobId'] . '/rendition', ['fileName' => 'x.txt'], static::systemClaims())->getStatusCode(), 'a text file has no rendition');
 
         $status = static::json($this->callApi('GET', '/api/drive/system/status', null, static::systemClaims()));
-        $this->assertSame('none', $status['scannerName']);
+        $this->assertSame(LimitReportingTestDriveMalwareScanner::SCANNER_NAME, $status['scannerName']);
         $settings = static::json($this->callApi('GET', '/api/drive/settings', null, $claims));
         $this->assertGreaterThan(0, $settings['partBytes']);
         $this->assertContains('agentSpace', array_column(static::elements($settings['spaceKinds']), 'kind'));

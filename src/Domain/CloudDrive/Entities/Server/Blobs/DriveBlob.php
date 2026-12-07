@@ -20,8 +20,10 @@ use Symfony\Component\Validator\Constraints\Length;
  * The server's binding of {@see ClientDriveBlob} to its database: every class attribute of the
  * client class is repeated here (PHP does not inherit attributes), only `LazyLoadRepo` differs. The container maps the
  * client class to this one (`config/services.yaml`), so `DriveBlob::newInstance()`, sets and relations give this class;
- * server code never uses `new`. Two columns are the server's own: `uploadAttemptsSweepAfter`, `isScanSkipped`; the picture facts
- * (`imageWidth`, `imageHeight`, `aiImageKind`) are repeated from the client class.
+ * server code never uses `new`. One column is the server's own: `uploadAttemptsSweepAfter`; the picture facts
+ * (`imageWidth`, `imageHeight`, `aiImageKind`) are repeated from the client class. Whether a released blob was scanned
+ * is read from `scanLimitBytes` (the record of its scan; null = no scan recorded), see
+ * {@see \DDD\Domain\CloudDrive\Services\Server\DriveBlobsService::buildRecordedScanCondition()}.
  */
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_UNIQUE, indexColumns: ['storageKey'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'sha256'])]
@@ -54,17 +56,6 @@ class DriveBlob extends ClientDriveBlob
     #[Length(max: 16)]
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?string $aiImageKind = null;
-
-    /**
-     * @var bool|null true: the ingest released the blob WITHOUT a malware scan (a file of a system folder whose
-     *     `systemFolders.<name>.scan` is false, e.g. `work/`); false: released after a scan; null: ingested before the
-     *     drive recorded it (0.4.0 and older). A blob with true is never reused for another write by its SHA-256 and is
-     *     scanned before a file on it leaves its system folder. Never answered.
-     */
-    #[HideProperty]
-    #[Ignore]
-    #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
-    public ?bool $isScanSkipped = null;
 
     /**
      * @var DateTime|null Set before every single-PUT attempt ({@see \DDD\Domain\CloudDrive\Services\Server\DriveBlobsService::writeUploadContent()}):
