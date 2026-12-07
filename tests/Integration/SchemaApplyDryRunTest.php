@@ -130,6 +130,13 @@ class SchemaApplyDryRunTest extends TestCase
                 $output = $applyBlocked->getOutput() . $applyBlocked->getErrorOutput();
                 $this->assertSame(1, $applyBlocked->getExitCode(), $output);
                 $this->assertStringContainsString('lock timeout', $output);
+                // the dry run runs the drop inside its own transaction: it reports the lock timeout itself, not the
+                // aborted transaction a later statement would meet
+                $dryRunBlocked = $this->runSchemaApply(true);
+                $dryRunOutput = $dryRunBlocked->getOutput() . $dryRunBlocked->getErrorOutput();
+                $this->assertSame(1, $dryRunBlocked->getExitCode(), $dryRunOutput);
+                $this->assertStringContainsString('lock timeout', $dryRunOutput);
+                $this->assertStringNotContainsString('current transaction is aborted', $dryRunOutput);
             } finally {
                 $readerConnection->rollBack();
                 $readerConnection->close();
@@ -144,11 +151,11 @@ class SchemaApplyDryRunTest extends TestCase
         }
     }
 
-    /** `app:drive:schema:apply` (no dry run) on the test's own database, as its own process */
-    protected function runSchemaApply(): Process
+    /** `app:drive:schema:apply` (`--dryRun` with `$isDryRun`) on the test's own database, as its own process */
+    protected function runSchemaApply(bool $isDryRun = false): Process
     {
         $process = new Process(
-            [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', DriveSchemaApply::COMMAND_NAME, '--no-ansi'],
+            [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', DriveSchemaApply::COMMAND_NAME, ...($isDryRun ? ['--dryRun'] : []), '--no-ansi'],
             null,
             [
                 'DB_DEFAULT_CONNECTION_HOST' => $_ENV['DB_DEFAULT_DIRECT_HOST'],

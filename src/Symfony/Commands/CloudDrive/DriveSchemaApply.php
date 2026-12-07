@@ -121,21 +121,35 @@ class DriveSchemaApply extends Command
         return $dropStatements;
     }
 
+    /** The savepoint around a withdrawn column's drop inside the dry run's transaction ({@see executeWithdrawnColumnDrop()}) */
+    public const string WITHDRAWN_COLUMN_DROP_SAVEPOINT = 'drive_withdrawn_column_drop';
+
     /**
      * Runs one withdrawn column's drop under {@see WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT}: in its own transaction, or, inside
-     * the dry run's transaction, with the previous `lock_timeout` set back after it.
+     * the dry run's transaction, behind a savepoint ({@see WITHDRAWN_COLUMN_DROP_SAVEPOINT}) with the previous
+     * `lock_timeout` set back after it. A failed drop (the lock timeout) aborts the transaction: the rollback to the
+     * savepoint makes it usable again and takes the `SET LOCAL` back, and the drop's own error is thrown unchanged — no
+     * later statement of the aborted transaction replaces it with "current transaction is aborted".
      */
     public static function executeWithdrawnColumnDrop(Connection $connection, string $withdrawnColumnDropSql): void
     {
         $setLockTimeoutSql = "SET LOCAL lock_timeout = '" . self::WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT . "'";
         if ($connection->isTransactionActive()) {
             $previousLockTimeout = (string)$connection->fetchOne('SHOW lock_timeout');
-            $connection->executeStatement($setLockTimeoutSql);
+            $connection->createSavepoint(self::WITHDRAWN_COLUMN_DROP_SAVEPOINT);
             try {
+                $connection->executeStatement($setLockTimeoutSql);
                 $connection->executeStatement($withdrawnColumnDropSql);
-            } finally {
-                $connection->executeStatement('SELECT set_config(\'lock_timeout\', ?, true)', [$previousLockTimeout]);
+            } catch (Throwable $dropFailure) {
+                try {
+                    $connection->rollbackSavepoint(self::WITHDRAWN_COLUMN_DROP_SAVEPOINT);
+                } catch (Throwable) {
+                    // the drop's error is the one to report; the caller rolls the whole transaction back
+                }
+                throw $dropFailure;
             }
+            $connection->executeStatement('SELECT set_config(\'lock_timeout\', ?, true)', [$previousLockTimeout]);
+            $connection->releaseSavepoint(self::WITHDRAWN_COLUMN_DROP_SAVEPOINT);
             return;
         }
         $connection->beginTransaction();
