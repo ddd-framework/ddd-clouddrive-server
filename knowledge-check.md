@@ -12,6 +12,8 @@ Since: v0.5.2
 | Symbol | Declared in | Knowledge |
 |---|---|---|
 | `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | docs/api.md 4.14; SKILL.md task row "Node names"; references/code-map.md (`Nodes\` row); CHANGELOG |
+| `DriveNode::JOINERS_ONLY_NAME_PATTERN` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | docs/api.md 4.14; references/code-map.md (`Nodes\` row); CHANGELOG |
+| `DriveNode::ESCAPED_NAME_CHARACTERS_PATTERN` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | docs/api.md 4.14; references/code-map.md (`Nodes\` row); CHANGELOG |
 | `DriveNode::findUnsafeNameCharactersReason()` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | references/code-map.md (`Nodes\` row); CHANGELOG |
 | `DriveNode::escapeUnsafeNameCharacters()` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | references/code-map.md (`Nodes\` row); CHANGELOG |
 | `DriveNodesService::requireNameWithoutUnsafeCharacters()` | src/Domain/CloudDrive/Services/Server/DriveNodesService.php | SKILL.md task row "Node names"; references/code-map.md (services, `DriveNodesService`); CHANGELOG |
@@ -37,6 +39,7 @@ Since: v0.5.2
   4. No parity test between the two copies (server `Entities\Server\Nodes\DriveNode`, client `Entities\Nodes\DriveNode`). The server's class extends the client's, but the installed client is 0.11.x, so the client constant does not exist yet here; a test comparing `ServerDriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` with the parent's constant (skipped while the parent has none) would catch drift once the floor is raised. Today pattern, `findUnsafeNameCharactersReason()` and `escapeUnsafeNameCharacters()` are byte-identical in both repositories (compared).
   5. The I10 "both" resolution checks `findInvalidNameReason()` before the character rule, so a name failing both answers the plain 400 first; harmless.
 - Tests: unit 139 OK; whole suite on a throwaway PostgreSQL 318 OK (1 skipped: the S3 store probe), `NodeNameCharactersTest` and `DriveNodeNameCharactersTest` included.
+- Adjusted after the pass: ZWJ/ZWNJ allowed, tag characters and U+2028/2029 refused (review findings 1 and 2: U+200C / U+200D allowed inside a name, a name of joiners and blanks only refused, the escape set `ESCAPED_NAME_CHARACTERS_PATTERN` keeps the joiners so lines of stored names read and hash as before; U+E0000–U+E007F, U+2028, U+2029 refused; U+FE0E / U+FE0F stay allowed, the advisable code points stay allowed). Tests after the adjustment: unit 147 OK; whole suite on a throwaway PostgreSQL 326 OK (1 skipped: the S3 store probe).
 - Trigger questions (1–2 per feature, a fresh session picks the right skill):
   1. "A rename answers 400 `NAME_UNSAFE_CHARACTERS`" → `ddd-module-clouddrive-server-specialist` (troubleshooting row; `docs/api.md` 4.14).
   2. "Old files whose names hold a right-to-left override: can they still be moved and downloaded?" → `ddd-module-clouddrive-server-specialist` (task row "Node names": stored names keep working).

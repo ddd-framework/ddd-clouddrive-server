@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode as ServerDriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeCopyResult;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
@@ -53,6 +54,12 @@ class NodeNameCharactersTest extends ServerApiTestCase
         // (C0 and C1 controls do not reach the service through JSON: the request layer drops them; the unit test covers them)
         $wordJoiner = $this->callApi('POST', '/api/drive/nodes/' . $fileId . '/move', ['name' => "plain\u{2060}.txt"], $this->claims, 'c10-joiner');
         $this->assertRefused($wordJoiner, 'C10 with a word joiner');
+        $tagCharacters = $this->callApi('POST', '/api/drive/nodes/' . $fileId . '/move', ['name' => "plain\u{E0069}\u{E0067}.txt"], $this->claims, 'c10-tag');
+        $this->assertRefused($tagCharacters, 'C10 with tag characters');
+        $lineSeparator = $this->callApi('POST', '/api/drive/nodes/' . $fileId . '/move', ['name' => "plain\u{2028}.txt"], $this->claims, 'c10-line-separator');
+        $this->assertRefused($lineSeparator, 'C10 with a line separator');
+        $joinersOnly = $this->callApi('POST', '/api/drive/nodes/' . $fileId . '/move', ['name' => "\u{200D}\u{200C}"], $this->claims, 'c10-joiners-only');
+        $this->assertRefused($joinersOnly, 'C10 with joiners only');
         $this->assertSame('plain.txt', $this->findStoredName($fileId));
 
         $upload = $this->completeUpload(self::SPOOFED_NAME, 'spoofed', [], 'f5');
@@ -66,6 +73,12 @@ class NodeNameCharactersTest extends ServerApiTestCase
         $this->assertRefused($copy, 'F7');
 
         $this->assertSame(['plain.txt'], $this->findLiveNames(), 'nothing of the refused calls was written');
+
+        // the joiners U+200C / U+200D inside a name are allowed (Persian, emoji sequences)
+        $persianName = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}.txt";
+        $joinerRename = $this->callApi('POST', '/api/drive/nodes/' . $fileId . '/move', ['name' => $persianName], $this->claims, 'c10-zwnj');
+        $this->assertLessThan(300, $joinerRename->getStatusCode(), (string)$joinerRename->getContent());
+        $this->assertSame($persianName, $this->findStoredName($fileId));
     }
 
     public function testAStoredUnsafeNameKeepsWorkingAndCanBeRenamedClean(): void
@@ -126,7 +139,7 @@ class NodeNameCharactersTest extends ServerApiTestCase
         $body = static::json($response);
         $this->assertSame(DriveReasonCodes::NAME_UNSAFE_CHARACTERS, $body['reasonCode'] ?? null, $path . ': ' . $response->getContent());
         $this->assertStringContainsString('<U+', (string)$response->getContent(), $path . ': the character is named visibly');
-        $this->assertSame(0, preg_match('/[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2066}-\x{2069}\x{FEFF}\x{061C}]/u', (string)json_decode((string)$response->getContent())->error), $path . ': no raw character in the message');
+        $this->assertSame(0, preg_match(ServerDriveNode::ESCAPED_NAME_CHARACTERS_PATTERN, (string)json_decode((string)$response->getContent())->error), $path . ': no raw character in the message');
     }
 
     /**

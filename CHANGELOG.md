@@ -18,14 +18,18 @@ name and gets this 400 instead of a node (client 0.15.8 refuses it before the ca
   (C10, also the I10 "both" resolution), new files (F5 incl. imports, I10), copies (F7, G6 and the nodes inside a
   copied folder, refused before the store copy and the quota) and C17. Refused besides the rules before (empty, `.`,
   `..`, `/`, 255 characters): C0 and C1 controls and DEL, U+200E, U+200F, U+061C, U+202A–U+202E, U+2066–U+2069,
-  U+200B–U+200D, U+2060, U+FEFF, U+180E, and a name that is no valid UTF-8 (`DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN`
-  of the server's `DriveNode`, `findUnsafeNameCharactersReason()`, `escapeUnsafeNameCharacters()`,
+  the line and paragraph separators U+2028 and U+2029, U+200B, U+2060, U+FEFF, U+180E, the tag characters
+  U+E0000–U+E007F, a name of only the joiners U+200C / U+200D and blanks, and a name that is no valid UTF-8. The
+  joiners inside a name are allowed (ZWNJ in Persian and Indic names, ZWJ in emoji sequences), the emoji variation
+  selectors U+FE0E / U+FE0F as well (`DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN`, `DriveNode::JOINERS_ONLY_NAME_PATTERN`
+  of the server's `DriveNode`, `findUnsafeNameCharactersReason()`, `escapeUnsafeNameCharacters()` with
+  `DriveNode::ESCAPED_NAME_CHARACTERS_PATTERN`: the refused characters and the joiners,
   `DriveNodesService::requireNameWithoutUnsafeCharacters()`; `DriveReasonCodes::NAME_UNSAFE_CHARACTERS`,
   `DriveNodeBulkSkipWithCode::REASON_NAME_UNSAFE_CHARACTERS`, `DriveNodeCopyResult::REASON_NAME_UNSAFE_CHARACTERS`).
   The message names the characters as `<U+XXXX>` and never repeats them raw. **Stored names are left alone:** they
   list, download, move (C10 and G1 without a new name), restore from the trash (also as `name (2)`), transfer between
   spaces (H: `createFolder()` / `writeFile()` with `isNameCarriedOver`) and take new versions; renaming them to a clean
-  name works. ZIP entries (E5, K18) write the characters as `_`. `docs/api.md` 4.14, `docs/openapi.yaml` (error and
+  name works. ZIP entries (E5, K18) write the refused characters as `_` and keep the joiners. `docs/api.md` 4.14, `docs/openapi.yaml` (error and
   skip codes).
 
 ## 0.5.2

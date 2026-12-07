@@ -783,10 +783,15 @@ C17. Besides the rules before (not empty, `.` or `..`, no `/`, at most 255 chara
 |---|---|
 | C0 and C1 controls, DEL | U+0000–U+001F, U+007F–U+009F |
 | text-direction controls | U+200E, U+200F, U+061C, U+202A–U+202E, U+2066–U+2069 |
-| zero-width and invisible characters | U+200B–U+200D, U+2060, U+FEFF, U+180E |
+| line and paragraph separators | U+2028, U+2029 |
+| zero-width and invisible characters | U+200B, U+2060, U+FEFF, U+180E |
+| tag characters (invisible ASCII a model still reads) | U+E0000–U+E007F |
 
-Such a name answers 400 with `reasonCode` `NAME_UNSAFE_CHARACTERS`; the message writes the name and each character
-visibly as `<U+202E>` (`Invoice<U+202E>fdp.exe` would otherwise show as `Invoiceexe.pdf`). In bulk and copy answers
+The joiners U+200C (ZWNJ, Persian and Indic names) and U+200D (ZWJ, emoji sequences such as a family emoji) are
+allowed inside a name, the emoji variation selectors U+FE0E and U+FE0F as well; a name of joiners and blanks only is
+refused with the same code. Such a name answers 400 with `reasonCode` `NAME_UNSAFE_CHARACTERS`; the message writes the name and each character
+visibly as `<U+202E>` (`Invoice<U+202E>fdp.exe` would otherwise show as `Invoiceexe.pdf`); the joiners are written
+as `<U+200D>` there too. In bulk and copy answers
 (G6 `items`, `skippedInside`, `skipped`) it is the skip's `reasonCode`; a copy is refused before its content is
 copied or quota reserved. A name that is no valid UTF-8: refused the same way.
 
@@ -794,6 +799,7 @@ copied or quota reserved. A name that is no valid UTF-8: refused the same way.
 goes into a ZIP as it is; it moves (C10, G1 without a new name), restores from the trash (C13, G3, also as
 `name (2)` when its slot is taken), transfers between spaces (H) and takes new versions (F5, I10 onto the live file of
 that name). Only a new or changed name is refused: renaming such a node to a clean name works. Its copy (F7, G6) is a
-new name and is refused. A ZIP entry (E5, K18) replaces these characters with `_` (4.9). The service never rewrites a
-stored name. The rule lives in `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` of the service; the client 0.15.8 checks the
-same list before it calls (`DriveNode::findUnsafeNameCharactersReason()`).
+new name and is refused. A ZIP entry (E5, K18) replaces the refused characters with `_` (4.9) and keeps the joiners. The service never rewrites a
+stored name. The rule lives in `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` (refused) and `DriveNode::JOINERS_ONLY_NAME_PATTERN` of
+the service, the message's escape in `DriveNode::ESCAPED_NAME_CHARACTERS_PATTERN` (the refused characters and the
+joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::findUnsafeNameCharactersReason()`).
