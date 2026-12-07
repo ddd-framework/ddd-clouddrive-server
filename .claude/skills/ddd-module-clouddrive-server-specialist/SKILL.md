@@ -3,7 +3,7 @@ name: ddd-module-clouddrive-server-specialist
 description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, server of ddd-clouddrive: image, clamd, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply first, workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, credentials, EdDSA contexts, operation keys, tokens, transfers, scanners, list sort/filters, file origins, picture facts, system folders work/.agent, ZIP downloads, node names, copy G6, trash C20, version trash, canEmptyTrash. Use when deploying or upgrading it, lists answer 500 after a rollout, moving a 0.9 drive in, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, VERSION_TRASHED, NAME_UNSAFE_CHARACTERS, INVALID_CURSOR or an unknown origin, a 404 CONTENT_OBJECT_MISSING, work/ in search, schema diff wants DriveExternal*, a restore or a worker does not drain."
 metadata:
   author: mgamadeus
-  version: 0.5.2
+  version: 0.5.3
   framework: mgamadeus/ddd-clouddrive-server >= 0.1.0
 ---
 
