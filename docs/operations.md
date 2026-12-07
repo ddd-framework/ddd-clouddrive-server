@@ -26,9 +26,11 @@ collation `drive_natural`, the table `DriveArchives` and the index `DriveNodes (
 `DriveFileVersions (driveSpaceId, trashedAt)` and `DriveFileVersions (trashedAt)`: from 0.3.0 every read and write of
 a version uses these columns, so version histories, uploads, ingest and the maintenance fail until the apply has added
 them; 0.4.0 the nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind` on `DriveBlobs` and
-`DriveNodes`, without an index: until the apply every ingest and every file write fails; 0.5.0 the nullable
-`DriveBlobs.isScanSkipped`, without an index: until the apply every read and write of a blob fails, so uploads,
-ingest, file writes, copies, content reads and the maintenance).
+`DriveNodes`, without an index: until the apply every ingest and every file write fails; 0.5.0 changes no table: its
+image runs before the apply and on a database of 0.4.0 without errors).
+A development database of an unreleased 0.5.0 build has the column `DriveBlobs.isScanSkipped`, which no release maps:
+the apply drops it before the diff (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, `DROP COLUMN IF EXISTS`, no
+`--allowDestructive`); on a released database the statement does nothing.
 A destructive step always needs `--allowDestructive`.
 
 **Going back to an older image** (a rollback of the deployments): the old code ignores columns and indexes it does not
@@ -36,10 +38,10 @@ know, so switch the deployments back without touching the schema. Never run `app
 image on the newer schema: it wants to drop what the newer release added (0.2.1 on a 0.3.0 schema: the two
 `DriveFileVersions` columns and their indexes) and refuses without `--allowDestructive` — which would delete the trash
 state of versions.
-Back from 0.5.0 to 0.4.0: 0.4.0 ignores `DriveBlobs.isScanSkipped`, so while it runs unscanned `work/` blobs are
-reused for other writes of the same content again, and a move out of a system folder keeps the mark and scans nothing.
+Back from 0.5.0 to 0.4.0: no schema step; while 0.4.0 runs, unscanned `work/` blobs are reused for other writes of the
+same content again, and a move out of a system folder keeps the mark and scans nothing.
 
-**Before 0.5.0** (besides the schema): every host runs client `mgamadeus/ddd-clouddrive` 0.15.0 or later (it sends
+**Before 0.5.0** (no schema change): every host runs client `mgamadeus/ddd-clouddrive` 0.15.0 or later (it sends
 `includeSystem` on the searches C3 and C4, which from 0.5.0 show system nodes to a MANAGE caller that sends none), and
 a person's root folder named `work` or `.agent` is renamed: the first `app:drive:maintain` of 0.5.0 marks root folders
 of a `systemFolders` name as system folders (hidden) and trashes their files past the folder's `expiryDays`
@@ -211,9 +213,13 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
 - Columns of 0.4.0: `DriveBlobs.imageWidth`, `imageHeight`, `aiImageKind` and the same three on
   `DriveNodes` (nullable, no index; picture facts, `docs/api.md` 4.10), additive. Rows written before stay null; nothing
   backfills them.
-- Column of 0.5.0: `DriveBlobs.isScanSkipped` (boolean, nullable, no index; true = released without a scan in a
-  system folder without `scan`, false = scanned; `docs/api.md` 4.13), additive. Rows written before stay null (not
-  recorded); nothing backfills them.
+- 0.5.0: no schema change. Whether a released blob was scanned is read from `DriveBlobs.scanLimitBytes` (the limit of
+  the scanner that checked it; null = no scan recorded: released without a scan in a system folder without `scan`, or
+  a blob that proves none, e.g. of 0.4.0 in `work/`; `docs/api.md` 4.13). Only blobs with the record are reused by
+  their SHA-256. A host scanner that reports no limit records nothing, so its blobs are never reused and a move out of
+  a system folder scans them again: report the limit (`DriveScanResult::$scanLimitBytes`, `DriveSizeLimitedMalwareScanner`).
+  The apply drops the withdrawn development column `DriveBlobs.isScanSkipped` where a 0.5.0 build before the release
+  created it.
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
 
 ## Pooler (PgBouncer, transaction mode)

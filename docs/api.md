@@ -687,17 +687,31 @@ or a rename / move of a folder to the root under that name).
 
 - **Scan:** a file written below a system folder goes through the malware scan by THAT folder's `scan` option
   (`DriveNodesService::isContentScannedAt()`); everywhere else always. A folder configured without `scan` is not
-  scanned (the behaviour of 0.4.0), except `.agent`, which is scanned unless its entry says `'scan' => false`. A blob
-  released without a scan carries `isScanSkipped` (server column, never answered) and is never reused for another
-  write of the same content (dedup, F1 by SHA-256, G6 copies): a copy out of `work/` gets its own blob and is scanned. A blob
-  ingested by 0.4.0 or older has `isScanSkipped` null (not recorded) and is still reused; nothing backfills it.
+  scanned (the behaviour of 0.4.0), except `.agent`, which is scanned unless its entry says `'scan' => false`.
+  **Content of a third party is always scanned:** a version with `isContentUntrusted` (F5 `fileWrite.isContentUntrusted`,
+  sent by the client's browser file sink with every web download; every file of a shared space) goes through the scan
+  in every folder, also in `work/`, below a folder removed from `systemFolders`, or where a client with stale settings
+  wrote it (`DriveVersionsService::isScanRequiredForVersion()`).
+- **Scan record and reuse:** a scanned release stores the scanner's limit in the blob's `scanLimitBytes`; a release
+  without a scan leaves it null. Only a blob with that record is reused for another write of the same content (F1 by
+  SHA-256, the ingest's dedup, G6 copies; `DriveBlobsService::buildRecordedScanCondition()`): a copy out of `work/` or
+  an equal upload elsewhere gets its own blob and is scanned. A blob without the record is never reused, also one of
+  0.4.0 and older (an unscanned `work/` blob of those versions has none) and one of a scanner that reports no limit.
+  With the scanner `none` (development only) every released blob is reused.
 - **Move out:** a node moved out of a system folder to an ordinary place loses `isSystem` with its whole subtree and
   its `expiresAt` (`DriveNodesService::unmarkSubtreeLeavingSystemFolder()`): shown in lists, never expired. Every blob
-  of their versions released without a scan (`isScanSkipped` true, or not recorded: ingested by 0.4.0 or older) goes
-  back to PENDING and into the ingest like a fresh upload (`requeueUnscannedBlobsOfNodes()`); until the scan released
-  it the file is served like any other file whose scan is pending (no content, copies skip it as `NOT_RELEASED`). A
-  move between system folders into one with `scan` (`work` renamed to `.agent`) scans the same way and keeps the mark.
-  Before 0.5.0 a move out kept the mark.
+  of their versions without a scan record goes back to PENDING and into the ingest like a fresh upload
+  (`requeueUnscannedBlobsOfNodes()`); until the scan released it the file is served like any other file whose scan is
+  pending (no content, copies skip it as `NOT_RELEASED`). A move between system folders into one with `scan` (`work`
+  renamed to `.agent`) scans the same way and keeps the mark. Before 0.5.0 a move out kept the mark.
+- **Move (C10) is one transaction:** the node, the marks of its subtree, the expiry clock, the blobs put back into the
+  scan, the child counts and the change event commit together; the ingest of those blobs is sent after the commit. A
+  failed send is logged and the move still answers 200: the blob stays PENDING and the maintenance's lost-ingest pass
+  sends it again after `staleIngestMinutes`.
+- **Move in:** a node that enters a system folder with an `expiryDays` (from outside, or from another system folder)
+  gets `updated` = the time of the move with everything below it
+  (`DriveNodesService::restartSystemFolderExpiryOfSubtree()`): its expiry counts from the move, not from its last
+  change elsewhere. A move inside the same system folder keeps the clock.
 
 - **Lists and searches:** C1, C2, C3, C18, C19, E5 take `includeSystem`: true shows system nodes, false hides them for
   every caller, not given shows them only to a caller with MANAGE on the space. C4 applies the same per searched space.

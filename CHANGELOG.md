@@ -12,15 +12,14 @@
    0.5.0 marks it as a system folder (hidden) and trashes its files past the folder's `expiryDays` (`work`: 7 days).
    `app:drive:maintain --dryRun` with the new image lists what it would mark (`would mark … node(s) in the system
    folder …`).
-3. **Schema first:** `app:drive:schema:apply --dryRun`, then `app:drive:schema:apply`, both with the new image (one
-   new column `DriveBlobs.isScanSkipped`, boolean, nullable, no default, no index; existing rows stay null = not
-   recorded). **Until the apply has run every read and write of a blob fails** (the column is mapped: uploads, ingest,
-   file writes, copies, content reads, the maintenance), as with every release before (`docs/operations.md` ›
-   Rollout / Upgrade).
-4. Only then switch the deployments (web, workers, maintenance loop).
+3. **No schema change.** The tables are those of 0.4.0: the new image may run before `app:drive:schema:apply` and
+   on a database of 0.4.0 without errors. Run the apply as with every release (it finds nothing to do); on a
+   development database of an unreleased 0.5.0 build it drops the column `DriveBlobs.isScanSkipped` those builds
+   created (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, `DROP COLUMN IF EXISTS`, no `--allowDestructive`).
+4. Then switch the deployments (web, workers, maintenance loop).
 
-**Going back to 0.4.0** leaves the column; 0.4.0 ignores it, so while it runs unscanned `work/` blobs are reused again
-and a move out of a system folder neither unmarks nor scans.
+**Going back to 0.4.0** needs no schema step; while 0.4.0 runs it reuses unscanned `work/` blobs again and a move out
+of a system folder neither unmarks nor scans.
 
 ### Breaking changes
 
@@ -62,18 +61,39 @@ and a move out of a system folder neither unmarks nor scans.
   (`DriveNodesService::isContentScannedAt()`) instead of "not scanned in any system folder". Defaults: `work` false
   (as before), `.agent` true. A configuration without `scan` keeps no scan, except `.agent`
   (`DriveSystemFolderSettings::DEFAULT_SCANNED_FOLDER_NAMES`; `DriveSystemFolderSettingsList::fromSystemFoldersConfig()`).
-- **Added: `DriveBlob::$isScanSkipped`** (server column, never answered): true for a blob released without a scan,
-  false after a scan, null for blobs of 0.4.0 and older. **Fixed:** an unscanned blob of `work/` is no longer handed to
-  another write of the same content (`findReleasedBlobBySha256()` skips it: F1 dedup, ingest dedup, G6 copies), so a
-  copy out of `work/` or an equal upload elsewhere is scanned instead of sharing the unscanned blob. A blob of 0.4.0
-  and older (null, not recorded) is still reused: the reuse skips only blobs recorded as unscanned (true); nothing
-  backfills the old rows.
+- **Fixed: only a blob whose scan is recorded is reused by its SHA-256.** The record is `scanLimitBytes`, the limit of
+  the scanner that checked the blob, which every scanned release stores (clamd always reports its limit) and a release
+  without a scan (`work/`) leaves null. `findReleasedBlobBySha256()` answers only blobs with it
+  (`DriveBlobsService::buildRecordedScanCondition()`: F1 dedup, ingest dedup, G6 copies), so a copy out of `work/` or
+  an equal upload elsewhere is scanned instead of sharing an unscanned blob. This also holds for blobs of 0.4.0 and
+  older: an unscanned `work/` blob of those versions has no record either and is no longer reused. Blobs that prove
+  no scan for another reason (ingested before the limit was stored, or by a host scanner that reports no limit) are
+  not reused either: a scanner reports its limit in `DriveScanResult::$scanLimitBytes` or through
+  `DriveSizeLimitedMalwareScanner`. With the scanner `none` (development only) every released blob is reused, as a
+  fresh write is released unchecked as well. No new column.
+- **Added: content of a third party is scanned in every folder.** A version with `isContentUntrusted` (F5's
+  `fileWrite.isContentUntrusted`, which the client's browser file sink sends with every web download; every file of a
+  shared space) goes through the malware scan also in a system folder whose `scan` is off, below a folder removed from
+  `systemFolders`, and whatever folder a client with stale settings chose (`DriveVersionsService::isScanRequiredForVersion()`,
+  applied in `ingestAndReleaseVersion()`, so also by the maintenance's ingests and the worker). The owner's own scratch
+  in `work/` stays unscanned.
 - **Changed: a move out of a system folder unmarks** the node and its subtree and clears their `expiresAt`
   (`DriveNodesService::unmarkSubtreeLeavingSystemFolder()`): shown in lists, never expired. Every blob of their versions
-  released without a scan (`isScanSkipped` true or null) goes back to PENDING and into the ingest with the scan like a
-  fresh upload (`requeueUnscannedBlobsOfNodes()`); until the scan releases it the file is served like any file whose
-  scan is pending. A move from a folder without `scan` into one with it (`work` renamed to `.agent`) scans the same way
-  (`findSubtreeNodeIds()`). Before, a move out kept the mark and the file stayed hidden and expiring.
+  without a scan record (`scanLimitBytes` null: released unscanned, also by 0.4.0 and older) goes back to PENDING and
+  into the ingest with the scan like a fresh upload (`requeueUnscannedBlobsOfNodes()`); until the scan releases it the
+  file is served like any file whose scan is pending. A move from a folder without `scan` into one with it (`work`
+  renamed to `.agent`) scans the same way (`findSubtreeNodeIds()`). Before, a move out kept the mark and the file
+  stayed hidden and expiring.
+- **A move is one transaction.** `moveNode()` writes the node, the system mark of its subtree, the expiry clock, the
+  blobs put back into the scan, the child counts and the change event in one transaction (a savepoint inside the
+  request's; `writeMovedNode()`). The ingest of those blobs is sent after the commit (`DriveAfterCommitService`); a
+  failed send is logged and never answers 500 for a saved move: the blob stays PENDING and the maintenance's
+  lost-ingest pass (`reingestStaleVersions()`, after `staleIngestMinutes`) sends it again.
+- **Fixed: a move into a system folder with an expiry restarts the expiry clock.** The folder expires a file by its
+  last change (`COALESCE(updated, created)`), so an old file moved into `work/` went to the trash in the next run. A
+  node that enters such a folder, from outside or from another system folder (`.agent/` → `work/`), gets `updated` =
+  the time of the move for itself and everything below it (`DriveNodesService::restartSystemFolderExpiryOfSubtree()`);
+  a move inside the same system folder keeps the clock. `updated` of those nodes thus shows the move.
 - `DriveSystemFolderSettingsList::fromConfig()`, `getNames()`, `findByName()`; L2 builds its `systemFolders` from it.
 
 ## 0.4.0

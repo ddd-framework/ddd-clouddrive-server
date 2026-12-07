@@ -53,11 +53,11 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveCallContextsService` | registered contexts of A1 (`X-Drive-Context-Id`) |
 | `DriveSpacesService` | spaces, root folder, rights check, quota and counters (atomic statements) |
 | `DriveSpaceScopeKeysService` | scope keys of the spaces, matched against a context's `scopeGrants` |
-| `DriveNodesService` | folders, files, links: lookup by path, listing (natural order `DRIVE_NATURAL`, families as SQL by `Server\Nodes\DriveFileFamily`, status / uploader / kind / extension orders, `findUploaders()`), rename, move, tags, trash, restore; system folders (`isSystemLocation()`, `markSubtreeAsSystem()`, `unmarkSubtreeLeavingSystemFolder()`, `findSubtreeNodeIds()`, `requeueUnscannedBlobsOfNodes()`, `isContentScannedAt()`) |
+| `DriveNodesService` | folders, files, links: lookup by path, listing (natural order `DRIVE_NATURAL`, families as SQL by `Server\Nodes\DriveFileFamily`, status / uploader / kind / extension orders, `findUploaders()`), rename, move, tags, trash, restore; system folders (`isSystemLocation()`, `markSubtreeAsSystem()`, `unmarkSubtreeLeavingSystemFolder()`, `findSubtreeNodeIds()`, `requeueUnscannedBlobsOfNodes()`, `isContentScannedAt()`, `findSystemFolderNameOf()`, `restartSystemFolderExpiryOfSubtree()`; a move in one transaction: `writeMovedNode()`) |
 | `DriveNodeCopiesService` | G6: copies files and folders (with their live subtree) into a folder of the same or another space; read right on the source, write on the target; only released files, the rest skipped with a code (`DriveNodeSkipReason`); a taken name gets the host's copy name (`DriveNodeCopyNameTemplates`); same space shares the released blob, another space copies, scans and charges quota |
 | `DriveArchivesService` | ZIP downloads: prepares an archive row (rights, subtree, released only, limits `archives`, paths, collisions), the archive token, streams the ZIP with `maennchen/zipstream-php` (stored, exact size), deletes expired rows |
-| `DriveVersionsService` | writes (compare and swap on `latestVersionId`; the write head and the release carry the blob's picture facts onto the node), release after ingest, `ingestVersion()`, `readVersionContent()` (D4: returns the bytes or throws `CONTENT_TOO_LARGE` / `CONTENT_OBJECT_MISSING`); the version trash: `trashVersion()` (D6, compare and set on the row), `restoreTrashedVersion()` (D7), `findTrashedVersions()` / `buildTrashedVersionItems()` (D8), `findTrashRefusalCode()` (D1's `isTrashable` / `trashRefusalCode`, D6's 400); `findVersionsOfNode(…, $includeTrashed)` leaves trashed versions out by default |
-| `DriveBlobsService` | reservations against the quota, single and multipart uploads by attempt, completion, ingest, dedup; `copyBlobIntoSpace()` (F7, K15, transfers) HEADs the source object before quota and blob row and carries the picture facts; the picture facts of a released blob: `measurePictureOfFile()` (width, height by a header ping, the AI mark up to `PICTURE_AI_MARK_MAX_BYTES`), `clearPictureFacts()`, written with the ingest's columns (`PICTURE_FACT_COLUMNS`) |
+| `DriveVersionsService` | writes (compare and swap on `latestVersionId`; the write head and the release carry the blob's picture facts onto the node), release after ingest, `ingestVersion()`, `ingestAndReleaseVersion()` (a third party's content always scanned: `isScanRequiredForVersion()`), `readVersionContent()` (D4: returns the bytes or throws `CONTENT_TOO_LARGE` / `CONTENT_OBJECT_MISSING`); the version trash: `trashVersion()` (D6, compare and set on the row), `restoreTrashedVersion()` (D7), `findTrashedVersions()` / `buildTrashedVersionItems()` (D8), `findTrashRefusalCode()` (D1's `isTrashable` / `trashRefusalCode`, D6's 400); `findVersionsOfNode(…, $includeTrashed)` leaves trashed versions out by default |
+| `DriveBlobsService` | reservations against the quota, single and multipart uploads by attempt, completion, ingest, dedup only of blobs with a scan record (`findReleasedBlobBySha256()`, `buildRecordedScanCondition()`: `scanLimitBytes` set; `isScanSwitchedOff()` for the scanner `none`); `copyBlobIntoSpace()` (F7, K15, transfers) HEADs the source object before quota and blob row and carries the picture facts; the picture facts of a released blob: `measurePictureOfFile()` (width, height by a header ping, the AI mark up to `PICTURE_AI_MARK_MAX_BYTES`), `clearPictureFacts()`, written with the ingest's columns (`PICTURE_FACT_COLUMNS`) |
 | `DriveContentGrantsService` | the one gate for content: purpose (DOWNLOAD, INLINE, THUMBNAIL …) under the reader's rights |
 | `DriveContentStreamsService` | streamed byte answers with ranges, validators, 304 |
 | `DriveContentTokensService` | delivery, upload, working-copy and archive tokens (HMAC, bound to the issuing host) |
@@ -104,7 +104,7 @@ and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `dr
 
 ## Entities and value objects (`src/Domain/CloudDrive/Entities/Server/`)
 
-Every persisted entity of the client has a server class here (e.g. `DriveBlob` with its own `isScanSkipped`, `DriveWorkingCopyEntry`, `DriveFileWrite`)
+Every persisted entity of the client has a server class here (e.g. `DriveBlob` with its own `uploadAttemptsSweepAfter`, `DriveWorkingCopyEntry`, `DriveFileWrite`)
 that repeats the client class's attributes and binds it to the service's database; `DriveServerEntityTrait` makes it the
 persisted class of its table. `config/services.yaml` maps the client class to it, `ServerEntityParityTest` checks the map.
 
@@ -141,6 +141,6 @@ released blob's object, `CONTENT_TOO_LARGE` from D4; built by `DriveVersionsServ
 
 ## Commands (`src/Symfony/Commands/CloudDrive/`)
 
-`DriveSchemaApply` (`app:drive:schema:apply`), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`
+`DriveSchemaApply` (`app:drive:schema:apply`; drops `WITHDRAWN_DEVELOPMENT_COLUMNS` of unreleased builds, `buildWithdrawnColumnDropStatements()`), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`
 (`app:drive:import-objects`), `DriveReconcile` (`app:drive:reconcile`, `--verifyContent`) and the other `app:drive:*`
 commands of `docs/operations.md` › Commands.
