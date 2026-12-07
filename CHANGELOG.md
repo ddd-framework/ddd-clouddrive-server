@@ -17,7 +17,7 @@ next runs). `app:drive:maintain --dryRun` with the new image lists them first (`
   conflict (a taken name, a newer version) or broken off left it PENDING without a version for good, with its object and
   its reserved quota bytes, because the blob sweep takes only unfinished, staged and failed blobs past their expiry and
   a completed upload has none (`F5`'s "a conflict leaves the blob for the sweep" never held). The same for an EXTERNAL
-  blob whose K11 broke off. `app:drive:maintain` now removes a blob that is PENDING, used by no version and no
+  blob copied by K15 whose file write never came. `app:drive:maintain` now removes a blob that is PENDING, used by no version and no
   working-copy entry, and untouched (`created`, `updated`, ingest marks) for `unfinishedUploadExpiryHours`
   (`DriveMaintenanceService::sweepAbandonedPendingBlobs()`, `DriveBlobsService::findAbandonedPendingBlobs()`,
   `buildAbandonedPendingCondition()`), at most 500 per run, with `--dryRun`. Each row is taken `FOR UPDATE SKIP LOCKED`

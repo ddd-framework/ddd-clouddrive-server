@@ -320,6 +320,11 @@ class DriveBlobsService extends EntitiesService
         $driveBlob->state = $nextState;
         $driveBlob->expiresAt = $nextState === DriveBlob::STATE_STAGED ? $driveBlob->expiresAt : null;
         $driveBlob->updatePartialIgnoringRights('state', 'multipartUploadId', 'expiresAt');
+        // the completion is activity: the sweep of abandoned PENDING blobs counts its window from here, not from the reservation
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . DBDriveBlobModel::getTableName() . '" SET "updated" = CURRENT_TIMESTAMP WHERE "id" = ?',
+            [(int)$driveBlob->id]
+        );
     }
 
     /**

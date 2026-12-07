@@ -78,13 +78,12 @@ of 0.5.1.
 **0.5.2** (no schema change, no host step): `app:drive:maintain` also sweeps abandoned PENDING blobs
 (`DriveMaintenanceService::sweepAbandonedPendingBlobs()`). A completed upload is PENDING until its file is written;
 when the write never happens (F5 or a server copy, F7, G6, K15, a space transfer, answered with a conflict such as a
-taken name, or broken off; an EXTERNAL blob whose K11 broke off), the blob stayed PENDING without a version for good,
+taken name, or broken off; an EXTERNAL blob copied by K15 whose file write never came), the blob stayed PENDING without a version for good,
 with its object and the bytes it reserved in the space's quota: the blob sweep takes only unfinished, staged and failed
 blobs past their `expiresAt`, and a completed upload has none. From 0.5.2 such a blob is removed when it is PENDING, no
 version and no working-copy entry (staged blob or base version) uses it, and its last activity (`created`, `updated`,
 the ingest marks) is older than `unfinishedUploadExpiryHours` (24 h), at most 500 per run, oldest first. The completion
-itself does not count as activity: a multipart upload counts from its reservation, a single PUT from its last attempt,
-so an upload that took most of the day leaves little time to repeat F5 after a conflict. Each row is
+of an upload counts as activity (it sets `updated`), so a client has the full window to repeat F5 after a conflict. Each row is
 taken `FOR UPDATE SKIP LOCKED` and checked again under the lock (`DriveBlobsService::purgeBlob()`): a write holding the
 blob is left for the next run; a write after the sweep finds no blob (F5 404, a write 409 `BLOB_PURGED`, K11 409
 `BLOB_PURGED`). The object, its derived objects and attempt objects go first, the row last (a failure leaves a row the
