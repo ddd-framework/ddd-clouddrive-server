@@ -14,6 +14,9 @@ use DDD\Domain\Base\Repo\DB\Database\Diff\DBTableDiff;
 use DDD\Domain\Common\Services\DatabaseSchemaDiffService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
+use Doctrine\DBAL\ArrayParameterType;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\ParameterType;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -42,8 +45,9 @@ class DriveSchemaApply extends Command
     public const array REQUIRED_EXTENSIONS = ['pg_trgm', 'unaccent'];
 
     /**
-     * Columns that only unreleased builds created and no release maps, by the Doctrine model of their table: dropped when present before the diff
-     * (`DROP COLUMN IF EXISTS`), so a development database of such a build passes the job without `--allowDestructive`.
+     * Columns that only unreleased builds created and no release maps, by the Doctrine model of their table: dropped before
+     * the diff when `information_schema.columns` lists them, under a short `lock_timeout`
+     * ({@see buildWithdrawnColumnDropStatements()}, {@see executeWithdrawnColumnDrop()}), so a development database of such a build passes the job without `--allowDestructive`.
      * Nothing reads them; a released database never had them. `DriveBlobs.isScanSkipped`: builds of 0.5.0 before its
      * release (the scan of a blob is recorded by `scanLimitBytes`).
      */
@@ -85,20 +89,64 @@ class DriveSchemaApply extends Command
     }
 
     /**
-     * The drops of {@see WITHDRAWN_DEVELOPMENT_COLUMNS}, each `IF EXISTS` (a no-op on a released database)
+     * The longest wait for the lock of a withdrawn column's drop (`SET LOCAL lock_timeout`): `ALTER TABLE … DROP COLUMN`
+     * takes the ACCESS EXCLUSIVE lock of its table and would otherwise wait behind every open transaction on it, with
+     * every later request on the table queued behind the drop. Past it the job fails and is run again.
+     */
+    public const string WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT = '5s';
+
+    /**
+     * The drops of {@see WITHDRAWN_DEVELOPMENT_COLUMNS} that exist in the current schema (read from
+     * `information_schema.columns`, no lock): a released database never had them, so the job issues no `ALTER TABLE`
+     * there and takes no lock of the table.
      *
      * @return string[]
      */
-    public static function buildWithdrawnColumnDropStatements(): array
+    public static function buildWithdrawnColumnDropStatements(Connection $connection): array
     {
         $dropStatements = [];
         foreach (static::WITHDRAWN_DEVELOPMENT_COLUMNS as $modelClass => $columnNames) {
             $tableName = $modelClass::getTableName();
+            $existingColumnNames = $connection->fetchFirstColumn(
+                'SELECT "column_name" FROM information_schema.columns WHERE "table_schema" = current_schema() AND "table_name" = ? AND "column_name" IN (?)',
+                [$tableName, $columnNames],
+                [ParameterType::STRING, ArrayParameterType::STRING]
+            );
             foreach ($columnNames as $columnName) {
-                $dropStatements[] = 'ALTER TABLE IF EXISTS "' . $tableName . '" DROP COLUMN IF EXISTS "' . $columnName . '"';
+                if (in_array($columnName, $existingColumnNames, true)) {
+                    $dropStatements[] = 'ALTER TABLE "' . $tableName . '" DROP COLUMN IF EXISTS "' . $columnName . '"';
+                }
             }
         }
         return $dropStatements;
+    }
+
+    /**
+     * Runs one withdrawn column's drop under {@see WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT}: in its own transaction, or, inside
+     * the dry run's transaction, with the previous `lock_timeout` set back after it.
+     */
+    public static function executeWithdrawnColumnDrop(Connection $connection, string $withdrawnColumnDropSql): void
+    {
+        $setLockTimeoutSql = "SET LOCAL lock_timeout = '" . self::WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT . "'";
+        if ($connection->isTransactionActive()) {
+            $previousLockTimeout = (string)$connection->fetchOne('SHOW lock_timeout');
+            $connection->executeStatement($setLockTimeoutSql);
+            try {
+                $connection->executeStatement($withdrawnColumnDropSql);
+            } finally {
+                $connection->executeStatement('SELECT set_config(\'lock_timeout\', ?, true)', [$previousLockTimeout]);
+            }
+            return;
+        }
+        $connection->beginTransaction();
+        try {
+            $connection->executeStatement($setLockTimeoutSql);
+            $connection->executeStatement($withdrawnColumnDropSql);
+            $connection->commit();
+        } catch (Throwable $throwable) {
+            $connection->rollBack();
+            throw $throwable;
+        }
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
@@ -137,11 +185,11 @@ class DriveSchemaApply extends Command
                 $symfonyStyle->text(sprintf('%d statements: extensions %s, collation, ddd_* functions.', $ensureStatements->count(), implode(', ', self::REQUIRED_EXTENSIONS)));
             }
 
-            foreach (static::buildWithdrawnColumnDropStatements() as $withdrawnColumnDropSql) {
+            foreach (static::buildWithdrawnColumnDropStatements($connection) as $withdrawnColumnDropSql) {
                 if ($isDryRun) {
                     $output->writeln($withdrawnColumnDropSql . ';');
                 }
-                $connection->executeStatement($withdrawnColumnDropSql);
+                static::executeWithdrawnColumnDrop($connection, $withdrawnColumnDropSql);
             }
 
             /** @var DatabaseSchemaDiffService $databaseSchemaDiffService */

@@ -94,6 +94,56 @@ class SchemaApplyDryRunTest extends TestCase
         }
     }
 
+    /**
+     * The withdrawn column's drop takes the ACCESS EXCLUSIVE lock of `DriveBlobs`: on a released database (no such
+     * column) the apply issues no `ALTER TABLE` and passes beside an open transaction on the table; where the column
+     * exists, the drop waits at most `WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT` and the job fails instead of queueing every
+     * request on the table behind it.
+     */
+    public function testTheWithdrawnColumnDropTakesNoLockOnAReleasedDatabaseAndWaitsBriefly(): void
+    {
+        $serverConnection = $this->createDirectConnection('postgres');
+        $serverConnection->executeStatement('DROP DATABASE IF EXISTS ' . self::DATABASE_NAME);
+        $serverConnection->executeStatement('CREATE DATABASE ' . self::DATABASE_NAME);
+        try {
+            $firstApply = $this->runSchemaApply();
+            $this->assertSame(0, $firstApply->getExitCode(), $firstApply->getOutput() . $firstApply->getErrorOutput());
+            $databaseConnection = $this->createDirectConnection(self::DATABASE_NAME);
+            $this->assertSame([], DriveSchemaApply::buildWithdrawnColumnDropStatements($databaseConnection), 'a released database: nothing to drop');
+
+            $readerConnection = $this->createDirectConnection(self::DATABASE_NAME);
+            $readerConnection->beginTransaction();
+            $readerConnection->fetchAllAssociative('SELECT * FROM "DriveBlobs" LIMIT 1');
+            try {
+                $applyBesideReader = $this->runSchemaApply();
+                $this->assertSame(0, $applyBesideReader->getExitCode(), 'no lock of DriveBlobs taken: ' . $applyBesideReader->getOutput() . $applyBesideReader->getErrorOutput());
+            } finally {
+                $readerConnection->rollBack();
+            }
+
+            $databaseConnection->executeStatement('ALTER TABLE "DriveBlobs" ADD COLUMN "isScanSkipped" BOOLEAN');
+            $this->assertSame(['ALTER TABLE "DriveBlobs" DROP COLUMN IF EXISTS "isScanSkipped"'], DriveSchemaApply::buildWithdrawnColumnDropStatements($databaseConnection));
+            $readerConnection->beginTransaction();
+            $readerConnection->fetchAllAssociative('SELECT * FROM "DriveBlobs" LIMIT 1');
+            try {
+                $applyBlocked = $this->runSchemaApply();
+                $output = $applyBlocked->getOutput() . $applyBlocked->getErrorOutput();
+                $this->assertSame(1, $applyBlocked->getExitCode(), $output);
+                $this->assertStringContainsString('lock timeout', $output);
+            } finally {
+                $readerConnection->rollBack();
+                $readerConnection->close();
+            }
+            $applyAfterReader = $this->runSchemaApply();
+            $this->assertSame(0, $applyAfterReader->getExitCode(), $applyAfterReader->getOutput() . $applyAfterReader->getErrorOutput());
+            $this->assertSame([], DriveSchemaApply::buildWithdrawnColumnDropStatements($databaseConnection), 'dropped once the reader was gone');
+            $databaseConnection->close();
+        } finally {
+            $serverConnection->executeStatement('DROP DATABASE IF EXISTS ' . self::DATABASE_NAME . ' WITH (FORCE)');
+            $serverConnection->close();
+        }
+    }
+
     /** `app:drive:schema:apply` (no dry run) on the test's own database, as its own process */
     protected function runSchemaApply(): Process
     {
