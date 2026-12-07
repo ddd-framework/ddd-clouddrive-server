@@ -688,9 +688,10 @@ class DriveMaintenanceService extends Service
      * release run in its worker), as a bulk ingest: with `bulkIngestTransport` on it waits on `drive_ingest_bulk`, never in
      * front of a person's upload. A version dispatched by an earlier run within `ingestDispatchLockMinutes` (default 60)
      * is not dispatched again (a cache lock per version that expires on its own: a lost message is dispatched again
-     * after it); a cache without locks dispatches every time (a second ingest is harmless). A failing dispatch is
-     * reported, releases its lock and does not stop the batch. A host that routes the message synchronously runs the
-     * ingest here, in this process (correct, but the scan's memory then counts against the maintenance process).
+     * after it); a cache without locks, or one that refuses every lock (APCu switched off for the CLI or full), dispatches
+     * every time (a second ingest is harmless). A failing dispatch is reported, releases its lock and does not stop the
+     * batch. A host that routes the message synchronously runs the ingest here, in this process (correct, but the scan's
+     * memory then counts against the maintenance process).
      * Answers one line per version and a count.
      *
      * @return string[]
@@ -742,15 +743,48 @@ class DriveMaintenanceService extends Service
 
     /**
      * The dispatch lock of one version's ingest: its token, null when the cache has no locks (dispatch anyway), false
-     * when an earlier run dispatched it within the lock's lifetime.
+     * when an earlier run dispatched it within the lock's lifetime. A refused lock counts as held only when the cache
+     * takes a fresh lock ({@see canCacheHoldLocks()}): a cache that refuses every lock (APCu loaded but switched off for
+     * the CLI, `apc.enable_cli=0`, PHP's default) would otherwise report every version as already queued and leave its
+     * blob waiting for ever.
      */
     protected function acquireIngestDispatchLock(int $driveFileVersionId, int $lockSeconds): string|false|null
     {
         try {
-            return Cache::instance()->acquireLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockSeconds) ?? false;
+            $lockToken = $this->getIngestDispatchLockCache()->acquireLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockSeconds);
         } catch (Throwable) {
             return null;
         }
+        if ($lockToken !== null) {
+            return $lockToken;
+        }
+        return $this->canCacheHoldLocks() ? false : null;
+    }
+
+    /**
+     * Whether the cache takes a lock at all: a probe lock under a key nobody else uses, released right away. False when
+     * it refuses the probe or throws.
+     */
+    protected function canCacheHoldLocks(): bool
+    {
+        $probeKey = self::INGEST_DISPATCH_LOCK_PREFIX . 'probe.' . bin2hex(random_bytes(8));
+        try {
+            $cache = $this->getIngestDispatchLockCache();
+            $probeToken = $cache->acquireLock($probeKey, 1);
+            if ($probeToken === null) {
+                return false;
+            }
+            $cache->releaseLock($probeKey, $probeToken);
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** The cache that holds the dispatch locks: the default cache group */
+    protected function getIngestDispatchLockCache(): Cache
+    {
+        return Cache::instance();
     }
 
     protected function releaseIngestDispatchLock(int $driveFileVersionId, ?string $lockToken): void
@@ -759,7 +793,7 @@ class DriveMaintenanceService extends Service
             return;
         }
         try {
-            Cache::instance()->releaseLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockToken);
+            $this->getIngestDispatchLockCache()->releaseLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockToken);
         } catch (Throwable) {
         }
     }

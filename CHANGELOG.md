@@ -41,6 +41,11 @@ of a system folder neither unmarks nor scans.
 
 ### Changes
 
+- **Fixed: the lost-ingest pass sends again where the cache refuses every lock.** `app:drive:maintain` took a refused
+  dispatch lock for "already queued", so with APCu loaded but switched off for the CLI (`apc.enable_cli=0`, PHP's
+  default outside this image) or full, no lost or rescan ingest was ever sent and the blob stayed PENDING. A refused
+  lock now counts as held only when the cache takes a fresh probe lock; otherwise the version is dispatched (a second
+  ingest is harmless).
 - **Added: `includeSystem` on the searches C3 and C4**, by the rule of the lists: true shows system nodes (`work/`,
   `.agent/`), false hides them for every caller, not given shows them only where the caller has MANAGE (C4 per
   searched space, one rights query: `DriveSearchService::findSpaceIdsShowingSystemNodes()`,
