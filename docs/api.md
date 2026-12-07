@@ -687,23 +687,34 @@ or a rename / move of a folder to the root under that name).
 
 - **Scan:** a file written below a system folder goes through the malware scan by THAT folder's `scan` option
   (`DriveNodesService::isContentScannedAt()`); everywhere else always. A folder configured without `scan` is not
-  scanned (the behaviour of 0.4.0), except `.agent`, which is scanned unless its entry says `'scan' => false`.
+  scanned (the behaviour of 0.4.0), except `.agent`, which is scanned unless its entry says `'scan' => false`. A
+  system node below a folder that is no longer in `systemFolders` is scanned (the safer default).
+  **Decided when the ingest runs:** the write's view (`work/`: no scan) is only one input. The ingest
+  (`DriveVersionsService::ingestAndReleaseVersion()`, in the worker with `asyncIngest`) scans when the write asked for
+  it, when the version is untrusted (below), or when ANY node that shows the blob through a version not in the trash
+  lies where scanning is required at that moment (`DriveNodesService::findNodeIdsShowingBlobWhereContentIsScanned()`):
+  a file moved out of `work/` while its ingest waited in the queue is scanned, and so is a blob of 0.4.0 that `work/`
+  shares with an ordinary folder. A release without the scan that a move out overtook while it ran is put back into
+  the scan right after it.
   **Content of a third party is always scanned:** a version with `isContentUntrusted` (F5 `fileWrite.isContentUntrusted`,
   sent by the client's browser file sink with every web download; every file of a shared space) goes through the scan
   in every folder, also in `work/`, below a folder removed from `systemFolders`, or where a client with stale settings
   wrote it (`DriveVersionsService::isScanRequiredForVersion()`). The mark is the writer's: a caller can only raise
   it, never lower it, and a write that does not send it counts as the writer's own content. Unscanned in `work/`
   therefore stays: a person's own upload into a space that is not shared, a host's admin upload, a sandbox commit of
-  a new file (a commit over an existing file keeps that file's mark), and a C-copy or F7 copy whose caller does not
-  send the source's mark (the server does not derive it from the source; the bytes of a marked source were scanned
-  where it lies). Imports of other file sources carry the source's `FileFacts::$isContentUntrusted` (true unless the
+  a new file (a commit over an existing file keeps that file's mark). A copy (F7, the node copy G6) carries the
+  source version's mark onto the copy whatever its caller sends, so a copy of a web download into `work/` is scanned
+  there. Imports of other file sources carry the source's `FileFacts::$isContentUntrusted` (true unless the
   source says otherwise).
 - **Scan record and reuse:** a scanned release stores the scanner's limit in the blob's `scanLimitBytes`; a release
   without a scan leaves it null. Only a blob with that record is reused for another write of the same content (F1 by
   SHA-256, the ingest's dedup, G6 copies; `DriveBlobsService::buildRecordedScanCondition()`): a copy out of `work/` or
   an equal upload elsewhere gets its own blob and is scanned. A blob without the record is never reused, also one of
   0.4.0 and older (an unscanned `work/` blob of those versions has none) and one of a scanner that reports no limit.
-  With the scanner `none` (development only) every released blob is reused.
+  With the scanner `none` (development only) every released blob is reused. Released blobs without the record that a
+  live node shows outside a system folder without `scan` (the leftovers of 0.4.0) are put back into the scan by
+  `app:drive:maintain`, at most 200 per run (`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`;
+  `docs/operations.md` › Rollout).
 - **Move out:** a node moved out of a system folder to an ordinary place loses `isSystem` with its whole subtree and
   its `expiresAt` (`DriveNodesService::unmarkSubtreeLeavingSystemFolder()`): shown in lists, never expired. Every blob
   of their versions without a scan record goes back to PENDING and into the ingest like a fresh upload
@@ -711,7 +722,9 @@ or a rename / move of a folder to the root under that name).
   pending (no content, copies skip it as `NOT_RELEASED`). A move between system folders into one with `scan` (`work`
   renamed to `.agent`) scans the same way and keeps the mark. A file of `work/` larger than the scanner's limit was
   released there without the limit check; leaving `work/` it is BLOCKED with `SCAN_TOO_LARGE` (unreadable until a
-  raised limit lets the maintenance scan it). Before 0.5.0 a move out kept the mark.
+  raised limit lets the maintenance scan it). Before 0.5.0 a move out kept the mark. With `asyncIngest` off the
+  ingest of what the move put back runs synchronously after the commit, inside the move's request (the scan of every
+  such file is part of that request's time); with it on (production) it goes to the worker.
 - **Move (C10) is one transaction:** the node, the marks of its subtree, the expiry clock, the blobs put back into the
   scan, the child counts and the change event commit together; the ingest of those blobs is sent after the commit. A
   failed send is logged and the move still answers 200: the blob stays PENDING and the maintenance's lost-ingest pass

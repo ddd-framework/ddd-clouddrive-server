@@ -15,8 +15,13 @@
 3. **No schema change.** The tables are those of 0.4.0: the new image may run before `app:drive:schema:apply` and
    on a database of 0.4.0 without errors. Run the apply as with every release (it finds nothing to do); on a
    development database of an unreleased 0.5.0 build it drops the column `DriveBlobs.isScanSkipped` those builds
-   created (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, `DROP COLUMN IF EXISTS`, no `--allowDestructive`).
-4. Then switch the deployments (web, workers, maintenance loop).
+   created (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, no `--allowDestructive`): only where
+   `information_schema.columns` lists it, so a released database sees no `ALTER TABLE` and no lock of `DriveBlobs`;
+   where it exists the drop waits at most 5 s for the table's lock (`WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT`) and the job
+   fails instead of stalling the requests on the table (run it again).
+4. Then switch the deployments (web, workers, maintenance loop). The first maintenance runs put RELEASED blobs without
+   a scan record that a person can read (0.4.0 leftovers) back into the scan, up to 200 per run as bulk ingests: such
+   files answer as scan pending until a worker scanned them (`docs/operations.md` › Rollout).
 
 **Going back to 0.4.0** needs no schema step; while 0.4.0 runs it reuses unscanned `work/` blobs again and a move out
 of a system folder neither unmarks nor scans.
@@ -94,6 +99,30 @@ of a system folder neither unmarks nor scans.
   node that enters such a folder, from outside or from another system folder (`.agent/` → `work/`), gets `updated` =
   the time of the move for itself and everything below it (`DriveNodesService::restartSystemFolderExpiryOfSubtree()`);
   a move inside the same system folder keeps the clock. `updated` of those nodes thus shows the move.
+- **Fixed: the scan is decided when the ingest runs.** A file written into `work/` with the asynchronous ingest and
+  moved out before the worker ran was released unscanned (the move found the blob PENDING and put nothing back, the
+  worker used the write's "no scan"). `DriveVersionsService::ingestAndReleaseVersion()` now scans when the write asked
+  for it, when the version is untrusted, or when any node that shows the blob through a version not in the trash lies
+  where scanning is required at that moment (`DriveNodesService::findNodeIdsShowingBlobWhereContentIsScanned()`,
+  `isBlobShownWhereContentIsScanned()`); this also scans a blob of 0.4.0 that `work/` shares with an ordinary folder.
+  A release without the scan that a move out overtook while it ran is put back into the scan right after it.
+- **Added: the maintenance scans the 0.4.0 leftovers.** `app:drive:maintain` puts RELEASED blobs without a scan record
+  that a live node shows outside a system folder without `scan` back to PENDING and sends their ingest with the scan
+  as bulk ingests (`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`, at most
+  `MAX_UNRECORDED_BLOB_SCANS_PER_RUN` = 200 per run, oldest first, compare and set; `--dryRun` lists them; idempotent:
+  the scan records the limit). Skipped with the scanner `none` and with a scanner that announces no limit.
+- **Changed: a system node below a folder removed from `systemFolders` is scanned** (`isContentScannedAt()`; before:
+  not scanned). The safer default: nothing configures that folder's `scan` any more.
+- **Fixed: a copy keeps the third-party mark of its source.** F7 and the node copy G6 carry the source version's
+  `isContentUntrusted` onto the copy when the caller does not send it (OR-ed in): a copy of a web download into
+  `work/` is scanned there.
+- **Fixed: the schema apply locks `DriveBlobs` only where the withdrawn column exists** (`information_schema.columns`
+  first, `DriveSchemaApply::buildWithdrawnColumnDropStatements(Connection)`), and that drop runs under a 5 s
+  `lock_timeout` (`executeWithdrawnColumnDrop()`, `WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT`). Before, `DROP COLUMN IF EXISTS`
+  took the table's ACCESS EXCLUSIVE lock on every apply and waited behind every open transaction on it.
+- A move out of a system folder finds the blobs to scan again by `DriveBlobsService::buildRecordedScanCondition()`
+  (with the scanner `none` nothing is put back). With `asyncIngest` off their ingest runs synchronously after the
+  commit, inside the move's request (unchanged; `docs/api.md` 4.13 "Move out").
 - `DriveSystemFolderSettingsList::fromConfig()`, `getNames()`, `findByName()`; L2 builds its `systemFolders` from it.
 
 ## 0.4.0

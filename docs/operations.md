@@ -29,11 +29,12 @@ them; 0.4.0 the nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind
 `DriveNodes`, without an index: until the apply every ingest and every file write fails; 0.5.0 changes no table: its
 image runs before the apply and on a database of 0.4.0 without errors).
 A development database of an unreleased 0.5.0 build has the column `DriveBlobs.isScanSkipped`, which no release maps:
-the apply drops it before the diff (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, `DROP COLUMN IF EXISTS`, no
-`--allowDestructive`); on a released database the statement changes nothing, but PostgreSQL takes the table's
-ACCESS EXCLUSIVE lock before it looks for the column: the apply waits for every open transaction on `DriveBlobs`, and
-every query on that table waits behind it meanwhile. Run the apply when no long transaction holds `DriveBlobs` (a
-synchronous ingest inside a request, a long maintenance step).
+the apply drops it before the diff (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, no `--allowDestructive`). It
+reads `information_schema.columns` first and issues the `ALTER TABLE … DROP COLUMN` only where the column exists, so on
+a released database the apply takes no lock of `DriveBlobs`. Where it exists, the drop (ACCESS EXCLUSIVE lock) waits at
+most `DriveSchemaApply::WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT` (5 s, `SET LOCAL lock_timeout`) for open transactions on
+the table instead of queueing every query on it behind the drop; past it the job fails with a lock timeout and is run
+again once the long transaction ended.
 A destructive step always needs `--allowDestructive`.
 
 **Going back to an older image** (a rollback of the deployments): the old code ignores columns and indexes it does not
@@ -50,9 +51,15 @@ a person's root folder named `work` or `.agent` is renamed: the first `app:drive
 of a `systemFolders` name as system folders (hidden) and trashes their files past the folder's `expiryDays`
 (`app:drive:maintain --dryRun` with the new image lists them).
 0.4.0 released files below a system folder without a scan and reused such a blob for equal content elsewhere (also a
-copy out of `work/` shared it). 0.5.0 no longer reuses it, but a file outside a system folder that already shows such a
-blob keeps serving it: it is scanned only when a node that shows it leaves a system folder. Nothing scans these
-leftovers by itself.
+copy out of `work/` shared it). 0.5.0 no longer reuses it, and `app:drive:maintain` scans these leftovers: every run
+puts at most 200 RELEASED blobs without a scan record (`scanLimitBytes` null) that a live node shows outside a system
+folder without `scan` back to PENDING and sends their ingest with the scan as bulk ingests
+(`DriveMaintenanceService::scanReleasedBlobsWithoutScanRecord()`, oldest first; `--dryRun` lists them as
+`would put blob … back into the scan`). Until a worker scanned it, such a file answers as scan pending. A blob only
+`work/` shows stays as it is. Blobs that 0.4.0 or older scanned without storing the limit are scanned once more the
+same way. The step is skipped with the scanner `none` (development) and with a scanner that announces no limit (its
+scans record nothing, every run would scan the same blobs again). Size the bulk workers for the backlog: the first runs
+after the update queue up to 200 scans each.
 
 ## Environment of the service
 
@@ -226,7 +233,7 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   their SHA-256. A host scanner that reports no limit records nothing, so its blobs are never reused and a move out of
   a system folder scans them again: report the limit (`DriveScanResult::$scanLimitBytes`, `DriveSizeLimitedMalwareScanner`).
   The apply drops the withdrawn development column `DriveBlobs.isScanSkipped` where a 0.5.0 build before the release
-  created it.
+  created it (only where `information_schema.columns` lists it, under a 5 s `lock_timeout`).
 - Run as the database owner; in production on the direct host before the rollout, in a development workspace in the web pod as www-data.
 
 ## Pooler (PgBouncer, transaction mode)
@@ -294,7 +301,7 @@ proxy and monitoring to port 8080; nothing else.
 | Command | Purpose |
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
-| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans, blob sweep, upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`) |
+| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans, released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`) |
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |
 | `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s; the summary counts blobs and objects apart (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |
