@@ -808,7 +808,7 @@ class SystemFoldersTest extends ServerApiTestCase
         $script = <<<'PHP'
             [, $dsn, $user, $password, $lockedBlobId, $thenSql, $thenRowId] = $argv;
             try {
-                $pdo = new PDO($dsn, $user, $password, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                $pdo = new PDO($dsn, $user, $password, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => true]);
                 $pdo->beginTransaction();
                 $pdo->prepare('SELECT "id" FROM "DriveBlobs" WHERE "id" = ? FOR UPDATE')->execute([(int)$lockedBlobId]);
                 fwrite(STDOUT, "LOCKED\n");
