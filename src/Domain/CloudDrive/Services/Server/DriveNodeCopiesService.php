@@ -206,6 +206,10 @@ class DriveNodeCopiesService extends Service
         $driveFileWriteFields->origin = DriveNode::ORIGIN_COPY;
         $driveFileWriteFields->copiedFromNodeId = (int)$fileNode->id;
         $driveFileWriteFields->copiedFromVersionId = (int)$sourceVersion->id;
+        // a copy keeps the third-party mark of its source: it is scanned wherever it lands, also in `work/`
+        if ((bool)($sourceVersion->isContentUntrusted ?? false)) {
+            $driveFileWriteFields->isContentUntrusted = true;
+        }
         try {
             $driveFileWriteResult = $this->getDriveVersionsService()->writeUploadedFile($copiedBlob, $targetFolderNode, $copyName, null, null, false, null, $driveFileWriteFields, null, true);
         } catch (BadRequestException|DriveServiceConflictException $refusal) {

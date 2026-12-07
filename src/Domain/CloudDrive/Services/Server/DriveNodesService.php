@@ -1820,7 +1820,8 @@ class DriveNodesService extends EntitiesService
     /**
      * Puts every RELEASED blob of the versions of these nodes whose scan is not recorded (`scanLimitBytes` null: released
      * without a scan in a system folder, or ingested by 0.4.0 or older without the record, see
-     * {@see DriveBlobsService::buildRecordedScanCondition()}) back to PENDING and sends its ingest with the scan (one
+     * {@see DriveBlobsService::buildRecordedScanCondition()}; with the scanner `none` every released blob counts as
+     * recorded and nothing is put back) back to PENDING and sends its ingest with the scan (one
      * version per blob; the release of a blob serves every version on it). A blob another node still shows is
      * unreadable there too until the scan released it. The state change belongs to the caller's transaction; the
      * ingest is sent after the commit ({@see DriveAfterCommitService}): a failed send leaves the blob PENDING for the
@@ -1843,7 +1844,7 @@ class DriveNodesService extends EntitiesService
                 'SELECT "version"."driveBlobId", MIN("version"."id") AS "versionId" FROM "' . $versionTableName . '" "version"
                     JOIN "' . $blobTableName . '" "blob" ON "blob"."id" = "version"."driveBlobId"
                  WHERE "version"."driveNodeId" IN (' . implode(',', array_map('intval', $driveNodeIdsChunk)) . ')
-                    AND "blob"."state" = :releasedState AND "blob"."scanLimitBytes" IS NULL
+                    AND "blob"."state" = :releasedState AND NOT (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ')
                  GROUP BY "version"."driveBlobId"',
                 ['releasedState' => DriveBlob::STATE_RELEASED]
             );
@@ -1901,16 +1902,67 @@ class DriveNodesService extends EntitiesService
     /**
      * Whether a file written at this node (a folder, or the file itself) goes through the malware scan: always outside
      * a system folder; inside one by the `scan` option of the root system folder it lies in (`work` false, `.agent`
-     * true; a system node below no configured folder: false, the behaviour before 0.5.0)
+     * true). A system node below no configured folder (a folder removed from `systemFolders`) is scanned: the safer
+     * default, nothing says it may skip the scan.
      */
     public function isContentScannedAt(?DriveNode $driveNode): bool
     {
         if (!$driveNode instanceof DriveNode || !(bool)$driveNode->isSystem) {
             return true;
         }
-        $systemFolderName = $this->findSystemFolderNameOf($driveNode);
+        return $this->isContentScannedInSystemNode((int)$driveNode->id);
+    }
+
+    /**
+     * {@see isContentScannedAt()} for a node known to be a system node: by the `scan` option of its root system folder,
+     * true below a folder that is not (or no longer) configured
+     */
+    protected function isContentScannedInSystemNode(int $driveNodeId): bool
+    {
+        $systemFolderName = $this->findSystemFolderNameOfNodeId($driveNodeId);
         $driveSystemFolderSettings = $systemFolderName !== null ? DriveSystemFolderSettingsList::fromConfig()->findByName($systemFolderName) : null;
-        return $driveSystemFolderSettings !== null && $driveSystemFolderSettings->scan;
+        return $driveSystemFolderSettings === null || $driveSystemFolderSettings->scan;
+    }
+
+    /**
+     * The nodes that show a blob where its content must be scanned, decided now (the ingest's view, not the one of the
+     * write): of every version on the blob that is not in the trash on its own, the node when it lies outside a
+     * system folder, in a system folder with `scan` (or one no longer configured), or when the version holds content
+     * of a third party (`isContentUntrusted`). A node in the trash counts by the place it would be restored to. Empty:
+     * every node that shows the blob lies in a system folder without the scan (`work/`), the only place a release
+     * without a scan is allowed.
+     *
+     * @return int[]
+     */
+    public function findNodeIdsShowingBlobWhereContentIsScanned(int $driveBlobId): array
+    {
+        $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
+            'SELECT DISTINCT "node"."id", "node"."isSystem", COALESCE("version"."isContentUntrusted", FALSE) AS "isContentUntrusted"
+             FROM "' . DBDriveFileVersionModel::getTableName() . '" "version"
+                JOIN "' . DBDriveNodeModel::getTableName() . '" "node" ON "node"."id" = "version"."driveNodeId"
+             WHERE "version"."driveBlobId" = :driveBlobId AND "version"."trashedAt" IS NULL',
+            ['driveBlobId' => $driveBlobId]
+        );
+        $scannedNodeIds = [];
+        $isScannedBySystemNodeId = [];
+        foreach ($rows as $row) {
+            $driveNodeId = (int)$row['id'];
+            if ((bool)$row['isContentUntrusted'] || !(bool)$row['isSystem']) {
+                $scannedNodeIds[$driveNodeId] = $driveNodeId;
+                continue;
+            }
+            $isScannedBySystemNodeId[$driveNodeId] ??= $this->isContentScannedInSystemNode($driveNodeId);
+            if ($isScannedBySystemNodeId[$driveNodeId]) {
+                $scannedNodeIds[$driveNodeId] = $driveNodeId;
+            }
+        }
+        return array_values($scannedNodeIds);
+    }
+
+    /** True when a node shows the blob where its content must be scanned ({@see findNodeIdsShowingBlobWhereContentIsScanned()}) */
+    public function isBlobShownWhereContentIsScanned(int $driveBlobId): bool
+    {
+        return $this->findNodeIdsShowingBlobWhereContentIsScanned($driveBlobId) !== [];
     }
 
     /**
@@ -1918,6 +1970,12 @@ class DriveNodesService extends EntitiesService
      * the root. For a system node it is the name of its system folder.
      */
     public function findSystemFolderNameOf(DriveNode $driveNode): ?string
+    {
+        return $this->findSystemFolderNameOfNodeId((int)$driveNode->id);
+    }
+
+    /** {@see findSystemFolderNameOf()} by the node's id */
+    public function findSystemFolderNameOfNodeId(int $driveNodeId): ?string
     {
         $tableName = DBDriveNodeModel::getTableName();
         $rootFolderName = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
@@ -1927,7 +1985,7 @@ class DriveNodesService extends EntitiesService
                  SELECT "parent"."id", "parent"."parentNodeId", "parent"."name" FROM "' . $tableName . '" "parent" JOIN "ancestors" ON "parent"."id" = "ancestors"."parentNodeId"
              )
              SELECT "ancestors"."name" FROM "ancestors" JOIN "' . $tableName . '" "root" ON "root"."id" = "ancestors"."parentNodeId" WHERE "root"."parentNodeId" IS NULL LIMIT 1',
-            ['nodeId' => (int)$driveNode->id]
+            ['nodeId' => $driveNodeId]
         );
         return is_string($rootFolderName) ? $rootFolderName : null;
     }

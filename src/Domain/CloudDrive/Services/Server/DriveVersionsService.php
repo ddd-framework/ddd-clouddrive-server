@@ -266,16 +266,23 @@ class DriveVersionsService extends EntitiesService
 
     /**
      * Runs the ingest of a new version's blob and releases the version (synchronously; a host may move it to a
-     * worker). A file in a system folder is scanned by that folder's `scan` option (`DriveNodesService::isContentScannedAt()`),
-     * except a version written by a third party ({@see DriveFileVersion::$isContentUntrusted}: a web download of the
-     * agent's browser, a file of a shared space): it is always scanned, whatever folder it lies in and whatever the
-     * caller's settings say ({@see isScanRequiredForVersion()}).
+     * worker). Whether the content is scanned is decided HERE, when the ingest runs, not when the file was written
+     * (`$isScanned` is the write's view: false only for a write into a system folder without `scan`, `work/`). The scan
+     * runs when the write asked for it, when the version holds content of a third party
+     * ({@see DriveFileVersion::$isContentUntrusted}: a web download of the agent's browser, a file of a shared space;
+     * {@see isScanRequiredForVersion()}), or when any node that shows the blob lies where scanning is required now
+     * ({@see DriveNodesService::findNodeIdsShowingBlobWhereContentIsScanned()}): a file moved out of `work/` while its
+     * ingest waited in the queue, or a blob of 0.4.0 shared between `work/` and an ordinary folder. A release without
+     * the scan that a move overtook while it ran is put back into the scan right after it
+     * ({@see requeueBlobReleasedUnscannedIfShownWhereScanned()}).
      *
      * @throws InternalErrorException
      */
     public function ingestAndReleaseVersion(DriveFileVersion $driveFileVersion, bool $isScanned = true, ?string $workingCopyKey = null): DriveBlob
     {
-        $isScanned = $isScanned || static::isScanRequiredForVersion($driveFileVersion);
+        $isScanned = $isScanned
+            || static::isScanRequiredForVersion($driveFileVersion)
+            || $this->getDriveNodesService()->isBlobShownWhereContentIsScanned((int)$driveFileVersion->driveBlobId);
         $driveBlob = $this->getDriveBlobsService()->find((int)$driveFileVersion->driveBlobId, false);
         if (!$driveBlob instanceof DriveBlob) {
             throw new InternalErrorException(sprintf('Version %d has no blob.', (int)$driveFileVersion->id));
@@ -288,6 +295,9 @@ class DriveVersionsService extends EntitiesService
             : null;
         $effectiveBlob = $this->getDriveBlobsService()->ingestBlob($driveBlob, $isScanned, $driveTypePolicy, $driveNode instanceof DriveNode ? (string)$driveNode->name : null);
         $this->releaseVersion($driveFileVersion, $effectiveBlob, $workingCopyKey);
+        if (!$isScanned) {
+            $this->requeueBlobReleasedUnscannedIfShownWhereScanned($effectiveBlob);
+        }
         if ($effectiveBlob->state === DriveBlob::STATE_BLOCKED) {
             $driveNode = $this->getDriveNodesService()->find((int)$driveFileVersion->driveNodeId, false);
             if ($driveNode instanceof DriveNode) {
@@ -295,6 +305,24 @@ class DriveVersionsService extends EntitiesService
             }
         }
         return $effectiveBlob;
+    }
+
+    /**
+     * After a release without the scan: a move out of the system folder that committed while the ingest ran found the
+     * blob still PENDING and could not put it back into the scan. Checked again now; when a node shows the blob where
+     * scanning is required, the blob goes back to PENDING and its ingest with the scan is sent
+     * ({@see DriveNodesService::requeueUnscannedBlobsOfNodes()}). Nothing to do for a blob with a scan record or one
+     * that is not RELEASED.
+     */
+    protected function requeueBlobReleasedUnscannedIfShownWhereScanned(DriveBlob $releasedBlob): void
+    {
+        if ($releasedBlob->state !== DriveBlob::STATE_RELEASED || $releasedBlob->scanLimitBytes !== null || $this->getDriveBlobsService()->isScanSwitchedOff()) {
+            return;
+        }
+        $scannedNodeIds = $this->getDriveNodesService()->findNodeIdsShowingBlobWhereContentIsScanned((int)$releasedBlob->id);
+        if ($scannedNodeIds !== []) {
+            $this->getDriveNodesService()->requeueUnscannedBlobsOfNodes($scannedNodeIds);
+        }
     }
 
     /**

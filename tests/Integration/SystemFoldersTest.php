@@ -5,7 +5,14 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Versions\DriveFileWriteResult;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveVersionsService;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
@@ -16,6 +23,7 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\FailingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\LimitReportingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 
 /**
  * System folders (`systemFolders`: `work` 7 days unscanned, `.agent` no expiry scanned): `includeSystem` of the
@@ -291,11 +299,167 @@ class SystemFoldersTest extends ServerApiTestCase
         $this->assertFalse($this->findBlobOfNode((int)$sandboxFile['id'])['isScanRecorded'], 'the owner\'s own scratch stays unscanned');
 
         // a folder removed from `systemFolders` keeps its files system: a system node below no configured folder is
-        // not scanned, a third party's content still is
+        // scanned (the safer default), a third party's content as well
         EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "DriveNodes" SET "name" = \'retired\', "nameSlot" = \'retired\', "nameFolded" = \'retired\' WHERE "id" = ?', [(int)$workFolder['id']]);
         $retiredDownload = $this->uploadFile((int)$space['id'], 'later.html', '<p>later from the web</p>', $writer, ['folderNodeId' => $workFolder['id'], 'fileWrite' => ['isContentUntrusted' => true]])['driveNode'];
         $this->assertTrue($retiredDownload['isSystem']);
         $this->assertTrue($this->findBlobOfNode((int)$retiredDownload['id'])['isScanRecorded']);
+        $retiredScratch = $this->uploadFile((int)$space['id'], 'later-notes.txt', 'the owner\'s scratch below a retired folder', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $this->assertTrue($retiredScratch['isSystem']);
+        $this->assertTrue($this->findBlobOfNode((int)$retiredScratch['id'])['isScanRecorded'], 'below a folder no longer configured: scanned');
+    }
+
+    /**
+     * The reviewer's sequence: a file written into `work/` with the asynchronous ingest, moved out before the worker
+     * ran (the move finds the blob PENDING and puts nothing back into the scan), then the worker runs the message the
+     * write dispatched (`isScanned` false). The ingest decides when it runs: the file lies outside `work/`, so it is
+     * scanned; never RELEASED without a scan record.
+     */
+    public function testAFileMovedOutOfWorkBeforeItsAsynchronousIngestRanIsScanned(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $writeResult = $this->writeIntoFolderWithAsynchronousIngest((int)$space['id'], (int)$workFolder['id'], 'scratch.txt', 'written by the sandbox');
+        $scratchNodeId = (int)$writeResult->driveNode->id;
+        $this->assertSame('PENDING', $this->findBlobOfNode($scratchNodeId)['state'], 'the ingest waits in the queue');
+        $queuedMessage = $this->findQueuedIngestMessage((int)$writeResult->driveFileVersion->id);
+        $this->assertFalse($queuedMessage->isScanned, 'the write in work/ asked for no scan');
+
+        $move = $this->callApi('POST', '/api/drive/nodes/' . $scratchNodeId . '/move', ['targetFolderNodeId' => (int)$space['rootNodeId']], $writer, 'move-out');
+        $this->assertSame(200, $move->getStatusCode(), (string)$move->getContent());
+        $this->assertFalse(static::json($move)['driveNode']['isSystem']);
+        $this->assertSame('PENDING', $this->findBlobOfNode($scratchNodeId)['state'], 'still waiting for its ingest');
+
+        (new DriveIngestVersionHandler())($queuedMessage);
+        $scratchBlob = $this->findBlobOfNode($scratchNodeId);
+        $this->assertContains($scratchBlob['state'], ['RELEASED', 'BLOCKED']);
+        $this->assertTrue($scratchBlob['isScanRecorded'], 'scanned: never RELEASED with a null scanLimitBytes outside work/');
+    }
+
+    /**
+     * A blob of 0.4.0 shared by the dedup between a file in `work/` and a file outside: an ingest asked for by the
+     * `work/` file without the scan still scans it, because another node shows it where scanning is required.
+     */
+    public function testAnIngestScansABlobAnotherFileShowsOutsideWork(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $plain = $this->uploadFile((int)$space['id'], 'plain.txt', 'the person\'s file', $writer)['driveNode'];
+        $writeResult = $this->writeIntoFolderWithAsynchronousIngest((int)$space['id'], (int)$workFolder['id'], 'scratch.txt', 'the shared bytes of 0.4.0');
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $scratchBlobId = (int)$writeResult->driveFileVersion->driveBlobId;
+        // as 0.4.0 left it: the person's file points at the same (not yet ingested) blob as the scratch file
+        $connection->executeStatement('UPDATE "DriveFileVersions" SET "driveBlobId" = ? WHERE "driveNodeId" = ?', [$scratchBlobId, (int)$plain['id']]);
+
+        (new DriveIngestVersionHandler())($this->findQueuedIngestMessage((int)$writeResult->driveFileVersion->id));
+        $sharedBlob = $connection->fetchAssociative('SELECT "state", "scanLimitBytes" FROM "DriveBlobs" WHERE "id" = ?', [$scratchBlobId]);
+        $this->assertSame('RELEASED', $sharedBlob['state']);
+        $this->assertNotNull($sharedBlob['scanLimitBytes'], 'scanned: the person\'s file shows it outside work/');
+    }
+
+    public function testACopyKeepsTheThirdPartyMarkOfItsSource(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $download = $this->uploadFile((int)$space['id'], 'download.html', '<p>from the web</p>', $writer, ['fileWrite' => ['isContentUntrusted' => true]])['driveNode'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $isUntrustedSql = 'SELECT "version"."isContentUntrusted" FROM "DriveFileVersions" "version" JOIN "DriveNodes" "node" ON "node"."latestVersionId" = "version"."id" WHERE "node"."id" = ?';
+
+        // F7 into work/, the caller sends no mark
+        $copyResponse = $this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/copies', ['sourceDriveNodeId' => (int)$download['id'], 'targetFolderNodeId' => (int)$workFolder['id'], 'name' => 'f7-copy.html'], $writer, 'copy-f7');
+        $this->assertSame(200, $copyResponse->getStatusCode(), (string)$copyResponse->getContent());
+        $f7CopyNodeId = (int)static::json($copyResponse)['driveNode']['id'];
+        $this->assertTrue((bool)$connection->fetchOne($isUntrustedSql, [$f7CopyNodeId]), 'F7: the copy keeps the mark');
+        $this->assertTrue($this->findBlobOfNode($f7CopyNodeId)['isScanRecorded']);
+
+        // the copy of nodes into work/
+        $copy = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/nodes/copy', ['driveNodeIds' => [(int)$download['id']], 'targetFolderNodeId' => (int)$workFolder['id'], 'copyNameTemplate' => '%name% copy'], $writer, 'copy-nodes'));
+        $nodesCopyNodeId = (int)static::elements($copy['result']['items'])[0]['driveNodeId'];
+        $this->assertTrue((bool)$connection->fetchOne($isUntrustedSql, [$nodesCopyNodeId]), 'the node copy keeps the mark');
+        $this->assertTrue($this->findBlobOfNode($nodesCopyNodeId)['isScanRecorded']);
+    }
+
+    /**
+     * The 0.4.0 leftovers: RELEASED blobs without a scan record that a person can read are put back into the scan by
+     * `app:drive:maintain` (dry run lists them); a blob only `work/` shows is left alone; a second run finds nothing.
+     */
+    public function testMaintenanceScansReleasedBlobsWithoutAScanRecordShownOutsideWork(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $workFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'work'], $writer, 'folder-work'))['driveNode'];
+        $plain = $this->uploadFile((int)$space['id'], 'plain.txt', 'released by 0.4.0', $writer)['driveNode'];
+        $scratch = $this->uploadFile((int)$space['id'], 'scratch.txt', 'scratch of the agent', $writer, ['folderNodeId' => $workFolder['id']])['driveNode'];
+        $plainBlob = $this->findBlobOfNode((int)$plain['id']);
+        $scratchBlob = $this->findBlobOfNode((int)$scratch['id']);
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "scanLimitBytes" = NULL WHERE "id" = ?', [$plainBlob['id']]);
+        $this->assertFalse($scratchBlob['isScanRecorded']);
+        $maintenance = static::getDriveMaintenanceService();
+
+        $dryRunLines = implode("\n", $maintenance->scanReleasedBlobsWithoutScanRecord(true));
+        $this->assertStringContainsString(sprintf('would put blob %d of space %d back into the scan', $plainBlob['id'], $space['id']), $dryRunLines);
+        $this->assertStringNotContainsString(sprintf('blob %d ', $scratchBlob['id']), $dryRunLines, 'work/ only: left alone');
+        $this->assertSame('RELEASED', $this->findBlobOfNode((int)$plain['id'])['state'], 'the dry run changes nothing');
+
+        $runLines = implode("\n", $maintenance->scanReleasedBlobsWithoutScanRecord(false));
+        $this->assertStringContainsString(sprintf('put blob %d of space %d back into the scan', $plainBlob['id'], $space['id']), $runLines);
+        $this->assertStringContainsString('dispatched 1 ingest message(s) with the scan', $runLines);
+        $this->assertSame('PENDING', $this->findBlobOfNode((int)$plain['id'])['state'], 'scan pending until the worker scanned it');
+        $this->assertSame('RELEASED', $this->findBlobOfNode((int)$scratch['id'])['state']);
+        $this->assertSame([], $maintenance->scanReleasedBlobsWithoutScanRecord(false), 'idempotent: nothing more to do');
+
+        (new DriveIngestVersionHandler())($this->findQueuedIngestMessage((int)$connection->fetchOne('SELECT "latestVersionId" FROM "DriveNodes" WHERE "id" = ?', [(int)$plain['id']])));
+        $this->assertTrue($this->findBlobOfNode((int)$plain['id'])['isScanRecorded'], 'scanned by the worker');
+    }
+
+    /**
+     * Writes a file through the service with the asynchronous ingest: the bytes go up as a person's upload does, the
+     * ingest message waits in the queue `drive_ingest` (nothing consumes it in the suite)
+     */
+    protected function writeIntoFolderWithAsynchronousIngest(int $driveSpaceId, int $folderNodeId, string $name, string $content): DriveFileWriteResult
+    {
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $reservation = static::json($this->callApi('POST', '/api/drive/spaces/' . $driveSpaceId . '/uploads', ['sizeBytes' => strlen($content), 'contentType' => 'text/plain', 'fileName' => $name], $writer, 'async-reserve-' . $name))['reservation'];
+        if (!($reservation['isContentKnown'] ?? false)) {
+            $put = $this->callBytes('PUT', '/drive-content/uploads/content', $content, ['X-Drive-Token' => (string)$reservation['uploadToken'], 'Content-Type' => 'application/octet-stream']);
+            $this->assertSame(200, $put->getStatusCode(), (string)$put->getContent());
+        }
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        /** @var DriveVersionsService $driveVersionsService */
+        $driveVersionsService = DDDService::instance()->getService(DriveVersionsService::class);
+        $driveNodesService = static::getDriveNodesService();
+        $driveFileWriteResult = DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('test'), function () use ($driveBlobsService, $driveVersionsService, $driveNodesService, $reservation, $folderNodeId, $name): DriveFileWriteResult {
+            $driveBlob = $driveBlobsService->find((int)$reservation['driveBlobId'], false);
+            $folderNode = $driveNodesService->find($folderNodeId, false);
+            $this->assertInstanceOf(DriveBlob::class, $driveBlob);
+            $this->assertInstanceOf(DriveNode::class, $folderNode);
+            return $driveVersionsService->writeUploadedFile($driveBlob, $folderNode, $name, null, null, false, true);
+        });
+        $this->assertInstanceOf(DriveFileWriteResult::class, $driveFileWriteResult);
+        $this->assertNotNull($driveFileWriteResult->driveFileVersion);
+        return $driveFileWriteResult;
+    }
+
+    /** The ingest message of a version as it was dispatched, read back from the queue (`drive_ingest` or `drive_ingest_bulk`) */
+    protected function findQueuedIngestMessage(int $driveFileVersionId): DriveIngestVersionMessage
+    {
+        $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
+            'SELECT "body", "headers" FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE "queue_name" IN (?, ?) ORDER BY "id" DESC',
+            [DriveIngestVersionHandler::TRANSPORT, DriveIngestVersionHandler::BULK_TRANSPORT]
+        );
+        foreach ($rows as $row) {
+            $envelope = (new PhpSerializer())->decode(['body' => $row['body'], 'headers' => json_decode((string)$row['headers'], true) ?? []]);
+            $message = $envelope->getMessage();
+            if ($message instanceof DriveIngestVersionMessage && $message->driveFileVersionId === $driveFileVersionId) {
+                return $message;
+            }
+        }
+        $this->fail(sprintf('No queued ingest message for version %d.', $driveFileVersionId));
     }
 
     public function testAReleasedBlobWithoutAScanRecordIsNeverReused(): void

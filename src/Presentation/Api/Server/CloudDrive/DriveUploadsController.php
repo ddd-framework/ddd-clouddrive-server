@@ -134,7 +134,8 @@ class DriveUploadsController extends DriveServiceController
     /**
      * F7: a copy Drive → Drive in one call: read right on the source, write right on the target (the path's space);
      * the content is copied inside the store (quota reserved in the target), written and ingested there;
-     * `copiedFrom*` is the source's, whatever the caller sends.
+     * `copiedFrom*` is the source's, whatever the caller sends; the source version's third-party mark
+     * (`isContentUntrusted`) is carried onto the copy, whatever the caller sends.
      */
     #[Post('/spaces/{driveSpaceId}/copies')]
     #[Summary('DriveFile Copy')]
@@ -159,6 +160,10 @@ class DriveUploadsController extends DriveServiceController
         $driveFileWriteFields->origin ??= DriveNode::ORIGIN_COPY;
         $driveFileWriteFields->copiedFromNodeId = (int)$sourceNode->id;
         $driveFileWriteFields->copiedFromVersionId = (int)$sourceVersion->id;
+        // a copy keeps the third-party mark of its source (raised, never lowered by the caller)
+        if ((bool)($sourceVersion->isContentUntrusted ?? false)) {
+            $driveFileWriteFields->isContentUntrusted = true;
+        }
         $name = $requestDto->name !== null && trim($requestDto->name) !== '' ? trim($requestDto->name) : (string)$sourceNode->name;
         $driveFileWriteResult = $driveVersionsService->writeUploadedFile(
             $copiedBlob,

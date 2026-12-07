@@ -33,6 +33,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSystemFolderSettingsList
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineEntityRegistry;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersion;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersions;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\WorkingCopies\DBDriveWorkingCopyEntry;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
@@ -46,6 +47,8 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\ObjectStorage\StreamingObjectStorage;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
+use Doctrine\DBAL\ArrayParameterType;
+use Doctrine\DBAL\ParameterType;
 use Throwable;
 use DDD\Infrastructure\ObjectStorage\ObjectStorage;
 
@@ -73,6 +76,12 @@ class DriveMaintenanceService extends Service
     /** @var int Pages of 1000 attempt objects an erase deletes below the space's attempt prefix at most */
     public const int MAX_ATTEMPT_LISTING_ROUNDS = 100;
 
+    /**
+     * @var int Released blobs without a scan record that one maintenance run puts back into the scan at most
+     * ({@see scanReleasedBlobsWithoutScanRecord()}): the scans run in the bulk ingest's workers, a backlog over several runs
+     */
+    public const int MAX_UNRECORDED_BLOB_SCANS_PER_RUN = 200;
+
     /** @var int Trashed nodes one empty-trash call purges at most */
     public const int MAX_NODES_PER_EMPTY_TRASH = 200;
 
@@ -91,6 +100,7 @@ class DriveMaintenanceService extends Service
                 ...$this->repairScanFailuresStoredAsBlocked($isDryRun),
                 ...$this->rescanBlobsBlockedByScanLimit($isDryRun),
                 ...$this->rescanFailedScans($isDryRun),
+                ...$this->scanReleasedBlobsWithoutScanRecord($isDryRun),
                 ...$this->reingestStaleVersions($isDryRun),
                 ...$this->sweepBlobs($isDryRun),
                 ...$this->sweepUploadAttempts($isDryRun),
@@ -528,6 +538,120 @@ class DriveMaintenanceService extends Service
     }
 
     /**
+     * Scans what an earlier version released without a scan and a person can read: RELEASED blobs without a scan
+     * record (`scanLimitBytes` null, {@see DriveBlobsService::buildRecordedScanCondition()}) that at least one live node
+     * shows outside a system folder without `scan` (an ordinary folder, `.agent/`, a folder removed from
+     * `systemFolders`). The leftovers of 0.4.0 and older: `work/` blobs shared with an ordinary folder by the dedup, and
+     * blobs ingested before the scanner's limit was recorded. Each goes back to PENDING (compare and set; served as scan
+     * pending meanwhile, like after a move out of `work/`) and its ingest with the scan is sent as a bulk ingest
+     * (`drive_ingest_bulk` when `bulkIngestTransport` is on). At most {@see MAX_UNRECORDED_BLOB_SCANS_PER_RUN} per run, oldest first; the
+     * scan records the limit, so a second run finds nothing more (idempotent). Skipped with the scanner `none`
+     * (development: nothing is scanned) and with a scanner that announces no limit (its scans would record nothing and
+     * every run would scan the same blobs again). `--dryRun` lists the blobs.
+     *
+     * @return string[]
+     */
+    public function scanReleasedBlobsWithoutScanRecord(bool $isDryRun): array
+    {
+        $driveBlobsService = $this->getDriveBlobsService();
+        if ($driveBlobsService->isScanSwitchedOff() || $driveBlobsService->getDriveMalwareScannersService()->findMaxScannableFileBytes() === null) {
+            return [];
+        }
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $nodeTableName = DBDriveNodeModel::getTableName();
+        $blobTableName = DBDriveBlobModel::getTableName();
+        $versionTableName = DBDriveFileVersionModel::getTableName();
+        $unscannedFolderNames = [];
+        foreach (DriveSystemFolderSettingsList::fromConfig()->getElements() as $driveSystemFolderSettings) {
+            if (!$driveSystemFolderSettings->scan) {
+                $unscannedFolderNames[] = $driveSystemFolderSettings->name;
+            }
+        }
+        $parameters = ['releasedState' => DriveBlob::STATE_RELEASED, 'maxBlobs' => self::MAX_UNRECORDED_BLOB_SCANS_PER_RUN];
+        $types = ['maxBlobs' => ParameterType::INTEGER];
+        $unscannedSubtreeSql = '';
+        $outsideUnscannedFolderCondition = 'TRUE';
+        if ($unscannedFolderNames !== []) {
+            // every node below a root folder of a system folder without `scan` (`work/`): there a release without a scan is allowed
+            $unscannedSubtreeSql = 'WITH RECURSIVE "unscannedSubtree" AS (
+                    SELECT "folder"."id" FROM "' . $nodeTableName . '" "folder"
+                        JOIN "' . $nodeTableName . '" "root" ON "root"."id" = "folder"."parentNodeId" AND "root"."parentNodeId" IS NULL
+                        WHERE "folder"."name" IN (:unscannedFolderNames) AND "folder"."nodeType" = :folderNodeType
+                    UNION ALL
+                    SELECT "child"."id" FROM "' . $nodeTableName . '" "child" JOIN "unscannedSubtree" ON "child"."parentNodeId" = "unscannedSubtree"."id"
+                ) ';
+            $outsideUnscannedFolderCondition = '("node"."isSystem" = FALSE OR NOT EXISTS (SELECT 1 FROM "unscannedSubtree" WHERE "unscannedSubtree"."id" = "node"."id"))';
+            $parameters['unscannedFolderNames'] = $unscannedFolderNames;
+            $parameters['folderNodeType'] = DriveNode::NODE_TYPE_FOLDER;
+            $types['unscannedFolderNames'] = ArrayParameterType::STRING;
+        }
+        $rows = $connection->fetchAllAssociative(
+            $unscannedSubtreeSql . 'SELECT "blob"."id" AS "driveBlobId", "blob"."driveSpaceId", MIN("version"."id") AS "driveFileVersionId"
+             FROM "' . $blobTableName . '" "blob"
+                JOIN "' . $versionTableName . '" "version" ON "version"."driveBlobId" = "blob"."id" AND "version"."trashedAt" IS NULL
+                JOIN "' . $nodeTableName . '" "node" ON "node"."id" = "version"."driveNodeId" AND "node"."trashedAt" IS NULL
+             WHERE "blob"."state" = :releasedState AND NOT (' . $driveBlobsService->buildRecordedScanCondition('blob') . ')
+                AND ' . $outsideUnscannedFolderCondition . '
+             GROUP BY "blob"."id", "blob"."driveSpaceId"
+             ORDER BY "blob"."id" ASC
+             LIMIT :maxBlobs',
+            $parameters,
+            $types
+        );
+        if ($rows === []) {
+            return [];
+        }
+        $resultLines = [];
+        $versionIdsToScan = [];
+        foreach ($rows as $row) {
+            $driveBlobId = (int)$row['driveBlobId'];
+            $line = sprintf('blob %d of space %d back into the scan (released without a scan record, shown outside a system folder without the scan)', $driveBlobId, (int)$row['driveSpaceId']);
+            if ($isDryRun) {
+                $resultLines[] = 'would put ' . $line;
+                continue;
+            }
+            // compare and set: a blob another process changed meanwhile is left to it; `updated` starts the wait the
+            // lost-ingest pass measures
+            $changedRows = $connection->executeStatement(
+                'UPDATE "' . $blobTableName . '" "blob" SET "state" = :pendingState, "updated" = NOW()
+                 WHERE "blob"."id" = :blobId AND "blob"."state" = :releasedState AND NOT (' . $driveBlobsService->buildRecordedScanCondition('blob') . ')',
+                ['pendingState' => DriveBlob::STATE_PENDING, 'releasedState' => DriveBlob::STATE_RELEASED, 'blobId' => $driveBlobId]
+            );
+            if ($changedRows !== 1) {
+                continue;
+            }
+            DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveBlob::class, $driveBlobId);
+            $resultLines[] = 'put ' . $line;
+            $versionIdsToScan[] = (int)$row['driveFileVersionId'];
+        }
+        $resultLines[] = sprintf('%s %d released blob(s) without a scan record back into the scan (at most %d per run)', $isDryRun ? 'would put' : 'put', $isDryRun ? count($rows) : count($versionIdsToScan), self::MAX_UNRECORDED_BLOB_SCANS_PER_RUN);
+        if ($versionIdsToScan === []) {
+            return $resultLines;
+        }
+        // the compare and set above guards against a second send: no dispatch lock; a failed send leaves the blob
+        // PENDING for the lost-ingest pass ({@see reingestStaleVersions()})
+        $failedCount = 0;
+        foreach ($versionIdsToScan as $driveFileVersionId) {
+            try {
+                $driveFileVersion = $this->getDriveVersionsService()->find($driveFileVersionId, false);
+                if ($driveFileVersion instanceof DriveFileVersion) {
+                    $this->getDriveVersionsService()->ingestVersion($driveFileVersion, true, null, true, true);
+                }
+            } catch (Throwable $throwable) {
+                $resultLines[] = sprintf('the ingest of version %d could not be dispatched (left to the lost-ingest pass): %s', $driveFileVersionId, $throwable->getMessage());
+                $failedCount++;
+            }
+        }
+        $resultLines[] = sprintf(
+            'dispatched %d ingest message(s) with the scan to %s, %d failed',
+            count($versionIdsToScan) - $failedCount,
+            DriveIngestVersionMessage::findBulkTransportName() ?? DriveIngestVersionHandler::TRANSPORT,
+            $failedCount
+        );
+        return $resultLines;
+    }
+
+    /**
      * Redoes the ingest of versions whose blob still waits (PENDING or STAGED) longer than `staleIngestMinutes`: a worker
      * run that was lost (retries exhausted, a crash). One ingest message per version to the transport `drive_ingest`
      * ({@see dispatchIngestOfVersions()}), never the ingest in this process. The age is the blob's last change, or its
@@ -592,6 +716,7 @@ class DriveMaintenanceService extends Service
             }
             try {
                 $driveNode = $this->getDriveNodesService()->find((int)$driveFileVersion->driveNodeId, false);
+                // the scan is decided again when the ingest runs (DriveVersionsService::ingestAndReleaseVersion())
                 $this->getDriveVersionsService()->ingestVersion($driveFileVersion, $this->getDriveNodesService()->isContentScannedAt($driveNode instanceof DriveNode ? $driveNode : null), null, true, true);
                 $resultLines[] = sprintf('dispatched the ingest of version %d of node %d: %s', $versionId, (int)$driveFileVersion->driveNodeId, $reason);
                 $dispatchedCount++;
