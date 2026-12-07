@@ -30,7 +30,10 @@ them; 0.4.0 the nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind
 image runs before the apply and on a database of 0.4.0 without errors).
 A development database of an unreleased 0.5.0 build has the column `DriveBlobs.isScanSkipped`, which no release maps:
 the apply drops it before the diff (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, `DROP COLUMN IF EXISTS`, no
-`--allowDestructive`); on a released database the statement does nothing.
+`--allowDestructive`); on a released database the statement changes nothing, but PostgreSQL takes the table's
+ACCESS EXCLUSIVE lock before it looks for the column: the apply waits for every open transaction on `DriveBlobs`, and
+every query on that table waits behind it meanwhile. Run the apply when no long transaction holds `DriveBlobs` (a
+synchronous ingest inside a request, a long maintenance step).
 A destructive step always needs `--allowDestructive`.
 
 **Going back to an older image** (a rollback of the deployments): the old code ignores columns and indexes it does not
@@ -46,6 +49,10 @@ same content again, and a move out of a system folder keeps the mark and scans n
 a person's root folder named `work` or `.agent` is renamed: the first `app:drive:maintain` of 0.5.0 marks root folders
 of a `systemFolders` name as system folders (hidden) and trashes their files past the folder's `expiryDays`
 (`app:drive:maintain --dryRun` with the new image lists them).
+0.4.0 released files below a system folder without a scan and reused such a blob for equal content elsewhere (also a
+copy out of `work/` shared it). 0.5.0 no longer reuses it, but a file outside a system folder that already shows such a
+blob keeps serving it: it is scanned only when a node that shows it leaves a system folder. Nothing scans these
+leftovers by itself.
 
 ## Environment of the service
 

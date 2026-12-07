@@ -691,7 +691,13 @@ or a rename / move of a folder to the root under that name).
   **Content of a third party is always scanned:** a version with `isContentUntrusted` (F5 `fileWrite.isContentUntrusted`,
   sent by the client's browser file sink with every web download; every file of a shared space) goes through the scan
   in every folder, also in `work/`, below a folder removed from `systemFolders`, or where a client with stale settings
-  wrote it (`DriveVersionsService::isScanRequiredForVersion()`).
+  wrote it (`DriveVersionsService::isScanRequiredForVersion()`). The mark is the writer's: a caller can only raise
+  it, never lower it, and a write that does not send it counts as the writer's own content. Unscanned in `work/`
+  therefore stays: a person's own upload into a space that is not shared, a host's admin upload, a sandbox commit of
+  a new file (a commit over an existing file keeps that file's mark), and a C-copy or F7 copy whose caller does not
+  send the source's mark (the server does not derive it from the source; the bytes of a marked source were scanned
+  where it lies). Imports of other file sources carry the source's `FileFacts::$isContentUntrusted` (true unless the
+  source says otherwise).
 - **Scan record and reuse:** a scanned release stores the scanner's limit in the blob's `scanLimitBytes`; a release
   without a scan leaves it null. Only a blob with that record is reused for another write of the same content (F1 by
   SHA-256, the ingest's dedup, G6 copies; `DriveBlobsService::buildRecordedScanCondition()`): a copy out of `work/` or
@@ -703,7 +709,9 @@ or a rename / move of a folder to the root under that name).
   of their versions without a scan record goes back to PENDING and into the ingest like a fresh upload
   (`requeueUnscannedBlobsOfNodes()`); until the scan released it the file is served like any other file whose scan is
   pending (no content, copies skip it as `NOT_RELEASED`). A move between system folders into one with `scan` (`work`
-  renamed to `.agent`) scans the same way and keeps the mark. Before 0.5.0 a move out kept the mark.
+  renamed to `.agent`) scans the same way and keeps the mark. A file of `work/` larger than the scanner's limit was
+  released there without the limit check; leaving `work/` it is BLOCKED with `SCAN_TOO_LARGE` (unreadable until a
+  raised limit lets the maintenance scan it). Before 0.5.0 a move out kept the mark.
 - **Move (C10) is one transaction:** the node, the marks of its subtree, the expiry clock, the blobs put back into the
   scan, the child counts and the change event commit together; the ingest of those blobs is sent after the commit. A
   failed send is logged and the move still answers 200: the blob stays PENDING and the maintenance's lost-ingest pass
