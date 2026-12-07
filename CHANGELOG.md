@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
+
+- **Image lock:** renewed for this release: mgamadeus/ddd 3.59.0 and mgamadeus/ddd-clouddrive 0.11.4 (the shared classes this service uses).
 
 ### Upgrade order (binding)
 
