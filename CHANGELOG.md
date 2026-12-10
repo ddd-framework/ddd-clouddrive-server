@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.2
 
 - fix(working copies): the change feed of a working copy (I11) answered the id of the newest change event it read as
   `toCursor`, while its cursor is the space's `spaceSeq`. Event ids count over every space, so after the first
