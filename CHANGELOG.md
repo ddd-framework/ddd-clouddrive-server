@@ -12,6 +12,8 @@
   event of the space up to that id (`DriveWorkingCopiesService::repairCursorBeyondSpaceSequence()`,
   `DriveChangesService::findSpaceSeqOfCursor()`), and an `after` beyond the sequence is read the same way. No command
   and no schema change; the hosts need no update.
+- fix(working copies): under a READ_ONLY credential the repair of such a cursor stays in the answer and writes nothing
+  (a development workspace on production data never changes a working copy).
 
 ## 1.0.1
 

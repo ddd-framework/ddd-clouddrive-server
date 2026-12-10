@@ -127,7 +127,8 @@ class DriveWorkingCopiesService extends EntitiesService
      * every later change of the space (a pull answered nothing new until a fresh claim). The repaired cursor is the
      * `spaceSeq` of the newest event of the space up to that id ({@see DriveChangesService::findSpaceSeqOfCursor()});
      * it is stored, so the copy's readers (I1, I2, I3, I5) and the next acknowledgement see it. A cursor within the
-     * sequence stays as it is.
+     * sequence stays as it is. Under a READ_ONLY credential (a development workspace on production data) the repair
+     * stays in the answer and nothing is written.
      */
     public function repairCursorBeyondSpaceSequence(DriveWorkingCopy $driveWorkingCopy): DriveWorkingCopy
     {
@@ -140,7 +141,9 @@ class DriveWorkingCopiesService extends EntitiesService
             return $driveWorkingCopy;
         }
         $driveWorkingCopy->changeCursor = $repairedCursor;
-        $driveWorkingCopy->updatePartialIgnoringRights('changeCursor');
+        if (!DriveCallContextService::instance()->getClaims()->isReadOnly()) {
+            $driveWorkingCopy->updatePartialIgnoringRights('changeCursor');
+        }
         return $driveWorkingCopy;
     }
 

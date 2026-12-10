@@ -8,6 +8,7 @@ use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Changes\DBDriveChangeEventModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\WorkingCopies\DBDriveWorkingCopyModel;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 
 /**
  * The cursor of a working copy's change feed (I11, I13) is the space's `spaceSeq`, never the id of a change event: the
@@ -54,6 +55,43 @@ class WorkingCopyChangeCursorTest extends ServerApiTestCase
         $spaceSeq = $this->readSpaceSeq((int)$ownDrive['id'], $claims);
         $acknowledged = static::json($this->acknowledge($workingCopyId, $spaceSeq + 1000, $claims, 'cursor-2-ack'));
         $this->assertSame($spaceSeq, (int)$acknowledged['driveWorkingCopy']['changeCursor'], 'an acknowledgement never moves the cursor past the space\'s sequence');
+    }
+
+    public function testAReadOnlyReadRepairsInTheAnswerAndWritesNothing(): void
+    {
+        [$ownDrive, $claims, $workingCopyId] = $this->createOwnDriveWithBusyNeighbour('cursor-3');
+        $this->uploadFile((int)$ownDrive['id'], 'before.txt', 'before', $claims, [], 'cursor-3-before');
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $newestEventId = (int)$connection->fetchOne('SELECT MAX("id") FROM "' . DBDriveChangeEventModel::getTableName() . '" WHERE "driveSpaceId" = ?', [(int)$ownDrive['id']]);
+        $spaceSeq = $this->readSpaceSeq((int)$ownDrive['id'], $claims);
+        $this->assertGreaterThan($spaceSeq, $newestEventId);
+        $connection->executeStatement('UPDATE "' . DBDriveWorkingCopyModel::getTableName() . '" SET "changeCursor" = ? WHERE "id" = ?', [$newestEventId, $workingCopyId]);
+
+        $readOnly = $this->callApi('GET', '/api/drive/workingCopies/' . $workingCopyId, null, static::systemClaims(), credential: ServerTestEnvironment::READ_ONLY_CREDENTIAL);
+        $this->assertSame(200, $readOnly->getStatusCode(), (string)$readOnly->getContent());
+        $this->assertSame($spaceSeq, (int)static::json($readOnly)['driveWorkingCopy']['changeCursor'], 'the answer carries the repaired cursor');
+        $changes = $this->callApi('GET', '/api/drive/workingCopies/' . $workingCopyId . '/changes', null, $claims, credential: ServerTestEnvironment::READ_ONLY_CREDENTIAL);
+        $this->assertSame(200, $changes->getStatusCode(), (string)$changes->getContent());
+        $this->assertSame($spaceSeq, (int)static::json($changes)['changes']['fromCursor']);
+        $this->assertSame($newestEventId, (int)$connection->fetchOne('SELECT "changeCursor" FROM "' . DBDriveWorkingCopyModel::getTableName() . '" WHERE "id" = ?', [$workingCopyId]), 'a READ_ONLY credential writes nothing');
+    }
+
+    public function testACursorAtTheSpaceSequenceAndASpaceWithoutEventsStayAsTheyAre(): void
+    {
+        [$ownDrive, $claims, $workingCopyId] = $this->createOwnDriveWithBusyNeighbour('cursor-4');
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $this->assertSame(0, $this->readSpaceSeq((int)$ownDrive['id'], $claims), 'the own drive has no change yet');
+        // an event id stored for a space without events: no event of the space up to it, the cursor becomes 0
+        $connection->executeStatement('UPDATE "' . DBDriveWorkingCopyModel::getTableName() . '" SET "changeCursor" = ? WHERE "id" = ?', [999, $workingCopyId]);
+        $this->assertSame(0, $this->readCursor($workingCopyId));
+        $this->assertSame([], static::findChangedPaths($this->readChanges($workingCopyId, 0, $claims)));
+
+        $this->uploadFile((int)$ownDrive['id'], 'only.txt', 'only', $claims, [], 'cursor-4-only');
+        $spaceSeq = $this->readSpaceSeq((int)$ownDrive['id'], $claims);
+        $this->acknowledge($workingCopyId, $spaceSeq, $claims, 'cursor-4-ack');
+        $this->assertSame($spaceSeq, $this->readCursor($workingCopyId), 'a cursor equal to the space\'s sequence stays');
+        $this->assertSame($spaceSeq, (int)$connection->fetchOne('SELECT "changeCursor" FROM "' . DBDriveWorkingCopyModel::getTableName() . '" WHERE "id" = ?', [$workingCopyId]));
+        $this->assertSame($spaceSeq, (int)$this->readChanges($workingCopyId, $spaceSeq, $claims)['changes']['toCursor'], 'nothing new after it');
     }
 
     /**
