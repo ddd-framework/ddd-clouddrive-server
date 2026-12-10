@@ -19,6 +19,7 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Changes\DBDriveChangeEvents;
 use DDD\Infrastructure\Base\DateTime\DateTime;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Changes\DBDriveChangeEventModel;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEventPayload;
 use DDD\Domain\CloudDrive\Entities\Server\Changes\DriveFeedCursor;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpaceModel;
@@ -415,6 +416,22 @@ class DriveChangesService extends EntitiesService
         return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
             'SELECT "changeSeq" FROM "' . DBDriveSpaceModel::getTableName() . '" WHERE "id" = ?',
             [$driveSpaceId]
+        );
+    }
+
+    /**
+     * The `spaceSeq` a working copy's cursor stands for: the cursor itself while it lies within the space's sequence;
+     * beyond it, the cursor is the id of a change event (up to 1.0.1 the working copy feed answered event ids as its
+     * cursor) and stands for the `spaceSeq` of the newest event of the space up to that id (0 when there is none).
+     */
+    public function findSpaceSeqOfCursor(int $driveSpaceId, int $cursor): int
+    {
+        if ($cursor <= $this->findNewestChangeId($driveSpaceId)) {
+            return $cursor;
+        }
+        return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT COALESCE(MAX("spaceSeq"), 0) FROM "' . DBDriveChangeEventModel::getTableName() . '" WHERE "driveSpaceId" = ? AND "id" <= ?',
+            [$driveSpaceId, $cursor]
         );
     }
 

@@ -104,7 +104,7 @@ class DriveWorkingCopiesService extends EntitiesService
             ->addOrderBy("{$alias}.id", 'DESC')
             ->setMaxResults(1);
         $driveWorkingCopy = $repoClass->find($queryBuilder, false);
-        return $driveWorkingCopy instanceof DriveWorkingCopy ? $driveWorkingCopy : null;
+        return $driveWorkingCopy instanceof DriveWorkingCopy ? $this->repairCursorBeyondSpaceSequence($driveWorkingCopy) : null;
     }
 
     public function findWorkingCopy(DriveSpace $driveSpace, string $workingCopyKey): ?DriveWorkingCopy
@@ -117,7 +117,31 @@ class DriveWorkingCopiesService extends EntitiesService
             ->setParameter('driveSpaceId', (int)$driveSpace->id)
             ->setParameter('workingCopyKey', $workingCopyKey);
         $driveWorkingCopy = $repoClass->find($queryBuilder, false);
-        return $driveWorkingCopy instanceof DriveWorkingCopy ? $driveWorkingCopy : null;
+        return $driveWorkingCopy instanceof DriveWorkingCopy ? $this->repairCursorBeyondSpaceSequence($driveWorkingCopy) : null;
+    }
+
+    /**
+     * A working copy whose cursor lies beyond its space's sequence gets the `spaceSeq` it stands for: up to 1.0.1 the
+     * change feed answered the id of the newest change event it read as `toCursor`, and an acknowledgement stored that
+     * id. Event ids count over every space, so such a cursor ran ahead of the space's sequence and the feed left out
+     * every later change of the space (a pull answered nothing new until a fresh claim). The repaired cursor is the
+     * `spaceSeq` of the newest event of the space up to that id ({@see DriveChangesService::findSpaceSeqOfCursor()});
+     * it is stored, so the copy's readers (I1, I2, I3, I5) and the next acknowledgement see it. A cursor within the
+     * sequence stays as it is.
+     */
+    public function repairCursorBeyondSpaceSequence(DriveWorkingCopy $driveWorkingCopy): DriveWorkingCopy
+    {
+        $storedCursor = (int)$driveWorkingCopy->changeCursor;
+        if ($storedCursor <= 0) {
+            return $driveWorkingCopy;
+        }
+        $repairedCursor = $this->getDriveChangesService()->findSpaceSeqOfCursor((int)$driveWorkingCopy->driveSpaceId, $storedCursor);
+        if ($repairedCursor === $storedCursor) {
+            return $driveWorkingCopy;
+        }
+        $driveWorkingCopy->changeCursor = $repairedCursor;
+        $driveWorkingCopy->updatePartialIgnoringRights('changeCursor');
+        return $driveWorkingCopy;
     }
 
     /**
@@ -302,7 +326,9 @@ class DriveWorkingCopiesService extends EntitiesService
     public function findChangesSince(DriveWorkingCopy $driveWorkingCopy, ?int $afterChangeId = null, int $limit = DriveChangesService::MAX_CHANGES_PER_PAGE): DriveWorkingCopyChanges
     {
         $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveWorkingCopy->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
-        $fromCursor = $afterChangeId ?? (int)$driveWorkingCopy->changeCursor;
+        $this->repairCursorBeyondSpaceSequence($driveWorkingCopy);
+        // a client that read the copy before its repair still sends the old cursor (an event id): read it as its spaceSeq
+        $fromCursor = $this->getDriveChangesService()->findSpaceSeqOfCursor((int)$driveWorkingCopy->driveSpaceId, $afterChangeId ?? (int)$driveWorkingCopy->changeCursor);
         $driveChangeEvents = $this->getDriveChangesService()->findChangesSince((int)$driveWorkingCopy->driveSpaceId, $fromCursor, $limit + 1, null);
         $driveWorkingCopyChanges = new DriveWorkingCopyChanges();
         $driveWorkingCopyChanges->fromCursor = $fromCursor;
@@ -317,7 +343,8 @@ class DriveWorkingCopiesService extends EntitiesService
                 break;
             }
             $eventCount++;
-            $driveWorkingCopyChanges->toCursor = (int)$driveChangeEvent->id;
+            // the cursor is the space's sequence (I11, I13), never the event id: ids count over every space
+            $driveWorkingCopyChanges->toCursor = (int)($driveChangeEvent->spaceSeq ?? $driveWorkingCopyChanges->toCursor);
             if ($driveChangeEvent->workingCopyKey === $driveWorkingCopy->workingCopyKey || $driveChangeEvent->driveNodeId === null) {
                 continue;
             }
@@ -391,9 +418,14 @@ class DriveWorkingCopiesService extends EntitiesService
         return $isPullRequested && $affectedRows > 0;
     }
 
-    /** The runner applied the changes up to the cursor */
+    /**
+     * The runner applied the changes up to the cursor (a `spaceSeq`). A cursor beyond the space's sequence is never
+     * stored (it would hide every later change from the feed): it is read as the `spaceSeq` it stands for.
+     */
     public function acknowledgeChanges(DriveWorkingCopy $driveWorkingCopy, int $toCursor): void
     {
+        $this->repairCursorBeyondSpaceSequence($driveWorkingCopy);
+        $toCursor = $this->getDriveChangesService()->findSpaceSeqOfCursor((int)$driveWorkingCopy->driveSpaceId, $toCursor);
         if ($toCursor <= (int)$driveWorkingCopy->changeCursor) {
             return;
         }

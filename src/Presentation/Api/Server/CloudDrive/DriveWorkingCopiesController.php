@@ -296,7 +296,7 @@ class DriveWorkingCopiesController extends DriveServiceController
         if (!$driveWorkingCopy instanceof DriveWorkingCopy || $driveSpacesService->findSpaceWithRight((int)$driveWorkingCopy->driveSpaceId, DBDriveSpace::RIGHT_WRITE) === null) {
             throw new NotFoundException(sprintf('Working copy %d not found.', $driveWorkingCopyId));
         }
-        return $driveWorkingCopy;
+        return $driveWorkingCopiesService->repairCursorBeyondSpaceSequence($driveWorkingCopy);
     }
 
     /**

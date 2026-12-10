@@ -61,14 +61,14 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveContentGrantsService` | the one gate for content: purpose (DOWNLOAD, INLINE, THUMBNAIL …) under the reader's rights |
 | `DriveContentStreamsService` | streamed byte answers with ranges, validators, 304 |
 | `DriveContentTokensService` | delivery, upload, working-copy and archive tokens (HMAC, bound to the issuing host) |
-| `DriveChangesService` | the change feed: `spaceSeq` per space, the global cursor `(txid, id)` |
+| `DriveChangesService` | the change feed: `spaceSeq` per space, the global cursor `(txid, id)`; `DriveChangesService::findSpaceSeqOfCursor()` reads a working copy cursor beyond the space's sequence (an event id stored up to 1.0.1) as the `spaceSeq` it stands for |
 | `DriveRestoreGenerationsService` | the feed's `epoch` (system identifier + WAL timeline + restore generation; `app:drive:feed:new-epoch`) |
 | `DriveOperationsService` | operation keys: claim with lease and lease token, DONE with result ids, replay |
 | `DriveTransactionsService` | runs a caller's method in a transaction: `runInTransaction()` opens one, or inside an open transaction (the request's) sets a savepoint of its own through `runInSavepoint()` (names `SAVEPOINT_NAME_PREFIX` + a counter), so a failed work rolls back to it and the outer transaction still commits (I10: one entry's failure leaves the others committed); `runInCurrentOrNewTransaction()` joins an open transaction as it is |
 | `DriveAfterCommitService` | work after the outermost commit (store deletes), queued as `DriveAfterCommitWork` |
 | `DriveSpaceTransfersService` | two-step transfers H1–H4 (preview, prepare, finalize) |
 | `DriveTransfersService` | the transfer records (QUEUED → PREPARED → FINALIZED / FAILED) |
-| `DriveWorkingCopiesService` | working copies of a sandbox: staged changes, commit, pull, restore grants; `findChangesSince()` leaves out the copy's own `workingCopyKey` writes (only the runner's writes carry it) and gives `sha256` only for released versions |
+| `DriveWorkingCopiesService` | working copies of a sandbox: staged changes, commit, pull, restore grants; `findChangesSince()` leaves out the copy's own `workingCopyKey` writes (only the runner's writes carry it), gives `sha256` only for released versions and answers `toCursor` as a `spaceSeq`; `repairCursorBeyondSpaceSequence()` stores the `spaceSeq` for a cursor beyond the space's sequence when a copy is read |
 | `DriveTextMergeService` | three-way text merge with `git merge-file` |
 | `DriveSearchService` | search over every space the caller reads; system nodes per space by `includeSystem` (`findSpaceIdsShowingSystemNodes()`: not given = the spaces the caller manages) |
 | `DriveTrashAcrossSpacesService` | C20: the trash over every space the caller reads, nodes and versions in one keyset page; `findCoveredSpaces()` answers `DriveTrashCoveredSpaces`, `findEntries()` a `DriveTrashEntriesPage`, cursors from / to `DriveTrashPagePosition`; areas `canEmpty` from EMPTY_TRASH; `withFileOrigins()` turns the client's entries into the server's `DriveTrashEntry` with a file's origins |

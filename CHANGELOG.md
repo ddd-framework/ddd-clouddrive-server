@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- fix(working copies): the change feed of a working copy (I11) answered the id of the newest change event it read as
+  `toCursor`, while its cursor is the space's `spaceSeq`. Event ids count over every space, so after the first
+  acknowledged pull (I13) the stored cursor ran ahead of the space's sequence and the feed left out every later change
+  of the space: a sandbox's `drive pull` answered `already up to date` and `drive get` `no drive file at this path` for
+  every file a tool wrote into the own drive after that pull (a web download, a copy), until a new claim. `toCursor` is
+  now the `spaceSeq`; an acknowledgement never stores a cursor beyond the space's sequence; a cursor stored that way by
+  1.0.1 or older is repaired when the working copy is read (I1, I2, I3, I5, I11, I13) to the `spaceSeq` of the newest
+  event of the space up to that id (`DriveWorkingCopiesService::repairCursorBeyondSpaceSequence()`,
+  `DriveChangesService::findSpaceSeqOfCursor()`), and an `after` beyond the sequence is read the same way. No command
+  and no schema change; the hosts need no update.
+
 ## 1.0.1
 
 - docs: the change feed of a working copy (I11) leaves out the changes written with its own `workingCopyKey`; only the
