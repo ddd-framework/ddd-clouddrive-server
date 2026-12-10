@@ -19,7 +19,7 @@ consumers:
   - {transport: drive_ingest_bulk, replicas: 1, limit: 50, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}
   # Office → PDF renditions (LibreOffice, prlimit-capped)
   - {transport: drive_render, replicas: 1, limit: 20, memoryLimit: 1024M, memory: 1536Mi, scratchDir: /tmp/drive-render, ephemeralStorage: 2Gi, terminationGracePeriodSeconds: 600}
-  # asynchronous transfers (CLOUDDRIVE_ASYNC_TRANSFER=1; idle otherwise)
+  # asynchronous transfers (setting `asyncTransfer`; idle otherwise)
   - {transport: drive_transfer, replicas: 1, limit: 20, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}
 loops:
   # trash and expiry, retention, rescans, blob sweep, multipart aborts (below the store prefix only), access events,

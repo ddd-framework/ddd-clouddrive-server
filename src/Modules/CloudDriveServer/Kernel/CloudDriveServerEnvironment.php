@@ -14,15 +14,14 @@ use Symfony\Component\Dotenv\Dotenv;
  */
 class CloudDriveServerEnvironment
 {
-    /** @var string[] Defaults of the values that are no secret */
+    /**
+     * @var string[] Defaults of the platform values that are no secret. The settings (database driver, proxy mode,
+     *     table prefix) are in the reference kernel's `app/config/app/Base/Database.php`.
+     */
     public const array DEFAULT_VALUES = [
         'APP_ENV' => 'prod',
         'APP_DEBUG' => '0',
-        'DB_DEFAULT_CONNECTION_DRIVER' => 'pdo_pgsql',
-        'DB_DEFAULT_CONNECTION_DB_SERVER_VERSION' => '18.0',
-        'DB_DEFAULT_DOCTRINE_PROXY_GENERATION_MODE' => 'AUTOGENERATE_FILE_NOT_EXISTS',
-        'DATABASE_TABLE_PREFIX' => '',
-        'LAZYLOAD_DEFAULT_REPO_TYPE' => 'DB',
+        'PLATFORM_DB_DEFAULT_SERVER_VERSION' => '18.0',
     ];
 
     public static function load(string $projectDirectory): void

@@ -8,7 +8,7 @@ declare(strict_types=1);
  * they come from the environment (docs/operations.md).
  */
 return [
-    // the object store of the file bytes (Common.ObjectStorage stores, OBJECT_STORAGE_CLOUDDRIVE_*)
+    // the object store of the file bytes (Common.ObjectStorage stores, PLATFORM_STORAGE_CLOUDDRIVE_*)
     'objectStorageName' => 'clouddrive',
     // every byte between a client and the store goes through the backend (no presigned URL reaches a client, the
     // bucket needs no CORS rule and no lifecycle rule); host limits: README › "Host requirements"
@@ -36,11 +36,11 @@ return [
     // was never written (PENDING, no version) after this many hours without activity
     'unfinishedUploadExpiryHours' => 24,
     // the ingest of a new version (hash, scan, release) in a worker: DriveIngestVersionMessage on the transport
-    // `drive_ingest` (its consumer is in docs/operations.md); env CLOUDDRIVE_ASYNC_INGEST=0 = inside the request (tests)
-    'asyncIngest' => (string)($_SERVER['CLOUDDRIVE_ASYNC_INGEST'] ?? getenv('CLOUDDRIVE_ASYNC_INGEST')) !== '0',
+    // `drive_ingest` (its consumer is in docs/operations.md); false = inside the request (a stage file of tests)
+    'asyncIngest' => true,
     // step 1 of a transfer (H2) as a job: DriveSpaceTransferMessage on the transport `drive_transfer`, the answer is
     // QUEUED and the feed gets TRANSFER_PREPARED; false (default) = inside the request (at most 200 nodes, 2000 files)
-    'asyncTransfer' => (string)($_SERVER['CLOUDDRIVE_ASYNC_TRANSFER'] ?? getenv('CLOUDDRIVE_ASYNC_TRANSFER')) === '1',
+    'asyncTransfer' => false,
     // an access (a preview opened: VIEWED, an original downloaded: DOWNLOADED) by the same person of the same file and
     // version within this many seconds is recorded once; 0 = every grant
     'accessEventDedupSeconds' => 600,
@@ -67,7 +67,7 @@ return [
     // cannot run or times out leaves the blob SCAN_FAILED (never released; app:drive:maintain scans it again).
     // 'none' releases unscanned: development only.
     // (deprecated: `malwareScannerCommand`, a command string, is still split into words and run by the clamscan scanner)
-    'malwareScanner' => (string)($_SERVER['CLOUDDRIVE_MALWARE_SCANNER'] ?? getenv('CLOUDDRIVE_MALWARE_SCANNER') ?: 'clamd'),
+    'malwareScanner' => 'clamd',
     'clamscan' => [
         'binary' => 'clamscan',
         // the signature directory when it is not clamscan's default (e.g. the one freshclam keeps current)
@@ -87,10 +87,8 @@ return [
     // defaults when unset): a file above the smallest is not sent (BLOCKED with the scan-limit reason). clamd.conf
     // needs AlertExceedsMax / AlertEncrypted yes (otherwise a file beyond the limits passes as scanned).
     'clamd' => [
-        // tcp://host:port or unix:///path/to/clamd.sock; null = no clamd (every scan FAILED)
-        'address' => null,
-        // the environment variable that overrides `address` (tcp://clamd.clamd:3310)
-        'addressEnv' => 'CLOUDDRIVE_CLAMD_ADDRESS',
+        // the address is a platform value, never set here: env CLOUDDRIVE_SERVER_CLAMD_URL, tcp://host:port (e.g.
+        // tcp://clamd.clamd:3310) or unix:///path/to/clamd.sock; unset = no clamd (every scan FAILED)
         'connectTimeoutSeconds' => 5,
         // a refused connection is tried again every 2 s for this long (clamd restarting loads its signatures for
         // ~40 s); after it the scan is FAILED and the maintenance scans the blob again. 0 = no waiting
@@ -170,7 +168,7 @@ return [
     'maxBytesRead' => 16 * 1024 * 1024,
     // ZIP downloads of several files and folders (docs/api.md E5–E7, K18): streamed from the store, stored without
     // compression (the exact size is known up front). A selection above the limits is refused with
-    // ARCHIVE_LIMIT_EXCEEDED. Env CLOUDDRIVE_ARCHIVE_MAX_FILES / CLOUDDRIVE_ARCHIVE_MAX_BYTES override the two limits.
+    // ARCHIVE_LIMIT_EXCEEDED.
     'archives' => [
         // the most files of one archive (folders count their whole subtree)
         'maxFiles' => 5000,

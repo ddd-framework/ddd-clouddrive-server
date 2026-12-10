@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Support;
 
+use DDD\Infrastructure\Libs\Config;
+
 /**
  * The environment of the test kernel, set by `tests/bootstrap.php`; no committed env file carries it. Every
  * key-shaped value is generated per process or obviously fake. Without {@see self::DATABASE_VARIABLE} the run has no
@@ -20,12 +22,18 @@ class ServerTestEnvironment
 
     public const string DEFAULT_POSTGRES_PORT = '5436';
 
+    /** The stage of the suites (APP_STAGE): the reference kernel's `app/config/app/@stages/test` */
+    public const string STAGE = 'test';
+
+    /** The stage of a suite's worker process: the stage `test` with the ingest in a worker */
+    public const string ASYNC_INGEST_STAGE = 'test-async-ingest';
+
     /** The host deployment of the test credentials and contexts */
     public const string HOST_ID = 'test-host';
 
     public const string KEY_ID = 'test-key-1';
 
-    /** The drive store's prefix in the suite (another workspace's objects lie beside it) */
+    /** The drive store's prefix in the suite (another workspace's objects lie beside it; the stage file `test`) */
     public const string STORE_PREFIX = 'ws-a';
 
     public const string NORMAL_CREDENTIAL = 'test-credential-normal';
@@ -48,38 +56,39 @@ class ServerTestEnvironment
         $values = [
             'APP_ENV' => 'test',
             'APP_DEBUG' => '0',
-            'DB_DEFAULT_CONNECTION_DRIVER' => 'pdo_pgsql',
-            'DB_DEFAULT_CONNECTION_HOST' => '127.0.0.1',
-            'DB_DEFAULT_CONNECTION_HOST_PORT' => static::getPostgresPort(),
-            'DB_DEFAULT_CONNECTION_DB_NAME' => 'ddd_clouddrive_server_test',
-            'DB_DEFAULT_CONNECTION_USER' => 'postgres',
-            'DB_DEFAULT_CONNECTION_PASSWORD' => 'ddd-clouddrive-server-test',
-            'DB_DEFAULT_CONNECTION_DB_SERVER_VERSION' => '18.0',
-            'DB_DEFAULT_DOCTRINE_PROXY_GENERATION_MODE' => 'AUTOGENERATE_EVAL',
-            'DB_DEFAULT_DIRECT_HOST' => '127.0.0.1',
-            'DB_DEFAULT_DIRECT_PORT' => static::getPostgresPort(),
-            'DATABASE_TABLE_PREFIX' => '',
-            'LAZYLOAD_DEFAULT_REPO_TYPE' => 'DB',
-            'CLOUDDRIVE_SERVER_CREDENTIALS' => self::HOST_ID . ':NORMAL:' . hash('sha256', self::NORMAL_CREDENTIAL)
+            // the reference kernel's stage files of the suites (app/config/app/@stages/test): PostgreSQL proxies in
+            // memory, a filesystem store, ingest and transfers inside the request
+            'APP_STAGE' => self::STAGE,
+            'PLATFORM_DB_DEFAULT_HOST' => '127.0.0.1',
+            'PLATFORM_DB_DEFAULT_PORT' => static::getPostgresPort(),
+            'PLATFORM_DB_DEFAULT_DATABASE' => 'ddd_clouddrive_server_test',
+            'PLATFORM_DB_DEFAULT_USER' => 'postgres',
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'ddd-clouddrive-server-test',
+            'PLATFORM_DB_DEFAULT_SERVER_VERSION' => '18.0',
+            'PLATFORM_DB_DEFAULT_DIRECT_HOST' => '127.0.0.1',
+            'PLATFORM_DB_DEFAULT_DIRECT_PORT' => static::getPostgresPort(),
+            'CLOUDDRIVE_SERVER_API_KEYS' => self::HOST_ID . ':NORMAL:' . hash('sha256', self::NORMAL_CREDENTIAL)
                 . ',' . self::HOST_ID . ':READ_ONLY:' . hash('sha256', self::READ_ONLY_CREDENTIAL)
                 . ',' . self::OTHER_HOST_ID . ':NORMAL:' . hash('sha256', self::OTHER_HOST_CREDENTIAL),
-            'CLOUDDRIVE_SERVER_CONTEXT_KEYS' => self::HOST_ID . ':' . self::KEY_ID . ':' . base64_encode($publicKey),
-            'CLOUDDRIVE_SERVER_TOKEN_SECRET' => base64_encode(random_bytes(32)),
-            'OBJECT_STORAGE_CLOUDDRIVE_DRIVER' => 'filesystem',
-            'OBJECT_STORAGE_CLOUDDRIVE_PATH' => sys_get_temp_dir() . '/ddd-clouddrive-server-test-store-' . getmypid(),
-            // one bucket for several workspaces (dev): the service works below its prefix only
-            'OBJECT_STORAGE_CLOUDDRIVE_PREFIX' => self::STORE_PREFIX,
-            // the suite ingests inside the request and scans with its own scanner (CLEAN, the limit recorded like
-            // clamd's: LimitReportingTestDriveMalwareScanner; clamd is an integration of the image)
-            'CLOUDDRIVE_ASYNC_INGEST' => '0',
-            'CLOUDDRIVE_ASYNC_TRANSFER' => '0',
-            'CLOUDDRIVE_MALWARE_SCANNER' => LimitReportingTestDriveMalwareScanner::SCANNER_NAME,
+            'CLOUDDRIVE_CONTEXT_PUBLIC_KEYS' => self::HOST_ID . ':' . self::KEY_ID . ':' . base64_encode($publicKey),
+            'CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS' => base64_encode(random_bytes(32)),
+            'PLATFORM_STORAGE_CLOUDDRIVE_DIR' => sys_get_temp_dir() . '/ddd-clouddrive-server-test-store-' . getmypid(),
             'APP_SECRET' => 'test-app-secret-not-used-for-tokens',
         ];
         foreach ($values as $variableName => $value) {
             $processValue = getenv($variableName);
             $_SERVER[$variableName] = $_ENV[$variableName] = $processValue !== false && $processValue !== '' ? $processValue : $value;
         }
+    }
+
+    /**
+     * The settings of the suite on top of the stage files, in this process only (a console the suite starts reads the
+     * stage files): the suite's own scanner (CLEAN, the limit recorded like clamd's:
+     * LimitReportingTestDriveMalwareScanner; clamd is an integration of the image)
+     */
+    public static function overrideSettings(): void
+    {
+        Config::overrideSettingForTest('CloudDrive.Server.settings.malwareScanner', LimitReportingTestDriveMalwareScanner::SCANNER_NAME);
     }
 
     public static function getSigningSecretKey(): string

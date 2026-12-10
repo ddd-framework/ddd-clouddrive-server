@@ -3,7 +3,7 @@
 # - web, two containers of this image in one pod (the application's pattern): `php-fpm` and `nginx`; each dies on its
 #   own and the kubelet restarts it; `web` runs both in one container for a local run (it exits when either exits);
 # - workers and crons: `php app/bin/console …`.
-# clamd is not in the image: it runs beside it (CLOUDDRIVE_CLAMD_ADDRESS). PHP 8.3, PostgreSQL only.
+# clamd is not in the image: it runs beside it (CLOUDDRIVE_SERVER_CLAMD_URL). PHP 8.3, PostgreSQL only.
 FROM php:8.3-fpm-bookworm AS base
 
 ENV COMPOSER_ALLOW_SUPERUSER=1 \
@@ -68,7 +68,7 @@ RUN composer dump-autoload --no-dev --classmap-authoritative \
     && php -d memory_limit=1G app/bin/console app:generate-doctrine-models-for-entities --no-interaction \
     && php app/bin/console cache:warmup --no-interaction \
     && chmod +x /usr/local/bin/clouddrive-entrypoint \
-    && CLOUDDRIVE_SERVER_TOKEN_SECRET=build-probe-only-not-a-secret-0123456789 docker/probe-check.sh \
+    && CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=build-probe-only-not-a-secret-0123456789 docker/probe-check.sh \
     && rm -rf app/var/cache/* \
     && chown -R www-data:www-data app/var
 

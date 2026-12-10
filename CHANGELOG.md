@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+**BREAKING: major release 1.0.0.** Every environment variable of the service has a new name, and no setting is read
+from the environment any more. Old names are not read beside the new ones: no alias, no fallback. Requires
+`mgamadeus/ddd` 4.0 (its env renames apply to the service too: `PLATFORM_DB_DEFAULT_*`, `PLATFORM_STORAGE_CLOUDDRIVE_*`;
+Core's CHANGELOG) and `mgamadeus/ddd-clouddrive` 1.0 (its entity classes; the hosts' side of the same keys is renamed
+in that release). The service's own renames ship in `renames.json` (kind `envVar`).
+
+- **Renamed env variables of the service:**
+
+  | Old | New |
+  |---|---|
+  | `CLOUDDRIVE_SERVER_CREDENTIALS` | `CLOUDDRIVE_SERVER_API_KEYS` (the hashes of the hosts' `CLOUDDRIVE_SERVER_API_KEY`) |
+  | `CLOUDDRIVE_SERVER_CONTEXT_KEYS` | `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` (the public halves of the hosts' `CLOUDDRIVE_CONTEXT_PRIVATE_KEY`) |
+  | `CLOUDDRIVE_SERVER_TOKEN_SECRET` | `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` |
+  | `CLOUDDRIVE_CLAMD_ADDRESS` | `CLOUDDRIVE_SERVER_CLAMD_URL` |
+  | `CLOUDDRIVE_TRUSTED_PROXIES` | `CLOUDDRIVE_SERVER_TRUSTED_PROXIES` |
+
+  Core's renames the service's deployment sets: `DB_DEFAULT_CONNECTION_{HOST,HOST_PORT,DB_NAME,USER,PASSWORD,
+  DB_SERVER_VERSION}` → `PLATFORM_DB_DEFAULT_{HOST,PORT,DATABASE,USER,PASSWORD,SERVER_VERSION}`,
+  `DB_DEFAULT_DIRECT_{HOST,PORT}` → `PLATFORM_DB_DEFAULT_DIRECT_{HOST,PORT}`,
+  `OBJECT_STORAGE_CLOUDDRIVE_{ENDPOINT,REGION,BUCKET,ACCESS_KEY,SECRET_KEY}` →
+  `PLATFORM_STORAGE_CLOUDDRIVE_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}`. Unchanged: `APP_ENV`, `APP_DEBUG`,
+  `APP_SECRET`, `APP_RELEASE`, `ISSUES_WORKSPACE`.
+- **Settings only, the env reads are gone:** `CLOUDDRIVE_ASYNC_INGEST` (`CloudDrive.Server.settings.asyncIngest`,
+  default `true`), `CLOUDDRIVE_ASYNC_TRANSFER` (`asyncTransfer`, default `false`), `CLOUDDRIVE_MALWARE_SCANNER`
+  (`malwareScanner`, default `clamd`), `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `CLOUDDRIVE_ARCHIVE_MAX_BYTES`
+  (`archives.maxFiles` / `archives.maxTotalBytes`). Removed with them: `DriveArchiveSettings::MAX_FILES_ENV_NAME` /
+  `::MAX_BYTES_ENV_NAME`. Core's settings the service used to take from env are settings too:
+  `DB_DEFAULT_CONNECTION_DRIVER` (`Base.Database.scopes.DEFAULT.driver`, `pdo_pgsql` in the reference kernel's
+  `app/config/app/Base/Database.php`), `DB_DEFAULT_DOCTRINE_PROXY_GENERATION_MODE`, `DATABASE_TABLE_PREFIX`,
+  `LAZYLOAD_DEFAULT_REPO_TYPE`, `OBJECT_STORAGE_CLOUDDRIVE_{DRIVER,PATH_STYLE,PREFIX,HTTP_VERSION}`
+  (`Common.ObjectStorage.stores.clouddrive.*`), `ISSUES_LOG_TARGET` / `ISSUES_SERVICE_NAME` (`Common.Issues.target` /
+  `serviceName`: `stderr` / `clouddrive-server` in the reference kernel's new `app/config/app/Common/Issues.php`),
+  `WORKERS_DEFINITION_FILE` (`Common.Workers.definitionFile`).
+- **Changed (clamd):** the address is env only, `CLOUDDRIVE_SERVER_CLAMD_URL`
+  (`ClamdDriveMalwareScannerService::ADDRESS_ENV_NAME`); the settings `clamd.address` and `clamd.addressEnv` are gone.
+- **Changed (`CloudDriveServerEnvironment::DEFAULT_VALUES`):** only `APP_ENV`, `APP_DEBUG` and
+  `PLATFORM_DB_DEFAULT_SERVER_VERSION` (`18.0`); the driver, proxy mode, table prefix and default repository type
+  moved to the reference kernel's config.
+- **Added (stages of the suites):** `app/config/app/@stages/test` (ingest and transfers in the request, scanner
+  `none`, a filesystem store below the prefix `ws-a`, Doctrine proxies in memory) and `@stages/test-async-ingest` (the
+  same with the ingest in a worker and the fail-closed scanner `clamd`), read with `APP_STAGE=test` by the package's
+  suite and the client's integration suite. `.dockerignore` keeps both out of the image.
+
+Upgrade (deployment steps):
+
+1. **Rename the env variables and secrets** of every role (web, workers, the schema job) after both tables: the
+   cluster's secrets and config maps, the secret manager entries, the local `app/.env.local`. The values stay; a new
+   `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` value would invalidate the tokens in flight (rotate with the comma list as
+   before).
+2. **Move the settings into config:** a deployment that set `CLOUDDRIVE_ASYNC_INGEST`, `CLOUDDRIVE_ASYNC_TRANSFER`,
+   `CLOUDDRIVE_MALWARE_SCANNER`, `CLOUDDRIVE_ARCHIVE_MAX_*`, `OBJECT_STORAGE_CLOUDDRIVE_{DRIVER,PATH_STYLE,PREFIX,
+   HTTP_VERSION}`, `ISSUES_LOG_TARGET` or `ISSUES_SERVICE_NAME` mounts the matching config file
+   (`app/config/app/CloudDrive/Server/settings.php`, `app/config/app/Common/ObjectStorage.php`,
+   `app/config/app/Common/Issues.php`) or a stage file (`app/config/app/@stages/<APP_STAGE>/…`, merged key by key) and
+   drops the env lines. A shared development bucket keeps its prefix this way
+   (`Common.ObjectStorage.stores.clouddrive.prefix`).
+3. **Redeploy the service and the hosts together:** a host on client 1.0 sends the same credential and the same key
+   pair under new names; nothing in the protocol changed, so the order of the two rollouts does not matter once both
+   have their env renamed. No schema change.
+4. **Leave no renamed key empty:** an empty value counts as not set (`CLOUDDRIVE_SERVER_API_KEYS` empty = every call
+   401, `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` empty = every token refused, `CLOUDDRIVE_SERVER_CLAMD_URL` empty = every
+   scan FAILED, nothing released).
+
 ## 0.5.3
 
 ### Upgrade (host steps)

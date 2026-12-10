@@ -12,7 +12,7 @@ declare(strict_types=1);
  *
  * - The mirror tables of connected drives stay with the application (docs/api.md 3.2), and so do the client's host
  *   tables: the outbox of drive calls and the feed consumer cursors.
- * - Roles and login tokens: callers are host deployments with a credential (CLOUDDRIVE_SERVER_CREDENTIALS), people are
+ * - Roles and login tokens: callers are host deployments with a credential (CLOUDDRIVE_SERVER_API_KEYS), people are
  *   only principal keys inside the signed context; no login, no role.
  * - Accounts: a space's owner is the opaque `ownerPrincipalKey`; the service knows no account.
  * - Crons: the service runs no cron runner; its periodic work is the `drive-maintain` loop of config/system/workers.yaml.

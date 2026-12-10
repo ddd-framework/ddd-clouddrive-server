@@ -41,7 +41,7 @@ prose here wins on any difference. Operation of the image: [`operations.md`](ope
 | Kinds | `NORMAL`; `READ_ONLY` for a development workspace on production data: every mutating route answers 403 `READ_ONLY_CREDENTIAL`; reads never write derived objects (rendition, sanitised SVG): a stored one is served, else the rendition answers `FAILED` |
 | Routes | every JSON route and every byte route `/drive-content/*`. A byte call without a valid credential answers 401 even with a valid token; a READ_ONLY credential reads bytes (E4, I19) and writes none (F3, F4, I16–I18 answer 403 `READ_ONLY_CREDENTIAL`) |
 | Missing or unknown | 401 |
-| Storage | a secret of the host; the service holds a SHA-256 hash per credential in its environment (`CLOUDDRIVE_SERVER_CREDENTIALS`, operations.md) |
+| Storage | a secret of the host; the service holds a SHA-256 hash per credential in its environment (`CLOUDDRIVE_SERVER_API_KEYS`, operations.md) |
 
 ### 1.3 Call context (`X-Drive-Context`)
 
@@ -93,7 +93,7 @@ takes both modes; in SYSTEM the space rights are not applied, the audience rules
 ### 1.5 Token kinds of the service
 
 All three are the service's HMAC-SHA256 over a JSON payload (`<base64url payload>.<base64url mac>`) with a key only the
-service holds (`CLOUDDRIVE_SERVER_TOKEN_SECRET`). Every token names the **host it was issued to** (the credential's host
+service holds (`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`). Every token names the **host it was issued to** (the credential's host
 of the issuing call): it is valid only together with that host's credential on an internal byte route; with another
 host's credential it answers 403 `TOKEN_INVALID` like a forged one.
 
@@ -119,7 +119,7 @@ Rules of the byte answers:
 | Cookies | the host's content URL is stateless (its own token in the path); a `Set-Cookie` on its answer would reach the browser through `X-Accel-Redirect`: the content route sets none |
 | Ranges | `Range`, `If-Range`, `If-None-Match`, `If-Modified-Since` are forwarded by the host; 206 / 304 / 416 and `Content-Range`, `ETag`, `Accept-Ranges`, `Content-Disposition`, `Content-Type`, `Content-Length` come back unchanged |
 | Logs | the query parameter `token` and the `Authorization` / `X-Drive-Token` values are redacted in the host's nginx, the service's nginx and the service log. The host's nginx logs `$request_uri` plus `$uri` (the internal location without `$args`), and its internal location logs errors at `crit` only (an upstream error line would quote the upstream URL with `?token=`) |
-| Client address | the host's nginx sends `X-Forwarded-For $proxy_add_x_forwarded_for`; the service takes the first address outside `CLOUDDRIVE_TRUSTED_PROXIES` |
+| Client address | the host's nginx sends `X-Forwarded-For $proxy_add_x_forwarded_for`; the service takes the first address outside `CLOUDDRIVE_SERVER_TRUSTED_PROXIES` |
 | Token length | `fileName` ≤ 255, a whole token ≤ 4096 characters; a longer token is refused when it would be issued (400 `TOKEN_TOO_LONG`), never cut |
 
 The host's own content URL is the host's token, not the service's: the client mints it, and on each fetch the host
@@ -156,12 +156,13 @@ Environment the client reads (formats in operations.md › Keys and credentials)
 
 | Variable | Value |
 |---|---|
-| `CLOUDDRIVE_SERVER_BASE_URL` | the service's internal address, e.g. `http://clouddrive-server.<namespace>.svc.cluster.local:8080` |
-| `CLOUDDRIVE_SERVER_CREDENTIAL` | the host's credential (43 characters base64url); the host's nginx reads the same variable |
-| `CLOUDDRIVE_HOST_ID` | e.g. `example` (the `iss` of every context and the `<hostId>` of the service's lists) |
+| `CLOUDDRIVE_SERVER_URL` | the service's internal address, e.g. `http://clouddrive-server.<namespace>.svc.cluster.local:8080` |
+| `CLOUDDRIVE_SERVER_API_KEY` | the host's credential (43 characters base64url); the host's nginx reads the same variable |
 | `CLOUDDRIVE_CONTEXT_KEY_ID` | the `kid`, `[A-Za-z0-9._-]{1,64}` |
-| `CLOUDDRIVE_CONTEXT_SIGNING_KEY` | the Ed25519 seed: raw 32 bytes in standard base64; the service holds the matching public key, raw 32 bytes in standard base64 |
-| `CLOUDDRIVE_DELIVERY_MODE`, `CLOUDDRIVE_ACCEL_INTERNAL_PREFIX` | override `deliveryMode` and `accelInternalPrefix` |
+| `CLOUDDRIVE_CONTEXT_PRIVATE_KEY` | the Ed25519 seed: raw 32 bytes in standard base64; the service holds the matching public key, raw 32 bytes in standard base64 (`CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`) |
+
+The `hostId` (e.g. `example`: the `iss` of every context and the `<hostId>` of the service's lists), `deliveryMode` and
+`accelInternalPrefix` are settings of the host (`CloudDrive.settings`), never environment variables.
 
 | Mode | Download | Upload |
 |---|---|---|
@@ -183,7 +184,7 @@ location /internal/drive/ {
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host clouddrive-server;
-    proxy_set_header Authorization "Bearer ${CLOUDDRIVE_SERVER_CREDENTIAL}";
+    proxy_set_header Authorization "Bearer ${CLOUDDRIVE_SERVER_API_KEY}";
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     # the browser's conditional and range headers pass unchanged (nginx forwards request headers by default);
     # cookies and the browser's own Authorization never reach the service
@@ -624,8 +625,7 @@ control characters, and the text-direction and invisible characters of 4.14, bec
 `name (2).ext`, `name (3).ext` …; folders appear as entries (an empty folder too). What is left out (`PENDING`,
 `BLOCKED`, `INFECTED`, `FAILED`, `NO_CONTENT`, `NOT_FOUND`, `LINK`, or the host's own codes on K18) is answered in
 `skippedItems` and listed in a text file at the root of the ZIP (`archives.skippedListFileName`, `_not-included.txt`).
-Limits (`archives` of the settings): `maxFiles` 5000, `maxTotalBytes` 10 GiB (env `CLOUDDRIVE_ARCHIVE_MAX_FILES`,
-`CLOUDDRIVE_ARCHIVE_MAX_BYTES`), `maxSelection` 500, `lifetimeSeconds` 900; `app:drive:maintain` deletes expired rows.
+Limits (`archives` of the settings): `maxFiles` 5000, `maxTotalBytes` 10 GiB, `maxSelection` 500, `lifetimeSeconds` 900; `app:drive:maintain` deletes expired rows.
 The ZIP is stored without compression (most files are compressed already), so its size is known before the first
 byte: `Content-Length` is exact and a download can show its progress. The host fetches it exactly like a file (E6 on
 every request of its own URL, then `stream` or `x-accel`).

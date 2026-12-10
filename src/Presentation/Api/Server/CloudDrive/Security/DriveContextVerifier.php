@@ -12,7 +12,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
 
 /**
  * Verifies a call context (docs/api.md 1.3): a compact JWS signed by the host with Ed25519 (`alg` EdDSA; anything else,
- * `HS256` included, is refused), `kid` among the host's public keys (`CLOUDDRIVE_SERVER_CONTEXT_KEYS`: a comma list of
+ * `HS256` included, is refused), `kid` among the host's public keys (`CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`: a comma list of
  * `<hostId>:<kid>:<public key>`, several per host during a rotation), `iss` = the credential's host, `aud`
  * `clouddrive-service`, `exp - iat` at most 60 s with a clock skew of 5 s, and `cb` = the hash of the call it rides on.
  * Answers the claims; every refusal is 401 with a reason code.
@@ -24,7 +24,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
  */
 class DriveContextVerifier
 {
-    public const string ENV_NAME = 'CLOUDDRIVE_SERVER_CONTEXT_KEYS';
+    public const string ENV_NAME = 'CLOUDDRIVE_CONTEXT_PUBLIC_KEYS';
 
     public const string KEY_ID_PATTERN = '/^[A-Za-z0-9._-]{1,64}$/';
 

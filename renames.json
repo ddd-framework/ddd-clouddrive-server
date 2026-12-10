@@ -1,0 +1,38 @@
+{
+    "$schema": "https://raw.githubusercontent.com/ddd-framework/ddd/main/tools/Renames/renames.schema.json",
+    "format": 1,
+    "package": "mgamadeus/ddd-clouddrive-server",
+    "renames": [
+        {
+            "version": "1.0.0",
+            "kind": "envVar",
+            "old": "CLOUDDRIVE_SERVER_CREDENTIALS",
+            "new": "CLOUDDRIVE_SERVER_API_KEYS"
+        },
+        {
+            "version": "1.0.0",
+            "kind": "envVar",
+            "old": "CLOUDDRIVE_SERVER_CONTEXT_KEYS",
+            "new": "CLOUDDRIVE_CONTEXT_PUBLIC_KEYS"
+        },
+        {
+            "version": "1.0.0",
+            "kind": "envVar",
+            "old": "CLOUDDRIVE_SERVER_TOKEN_SECRET",
+            "new": "CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS"
+        },
+        {
+            "version": "1.0.0",
+            "kind": "envVar",
+            "old": "CLOUDDRIVE_CLAMD_ADDRESS",
+            "new": "CLOUDDRIVE_SERVER_CLAMD_URL",
+            "note": "env only: the settings clamd.address and clamd.addressEnv are gone"
+        },
+        {
+            "version": "1.0.0",
+            "kind": "envVar",
+            "old": "CLOUDDRIVE_TRUSTED_PROXIES",
+            "new": "CLOUDDRIVE_SERVER_TRUSTED_PROXIES"
+        }
+    ]
+}

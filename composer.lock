@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "3ca2cfe352cdf17ea32426b02e2bda09",
+    "content-hash": "1d8d8bf5d3a52b44961dd3e82294cbfa",
     "packages": [
         {
             "name": "async-aws/core",
@@ -2111,22 +2111,22 @@
         },
         {
             "name": "guzzlehttp/guzzle",
-            "version": "7.17.2",
+            "version": "7.17.5",
             "source": {
                 "type": "git",
                 "url": "https://github.com/guzzle/guzzle.git",
-                "reference": "fb9a458ae0be20eb36c5d16fefdf3ee4e303f080"
+                "reference": "e69909f90dfeee0bd3e170057b18e0e82df030dc"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/guzzle/guzzle/zipball/fb9a458ae0be20eb36c5d16fefdf3ee4e303f080",
-                "reference": "fb9a458ae0be20eb36c5d16fefdf3ee4e303f080",
+                "url": "https://api.github.com/repos/guzzle/guzzle/zipball/e69909f90dfeee0bd3e170057b18e0e82df030dc",
+                "reference": "e69909f90dfeee0bd3e170057b18e0e82df030dc",
                 "shasum": ""
             },
             "require": {
                 "ext-json": "*",
                 "guzzlehttp/promises": "^2.6.2",
-                "guzzlehttp/psr7": "^2.13.6",
+                "guzzlehttp/psr7": "^2.13.7",
                 "php": "^7.2.5 || ^8.0",
                 "psr/http-client": "^1.0",
                 "symfony/deprecation-contracts": "^2.5 || ^3.0",
@@ -2219,7 +2219,7 @@
             ],
             "support": {
                 "issues": "https://github.com/guzzle/guzzle/issues",
-                "source": "https://github.com/guzzle/guzzle/tree/7.17.2"
+                "source": "https://github.com/guzzle/guzzle/tree/7.17.5"
             },
             "funding": [
                 {
@@ -2235,7 +2235,7 @@
                     "type": "tidelift"
                 }
             ],
-            "time": "2026-12-01T23:28:22+00:00"
+            "time": "2026-12-09T17:49:47+00:00"
         },
         {
             "name": "guzzlehttp/promises",
@@ -2830,16 +2830,16 @@
         },
         {
             "name": "masterminds/html5",
-            "version": "2.12.0",
+            "version": "2.13.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/Masterminds/html5-php.git",
-                "reference": "15e16663bd6f512352209d0e3a789c0a691c0d9b"
+                "reference": "a0d4fa584963d60c6abef6606e1f11ad91df07fd"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/Masterminds/html5-php/zipball/15e16663bd6f512352209d0e3a789c0a691c0d9b",
-                "reference": "15e16663bd6f512352209d0e3a789c0a691c0d9b",
+                "url": "https://api.github.com/repos/Masterminds/html5-php/zipball/a0d4fa584963d60c6abef6606e1f11ad91df07fd",
+                "reference": "a0d4fa584963d60c6abef6606e1f11ad91df07fd",
                 "shasum": ""
             },
             "require": {
@@ -2892,22 +2892,22 @@
             ],
             "support": {
                 "issues": "https://github.com/Masterminds/html5-php/issues",
-                "source": "https://github.com/Masterminds/html5-php/tree/2.12.0"
+                "source": "https://github.com/Masterminds/html5-php/tree/2.13.0"
             },
-            "time": "2026-10-25T08:57:58+00:00"
+            "time": "2026-12-08T21:56:46+00:00"
         },
         {
             "name": "mgamadeus/ddd",
-            "version": "3.59.0",
+            "version": "dev-env-cut",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd.git",
-                "reference": "02e358ea3b62c44f51378d58c45e4d4157f99354"
+                "reference": "98104b359fa680eb57a05e67a59ecec58767a0c1"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/02e358ea3b62c44f51378d58c45e4d4157f99354",
-                "reference": "02e358ea3b62c44f51378d58c45e4d4157f99354",
+                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/98104b359fa680eb57a05e67a59ecec58767a0c1",
+                "reference": "98104b359fa680eb57a05e67a59ecec58767a0c1",
                 "shasum": ""
             },
             "require": {
@@ -2970,7 +2970,8 @@
                 "async-aws/s3": "^2.0"
             },
             "suggest": {
-                "async-aws/s3": "Needed by the s3 object storage driver (S3CompatibleObjectStorage: AWS S3, Hetzner Object Storage, MinIO, Cloudflare R2)"
+                "async-aws/s3": "Needed by the s3 object storage driver (S3CompatibleObjectStorage: AWS S3, Hetzner Object Storage, MinIO, Cloudflare R2)",
+                "enshrined/svg-sanitize": "Optional extra allow-list pass of SvgSanitizer (GPL-2.0-or-later; Core's own pass works without it)"
             },
             "bin": [
                 "bin/ddd-link-skills",
@@ -3003,39 +3004,39 @@
                 "issues": "https://github.com/ddd-framework/ddd/issues",
                 "source": "https://github.com/ddd-framework/ddd"
             },
-            "time": "2026-12-06T17:14:33+00:00"
+            "time": "2026-12-10T02:14:50+00:00"
         },
         {
             "name": "mgamadeus/ddd-clouddrive",
-            "version": "0.11.4",
+            "version": "dev-env-cut",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "af979b77af938023f5f7f38ed798e6b1f701fd63"
+                "reference": "6410768a16af2700d2f54cb79ac69541e863b8af"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/af979b77af938023f5f7f38ed798e6b1f701fd63",
-                "reference": "af979b77af938023f5f7f38ed798e6b1f701fd63",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/6410768a16af2700d2f54cb79ac69541e863b8af",
+                "reference": "6410768a16af2700d2f54cb79ac69541e863b8af",
                 "shasum": ""
             },
             "require": {
                 "ext-sodium": "*",
-                "mgamadeus/ddd": "^3.53.0",
+                "mgamadeus/ddd": "dev-env-cut as 4.0.0",
                 "php": ">=8.3",
                 "symfony/http-client": "7.4.*"
             },
             "conflict": {
                 "mgamadeus/ddd-agent-browser": "<0.7.0",
-                "mgamadeus/ddd-agents": "<0.15.0"
+                "mgamadeus/ddd-agents": "<0.46.0"
             },
             "require-dev": {
-                "mgamadeus/ddd-agents": "^0.15.0",
+                "mgamadeus/ddd-agents": "^0.46.0",
                 "phpunit/phpunit": "^9.5"
             },
             "suggest": {
                 "mgamadeus/ddd-agent-browser": "^0.7.0 — with ddd-agents: files that leave the agent's browser land in the own drive (CloudDriveBrowserFileSinkService)",
-                "mgamadeus/ddd-agents": "^0.15.0 — mounts drive spaces into the agent workspace, an own drive per agent space, the drive tools and widgets, the agent reads documents of the drive (^0.3.14: the drive in the chat canvas; ^0.5.0: the drive takes part in app:agent:check-installation; ^0.11.0: external drives of agent connections; ^0.12.0: Google Drive roots and the Agent.Files base tools over every drive; ^0.13.0: provider item ids, rename and move on connected drives; ^0.15.0: drive item ownership, copy batches, agent finder paths)",
+                "mgamadeus/ddd-agents": "^0.46.0 — mounts drive spaces into the agent workspace, an own drive per agent space, the drive tools and widgets, the agent reads documents of the drive (^0.3.14: the drive in the chat canvas; ^0.5.0: the drive takes part in app:agent:check-installation; ^0.11.0: external drives of agent connections; ^0.12.0: Google Drive roots and the Agent.Files base tools over every drive; ^0.13.0: provider item ids, rename and move on connected drives; ^0.15.0: drive item ownership, copy batches, agent finder paths; ^0.17.0: the package part of the composed-node schema; ^0.21.2: an eval case keeps the mounts it names in writableMounts writable; ^0.21.6: omission notes of own connections; ^0.22.0: a space the call names is mounted through the host hook; ^0.25.0: a connection whose grant the provider revoked (GRANT_REVOKED) is locked like an expired one and asks for the reconnect; ^0.27.2: the setting AI.drives.outwardWritesNeedConsent applies to shared spaces, consent lines as text keys; ^0.28.0: the gated drive writes of one turn into one space on one owner card; ^0.28.1: a newer step for the same file replaces the open one on that card; ^0.36.0: a connected drive mounts writable by the FILES level of its place, its writes go through runOutwardStep; ^0.38.0: the screen shows a place set to READ read only and refuses a person's writes there before any work, PLACE_READ_ONLY; ^0.40.0: a file the scan blocked or quarantined is named so to the agent, not pending scan; ^0.45.0: the drive states its storage places for describeStorage; ^0.46.0, the floor: the outcomes of the drive tools and the conversation files of the workspace view)",
                 "mgamadeus/ddd-clouddrive-server": "The drive service this client calls (deployed on its own, reference kernel and image in that package)"
             },
             "type": "library",
@@ -3061,9 +3062,9 @@
             "homepage": "https://github.com/ddd-framework/ddd-clouddrive",
             "support": {
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
-                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v0.11.4"
+                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/env-cut"
             },
-            "time": "2026-12-04T13:23:00+00:00"
+            "time": "2026-12-10T02:25:41+00:00"
         },
         {
             "name": "mockery/mockery",
@@ -11115,9 +11116,25 @@
         }
     ],
     "packages-dev": [],
-    "aliases": [],
+    "aliases": [
+        {
+            "package": "mgamadeus/ddd",
+            "version": "dev-env-cut",
+            "alias": "4.0.0",
+            "alias_normalized": "4.0.0.0"
+        },
+        {
+            "package": "mgamadeus/ddd-clouddrive",
+            "version": "dev-env-cut",
+            "alias": "1.0.0",
+            "alias_normalized": "1.0.0.0"
+        }
+    ],
     "minimum-stability": "stable",
-    "stability-flags": {},
+    "stability-flags": {
+        "mgamadeus/ddd": 20,
+        "mgamadeus/ddd-clouddrive": 20
+    },
     "prefer-stable": false,
     "prefer-lowest": false,
     "platform": {

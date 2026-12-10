@@ -39,8 +39,8 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 
 | Class | Role |
 |---|---|
-| `DriveServiceCredentials` | `CLOUDDRIVE_SERVER_CREDENTIALS`: SHA-256 hashes of the hosts' credentials, NORMAL or READ_ONLY |
-| `DriveContextVerifier` | verifies the host-signed JWS (EdDSA only, `kid` from `CLOUDDRIVE_SERVER_CONTEXT_KEYS`, lifetime, `cb`) |
+| `DriveServiceCredentials` | `CLOUDDRIVE_SERVER_API_KEYS`: SHA-256 hashes of the hosts' credentials, NORMAL or READ_ONLY |
+| `DriveContextVerifier` | verifies the host-signed JWS (EdDSA only, `kid` from `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`, lifetime, `cb`) |
 | `DriveCallBinding` | the canonical call (method, decoded path) behind `cb` and the request hash of operation keys |
 | `DriveReleaseHeaderSubscriber` | `X-App-Release` on every answer PHP gives |
 | `DriveTokenLogRedactionProcessor` | redacts tokens, bearer values and `X-Drive-*` headers in every log channel |
@@ -97,7 +97,7 @@ rescanned when the limit rises).
 |---|---|
 | `DriveIngestVersionMessage` → `DriveIngestVersionHandler` | `drive_ingest`; stamped to `drive_ingest_bulk` when `isBulk` |
 | `DriveOfficeRenditionMessage` → `DriveOfficeRenditionHandler` | `drive_render` |
-| `DriveSpaceTransferMessage` → `DriveSpaceTransferHandler` | `drive_transfer` (`CLOUDDRIVE_ASYNC_TRANSFER=1`) |
+| `DriveSpaceTransferMessage` → `DriveSpaceTransferHandler` | `drive_transfer` (setting `asyncTransfer`) |
 
 `DriveJobContextTrait`: a job carries `principalKey`, `onBehalfOfPrincipalKey` and `audience` from the enqueueing call
 and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `drive_failed`.

@@ -38,9 +38,9 @@ class SchemaApplyDryRunTest extends TestCase
                 [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', DriveSchemaApply::COMMAND_NAME, '--dryRun', '--no-ansi'],
                 null,
                 [
-                    'DB_DEFAULT_CONNECTION_HOST' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
-                    'DB_DEFAULT_CONNECTION_HOST_PORT' => $_ENV['DB_DEFAULT_DIRECT_PORT'],
-                    'DB_DEFAULT_CONNECTION_DB_NAME' => self::DATABASE_NAME,
+                    'PLATFORM_DB_DEFAULT_HOST' => $_ENV['PLATFORM_DB_DEFAULT_DIRECT_HOST'],
+                    'PLATFORM_DB_DEFAULT_PORT' => $_ENV['PLATFORM_DB_DEFAULT_DIRECT_PORT'],
+                    'PLATFORM_DB_DEFAULT_DATABASE' => self::DATABASE_NAME,
                 ] + $this->getKernelEnvironment(),
                 null,
                 300
@@ -158,9 +158,9 @@ class SchemaApplyDryRunTest extends TestCase
             [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', DriveSchemaApply::COMMAND_NAME, ...($isDryRun ? ['--dryRun'] : []), '--no-ansi'],
             null,
             [
-                'DB_DEFAULT_CONNECTION_HOST' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
-                'DB_DEFAULT_CONNECTION_HOST_PORT' => $_ENV['DB_DEFAULT_DIRECT_PORT'],
-                'DB_DEFAULT_CONNECTION_DB_NAME' => self::DATABASE_NAME,
+                'PLATFORM_DB_DEFAULT_HOST' => $_ENV['PLATFORM_DB_DEFAULT_DIRECT_HOST'],
+                'PLATFORM_DB_DEFAULT_PORT' => $_ENV['PLATFORM_DB_DEFAULT_DIRECT_PORT'],
+                'PLATFORM_DB_DEFAULT_DATABASE' => self::DATABASE_NAME,
             ] + $this->getKernelEnvironment(),
             null,
             300
@@ -173,11 +173,11 @@ class SchemaApplyDryRunTest extends TestCase
     {
         return DriverManager::getConnection([
             'driver' => 'pdo_pgsql',
-            'host' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
-            'port' => (int)$_ENV['DB_DEFAULT_DIRECT_PORT'],
+            'host' => $_ENV['PLATFORM_DB_DEFAULT_DIRECT_HOST'],
+            'port' => (int)$_ENV['PLATFORM_DB_DEFAULT_DIRECT_PORT'],
             'dbname' => $databaseName,
-            'user' => $_ENV['DB_DEFAULT_CONNECTION_USER'],
-            'password' => $_ENV['DB_DEFAULT_CONNECTION_PASSWORD'],
+            'user' => $_ENV['PLATFORM_DB_DEFAULT_USER'],
+            'password' => $_ENV['PLATFORM_DB_DEFAULT_PASSWORD'],
         ]);
     }
 

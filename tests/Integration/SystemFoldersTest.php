@@ -23,6 +23,7 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\FailingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\LimitReportingTestDriveMalwareScanner;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
@@ -831,9 +832,9 @@ class SystemFoldersTest extends ServerApiTestCase
                 exit(1);
             }
             PHP;
-        $dsn = sprintf('pgsql:host=%s;port=%d;dbname=%s', $_ENV['DB_DEFAULT_DIRECT_HOST'], (int)$_ENV['DB_DEFAULT_DIRECT_PORT'], $_ENV['DB_DEFAULT_CONNECTION_DB_NAME']);
+        $dsn = sprintf('pgsql:host=%s;port=%d;dbname=%s', $_ENV['PLATFORM_DB_DEFAULT_DIRECT_HOST'], (int)$_ENV['PLATFORM_DB_DEFAULT_DIRECT_PORT'], $_ENV['PLATFORM_DB_DEFAULT_DATABASE']);
         $lockHolder = new Process(
-            [PHP_BINARY, '-r', $script, '--', $dsn, $_ENV['DB_DEFAULT_CONNECTION_USER'], $_ENV['DB_DEFAULT_CONNECTION_PASSWORD'], (string)$lockedBlobId, $thenSql, (string)$thenRowId],
+            [PHP_BINARY, '-r', $script, '--', $dsn, $_ENV['PLATFORM_DB_DEFAULT_USER'], $_ENV['PLATFORM_DB_DEFAULT_PASSWORD'], (string)$lockedBlobId, $thenSql, (string)$thenRowId],
             null,
             null,
             null,
@@ -848,7 +849,8 @@ class SystemFoldersTest extends ServerApiTestCase
     /** `messenger:consume` of the ingest transport for one message, as its own process (a worker) */
     protected function startIngestWorker(): Process
     {
-        $environment = ['CLOUDDRIVE_ASYNC_INGEST' => '1'];
+        // the stage `test` with the ingest in a worker (app/config/app/@stages/test-async-ingest)
+        $environment = ['APP_STAGE' => ServerTestEnvironment::ASYNC_INGEST_STAGE];
         foreach ($_ENV as $variableName => $value) {
             if (is_string($value)) {
                 $environment[$variableName] ??= $value;
@@ -886,11 +888,11 @@ class SystemFoldersTest extends ServerApiTestCase
     {
         return DriverManager::getConnection([
             'driver' => 'pdo_pgsql',
-            'host' => $_ENV['DB_DEFAULT_DIRECT_HOST'],
-            'port' => (int)$_ENV['DB_DEFAULT_DIRECT_PORT'],
-            'dbname' => $_ENV['DB_DEFAULT_CONNECTION_DB_NAME'],
-            'user' => $_ENV['DB_DEFAULT_CONNECTION_USER'],
-            'password' => $_ENV['DB_DEFAULT_CONNECTION_PASSWORD'],
+            'host' => $_ENV['PLATFORM_DB_DEFAULT_DIRECT_HOST'],
+            'port' => (int)$_ENV['PLATFORM_DB_DEFAULT_DIRECT_PORT'],
+            'dbname' => $_ENV['PLATFORM_DB_DEFAULT_DATABASE'],
+            'user' => $_ENV['PLATFORM_DB_DEFAULT_USER'],
+            'password' => $_ENV['PLATFORM_DB_DEFAULT_PASSWORD'],
         ]);
     }
 

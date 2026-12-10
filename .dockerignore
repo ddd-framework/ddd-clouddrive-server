@@ -6,3 +6,5 @@ tests
 composer.dev.json
 composer.dev.lock
 tests/Support/kernel/.env.test
+app/config/app/@stages/test
+app/config/app/@stages/test-async-ingest

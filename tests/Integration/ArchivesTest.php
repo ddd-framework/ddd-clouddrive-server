@@ -6,9 +6,10 @@ namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Archives\DriveArchivePaths;
-use DDD\Domain\CloudDrive\Entities\Server\Archives\DriveArchiveSettings;
 use DDD\Domain\CloudDrive\Services\Server\DriveArchivesService;
+use DDD\Infrastructure\Libs\Config;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use Symfony\Component\HttpFoundation\Response;
 use ZipArchive;
 
@@ -49,7 +50,8 @@ class ArchivesTest extends ServerApiTestCase
 
     protected function tearDown(): void
     {
-        unset($_ENV[DriveArchiveSettings::MAX_FILES_ENV_NAME], $_ENV[DriveArchiveSettings::MAX_BYTES_ENV_NAME]);
+        Config::resetSettingOverridesForTest();
+        ServerTestEnvironment::overrideSettings();
         parent::tearDown();
     }
 
@@ -91,17 +93,17 @@ class ArchivesTest extends ServerApiTestCase
 
     public function testTheLimitsAndAnEmptySelectionAreRefusedWithTheirReason(): void
     {
-        $_ENV[DriveArchiveSettings::MAX_FILES_ENV_NAME] = '2';
+        Config::overrideSettingForTest('CloudDrive.Server.settings.archives.maxFiles', 2);
         $refused = $this->callApi('POST', '/api/drive/spaces/' . $this->driveSpaceId . '/archives', ['driveNodeIds' => [$this->nodeIds['Berichte'], $this->nodeIds['plan.txt']]], $this->claims);
         $this->assertSame(400, $refused->getStatusCode());
         $this->assertSame('ARCHIVE_LIMIT_EXCEEDED', static::json($refused)['reasonCode'] ?? null, (string)$refused->getContent());
         $this->assertStringContainsString('at most 2', (string)$refused->getContent());
-        unset($_ENV[DriveArchiveSettings::MAX_FILES_ENV_NAME]);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.archives.maxFiles', null);
 
-        $_ENV[DriveArchiveSettings::MAX_BYTES_ENV_NAME] = '20';
+        Config::overrideSettingForTest('CloudDrive.Server.settings.archives.maxTotalBytes', 20);
         $refused = $this->callApi('POST', '/api/drive/spaces/' . $this->driveSpaceId . '/archives', ['driveNodeIds' => [$this->nodeIds['Berichte']]], $this->claims);
         $this->assertSame('ARCHIVE_LIMIT_EXCEEDED', static::json($refused)['reasonCode'] ?? null, (string)$refused->getContent());
-        unset($_ENV[DriveArchiveSettings::MAX_BYTES_ENV_NAME]);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.archives.maxTotalBytes', null);
 
         $empty = $this->callApi('POST', '/api/drive/spaces/' . $this->driveSpaceId . '/archives', ['driveNodeIds' => [$this->nodeIds['Berichte/2026/blocked.txt']]], $this->claims);
         $this->assertSame(400, $empty->getStatusCode());

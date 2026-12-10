@@ -9,13 +9,10 @@ use DDD\Infrastructure\Libs\Config;
 
 /**
  * The limits of ZIP downloads, `CloudDrive.Server.settings.archives` (defaults here when a deployment's settings file
- * has no block), the two size limits overridable by env `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `CLOUDDRIVE_ARCHIVE_MAX_BYTES`.
+ * has no block); settings only, never read from the environment.
  */
 class DriveArchiveSettings extends ValueObject
 {
-    public const string MAX_FILES_ENV_NAME = 'CLOUDDRIVE_ARCHIVE_MAX_FILES';
-    public const string MAX_BYTES_ENV_NAME = 'CLOUDDRIVE_ARCHIVE_MAX_BYTES';
-
     public const int DEFAULT_MAX_FILES = 5000;
     public const int DEFAULT_MAX_TOTAL_BYTES = 10 * 1024 * 1024 * 1024;
     public const int DEFAULT_MAX_SELECTION = 500;
@@ -45,10 +42,8 @@ class DriveArchiveSettings extends ValueObject
         $transferConfig = Config::get('CloudDrive.Server.settings.transfer');
         $transferConfig = is_array($transferConfig) ? $transferConfig : [];
         $driveArchiveSettings = new static();
-        $maxFilesOverride = trim((string)(Config::getEnv(self::MAX_FILES_ENV_NAME) ?? ''));
-        $maxBytesOverride = trim((string)(Config::getEnv(self::MAX_BYTES_ENV_NAME) ?? ''));
-        $driveArchiveSettings->maxFiles = max(1, ctype_digit($maxFilesOverride) ? (int)$maxFilesOverride : (int)($archivesConfig['maxFiles'] ?? self::DEFAULT_MAX_FILES));
-        $driveArchiveSettings->maxTotalBytes = max(1, ctype_digit($maxBytesOverride) ? (int)$maxBytesOverride : (int)($archivesConfig['maxTotalBytes'] ?? self::DEFAULT_MAX_TOTAL_BYTES));
+        $driveArchiveSettings->maxFiles = max(1, (int)($archivesConfig['maxFiles'] ?? self::DEFAULT_MAX_FILES));
+        $driveArchiveSettings->maxTotalBytes = max(1, (int)($archivesConfig['maxTotalBytes'] ?? self::DEFAULT_MAX_TOTAL_BYTES));
         $driveArchiveSettings->maxSelection = max(1, (int)($archivesConfig['maxSelection'] ?? self::DEFAULT_MAX_SELECTION));
         $driveArchiveSettings->lifetimeSeconds = max(60, (int)($archivesConfig['lifetimeSeconds'] ?? self::DEFAULT_LIFETIME_SECONDS));
         $skippedListFileName = trim((string)($archivesConfig['skippedListFileName'] ?? ''));

@@ -17,7 +17,7 @@ use DDD\Infrastructure\Services\Service;
 
 /**
  * The three token kinds of the service (docs/api.md 1.5): `<base64url payload>.<base64url mac>`, the mac an HMAC-SHA256
- * with a key derived per kind from `CLOUDDRIVE_SERVER_TOKEN_SECRET` (no fallback to `APP_SECRET`: the service holds
+ * with a key derived per kind from `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` (no fallback to `APP_SECRET`: the service holds
  * its own key, at least 32 bytes). A token of one kind is never valid as another (the kind is part of the derived key).
  * Rotation: the variable is a comma list; the first secret signs, every listed one verifies (docs/operations.md).
  *
@@ -30,7 +30,7 @@ use DDD\Infrastructure\Services\Service;
  */
 class DriveContentTokensService extends Service
 {
-    public const string SECRET_ENV_NAME = 'CLOUDDRIVE_SERVER_TOKEN_SECRET';
+    public const string SECRET_ENV_NAME = 'CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS';
 
     public const int MIN_SECRET_BYTES = 32;
 

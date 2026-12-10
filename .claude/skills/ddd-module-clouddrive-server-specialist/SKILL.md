@@ -27,11 +27,12 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
    index, the ICU collation `ddd_ci_ai`) and role (owner of the database; no superuser needed; the epoch's
    `pg_control_system()`, `pg_current_wal_insert_lsn()`, `pg_walfile_name()` executable, as by default), a pooler
    pool where one exists, a bucket, and run clamd beside the service.
-2. Set the environment of `docs/operations.md` › Environment of the service: database (pooled and direct host),
-   `OBJECT_STORAGE_CLOUDDRIVE_*`, `CLOUDDRIVE_SERVER_CREDENTIALS` (SHA-256 hashes), `CLOUDDRIVE_SERVER_CONTEXT_KEYS`
-   (Ed25519 public keys), `CLOUDDRIVE_SERVER_TOKEN_SECRET`, `CLOUDDRIVE_CLAMD_ADDRESS`, `CLOUDDRIVE_TRUSTED_PROXIES`;
-   optional `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `CLOUDDRIVE_ARCHIVE_MAX_BYTES` (ZIP download limits, default 5000 files /
-   10 GiB). Formats: operations sheet › Keys and credentials.
+2. Set the environment of `docs/operations.md` › Environment of the service: database `PLATFORM_DB_DEFAULT_*`
+   (pooled and direct host), `PLATFORM_STORAGE_CLOUDDRIVE_*`, `CLOUDDRIVE_SERVER_API_KEYS` (SHA-256 hashes),
+   `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` (Ed25519 public keys), `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`,
+   `CLOUDDRIVE_SERVER_CLAMD_URL` (`ClamdDriveMalwareScannerService::ADDRESS_ENV_NAME`),
+   `CLOUDDRIVE_SERVER_TRUSTED_PROXIES`. Settings (store driver and prefix, scanner, async ingest and transfer, ZIP
+   download limits `archives.maxFiles` / `maxTotalBytes`, default 5000 files / 10 GiB) are config only, never env. Formats: operations sheet › Keys and credentials.
 3. Check the bucket once: `php app/bin/console app:drive:store-probe` (exit 1 = a required guarantee is missing).
 4. **Per release, schema first (binding):** build the new image, run `app:drive:schema:apply --dryRun`, then
    `app:drive:schema:apply`, both **with the new image** (direct host, database owner); only then switch the
@@ -42,7 +43,7 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
    Before 0.5.0 also: every host on client 0.15.0 or later, and a person's root folder `work` or `.agent` renamed.
    Operations sheet › Rollout / Upgrade.
 5. Start the consumers and the `drive-maintain` loop of `config/system/workers.yaml` (fixed replicas).
-6. Hand each host its credential, `hostId` and `kid`; its context public key goes into `CLOUDDRIVE_SERVER_CONTEXT_KEYS`.
+6. Hand each host its credential, `hostId` and `kid`; its context public key goes into `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`.
 7. No ingress. Network policy admits the host's pods, the sandbox transfer proxy and monitoring to 8080. A host in
    `x-accel` mode adds the internal nginx location of `docs/api.md` 1.7 (it sets the credential).
 8. Host configuration files (`settings.php`, `spaceKinds.php`, `typePolicies.php`) are mounted read-only into
@@ -83,10 +84,10 @@ ignored by the diff, never dropped.
 | Origins | a node's `origin` is set by its first write, each version has its own: F5 UPLOAD by default, I10 AGENT by default, G6 and F7 COPY, the client's imports IMPORT, migrations MIGRATED; a caller's origin outside the five answers 400 (`DriveFileWriteFields::requireKnownOrigin()`); L2 `originFilterEnabled` (`docs/api.md` 4.11) |
 | Picture facts | the ingest measures a released raster picture once (`DriveBlobsService::measurePictureOfFile()`): `imageWidth` / `imageHeight` by a header ping, `aiImageKind` (`GENERATED` / `EDITED`) from its XMP up to 25 MB (`PICTURE_AI_MARK_MAX_BYTES`); the node carries those of its newest version (write head, release, D2, copies), list items `aiImageKind`; old rows stay null (`docs/api.md` 4.10) |
 | Restore | the epoch is `<system identifier>.<timeline>.<restore generation>`: another cluster and a failover change it by themselves; database restored in place: `app:drive:feed:new-epoch --reason=…` (hosts' cursors answer 409 `CURSOR_FROM_OTHER_EPOCH`, they start over); bucket older than the database: `app:drive:reconcile [--apply]` |
-| Secret rotation | `CLOUDDRIVE_SERVER_TOKEN_SECRET=<new>,<old>` (first signs, all verify), after the longest token lifetime `<new>` alone; credentials and `kid`s: add the new entry, remove the old one |
+| Secret rotation | `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=<new>,<old>` (first signs, all verify), after the longest token lifetime `<new>` alone; credentials and `kid`s: add the new entry, remove the old one |
 | Pooler | PgBouncer transaction mode works: no session `SET`, only transaction advisory locks, Doctrine transport without NOTIFY |
 | Rollout | `STOPSIGNAL SIGQUIT`, FPM and nginx drain up to 120 s; preStop sleep 10 s and grace period 150 s (operations sheet) |
-| Logs | JSON on stderr; tokens redacted; errors on Core's `issues` channel (`ISSUES_*`) |
+| Logs | JSON on stderr; tokens redacted; errors on Core's `issues` channel (`Common.Issues`, `ISSUES_WORKSPACE`) |
 
 ## Relationship to the client
 
@@ -132,7 +133,7 @@ Byte routes `/drive-content/*` (`#[DriveByteRoute]`) are internal (bytes always 
 the host's credential (401 without it, even with a valid token; READ_ONLY reads only) plus the token of the purpose,
 no context. Delivery tokens in `?token=` (60 s, then 403 `TOKEN_EXPIRED`; the host gets a fresh one per request),
 upload and working-copy tokens in `X-Drive-Token`; every token is bound to the issuing host; HMAC with
-`CLOUDDRIVE_SERVER_TOKEN_SECRET` (no fallback). Callers: the host's PHP (`stream` mode, uploads), the host's nginx
+`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` (no fallback). Callers: the host's PHP (`stream` mode, uploads), the host's nginx
 (`x-accel` mode) and the sandbox transfer proxy (both set the credential).
 
 ## Extending
@@ -150,7 +151,7 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | Symptom | Cause |
 |---|---|
 | every list (C1, C3) answers 500 right after a rollout, `collation "drive_natural" … does not exist` in the log | the deployments switched before `app:drive:schema:apply` of 0.2.0 or later ran: run the apply with the new image now (the lists answer again once it has run); next time the schema first (operations sheet › Rollout / Upgrade) |
-| E5 / K18 answer 400 `ARCHIVE_LIMIT_EXCEEDED` | the selection holds more than `archives.maxSelection` nodes, or more files / bytes than `maxFiles` / `maxTotalBytes` (env `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `_MAX_BYTES`) |
+| E5 / K18 answer 400 `ARCHIVE_LIMIT_EXCEEDED` | the selection holds more than `archives.maxSelection` nodes, or more files / bytes than `maxFiles` / `maxTotalBytes` (settings `archives.*`) |
 | E5 / K18 answer 400 `ARCHIVE_EMPTY` | none of the selected files has released content (still scanning, blocked, not found) |
 | E7 answers 404 | the prepared archive expired (`archives.lifetimeSeconds`, 900 s) and `app:drive:maintain` deleted it: prepare it again (E5) |
 | a bulk or copy skip says `NOT_RELEASED` / `BLOCKED` | `NOT_RELEASED`: upload or scan still running, retry later; `BLOCKED`: the scan found malware or the type rules refused it, the file never becomes copyable as is |
@@ -165,9 +166,9 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | files of `work/` turn up in a search, or appear in search after an update to 0.5.0 | below 0.5.0: the folder lacked `isSystem` (made before `systemFolders`, by a 0.9 drive, or moved in); 0.5.0's maintenance marks it. From 0.5.0 C3 / C4 show system nodes to a MANAGE caller when `includeSystem` is not given: the client from 0.15.0 sends it explicitly (agent, screen); an older client does not |
 | a person's root folder `work` or `.agent` vanished, its old files are in the trash | it is a system folder by name: 0.5.0's maintenance marked it and expired its files past the folder's `expiryDays`; restore from the trash and rename the folder |
 | 401 `CONTEXT_INVALID` | signature, `kid` or `cb` wrong; `CONTEXT_ISSUER_MISMATCH` only after a valid signature |
-| 401 `CREDENTIAL_*` | the credential's SHA-256 (no trailing newline) is not in `CLOUDDRIVE_SERVER_CREDENTIALS` |
+| 401 `CREDENTIAL_*` | the credential's SHA-256 (no trailing newline) is not in `CLOUDDRIVE_SERVER_API_KEYS` |
 | 401 on `/drive-content/*` with a valid token | the credential is missing: the host's nginx location or the transfer proxy does not set `Authorization` |
-| 403 `TOKEN_INVALID` on a fresh token | issued to another host deployment, the blob is not of the working copy's space, or the token secret was replaced without a rotation list |
+| 403 `TOKEN_INVALID` on a fresh token | issued to another host deployment, the blob is not of the working copy's space, or the token signing key was replaced without a rotation list |
 | 403 `TOKEN_EXPIRED` | the host reused a delivery path; it must call E3 per request |
 | 409 `NODE_LOCKED_BY_TRANSFER` | a PREPARED transfer holds the source: the host finalizes (H4); L1, `/metrics` and `app:drive:maintain` show stale ones |
 | 409 `BLOB_IN_USE` on K16 | a version or a working-copy entry still uses the blob |

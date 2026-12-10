@@ -410,11 +410,11 @@ class ReviewFindingsTest extends ServerApiTestCase
     {
         return DriverManager::getConnection([
             'driver' => 'pdo_pgsql',
-            'host' => $_ENV['DB_DEFAULT_CONNECTION_HOST'],
-            'port' => (int)$_ENV['DB_DEFAULT_CONNECTION_HOST_PORT'],
-            'dbname' => $_ENV['DB_DEFAULT_CONNECTION_DB_NAME'],
-            'user' => $_ENV['DB_DEFAULT_CONNECTION_USER'],
-            'password' => $_ENV['DB_DEFAULT_CONNECTION_PASSWORD'],
+            'host' => $_ENV['PLATFORM_DB_DEFAULT_HOST'],
+            'port' => (int)$_ENV['PLATFORM_DB_DEFAULT_PORT'],
+            'dbname' => $_ENV['PLATFORM_DB_DEFAULT_DATABASE'],
+            'user' => $_ENV['PLATFORM_DB_DEFAULT_USER'],
+            'password' => $_ENV['PLATFORM_DB_DEFAULT_PASSWORD'],
         ]);
     }
 

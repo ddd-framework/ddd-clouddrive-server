@@ -10,7 +10,7 @@ use DDD\Infrastructure\Services\DDDService;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Rotation of `CLOUDDRIVE_SERVER_TOKEN_SECRET` (docs/operations.md): a comma list; the first secret signs, every one
+ * Rotation of `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` (docs/operations.md): a comma list; the first secret signs, every one
  * verifies. A rotation puts the new secret first and keeps the old one behind it for the longest token lifetime.
  */
 class TokenSecretRotationTest extends TestCase

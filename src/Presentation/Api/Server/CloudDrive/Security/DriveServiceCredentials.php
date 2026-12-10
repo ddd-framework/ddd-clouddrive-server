@@ -11,7 +11,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
 
 /**
  * The service credentials (docs/api.md 1.2): `Authorization: Bearer <credential>`, one credential per host deployment.
- * The service holds only SHA-256 hashes, from `CLOUDDRIVE_SERVER_CREDENTIALS`: a comma list of
+ * The service holds only SHA-256 hashes, from `CLOUDDRIVE_SERVER_API_KEYS`: a comma list of
  * `<hostId>:<NORMAL|READ_ONLY>:<sha256 hex>`; several entries of one host are valid at once and without a time limit
  * (rotation, and one credential per caller: the host's PHP and nginx, the transfer proxy). The hash is the lowercase
  * hex SHA-256 of the credential's exact bytes (no trailing newline). A credential is 32 random bytes in base64url
@@ -19,7 +19,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
  */
 class DriveServiceCredentials
 {
-    public const string ENV_NAME = 'CLOUDDRIVE_SERVER_CREDENTIALS';
+    public const string ENV_NAME = 'CLOUDDRIVE_SERVER_API_KEYS';
 
     /**
      * @return array{hostId: string, kind: string} the host and kind of the credential

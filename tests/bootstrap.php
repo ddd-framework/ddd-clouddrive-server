@@ -22,11 +22,12 @@ if (!defined('APP_PREFIX')) {
     define('APP_PREFIX', 'clouddrive-test');
 }
 ServerTestEnvironment::apply();
+ServerTestEnvironment::overrideSettings();
 (new TestKernelDirectories(dirname(__DIR__)))->apply();
 $kernel = new CloudDriveServerKernel('test', false);
 $kernel->boot();
 TestKernelRegistry::set($kernel);
-// the suite's scanner (CLOUDDRIVE_MALWARE_SCANNER=test-clean): CLEAN with a recorded limit, beside the module's own
+// the suite's scanner (setting malwareScanner = test-clean): CLEAN with a recorded limit, beside the module's own
 /** @var DriveMalwareScannersService $driveMalwareScannersService */
 $driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
 $driveMalwareScannersService->setDriveMalwareScanners([new LimitReportingTestDriveMalwareScanner()]);

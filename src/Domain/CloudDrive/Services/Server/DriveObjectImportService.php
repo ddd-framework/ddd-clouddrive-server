@@ -22,7 +22,7 @@ use Throwable;
  * Copies the objects of the drive's blobs from another store (the old bucket of a host that ran the embedded drive,
  * or any store holding the same keys) into the drive's store: `app:drive:import-objects --sourceStore=<name>`
  * (docs/operations.md › Import of a 0.9 drive). The source is a named store of Core's object storage, configured only
- * by its environment (`OBJECT_STORAGE_<NAME>_*`, read-only keys suffice). Two stores of different providers or
+ * by its environment (`PLATFORM_STORAGE_<NAME>_*`, read-only keys suffice). Two stores of different providers or
  * projects work alike: every object is streamed through this process (a temporary file), never copied on the server.
  *
  * For every blob row, by id: an object the target already holds with the blob's size counts as present (with

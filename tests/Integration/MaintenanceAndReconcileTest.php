@@ -66,7 +66,7 @@ class MaintenanceAndReconcileTest extends ServerApiTestCase
 
     public function testStorePrefixConfinesObjectsAndSweeps(): void
     {
-        $storeRoot = (string)getenv('OBJECT_STORAGE_CLOUDDRIVE_PATH') ?: (string)($_ENV['OBJECT_STORAGE_CLOUDDRIVE_PATH'] ?? '');
+        $storeRoot = (string)getenv('PLATFORM_STORAGE_CLOUDDRIVE_DIR') ?: (string)($_ENV['PLATFORM_STORAGE_CLOUDDRIVE_DIR'] ?? '');
         $foreignStore = new FilesystemObjectStorage($storeRoot, 'ws-b/');
         $foreignStore->putObject('1/2026/1-foreign', 'not ours');
         $foreignUploadId = $foreignStore->createMultipartUpload('pending/foreign');

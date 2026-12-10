@@ -98,27 +98,39 @@ file shows is touched: a file's blob always has a version.
 |---|---|---|
 | `APP_ENV`, `APP_DEBUG` | no (`prod`, `0`) | Symfony environment; `prod` everywhere, dev included (below) |
 | `APP_SECRET` | yes | Symfony's secret (never used for tokens) |
-| `DB_DEFAULT_CONNECTION_HOST`, `_HOST_PORT`, `_DB_NAME`, `_USER`, `_PASSWORD` | yes | the service's own database, through the transaction pooler where one exists |
-| `DB_DEFAULT_DIRECT_HOST`, `DB_DEFAULT_DIRECT_PORT` | yes (Core checks it at boot on PostgreSQL) | the direct (non-pooled) host; the schema job runs there in production. Without a pooler: the same host as above |
-| `DB_DEFAULT_CONNECTION_DRIVER`, `_DB_SERVER_VERSION` | no (`pdo_pgsql`, `18.0`) | PostgreSQL only |
-| `OBJECT_STORAGE_CLOUDDRIVE_{DRIVER,ENDPOINT,REGION,BUCKET,ACCESS_KEY,SECRET_KEY,PATH_STYLE,HTTP_VERSION}` | yes | the drive bucket; only this service holds its keys. `HTTP_VERSION=1.1` where the store's HTTP/2 misbehaves |
-| `OBJECT_STORAGE_CLOUDDRIVE_PREFIX` | where a bucket is shared | key prefix of every object, e.g. the workspace name (development: one bucket for all workspaces). Every read, write, sweep and listing stays below it (Core's store adapter; `MaintenanceAndReconcileTest::testStorePrefixConfinesObjectsAndSweeps`) |
-| `CLOUDDRIVE_SERVER_CREDENTIALS` | yes | comma list `<hostId>:<NORMAL\|READ_ONLY>:<sha256 hex>` (below) |
-| `CLOUDDRIVE_SERVER_CONTEXT_KEYS` | yes | comma list `<hostId>:<kid>:<public key>` (below) |
-| `CLOUDDRIVE_SERVER_TOKEN_SECRET` | yes | HMAC secret of delivery, upload and working-copy tokens: at least 32 bytes, raw or base64 (32 random bytes base64 recommended); no fallback (missing = every token refused). A comma list during a rotation (below): the first entry signs, every entry verifies |
+| `PLATFORM_DB_DEFAULT_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_PASSWORD` | yes | the service's own database, through the transaction pooler where one exists |
+| `PLATFORM_DB_DEFAULT_DIRECT_HOST`, `PLATFORM_DB_DEFAULT_DIRECT_PORT` | yes (Core checks it at boot on PostgreSQL) | the direct (non-pooled) host; the schema job runs there in production. Without a pooler: the same host as above |
+| `PLATFORM_DB_DEFAULT_SERVER_VERSION` | no (`18.0`) | the PostgreSQL server version |
+| `PLATFORM_STORAGE_CLOUDDRIVE_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}` | yes | the drive bucket; only this service holds its keys |
+| `CLOUDDRIVE_SERVER_API_KEYS` | yes | comma list `<hostId>:<NORMAL\|READ_ONLY>:<sha256 hex>` of the hosts' API keys (below; a host sends its key as `CLOUDDRIVE_SERVER_API_KEY`) |
+| `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` | yes | comma list `<hostId>:<kid>:<public key>` (below; a host signs with `CLOUDDRIVE_CONTEXT_PRIVATE_KEY`) |
+| `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` | yes | HMAC key of delivery, upload and working-copy tokens: at least 32 bytes, raw or base64 (32 random bytes base64 recommended); no fallback (missing = every token refused). A comma list during a rotation (below): the first entry signs, every entry verifies |
 | `APP_RELEASE` | no (`dev`) | the release every answer names in `X-App-Release`; the image sets it from its build argument `APP_RELEASE` |
-| `CLOUDDRIVE_CLAMD_ADDRESS` | yes | `tcp://clamd.<ns>.svc.cluster.local:3310` or `unix:///…` |
-| `CLOUDDRIVE_MALWARE_SCANNER` | no (`clamd`) | `none` releases unscanned: local tests only |
-| `CLOUDDRIVE_ASYNC_INGEST` | no (on) | `0` ingests in the request |
-| `CLOUDDRIVE_ASYNC_TRANSFER` | no (off) | `1` runs H2 as a job (`isQueued`) |
-| `CLOUDDRIVE_ARCHIVE_MAX_FILES`, `CLOUDDRIVE_ARCHIVE_MAX_BYTES` | no (5000, 10 GiB) | override `archives.maxFiles` / `archives.maxTotalBytes` of the ZIP downloads (E5, K18; Limits below); a larger selection answers 400 `ARCHIVE_LIMIT_EXCEEDED` |
-| `CLOUDDRIVE_TRUSTED_PROXIES` | yes | CIDRs of the in-cluster callers whose `X-Forwarded-For` is taken (the host's nginx and PHP pods, the transfer proxy, the ingress pods in front of the host); the service records the first address outside them |
-| `ISSUES_LOG_TARGET`, `ISSUES_SERVICE_NAME`, `ISSUES_WORKSPACE` | recommended | Core's issues log (Monolog channel `issues`): `stderr`, `clouddrive-server`, the workspace code or `prod` |
+| `CLOUDDRIVE_SERVER_CLAMD_URL` | yes | `tcp://clamd.<ns>.svc.cluster.local:3310` or `unix:///…`; unset = every scan FAILED |
+| `CLOUDDRIVE_SERVER_TRUSTED_PROXIES` | yes | CIDRs of the in-cluster callers whose `X-Forwarded-For` is taken (the host's nginx and PHP pods, the transfer proxy, the ingress pods in front of the host); the service records the first address outside them |
+| `ISSUES_WORKSPACE` | recommended | the workspace code or `prod` in Core's issues log |
+
+No setting is read from the environment. The reference kernel's config (`app/config/app/`, a deployment mounts its own
+files of the same paths, or a stage file `app/config/app/@stages/<APP_STAGE>/…`) holds them:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Base.Database.scopes.DEFAULT.driver` | `pdo_pgsql` | PostgreSQL only |
+| `Common.ObjectStorage.stores.clouddrive` `driver`, `pathStyle`, `httpVersion` | `s3`, `false`, `1.1` | `httpVersion` `1.1` where the store's HTTP/2 misbehaves |
+| `Common.ObjectStorage.stores.clouddrive.prefix` | none | key prefix of every object, e.g. the workspace name (development: one bucket for all workspaces). Every read, write, sweep and listing stays below it (Core's store adapter; `MaintenanceAndReconcileTest::testStorePrefixConfinesObjectsAndSweeps`) |
+| `CloudDrive.Server.settings.malwareScanner` | `clamd` | `none` releases unscanned: local tests only |
+| `CloudDrive.Server.settings.asyncIngest` | `true` | `false` ingests in the request |
+| `CloudDrive.Server.settings.asyncTransfer` | `false` | `true` runs H2 as a job (`isQueued`) |
+| `CloudDrive.Server.settings.archives.maxFiles`, `.maxTotalBytes` | 5000, 10 GiB | the limits of the ZIP downloads (E5, K18; Limits below); a larger selection answers 400 `ARCHIVE_LIMIT_EXCEEDED` |
+| `Common.Issues.target`, `.serviceName` | `stderr`, `clouddrive-server` | Core's issues log (Monolog channel `issues`) |
+
+The stages `test` and `test-async-ingest` of the reference kernel (`app/config/app/@stages/`) belong to the suites
+(ingest in the request, no scanner, a filesystem store); the image leaves them out (`.dockerignore`).
 
 The service reads the process environment whatever php.ini's `variables_order` says (`CloudDriveServerEnvironment`
 copies it into `$_ENV`). Never print a pod's environment; check one variable with `[ -n "$VAR" ] && echo set`.
 
-**Rotating the token secret.** 1. Set `CLOUDDRIVE_SERVER_TOKEN_SECRET=<new>,<old>` and roll out (web and workers): new
+**Rotating the token signing key.** 1. Set `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=<new>,<old>` and roll out (web and workers): new
 tokens are signed with the new secret, tokens in flight still verify with the old one. 2. After the longest token
 lifetime (`uploadUrlLifetimeSeconds`, default 1 h; `transfer.tokenLifetimeSeconds` for restore grants) set
 `<new>` alone and roll out. Each entry is raw or base64 with at least 32 bytes; a raw secret holds no comma. A token
@@ -130,9 +142,9 @@ carries no key id: verifying tries each listed secret (all of them, in constant 
 |---|---|---|
 | `hostId` | `[a-z0-9][a-z0-9._-]{0,63}`, e.g. `example` (development and production may use the same id: the deployments are separate services) | both |
 | Credential | 32 random bytes, base64url without padding: 43 characters `[A-Za-z0-9_-]` (the service accepts 16–512 non-space characters) | host (PHP, its nginx), transfer proxy |
-| Credential hash | lowercase hex SHA-256 of the credential's exact bytes, **no trailing newline** (`printf %s "$c" \| sha256sum`) | service, in `CLOUDDRIVE_SERVER_CREDENTIALS` |
+| Credential hash | lowercase hex SHA-256 of the credential's exact bytes, **no trailing newline** (`printf %s "$c" \| sha256sum`) | service, in `CLOUDDRIVE_SERVER_API_KEYS` |
 | `kid` | `[A-Za-z0-9._-]{1,64}`, e.g. `example-prod-2026-12` | both |
-| Ed25519 public key | the raw 32-byte key in standard base64 (RFC 4648 §4, 44 characters ending in `=`) | service, in `CLOUDDRIVE_SERVER_CONTEXT_KEYS` |
+| Ed25519 public key | the raw 32-byte key in standard base64 (RFC 4648 §4, 44 characters ending in `=`) | service, in `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` |
 | Ed25519 private key | the raw 32-byte **seed** in standard base64 (44 characters), the same encoding as the public key; libsodium: `sodium_crypto_sign_seed_keypair($seed)` gives the pair, `sodium_crypto_sign_publickey()` the public key. Not the 64-byte libsodium secret key, not PEM | host only |
 
 Why raw base64 and not PEM: both sides use libsodium (`ext-sodium`, required by both packages), which takes raw keys;
@@ -146,14 +158,15 @@ one host during a key change. Remove an entry to withdraw it.
 
 | Variable | Meaning |
 |---|---|
-| `CLOUDDRIVE_SERVER_BASE_URL` | the service's internal address, e.g. `http://clouddrive-server.<namespace>.svc.cluster.local:8080` |
-| `CLOUDDRIVE_SERVER_CREDENTIAL` | the host's credential (plaintext); the host's nginx reads the same variable for its `internal` location |
-| `CLOUDDRIVE_HOST_ID` | the `hostId`, e.g. `example` |
+| `CLOUDDRIVE_SERVER_URL` | the service's internal address, e.g. `http://clouddrive-server.<namespace>.svc.cluster.local:8080` |
+| `CLOUDDRIVE_SERVER_API_KEY` | the host's credential (plaintext); the host's nginx reads the same variable for its `internal` location |
 | `CLOUDDRIVE_CONTEXT_KEY_ID` | the `kid` |
-| `CLOUDDRIVE_CONTEXT_SIGNING_KEY` | the Ed25519 seed, base64 |
-| `CLOUDDRIVE_DELIVERY_MODE` | overrides `CloudDrive.content.deliveryMode`: `stream` (default) or `x-accel` |
-| `CLOUDDRIVE_ACCEL_INTERNAL_PREFIX` | overrides `CloudDrive.content.accelInternalPrefix`, e.g. `/internal/drive` |
+| `CLOUDDRIVE_CONTEXT_PRIVATE_KEY` | the Ed25519 seed, base64 |
+| `CLOUDDRIVE_RUNNER_URL` | optional: the service's address as the sandbox runner reaches it (default the service URL) |
+| `CLOUDDRIVE_SERVER_CLIENT_CERT_FILE`, `CLOUDDRIVE_SERVER_CLIENT_KEY_FILE` | optional: PEM files of a client certificate for a gateway in front of the service |
 
+The `hostId` (`CloudDrive.settings.service.hostId`), `CloudDrive.settings.content.deliveryMode` (`stream` or
+`x-accel`) and `accelInternalPrefix` are settings of the host's config, never read from the environment.
 `transfer.contentUrlPrefix` (the host's own content URL) stays committed application config, no variable.
 
 ## Roles of the image
@@ -287,14 +300,14 @@ The service keeps no session state, so it runs through a transaction pooler as i
 
 Proved by running the whole integration suite through PgBouncer 1.24.1 in transaction mode:
 `tests/Integration/docker-compose.yml`, profile `pooler`, port 5437; `PoolerSafeTransportTest` checks send/get/ack,
-no advisory lock after a transaction and no `LISTEN`. Core requires `DB_DEFAULT_DIRECT_HOST` at boot (its named
+no advisory lock after a transaction and no `LISTEN`. Core requires `PLATFORM_DB_DEFAULT_DIRECT_HOST` at boot (its named
 locks take a non-pooled connection); the service takes no named lock.
 
 ## Workers
 
 The list is `config/system/workers.yaml` (Core's schema; the kernel points Core at it with
 `app/config/app/Common/Workers.php` `definitionFile`, absolute, so `app:workers:check` finds it in the image under
-`/srv/clouddrive/config/system/workers.yaml`; `WORKERS_DEFINITION_FILE` overrides): `drive_ingest` (2), `drive_ingest_bulk` (1),
+`/srv/clouddrive/config/system/workers.yaml`; the setting `Common.Workers.definitionFile` names another): `drive_ingest` (2), `drive_ingest_bulk` (1),
 `drive_render` (1), `drive_transfer` (1), loop `drive-maintain` (900 s). Consumer command:
 `php app/bin/console messenger:consume <transport> --no-debug --limit=<limit> --time-limit=3600
 --memory-limit=<memoryLimit>`. Fixed replicas (no queue-length scaler for a Doctrine transport). `drive_ingest_bulk`
@@ -306,11 +319,11 @@ has no routing line: a bulk ingest is stamped to it at dispatch. Failed messages
 |---|---|---|---|
 | Host PHP (client package) | `/api/drive/*` | yes | call context `X-Drive-Context` |
 | Host PHP, `stream` mode and every upload | `/drive-content/deliveries`, `/drive-content/uploads/*` | yes | delivery `?token=` / upload `X-Drive-Token` |
-| Host nginx, `x-accel` mode | `/drive-content/deliveries` through its `internal` location | yes (set by nginx from `CLOUDDRIVE_SERVER_CREDENTIAL`) | delivery `?token=` |
+| Host nginx, `x-accel` mode | `/drive-content/deliveries` through its `internal` location | yes (set by nginx from `CLOUDDRIVE_SERVER_API_KEY`) | delivery `?token=` |
 | Sandbox transfer proxy | `/drive-content/workingCopies/*`: `PUT …/blobs/{id}/content`, `PUT …/blobs/{id}/parts/{n}`, `POST …/blobs/{id}/complete`, `GET`/`HEAD …/blobs/{id}`; no `DELETE` | yes (set by the proxy in place of the runner's `X-Transfer-Token`) | working copy `X-Drive-Token` (from the runner) |
 | Monitoring | `/healthz`, `/readyz` | no | – |
 
-The service answers paths (`/drive-content/…`); the client makes them absolute with `CLOUDDRIVE_SERVER_BASE_URL`, so
+The service answers paths (`/drive-content/…`); the client makes them absolute with `CLOUDDRIVE_SERVER_URL`, so
 the runner receives the service's in-cluster URL and the proxy can route by `Host`. A byte call without a credential
 answers 401 even with a valid token; a token works only with the credential of the host it was issued to; a
 READ_ONLY credential reads bytes but writes none. Every byte answer carries `Referrer-Policy: no-referrer` and
@@ -332,8 +345,8 @@ proxy and monitoring to port 8080; nothing else.
 - `GET /api/drive/system/status` (L1: scanner, signature age, backlog per transport, renditions, stale PREPARED
   transfers) takes a credential **and** a SYSTEM context: the host's health section reads it; a monitoring system
   without a signing key does not.
-- Errors: Core's issues log on the Monolog channel `issues`, with `ISSUES_LOG_TARGET=stderr`,
-  `ISSUES_SERVICE_NAME=clouddrive-server` and `ISSUES_WORKSPACE` set it lands in the log collector as ECS JSON lines with
+- Errors: Core's issues log on the Monolog channel `issues`; with the reference kernel's `Common.Issues` (`target`
+  `stderr`, `serviceName` `clouddrive-server`) and `ISSUES_WORKSPACE` set it lands in the log collector as ECS JSON lines with
   `service.name`; every other log line is JSON on stderr too (level warning).
 
 ## Commands
@@ -403,9 +416,9 @@ versions, history. Three commands of the service and one export of the host, in 
    rolls back (sequences and epoch unchanged). Exit 0 for `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 for
    `REFUSED` (nothing written). The output names ids, keys and counts, never names or paths.
 3. **`app:drive:import-objects --sourceStore=<name> [--dryRun]`** (`DriveObjectImportService`). The old bucket as a
-   named store of its own, configured only by environment: `OBJECT_STORAGE_<NAME>_{DRIVER,ENDPOINT,REGION,BUCKET,
-   PREFIX,ACCESS_KEY,SECRET_KEY,PATH_STYLE,HTTP_VERSION}` (read-only keys suffice; the old store's prefix, e.g. a
-   workspace's). Every blob row by id: an object the drive's store already holds with the blob's size is present
+   named store of its own: its settings in `Common.ObjectStorage` (`stores.<name>`: `driver`, `prefix` — the old
+   store's, e.g. a workspace's —, `pathStyle`, `httpVersion`), its place and keys in
+   `PLATFORM_STORAGE_<NAME>_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}` (read-only keys suffice). Every blob row by id: an object the drive's store already holds with the blob's size is present
    (`--verifyExisting`: also its sha256); otherwise the source object is streamed to a temporary file, compared with
    the blob's size and sha256 and only then written (never over an existing object), then its size read back. States
    RELEASED, PENDING, STAGED, SCAN_FAILED need their object (missing = reported); BLOCKED and FAILED are copied when
@@ -469,7 +482,7 @@ Proved by `tests/Integration/LegacyImportTest.php`, directly and through PgBounc
 
 ## Store probe (choosing a bucket provider)
 
-`php app/bin/console app:drive:store-probe` checks the configured drive store (`OBJECT_STORAGE_CLOUDDRIVE_*`) for the
+`php app/bin/console app:drive:store-probe` checks the configured drive store (`Common.ObjectStorage`, `PLATFORM_STORAGE_CLOUDDRIVE_*`) for the
 guarantees the service builds on, e.g. for every finalist of a provider choice. It writes only below
 `_probe/<random>/` inside the store's `PREFIX` and removes everything again (old versions and delete markers
 included); the last row says whether that worked. Output: one table row per check with `pass` / `fail` /
@@ -512,7 +525,7 @@ versioning.
 | token `maxTokenLength` / `maxFileNameLength` | 4096 / 255 |
 | clamd `unreachableRetrySeconds` / `maxSignatureAgeHours` | 60 / 72 |
 | nginx `client_max_body_size` | 64 MiB (one part) |
-| `archives.maxFiles` / `maxTotalBytes` (env `CLOUDDRIVE_ARCHIVE_MAX_FILES` / `CLOUDDRIVE_ARCHIVE_MAX_BYTES`) | 5000 / 10 GiB per ZIP download |
+| `archives.maxFiles` / `maxTotalBytes` | 5000 / 10 GiB per ZIP download |
 | `archives.maxSelection` / `lifetimeSeconds` / `skippedListFileName` | 500 / 900 s / `_not-included.txt` |
 
 **Image and lock.** The image installs exactly the committed `composer.lock` (`composer install --no-dev`). The lock is

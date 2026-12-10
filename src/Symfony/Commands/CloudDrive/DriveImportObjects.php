@@ -16,8 +16,9 @@ use Throwable;
 
 /**
  * Copies the objects of every blob from another store into the drive's store, each checked against the blob's size and
- * sha256 first (docs/operations.md › Import of a 0.9 drive). The source store is configured by its environment only:
- * `OBJECT_STORAGE_<NAME>_{DRIVER,ENDPOINT,REGION,BUCKET,PREFIX,ACCESS_KEY,SECRET_KEY,PATH_STYLE}`. Idempotent; exit 1
+ * sha256 first (docs/operations.md › Import of a 0.9 drive). The source store is configured like the drive's: its
+ * settings (driver, prefix, path style) in `Common.ObjectStorage`, its place and keys in
+ * `PLATFORM_STORAGE_<NAME>_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}`. Idempotent; exit 1
  * when an object is missing in the source, differs or fails. A progress line every 100 blobs and every 30 s; `--dryRun`
  * reads no object (HEAD only); `--shard=i/n` splits the blobs for n processes side by side.
  */
@@ -27,7 +28,7 @@ class DriveImportObjects extends Command
     protected function configure(): void
     {
         $this
-            ->addOption('sourceStore', null, InputOption::VALUE_REQUIRED, 'Name of the source store (OBJECT_STORAGE_<NAME>_*)')
+            ->addOption('sourceStore', null, InputOption::VALUE_REQUIRED, 'Name of the source store (Common.ObjectStorage, PLATFORM_STORAGE_<NAME>_*)')
             ->addOption('dryRun', null, InputOption::VALUE_NONE, 'HEAD only: existence and size of every object in the source, nothing read or written (sha256 at the real run)')
             ->addOption('verifyExisting', null, InputOption::VALUE_NONE, 'Also read objects already in the drive\'s store and compare their sha256')
             ->addOption('maxBlobs', null, InputOption::VALUE_REQUIRED, 'Stop after this many blobs', '100000')

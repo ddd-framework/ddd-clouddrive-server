@@ -1829,7 +1829,7 @@ class DriveBlobsService extends EntitiesService
         $objectStorageService = DDDService::instance()->getService(ObjectStorageService::class);
         $objectStorage = $objectStorageService->getObjectStorage($storeName);
         if ($objectStorage === null) {
-            throw new InternalErrorException(sprintf('The cloud drive needs the object store "%s" (Common.ObjectStorage, OBJECT_STORAGE_%s_*).', $storeName, strtoupper($storeName)));
+            throw new InternalErrorException(sprintf('The cloud drive needs the object store "%s" (Common.ObjectStorage, PLATFORM_STORAGE_%s_*).', $storeName, strtoupper($storeName)));
         }
         return $objectStorage;
     }

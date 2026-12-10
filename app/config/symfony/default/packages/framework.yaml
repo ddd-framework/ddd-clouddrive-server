@@ -11,8 +11,8 @@ framework:
     router:
         utf8: true
     # the service records the client IP the host forwards (X-Forwarded-For of its nginx or PHP client);
-    # the in-cluster proxies in front of the service are named in CLOUDDRIVE_TRUSTED_PROXIES (CIDRs; docs/operations.md)
-    trusted_proxies: '%env(default::CLOUDDRIVE_TRUSTED_PROXIES)%'
+    # the in-cluster proxies in front of the service are named in CLOUDDRIVE_SERVER_TRUSTED_PROXIES (CIDRs; docs/operations.md)
+    trusted_proxies: '%env(default::CLOUDDRIVE_SERVER_TRUSTED_PROXIES)%'
     trusted_headers: ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port']
 
 when@test:

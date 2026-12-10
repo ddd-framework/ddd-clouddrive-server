@@ -22,9 +22,8 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 
 ## Requirements
 
-- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 3.58.0 or later (the picture facts of the ingest; `#[RawRequestBody]` for the byte routes; from 3.53.2
-  no warning floods in an image with a read-only `vendor/`), `mgamadeus/ddd-clouddrive` 0.11.3 or later (its entity classes check the import
-  origin of a write by its form only and carry the version trash, `DriveFileVersion::$trashedAt`)
+- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 4.0 (the `PLATFORM_*` env names, settings
+  from config only), `mgamadeus/ddd-clouddrive` 1.0 (its entity classes)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
   superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported
 - an S3-compatible bucket for the service alone (`app:drive:store-probe` checks it)
@@ -64,8 +63,9 @@ column `DriveBlobs.isScanSkipped`); 0.5.1 adds the index `DriveBlobs (state, sca
 it exists). Before 0.5.0 also every host on client 0.15.0 or later, and a
 person's root folder named `work` or `.agent` renamed (the maintenance makes it a hidden system folder). [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
-The variables of `drive.env` (database, bucket, credentials, context keys, token secret, clamd, trusted proxies) and
-their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and credentials.
+The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
+proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and
+credentials; the settings (scanner, async ingest, store driver and prefix, ZIP limits) are config files, never env.
 Probes: `GET /healthz`, `GET /readyz`; metrics: `GET /metrics` with a credential.
 
 ## As a module
