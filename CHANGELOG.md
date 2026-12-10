@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- docs: the change feed of a working copy (I11) leaves out the changes written with its own `workingCopyKey`; only the
+  sandbox's runner writes with that key, every other writer (an upload, a copy, an import for the sandbox) passes none
+  and marks the working copy for a pull (I15). The feed gives a file's `sha256` only once its version is released.
+  Behaviour unchanged.
+
 ## 1.0.0
 
 **BREAKING: major release 1.0.0.** Every environment variable of the service has a new name, and no setting is read
