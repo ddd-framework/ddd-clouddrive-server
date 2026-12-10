@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
 
 **BREAKING: major release 1.0.0.** Every environment variable of the service has a new name, and no setting is read
 from the environment any more. Old names are not read beside the new ones: no alias, no fallback. Requires

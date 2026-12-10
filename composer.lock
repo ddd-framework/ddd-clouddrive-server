@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "1d8d8bf5d3a52b44961dd3e82294cbfa",
+    "content-hash": "9ab71fb5636a25f1157710787a191e8c",
     "packages": [
         {
             "name": "async-aws/core",
@@ -2898,16 +2898,16 @@
         },
         {
             "name": "mgamadeus/ddd",
-            "version": "dev-env-cut",
+            "version": "4.0.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd.git",
-                "reference": "98104b359fa680eb57a05e67a59ecec58767a0c1"
+                "reference": "5dc75d8e84bb491411aec62d8c2d3986423f92d3"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/98104b359fa680eb57a05e67a59ecec58767a0c1",
-                "reference": "98104b359fa680eb57a05e67a59ecec58767a0c1",
+                "url": "https://api.github.com/repos/ddd-framework/ddd/zipball/5dc75d8e84bb491411aec62d8c2d3986423f92d3",
+                "reference": "5dc75d8e84bb491411aec62d8c2d3986423f92d3",
                 "shasum": ""
             },
             "require": {
@@ -3004,25 +3004,25 @@
                 "issues": "https://github.com/ddd-framework/ddd/issues",
                 "source": "https://github.com/ddd-framework/ddd"
             },
-            "time": "2026-12-10T02:14:50+00:00"
+            "time": "2026-12-10T06:08:36+00:00"
         },
         {
             "name": "mgamadeus/ddd-clouddrive",
-            "version": "dev-env-cut",
+            "version": "1.0.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "6ef112ff4bc2339901829b4cef50613a15443d4a"
+                "reference": "b10da4b3a2aea9372d1792b2afe24e341d792088"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/6ef112ff4bc2339901829b4cef50613a15443d4a",
-                "reference": "6ef112ff4bc2339901829b4cef50613a15443d4a",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/b10da4b3a2aea9372d1792b2afe24e341d792088",
+                "reference": "b10da4b3a2aea9372d1792b2afe24e341d792088",
                 "shasum": ""
             },
             "require": {
                 "ext-sodium": "*",
-                "mgamadeus/ddd": "dev-env-cut as 4.0.0",
+                "mgamadeus/ddd": "^4.0",
                 "php": ">=8.3",
                 "symfony/http-client": "7.4.*"
             },
@@ -3031,7 +3031,7 @@
                 "mgamadeus/ddd-agents": "<0.46.0"
             },
             "require-dev": {
-                "mgamadeus/ddd-agents": "dev-env-cut as 1.0.0",
+                "mgamadeus/ddd-agents": "^1.0",
                 "phpunit/phpunit": "^9.5"
             },
             "suggest": {
@@ -3062,9 +3062,9 @@
             "homepage": "https://github.com/ddd-framework/ddd-clouddrive",
             "support": {
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
-                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/env-cut"
+                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v1.0.0"
             },
-            "time": "2026-12-10T02:43:16+00:00"
+            "time": "2026-12-10T06:29:50+00:00"
         },
         {
             "name": "mockery/mockery",
@@ -11116,25 +11116,9 @@
         }
     ],
     "packages-dev": [],
-    "aliases": [
-        {
-            "package": "mgamadeus/ddd",
-            "version": "dev-env-cut",
-            "alias": "4.0.0",
-            "alias_normalized": "4.0.0.0"
-        },
-        {
-            "package": "mgamadeus/ddd-clouddrive",
-            "version": "dev-env-cut",
-            "alias": "1.0.0",
-            "alias_normalized": "1.0.0.0"
-        }
-    ],
+    "aliases": [],
     "minimum-stability": "stable",
-    "stability-flags": {
-        "mgamadeus/ddd": 20,
-        "mgamadeus/ddd-clouddrive": 20
-    },
+    "stability-flags": {},
     "prefer-stable": false,
     "prefer-lowest": false,
     "platform": {

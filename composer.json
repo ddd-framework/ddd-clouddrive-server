@@ -1,7 +1,7 @@
 {
     "name": "mgamadeus/ddd-clouddrive-server",
     "description": "The cloud drive service of mgamadeus/ddd: the drive's metadata in its own PostgreSQL database, bytes in its own bucket, the service API for ddd-clouddrive clients, malware scan, Office renditions, SVG sanitising, ingest and maintenance",
-    "version": "0.5.3",
+    "version": "1.0.0",
     "type": "library",
     "license": "MIT",
     "homepage": "https://github.com/ddd-framework/ddd-clouddrive-server",
@@ -20,8 +20,8 @@
         "enshrined/svg-sanitize": "^0.21 || ^1.1",
         "guzzlehttp/psr7": "^2.6",
         "maennchen/zipstream-php": "^3.1",
-        "mgamadeus/ddd": "dev-env-cut as 4.0.0",
-        "mgamadeus/ddd-clouddrive": "dev-env-cut as 1.0.0",
+        "mgamadeus/ddd": "^4.0",
+        "mgamadeus/ddd-clouddrive": "^1.0",
         "symfony/doctrine-messenger": "7.4.*"
     },
     "require-dev": {
