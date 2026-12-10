@@ -1,45 +1,63 @@
-# Knowledge check 0.5.3
+# Knowledge check 1.0.0
 
-Version: 0.5.3
-Since: v0.5.2
+Version: 1.0.0
+Since: v0.5.3
 
 ## Changelog entries
 
-- **Fixed: names with text-direction and invisible characters are refused (`NAME_UNSAFE_CHARACTERS`).** — `docs/api.md` 4.14 "Node names", the C8, C10, C17 rows, the G skip-code table and 4.6 Limits, 4.9 (ZIP paths); `docs/openapi.yaml` (`Error.reasonCode`, the skip and copy `reasonCode` enums); SKILL.md description trigger, task row "Node names" and troubleshooting row "… answer 400 `NAME_UNSAFE_CHARACTERS`"; `references/code-map.md` (`DriveNodesService::requireNameWithoutUnsafeCharacters()`, `DriveVersionsService::writeFile(…, $isNameCarriedOver)`, `DriveArchivesService::sanitizeName()`, the server's `DriveNode` row)
+- **Renamed env variables of the service** (`CLOUDDRIVE_SERVER_API_KEYS`, `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`,
+  `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`, `CLOUDDRIVE_SERVER_CLAMD_URL`, `CLOUDDRIVE_SERVER_TRUSTED_PROXIES`) and Core's
+  renames the deployment sets (`PLATFORM_DB_DEFAULT_*`, `PLATFORM_STORAGE_CLOUDDRIVE_*`, `PLATFORM_LOGGING_WORKSPACE`)
+  — `docs/operations.md` › Environment of the service, Keys and credentials, rotation; `docs/api.md` (credentials,
+  contexts, tokens); SKILL.md › install step 2 (rename map and stages added in this pass), step 6, task rows, the 401 /
+  403 troubleshooting rows; `references/code-map.md` (`DriveServiceCredentials`, `DriveContextVerifier`);
+  `app/config/symfony/default/packages/framework.yaml` (trusted proxies); `renames.json` (five `envVar` entries,
+  `ddd-renames validate`: 0 problems).
+- **Settings only, the env reads are gone** (`asyncIngest`, `asyncTransfer`, `malwareScanner`, `archives.maxFiles` /
+  `maxTotalBytes`, Core's driver, proxy mode, table prefix, store driver / path style / prefix / HTTP version, issues
+  target and service name, workers definition file) — `docs/operations.md` › the settings table after the environment
+  ("No setting is read from the environment"); SKILL.md step 2; `references/code-map.md` (`asyncTransfer`);
+  README › "The variables of `drive.env`" (settings are config files, never env).
+- **Changed (clamd):** address env only, `ClamdDriveMalwareScannerService::ADDRESS_ENV_NAME`; `clamd.address` /
+  `clamd.addressEnv` gone — SKILL.md step 2; `docs/operations.md` environment table. No knowledge names the old keys.
+- **Changed `CloudDriveServerEnvironment::DEFAULT_VALUES`** — `references/code-map.md` `CloudDriveServerEnvironment`
+  row (added in this pass); `docs/operations.md` (defaults column of the environment table, `Base.Database` setting).
+- **Added stages of the suites** (`@stages/test`, `@stages/test-async-ingest`, `.dockerignore`) — `docs/operations.md`
+  (the paragraph after the settings table); SKILL.md step 2 (added in this pass).
 
 ## New symbols
 
 | Symbol | Declared in | Knowledge |
 |---|---|---|
-| `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | docs/api.md 4.14; SKILL.md task row "Node names"; references/code-map.md (`Nodes\` row); CHANGELOG |
-| `DriveNode::JOINERS_ONLY_NAME_PATTERN` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | docs/api.md 4.14; references/code-map.md (`Nodes\` row); CHANGELOG |
-| `DriveNode::ESCAPED_NAME_CHARACTERS_PATTERN` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | docs/api.md 4.14; references/code-map.md (`Nodes\` row); CHANGELOG |
-| `DriveNode::findUnsafeNameCharactersReason()` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | references/code-map.md (`Nodes\` row); CHANGELOG |
-| `DriveNode::escapeUnsafeNameCharacters()` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNode.php | references/code-map.md (`Nodes\` row); CHANGELOG |
-| `DriveNodesService::requireNameWithoutUnsafeCharacters()` | src/Domain/CloudDrive/Services/Server/DriveNodesService.php | SKILL.md task row "Node names"; references/code-map.md (services, `DriveNodesService`); CHANGELOG |
-| `DriveReasonCodes::NAME_UNSAFE_CHARACTERS` | src/Modules/CloudDriveServer/Exceptions/DriveReasonCodes.php | docs/api.md 4.14 and the C8, C10, C17 rows; docs/openapi.yaml; CHANGELOG |
-| `DriveNodeBulkSkipWithCode::REASON_NAME_UNSAFE_CHARACTERS` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNodeBulkSkipWithCode.php | docs/api.md › G skip codes; docs/openapi.yaml; CHANGELOG |
-| `DriveNodeCopyResult::REASON_NAME_UNSAFE_CHARACTERS` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNodeCopyResult.php | docs/api.md › G skip codes, 4.14; docs/openapi.yaml; CHANGELOG |
+| `ClamdDriveMalwareScannerService::ADDRESS_ENV_NAME` | src/Domain/CloudDrive/Services/Server/ClamdDriveMalwareScannerService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md (install step 2) |
 
 ## Knowledge pass (a fresh session, not the one that built the change)
 
-- Skills new or updated, their `description` triggers: `ddd-module-clouddrive-server-specialist` description gained "node names" and `NAME_UNSAFE_CHARACTERS` (1,019 characters, under the limit); to make room it dropped the trigger "a writer may not empty the trash", which stays covered by the troubleshooting row of that name and by `canEmptyTrash` in the description. Task row "Node names" and the troubleshooting row "… answer 400 `NAME_UNSAFE_CHARACTERS`" checked against the code.
-- References and READMEs updated: `references/code-map.md` (`requireNameWithoutUnsafeCharacters()`, `createFolder(…, $isNameCarriedOver)`, `writeFile(…, $isNameCarriedOver)`, `sanitizeName()`) checked. `docs/api.md` 4.14, the C8, C10, C17 rows, the G skip-code table, 4.6 Limits and 4.9 checked; `docs/openapi.yaml` `Error.reasonCode` and both skip enums carry `NAME_UNSAFE_CHARACTERS`. The character table in 4.14 is exactly the pattern. This pass adds to `references/code-map.md` › Exceptions the qualified `DriveReasonCodes::NAME_UNSAFE_CHARACTERS`, `DriveNodeBulkSkipWithCode::REASON_NAME_UNSAFE_CHARACTERS`, `DriveNodeCopyResult::REASON_NAME_UNSAFE_CHARACTERS` and `DriveNode::escapeUnsafeNameCharacters()`: the builder's table pointed at `docs/api.md` and `docs/openapi.yaml`, which are no knowledge paths of the gate (4 symbols were not named).
-- Stale knowledge removed (renamed or removed symbols, contradictions, packages that link here): none renamed or removed; `createFolder()` and `writeFile()` gained a trailing optional parameter (callers unchanged). The client (0.15.8) documents the same list and links 4.14.
-- Review (adversarial, spoofed names): **not blocking.** Checked:
-  - Paths that set a name, all covered: C8 and C9 / folder paths of F5, F7, I10 (`ensureFolderPath()` → `createFolder()`; an existing segment is found by its exact stored name, so a stored folder with such a character still resolves); C10 rename (`moveNode()`, only a changed name); F5 upload and import, F7, I10 new files (`writeFile()` → `writeNewFile()`, the only insert of a file node); I10 "both" resolution (explicit check) and an I10 rename (`moveNode()`); G6 files and folders, inside copied folders too (refused before store copy and quota); C17. H transfers carry the stored name (`isNameCarriedOver`, the target name is `findFreeName()` of the stored name). Every write of `name` / `nameSlot` was traced: `createFolder()`, `moveNode()`, `writeNewFile()`, `markRestored()`, the space root. No archive extraction exists (ZIP is download only).
-  - Restore (C13, G3): `restoreNode()` takes no name from the caller; the name is `findFreeName()` of the stored name (`name (2)`), so a restore can only bring back a name that was stored before. Not a way in.
-  - New versions of a stored name: `writeFile()` skips the rule only when `findChildByName()` finds a live node of exactly that name (`$driveNode->name === $name`, after the database comparison, so an accent- or case-folding collation or an ignorable code point cannot match a different clean name); a version keeps the node's stored name.
-  - Legacy: stored names list, download, move (C10 / G1 without a new name), restore, transfer and take versions; `NodeNameCharactersTest` covers rename back to clean, move, version and restore.
-  - `/u` flag: the pattern runs with `/u`; invalid UTF-8 makes `preg_match_all()` return false and the name is refused ("must be valid UTF-8"), never matched as bytes. `escapeUnsafeNameCharacters()` falls back to `mb_convert_encoding()` (invalid bytes as `?`), `sanitizeName()` to `_`.
-- Review findings (non-blocking, no code changed):
-  1. Character list gaps. Must-refuse in a follow-up (both copies together): the tag characters U+E0000–U+E007F (invisible, they carry hidden ASCII to a model reading the name, "ASCII smuggling") and U+2028 / U+2029 (line and paragraph separator; U+2029 is bidi class B and ends embeddings, both break a one-line listing). Advisable: U+2061–U+2064, U+206A–U+206F (deprecated format controls), U+00AD, U+034F, U+115F, U+1160, U+3164, U+FFA0 (blank or invisible, they make look-alike duplicates of a visible name, but do not reorder it), U+FFF9–U+FFFB. Variation selectors: U+FE0E / U+FE0F must stay allowed (ordinary emoji); U+FE00–U+FE0D and U+E0100–U+E01EF are advisable only (ideographic variants are legitimate, long runs can smuggle data); a refusal of runs or of selectors without a base would be the safe shape. The bidi controls of the brief are complete. All listed advisable code points pass today (probed).
-  2. False positives: U+200C (ZWNJ) is required in Persian and several Indic orthographies and U+200D (ZWJ) in emoji sequences (`👩‍💻`); both are refused, so such uploads, copies and imports answer 400 (loud, nothing written). Candidate: allow them in context (RFC 5892 CONTEXTJ: after a virama or between joining letters; ZWJ between emoji).
-  3. `writeFile()` looks the folder up (`findChildByName()`) before the invalid-UTF-8 refusal; on PostgreSQL an invalid byte sequence as a query parameter raises a driver error (500) instead of 400. Not reachable over HTTP today (JSON bodies cannot carry invalid UTF-8; C17 checks before any query); a PHP caller could hit it. Checking validity first would close it.
-  4. No parity test between the two copies (server `Entities\Server\Nodes\DriveNode`, client `Entities\Nodes\DriveNode`). The server's class extends the client's, but the installed client is 0.11.x, so the client constant does not exist yet here; a test comparing `ServerDriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` with the parent's constant (skipped while the parent has none) would catch drift once the floor is raised. Today pattern, `findUnsafeNameCharactersReason()` and `escapeUnsafeNameCharacters()` are byte-identical in both repositories (compared).
-  5. The I10 "both" resolution checks `findInvalidNameReason()` before the character rule, so a name failing both answers the plain 400 first; harmless.
-- Tests: unit 139 OK; whole suite on a throwaway PostgreSQL 318 OK (1 skipped: the S3 store probe), `NodeNameCharactersTest` and `DriveNodeNameCharactersTest` included.
-- Adjusted after the pass: ZWJ/ZWNJ allowed, tag characters and U+2028/2029 refused (review findings 1 and 2: U+200C / U+200D allowed inside a name, a name of joiners and blanks only refused, the escape set `ESCAPED_NAME_CHARACTERS_PATTERN` keeps the joiners so lines of stored names read and hash as before; U+E0000–U+E007F, U+2028, U+2029 refused; U+FE0E / U+FE0F stay allowed, the advisable code points stay allowed). Tests after the adjustment: unit 147 OK; whole suite on a throwaway PostgreSQL 326 OK (1 skipped: the S3 store probe).
-- Trigger questions (1–2 per feature, a fresh session picks the right skill):
-  1. "A rename answers 400 `NAME_UNSAFE_CHARACTERS`" → `ddd-module-clouddrive-server-specialist` (troubleshooting row; `docs/api.md` 4.14).
-  2. "Old files whose names hold a right-to-left override: can they still be moved and downloaded?" → `ddd-module-clouddrive-server-specialist` (task row "Node names": stored names keep working).
+Done by a session that did not build the change, over `git diff v0.5.3..HEAD` and `## Unreleased`.
+
+- **Verification:** no old name is read anywhere: PHP, reference kernel config, Symfony config, `Dockerfile`,
+  `docker/` (entrypoint, nginx, php-fpm, probe), tests and docs (the repository ships no cluster manifests; the
+  deployment's `drive.env` follows `docs/operations.md`). Every env reader reads one constant
+  (`DriveServiceCredentials::ENV_NAME`, `DriveContextVerifier::ENV_NAME`, `DriveContentTokensService::SECRET_ENV_NAME`,
+  `ClamdDriveMalwareScannerService::ADDRESS_ENV_NAME`, `APP_RELEASE`); none chains two names, no
+  `Config::getSetting()` with a legacy env variable. `renames.json` covers the five service renames; Core's renames are
+  in Core's map; the env → setting moves cannot be an `envVar` rename (target is a config key) and are upgrade step 2
+  of the CHANGELOG. Suites: unit 147, kernel 28, integration 151 green (PostgreSQL 18; against the unreleased Core
+  branch the integration run needs `PLATFORM_DB_PRODUCTION_HOSTS` / `_PORTS` set, a released Core does not ask); the
+  client's 75 integration tests green against this service.
+- **Skills new or updated, their `description` triggers:** `ddd-module-clouddrive-server-specialist` — description
+  unchanged (1,019 characters, quoted, no `#`; "CLOUDDRIVE_SERVER_* env", "deploying or upgrading it", "rotating a
+  secret" cover the rename); `metadata.version` 1.0.0; step 2 names the rename map and the suites' stages. No new skill.
+- **References and READMEs updated:** `references/code-map.md` `CloudDriveServerEnvironment` row (defaults only, the
+  settings in the reference kernel's config).
+- **Stale knowledge removed:** none left; the feature commit had rewritten operations.md, api.md, SKILL.md, code-map
+  and README. The client package (`ddd-clouddrive` 1.0, `references/scan-and-malware-scanners.md`) names the new
+  service names; no other env-cut package names an old one.
+- **ddd-standards:** secrets and platform values in env, settings in the reference kernel's config and stage files;
+  the token signing keys stay the service's own HMAC key list (drive tokens verified by the service, not JWT links of a
+  host; unchanged format, only the name).
+- **Trigger questions:**
+  - "We upgraded the drive service to 1.0 and every host call answers 401 CREDENTIAL_* — what do we rename?" →
+    `ddd-module-clouddrive-server-specialist` (troubleshooting 401 row, install step 2, operations sheet).
+  - "How do I turn off async ingest for the drive service on one stage now that CLOUDDRIVE_ASYNC_INGEST is gone?" →
+    `ddd-module-clouddrive-server-specialist` (step 2; operations sheet settings table and stage files).

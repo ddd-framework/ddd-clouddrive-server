@@ -3,7 +3,7 @@ name: ddd-module-clouddrive-server-specialist
 description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, server of ddd-clouddrive: image, clamd, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply first, workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, credentials, EdDSA contexts, operation keys, tokens, transfers, scanners, list sort/filters, file origins, picture facts, system folders work/.agent, ZIP downloads, node names, copy G6, trash C20, version trash, canEmptyTrash. Use when deploying or upgrading it, lists answer 500 after a rollout, moving a 0.9 drive in, rotating a secret, adding a route or scanner, a 401 CONTEXT_* or CREDENTIAL_*, a 403 TOKEN_*, a 409 NODE_LOCKED_BY_TRANSFER, BLOB_IN_USE or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, VERSION_TRASHED, NAME_UNSAFE_CHARACTERS, INVALID_CURSOR or an unknown origin, a 404 CONTENT_OBJECT_MISSING, work/ in search, schema diff wants DriveExternal*, a restore or a worker does not drain."
 metadata:
   author: mgamadeus
-  version: 0.5.3
+  version: 1.0.0
   framework: mgamadeus/ddd-clouddrive-server >= 0.1.0
 ---
 
@@ -33,6 +33,9 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
    `CLOUDDRIVE_SERVER_CLAMD_URL` (`ClamdDriveMalwareScannerService::ADDRESS_ENV_NAME`),
    `CLOUDDRIVE_SERVER_TRUSTED_PROXIES`. Settings (store driver and prefix, scanner, async ingest and transfer, ZIP
    download limits `archives.maxFiles` / `maxTotalBytes`, default 5000 files / 10 GiB) are config only, never env. Formats: operations sheet › Keys and credentials.
+   Names of 1.0.0; no name from before is read beside them (`renames.json`, kind `envVar`; Core's renames of the
+   `PLATFORM_*` names in Core's map). The stages `test` / `test-async-ingest` of `app/config/app/@stages/` are the
+   suites' (`APP_STAGE=test`), never a deployment's.
 3. Check the bucket once: `php app/bin/console app:drive:store-probe` (exit 1 = a required guarantee is missing).
 4. **Per release, schema first (binding):** build the new image, run `app:drive:schema:apply --dryRun`, then
    `app:drive:schema:apply`, both **with the new image** (direct host, database owner); only then switch the

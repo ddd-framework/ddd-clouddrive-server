@@ -9,7 +9,7 @@ Request and response DTOs are documented with their routes there and in `docs/op
 |---|---|
 | `CloudDriveServerModule` | the DDD module (`extra.ddd-module`): source path, module config (`config/app`), public service namespaces, controller path, owned namespaces |
 | `CloudDriveServerKernel` | the reference kernel (`app/` is its project directory; the image and the kernel suite boot it). Registers `CloudDriveModule` (client, holds the entity classes) and `CloudDriveServerModule` through `getAdditionalModuleClasses()`, imports the package's `config/services.yaml` (client class → server class map) and passes Core's source directory as `CloudDriveServerKernel::FRAMEWORK_SOURCE_DIRECTORY_PARAMETER` |
-| `CloudDriveServerEnvironment` | copies the process environment into `$_ENV` whatever `variables_order` says (front controller and console) |
+| `CloudDriveServerEnvironment` | copies the process environment into `$_ENV` whatever `variables_order` says (front controller and console); `DEFAULT_VALUES` holds only `APP_ENV`, `APP_DEBUG` and `PLATFORM_DB_DEFAULT_SERVER_VERSION` (`18.0`), the driver, proxy mode and table prefix are settings of the reference kernel (`app/config/app/Base/Database.php`) |
 
 ## Controllers (`src/Presentation/Api/Server/CloudDrive/`)
 
