@@ -108,7 +108,7 @@ file shows is touched: a file's blob always has a version.
 | `APP_RELEASE` | no (`dev`) | the release every answer names in `X-App-Release`; the image sets it from its build argument `APP_RELEASE` |
 | `CLOUDDRIVE_SERVER_CLAMD_URL` | yes | `tcp://clamd.<ns>.svc.cluster.local:3310` or `unix:///…`; unset = every scan FAILED |
 | `CLOUDDRIVE_SERVER_TRUSTED_PROXIES` | yes | CIDRs of the in-cluster callers whose `X-Forwarded-For` is taken (the host's nginx and PHP pods, the transfer proxy, the ingress pods in front of the host); the service records the first address outside them |
-| `ISSUES_WORKSPACE` | recommended | the workspace code or `prod` in Core's issues log |
+| `PLATFORM_LOGGING_WORKSPACE` | recommended | the workspace code or `prod` in Core's issues log |
 
 No setting is read from the environment. The reference kernel's config (`app/config/app/`, a deployment mounts its own
 files of the same paths, or a stage file `app/config/app/@stages/<APP_STAGE>/…`) holds them:
@@ -346,8 +346,8 @@ proxy and monitoring to port 8080; nothing else.
   transfers) takes a credential **and** a SYSTEM context: the host's health section reads it; a monitoring system
   without a signing key does not.
 - Errors: Core's issues log on the Monolog channel `issues`; with the reference kernel's `Common.Issues` (`target`
-  `stderr`, `serviceName` `clouddrive-server`) and `ISSUES_WORKSPACE` set it lands in the log collector as ECS JSON lines with
-  `service.name`; every other log line is JSON on stderr too (level warning).
+  `stderr`, `serviceName` `clouddrive-server`) and `PLATFORM_LOGGING_WORKSPACE` set it lands in the log collector as ECS
+  JSON lines with `service.name`; every other log line is JSON on stderr too (level warning).
 
 ## Commands
 

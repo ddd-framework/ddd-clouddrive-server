@@ -3012,12 +3012,12 @@
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "6410768a16af2700d2f54cb79ac69541e863b8af"
+                "reference": "6ef112ff4bc2339901829b4cef50613a15443d4a"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/6410768a16af2700d2f54cb79ac69541e863b8af",
-                "reference": "6410768a16af2700d2f54cb79ac69541e863b8af",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/6ef112ff4bc2339901829b4cef50613a15443d4a",
+                "reference": "6ef112ff4bc2339901829b4cef50613a15443d4a",
                 "shasum": ""
             },
             "require": {
@@ -3031,7 +3031,7 @@
                 "mgamadeus/ddd-agents": "<0.46.0"
             },
             "require-dev": {
-                "mgamadeus/ddd-agents": "^0.46.0",
+                "mgamadeus/ddd-agents": "dev-env-cut as 1.0.0",
                 "phpunit/phpunit": "^9.5"
             },
             "suggest": {
@@ -3064,7 +3064,7 @@
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
                 "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/env-cut"
             },
-            "time": "2026-12-10T02:25:41+00:00"
+            "time": "2026-12-10T02:43:16+00:00"
         },
         {
             "name": "mockery/mockery",

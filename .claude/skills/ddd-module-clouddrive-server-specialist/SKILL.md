@@ -87,7 +87,7 @@ ignored by the diff, never dropped.
 | Secret rotation | `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=<new>,<old>` (first signs, all verify), after the longest token lifetime `<new>` alone; credentials and `kid`s: add the new entry, remove the old one |
 | Pooler | PgBouncer transaction mode works: no session `SET`, only transaction advisory locks, Doctrine transport without NOTIFY |
 | Rollout | `STOPSIGNAL SIGQUIT`, FPM and nginx drain up to 120 s; preStop sleep 10 s and grace period 150 s (operations sheet) |
-| Logs | JSON on stderr; tokens redacted; errors on Core's `issues` channel (`Common.Issues`, `ISSUES_WORKSPACE`) |
+| Logs | JSON on stderr; tokens redacted; errors on Core's `issues` channel (`Common.Issues`, `PLATFORM_LOGGING_WORKSPACE`) |
 
 ## Relationship to the client
 
