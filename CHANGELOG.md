@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.3
 
 - fix(security): the Office converter (LibreOffice, `drive_render`) no longer runs as the worker's uid. Before, a
   converter exploit through a crafted upload could read the worker's `/proc/<pid>/environ` (database and storage
