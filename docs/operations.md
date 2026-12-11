@@ -76,6 +76,28 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**2.0.2** (no schema change; `app:drive:schema:apply` is a no-op, but it now runs the stricter trust check): four
+fixes of an external review. Host steps, all before the switch:
+- **The trust check reads the roles PostgreSQL runs the application as** (Job queue › Control store role): every
+  consumer and the maintenance loop open the pooled and the direct application connection with their own credentials
+  and check `session_user` / `current_user` there. They need the application's credentials
+  (`PLATFORM_DB_DEFAULT_USER` / `_PASSWORD` / `_DATABASE`, `_HOST` / `_PORT`, `_DIRECT_HOST` / `_DIRECT_PORT`, as Core
+  reads them anyway) and EXECUTE on `pg_catalog.pg_control_system()` for both the application role and the control
+  role (PostgreSQL grants it to PUBLIC by default; a host that revoked it grants it back or asserts below). A pooler
+  that maps the login to another backend role (`user=`) is checked as that role: give the backend role no right on
+  `drive_control`. **A control store on another server** than the application's connections fails closed with the
+  new reason `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED` unless the operator sets
+  `controlStore.applicationCredentialsCannotReachControlServer => true` in `CloudDrive.Server.settings` after making
+  sure the application's credentials reach no role there. Run `app:drive:schema:apply` (or
+  `app:drive:queue:check-control-store` in a consumer pod) with the new image first: exit 1 names the reason.
+  `PLATFORM_DB_DEFAULT_DIRECT_USER` is no longer read (Core never used it).
+- **Alert** on the new reason code `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED` like on the others (Control store alerts).
+- **Lease fencing** (Job queue › Lease fencing): no step. A stale worker's ack is refused with
+  `DriveQueueLeaseLostException` in the issues log; the consumer then ends (exit 70) and the supervisor restarts it.
+- **`app:drive:queue:discard-failed`** keeps rows whose identity cannot be authenticated and exits 1 (Failed jobs ›
+  Discarding); a script that relied on it deleting forged or 1.0.x rows adds `--deleteUnverified`.
+- The web gateway's slot writes are checked (Web gateway › Slot file): no step.
+
 **2.0.1** (no schema change; `app:drive:schema:apply` is a no-op): empty polls stop writing to the control store; the
 next `app:drive:maintain` runs delete the 2.0.0 backlog of closed leases without a message (up to 1,000,000 rows per
 run; Job queue › Control store sizing). Host steps: restart the worker pods when the control store Secret
@@ -97,7 +119,7 @@ gateway, Timeouts and Converter isolation below). Order:
    and `PLATFORM_DB_DRIVE_CONTROL_PASSWORD` into the secret manager and the environment of the schema job, every
    consumer and the maintenance loop (host, port and database default to the direct ones; `PLATFORM_DB_DRIVE_CONTROL_HOST`
    / `_PORT` / `_DATABASE` only for another server). The application role (`PLATFORM_DB_DEFAULT_USER`,
-   `PLATFORM_DB_DEFAULT_DIRECT_USER`) must be no superuser and no member of `drive_control`: **a deployment whose
+   the roles PostgreSQL runs the application's connections as from 2.0.2) must be no superuser and no member of `drive_control`: **a deployment whose
    application role is a superuser or the database owner with superuser rights gets a role of its own for the
    application first**, else its consumers fetch nothing. Only a stage named in `controlStore.sharedCredentialsStages`
    (default dev, test, local; never `prod…`) may run without this role, with a warning.
@@ -560,6 +582,33 @@ row fetched while the store had just gone away goes back unhandled at its attach
 log gets the reason with its code (Control store alerts); the store is tried again every 30 s. The 1.0.3 delivery
 counter (`jobs.maxDeliveries`, Poison messages) stays on as a second line.
 
+**Lease fencing** (from 2.0.2). A lease's deadline passing proves nothing about its worker: a supervised child is in
+its TERM/KILL window for up to 5 s, an unsupervised consumer has no deadline at all, and a database writer can hand
+the row out again by resetting `delivered_at`. The lease id is the fencing token: every admission writes a new one,
+at most one lease per message uuid is open (the unique index `leases_live_message`), and a closed lease never opens
+again. A second consumer takes a row over only when the first lease is past its deadline **and** its consumer has no
+fresh heartbeat (`heartbeatStaleSeconds`; a supervisor that still beats ends its child itself and its next child
+records the death); the takeover closes the first lease `DIED` before it writes its own
+(`DriveControlStoreService::attachMessageToLease()`). From then on the first worker is refused
+(`DriveQueueLeaseLostException`, in the issues log):
+
+- **its ack and reject**: the lease is closed in the control store's transaction that writes the ledger entry, and
+  only while it is open (`DriveControlStoreService::closeLease()`); a closed one writes no ledger entry and the row,
+  now the live holder's, is not deleted. This check is atomic;
+- **its retry and its follow-up jobs**: every send while a job is in hand (`DriveDoctrineTransport::send()`), and the
+  leave check before Symfony's retry ends the consumer (exit 70, `DriveQueueWorkerSubscriber::findLostLeaseRefusal()`);
+- **its writes**: before the commit of a drive transaction (`DriveTransactionsService::runInTransaction()`), before a
+  job's work starts (`runWithJobClaims()`), at the progress points of long work (`DriveOperationsService::extendLeaseOfCurrentOperation()`:
+  after a scan, between transfer steps), before an ingest releases its version and before a rendition is stored
+  (`DriveQueueConsumerService::assertCurrentLeaseIsLive()`, a no-op outside a queue job).
+
+The write checks read the control store and then write the drive's database: two databases, no shared transaction,
+so a takeover in the milliseconds between a check and the commit is not caught there; the ack is. A store that cannot
+answer a check fails closed (the write does not happen, the ack keeps the row). **The remaining at-least-once
+windows:** a worker that dies after its business commit and before its ack (the row comes back after
+`redeliver_timeout` and runs again: the ledger has no entry yet), and the write-check gap above. The jobs are written
+to be repeated (an ingest of a released blob, a rendition already stored and a prepared transfer are no-ops).
+
 **A lease exists only with its message** (from 2.0.1). Before a fetch the consumer needs a reachable, trusted store
 (`DriveControlStoreService::isAvailable()`, memoised: checked again after 30 s while it was not, after 5 minutes while
 it was) and its predecessor's pending events and deaths applied (once per child); the lease itself is claimed in
@@ -642,7 +691,9 @@ kernel), at once for a new reason and then at most every 10 minutes per process 
   user "drive_control"`); `CONTROL_STORE_UNREACHABLE` (no connection, timeout, a failing statement);
   `CONTROL_STORE_SCHEMA_MISSING` (`app:drive:schema:apply` not run); `CONTROL_STORE_NOT_WRITABLE` (the server is in
   recovery, the control role lacks INSERT, UPDATE or DELETE on a table, or a write was refused: SQLSTATE 25006, 42501,
-  53100); `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (Control store role).
+  53100); `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (Control store role); `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED` (from
+  2.0.2: an application connection that cannot be asked for its roles, or a store on another server without the
+  operator's assertion; Control store role).
 
 Alert on `reasonCode = CONTROL_STORE_AUTH_FAILED` (or on `error.type` above for any reason). A failure while a fetched
 row is checked or an outcome recorded is logged as `DriveQueueControlException` `The control store failed while …`;
@@ -684,15 +735,37 @@ uuid, so of any number of copies of one uuid exactly one completes and every lat
 **Control store role** (`DriveControlStoreService::findTrustBoundaryViolation()`). A holder of the application's
 database credentials must not be able to delete a ledger entry and insert a signed row again. So the store is reached
 with a role of its own (`PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD`), `app:drive:schema:apply` creates it with that
-role and revokes PUBLIC, and before a consumer fetches anything (and every 5 minutes after) the store checks, for each
-application role (`PLATFORM_DB_DEFAULT_USER`, `PLATFORM_DB_DEFAULT_DIRECT_USER`) and **every role it can act as**
-(`pg_has_role(…, 'MEMBER')`: inherited roles and those it may only `SET ROLE` to, a membership without INHERIT
-included): not the control role, no superuser, no CREATEROLE (it could grant itself a membership), not the owner of
-the schema or of a table, no CREATE on the schema, no INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER right on
-a table (`has_table_privilege`) and no INSERT, UPDATE or REFERENCES right on any of its columns
-(`has_any_column_privilege`), rights through PUBLIC included. One that fails makes the store count as
-not available: nothing is consumed, the issues log names the reason, and `app:drive:schema:apply` exits 1 with it. A
-role that is not on the store's server passes (its credentials cannot reach it). A schema created earlier by another
+role and revokes PUBLIC, and before a consumer fetches anything (and every 5 minutes after) the store checks the
+**roles PostgreSQL really runs the application as** (from 2.0.2; before, the configured login names): it opens the
+pooled and the direct application connection (`DriveControlStoreService::APPLICATION_CONNECTION_NAMES`: DEFAULT on
+`PLATFORM_DB_DEFAULT_HOST` / `_PORT`, DIRECT on `PLATFORM_DB_DEFAULT_DIRECT_HOST` / `_DIRECT_PORT`, with
+`PLATFORM_DB_DEFAULT_USER` / `_PASSWORD` / `_DATABASE`, as Core opens them) and reads their `session_user` and
+`current_user`; behind a pooler that maps the login to a backend role (PgBouncer's `user=`) these are the backend role.
+Each of them, and the login name too when a role of that name exists on the store's server (a direct login with the
+same credentials), is checked with **every role it can act as** (`pg_has_role(…, 'MEMBER')`: inherited roles and those
+it may only `SET ROLE` to, a membership without INHERIT included): not the control role, no superuser, no CREATEROLE
+(it could grant itself a membership), no BYPASSRLS (from 2.0.2), not the owner of the schema or of a table, no CREATE on the schema, no INSERT,
+UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER right on a table (`has_table_privilege`; a member of
+`pg_write_all_data` has them) and no INSERT, UPDATE or REFERENCES right on any of its columns
+(`has_any_column_privilege`), rights through PUBLIC included. One that fails makes the store count as not available
+(`CONTROL_STORE_TRUST_BOUNDARY_VIOLATED`): nothing is consumed, the issues log names the reason, and
+`app:drive:schema:apply` exits 1 with it. **Not a violation:** owning the drive's database or CREATE on it (a schema
+of the application's own is never on the control connection's path: every control transaction sets `search_path` to
+`pg_catalog, pg_temp`, and the control SQL names every table with its schema), read access (`pg_read_all_data`,
+SELECT grants).
+
+**What cannot be proved fails closed** (`CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`): an application connection that
+cannot be opened or asked (wrong password, unreachable pooler); an effective role that is missing on the store's
+server although the connection reaches it; and a connection that reaches **another server** than the store. Same
+server means the same `system_identifier` of `pg_control_system()` (a primary and its standbys share it), read on the
+control connection and on the application connection; a role that may not execute it (PostgreSQL grants it to PUBLIC;
+a host may have revoked it) makes the server unknown, which counts as another server. On another server the check
+can only see roles of the store's server with the application's effective role names: those are still checked, but
+whether the application's credentials reach some other role there (a pooler route, a login of the same name and
+password) is invisible. Such a store needs the operator's assertion
+`controlStore.applicationCredentialsCannotReachControlServer => true` (`CloudDrive.Server.settings`,
+`DriveControlStoreService::SEPARATE_SERVER_ASSERTION_SETTING`): the operator confirms that no route and no login of
+the application's credentials reaches the control server. Without it the store is not available. A schema created earlier by another
 role is handed over by the owner: `ALTER SCHEMA drive_control OWNER TO drive_control` and `ALTER TABLE drive_control.<table>
 OWNER TO drive_control` for the six tables. **Shared credentials** (no control role set) only in a stage of
 `controlStore.sharedCredentialsStages` (default `dev`, `test`, `local`, exactly or as `<stage>-…`; never without a stage
@@ -732,8 +805,9 @@ drive job that reaches a worker without a lease ends the consumer (exit 70). `me
   the other is `REPLAYED`; after it: `REPLAYED`); two retries, or a move whose commit answer was lost followed by a
   second retry, leave two copies of one uuid, of which one runs; a retry interrupted before its move leaves the row in
   `drive_failed`, still retryable. A row whose uuid another open lease holds is left unhandled (never refused into
-`drive_failed`); when that lease is one of the very same row past its deadline (its consumer died; a new pod has
-another consumer id, so only the reaper would close it), it is reaped on the spot as DIED and the row is attached.
+`drive_failed`); when that lease is one of the very same row past its deadline whose consumer has no fresh heartbeat
+(its consumer died; a new pod has another consumer id, so only the reaper would close it), it is reaped on the spot as
+DIED and the row is attached (Lease fencing).
 Substituting another signed row while a failure is recorded changes nothing: the
   entry names the uuid the consumer moved, so the worst a substitution gains is an age exemption for a uuid that is
   either in the ledger (refused `REPLAYED`) or has never run (it may run once).
@@ -743,8 +817,13 @@ Substituting another signed row while a failure is recorded changes nothing: the
   completed (`replayLedgerRetentionSeconds`).
 - **Discarding.** `app:drive:queue:discard-failed` writes the uuid of each row into the ledger as `DISCARDED` and closes
   its failure (`DriveControlStoreService::discardFailedJob()`), then deletes the row: every copy is refused
-  `REPLAYED`, no retry and no exemption remain. A row that verifies under no key can never run and is deleted without
-  an entry.
+  `REPLAYED`, no retry and no exemption remain. A row refused for its size or an added unsigned header (`OVERSIZED`)
+  whose signed part (body, `type`, `X-Message-Stamp-*`) verifies is discarded the same way
+  (`DriveQueueSerializer::authenticateIdentityOfRow()`; from 2.0.2, before it was deleted without an entry, and a
+  stored copy without the header stayed runnable). A row whose identity cannot be authenticated (no key verifies it, a
+  1.0.x row) is **kept** and reported, the command exits 1 (`keptUnverified`): nothing can be written into the ledger
+  for it, so no final discard is claimed. `--deleteUnverified` deletes such rows, reported as deleted without a ledger
+  entry (`deletedUnverified`): use it once you know they are no copy of a job that may still run.
 
 **Supervisor** (`app:drive:queue:supervise <transport>`, `DriveQueueSupervise`): the container's main process. It
 starts `messenger:consume <transport>` as its child with a consumer id (`<host>:<transport>`, `--consumerId`), a scratch
@@ -789,7 +868,8 @@ Settings (`queue` of `CloudDrive.Server.settings`): `maxRowBytes` 65536, `maxMes
 `replayLedgerRetentionSeconds` 8 d, `fetchDeadlineSeconds` 10, `ackDeadlineSeconds` 10, `handleDeadlineSeconds`
 (`drive_ingest` 900, `drive_ingest_bulk` 1800, `drive_render` 300, `drive_transfer` 1800; `defaultHandleDeadlineSeconds`
 900), `leaseGraceSeconds` 60, `heartbeatSeconds` 5, `heartbeatStaleSeconds` 30, `maxDeathsPerJob` 3,
-`restartBackoffMaxSeconds` 60, `restartBackoffResetSeconds` 600; `controlStore.schema` `drive_control`. A handle
+`restartBackoffMaxSeconds` 60, `restartBackoffResetSeconds` 600; `controlStore.schema` `drive_control`,
+`controlStore.applicationCredentialsCannotReachControlServer` false (Control store role). A handle
 deadline below the longest job of its queue kills healthy jobs: raise it with the converter's `timeoutSeconds`.
 
 ## Web gateway
@@ -833,7 +913,9 @@ is emptied and checked: `admit.php --init <slot file> <slots> <spool>`; a spool 
 container's start, exit 1; records under `flock`): a missing, short or corrupt record counts as occupied until reconciled. Before every admission, records of
 admissions never bound within 10 s are freed, and a record whose pid is no live main-pool child is freed **after** every
 spool file no live process holds open was deleted. A corrupt record is freed when no live child could hold it, or
-after 900 s. A sweep that fails (the spool directory unreadable, a file that cannot be deleted) frees no record of a
+after 900 s. Every write of the records is checked (from 2.0.2, `DriveAdmissionSlotFile::writeRecordsInPlace()`): all
+bytes written (a short write is continued), flushed, the file cut to its records; a step that fails answers 503 (admit)
+or keeps the slot held (bind, release), never an admission whose record did not reach the file. A sweep that fails (the spool directory unreadable, a file that cannot be deleted) frees no record of a
 child: the capacity stays held until the spool is clean. Records are overwritten in place (never truncated first).
 
 **Spool:** PHP keeps a read body in memory below 16 KiB and in a 0600 file `php<random>` in `upload_tmp_dir`
@@ -909,7 +991,7 @@ proxy and monitoring to port 8080; nothing else.
 | `app:drive:queue:resign [--dryRun] [--convertLegacyRows \| --returnLegacyRows]` | re-signs rows of an old queue key with the current one, in place, keeping their identity; rows a consumer holds are skipped (Job queue). After every key rotation. `--convertLegacyRows`: once at the 2.0.0 upgrade, converts 1.0.x rows to signed rows; `--returnLegacyRows`: a rollback to 1.0.3 (Rollout / Upgrade) |
 | `app:drive:queue:retry-failed --id <id>… \| --all [--dryRun]` | puts failed drive jobs back into their queue with their identity, only those the control store authorizes (Job queue › Failed jobs; replaces `messenger:failed:retry`) |
 | `app:drive:queue:check-control-store` | the consumers' readiness probe: the control store with the pod's credentials (login, schema, trust boundary); `CONTROL_STORE_AVAILABLE` exit 0, else `<reasonCode>: <detail>` exit 1; no issues log (Job queue › Control store alerts) |
-| `app:drive:queue:discard-failed --id <id>… \| --all [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
+| `app:drive:queue:discard-failed --id <id>… \| --all [--deleteUnverified] [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted; a row whose identity cannot be authenticated is kept (exit 1) unless `--deleteUnverified` (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
 | `app:drive:backfill-content-types` | one-off type detection of older blobs |

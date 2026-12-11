@@ -71,7 +71,11 @@ role must not be able to write it, else the consumers fetch nothing), the apply 
 with that role), rollout with the host steps (supervised consumers, a spool volume
 for the web pod, a NetworkPolicy for the render pods), `app:drive:queue:resign --convertLegacyRows`, consumers back up. 2.0.1 changes no table: an empty poll no longer writes
 a control store row (the maintenance deletes the 2.0.0 backlog); restart the worker pods when the control store
-Secret changes. [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue.
+Secret changes. 2.0.2 changes no table: the control store's trust check reads the roles PostgreSQL runs the
+application's connections as (a store on another server needs `controlStore.applicationCredentialsCannotReachControlServer`,
+else `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`), a job whose lease was taken over is fenced, and
+`app:drive:queue:discard-failed` keeps rows it cannot authenticate. [docs/operations.md](docs/operations.md) ›
+Rollout / Upgrade, › Job queue.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and

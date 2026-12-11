@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased
+
+Four findings of an external review of 2.0.1. No schema change; host steps below (a new reason code, a setting for a
+control store on another server, the grants the trust check reads with).
+
+- fix(queue): the control store's trust check reads the roles PostgreSQL really runs the application as, not the
+  configured login names. It opens the pooled and the direct application connection with the process's credentials
+  (`DriveControlStoreService::APPLICATION_CONNECTION_NAMES`, as Core opens them) and checks their `session_user` and
+  `current_user` (behind a pooler's `user=` mapping: the backend role), plus the login name when a role of that name
+  exists on the store's server, each with every role it can act as. 2.0.1 checked `PLATFORM_DB_DEFAULT_USER` /
+  `_DIRECT_USER` by name and let a name missing on the store's server pass. A boundary that cannot be proved fails
+  closed with the new reason `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`
+  (`DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED`): an application connection that cannot
+  be opened or asked, an effective role missing on a server the connection reaches, and a connection to **another
+  server** than the store (`pg_control_system()` system identifier, `DriveControlStoreService::findServerIdentity()`;
+  unreadable counts as another server) unless the operator asserts
+  `controlStore.applicationCredentialsCannotReachControlServer` (`DriveControlStoreService::SEPARATE_SERVER_ASSERTION_SETTING`);
+  with it, the effective roles that exist on the store's server are still checked. `pg_write_all_data` and BYPASSRLS
+  count as violations; owning the drive's database, CREATE on it and `pg_read_all_data` do not.
+  `DriveControlStoreService::getApplicationRoleNames()` is deprecated (unused by the check), `PLATFORM_DB_DEFAULT_DIRECT_USER`
+  is no longer read by it.
+- fix(queue): lease fencing. A row is taken over on the spot only when the first lease is past its deadline **and** its
+  consumer has no fresh heartbeat (a supervisor that still beats ends its child and its next child records the death).
+  The lease id is the fencing token (one open lease per uuid, a closed lease never reopens): an ack or reject closes the
+  lease only while it is open, in the transaction that writes the ledger, else `DriveQueueLeaseLostException` and
+  nothing is recorded or deleted (`DriveControlStoreService::closeLease()`, `DriveControlStoreService::isLeaseLive()`);
+  a superseded worker's sends (follow-up jobs, Symfony's retry, the failure copy) are refused
+  (`DriveDoctrineTransport::send()`), its consumer ends before the retry and the ack
+  (`DriveQueueWorkerSubscriber::findLostLeaseRefusal()`, exit 70), and its drive writes stop at
+  `DriveQueueConsumerService::assertCurrentLeaseIsLive()`: before a drive transaction commits, before a job starts,
+  at the progress points of long work (`DriveOperationsService::extendLeaseOfCurrentOperation()`), before an ingest
+  releases its version and before a rendition is stored. Remaining at-least-once windows, documented: a worker that
+  dies between its business commit and its ack, and a takeover between a write check and its commit (two databases;
+  the ack is fenced atomically).
+- fix(queue): `app:drive:queue:discard-failed` no longer deletes an authentic job without a ledger entry. A row the
+  decode refuses for its size or an added unsigned header (`OVERSIZED`) whose signed part verifies is discarded with
+  its uuid in the ledger (`DriveQueueSerializer::authenticateIdentityOfRow()`); before, it was deleted as "can never
+  run" while a stored copy without the header stayed runnable. A row whose identity cannot be authenticated is kept
+  and reported (`DriveQueueDiscardFailed::OUTCOME_KEPT_UNVERIFIED`, exit 1); `--deleteUnverified` deletes such rows,
+  reported as deleted without a ledger entry.
+- fix(gateway): every write of the admission slot file is checked (`DriveAdmissionSlotFile::writeRecordsInPlace()`):
+  all bytes written (a short write is continued, one without progress fails), flushed and the file cut to its records;
+  a failing step throws `DriveAdmissionUnavailableException` (admit: 503; bind: refused). 2.0.1 ignored the return
+  values of `fwrite`, `fflush` and `ftruncate`, so a failed write left the slot FREE while the admission and the bind
+  answered success: one slot could admit twice. A record a failed write left half written fails its checksum and
+  counts as occupied.
+- docs: `docs/operations.md` › Job queue › Control store role (effective roles, what is not a violation, fail closed,
+  the operator's assertion), › Lease fencing (new), › Control store alerts (the new reason), › Failed jobs ›
+  Discarding, › Web gateway › Slot file, › Rollout / Upgrade (2.0.2), Commands; the skill and its code map.
+
+**Host steps:**
+
+1. Before the switch, run `app:drive:schema:apply` (no schema change; it runs the new trust check and exits 1 with the
+   reason) or `app:drive:queue:check-control-store` in a consumer pod with the new image.
+2. The consumers and the maintenance loop open the application's connections for the check: they need
+   `PLATFORM_DB_DEFAULT_USER` / `_PASSWORD` / `_DATABASE` / `_HOST` / `_PORT` / `_DIRECT_HOST` (`_DIRECT_PORT`), as Core
+   reads them anyway, and the application role and the control role need EXECUTE on `pg_catalog.pg_control_system()`
+   (granted to PUBLIC by default; grant it back where it was revoked, or see 3).
+3. **A control store on another PostgreSQL server** than the application's connections: make sure the application's
+   credentials reach no role there (no pooler route, no login of the same name and password), then set
+   `'controlStore' => ['applicationCredentialsCannotReachControlServer' => true]` in `CloudDrive.Server.settings`.
+   Without it the consumers fetch nothing (`CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`).
+4. Behind a pooler that maps the application login to another backend role: that backend role must have no right on
+   `drive_control` (it is checked now).
+5. Alert on the new reason code `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED` like on the other `CONTROL_STORE_*` codes.
+6. A script that relied on `app:drive:queue:discard-failed` deleting forged or 1.0.x rows adds `--deleteUnverified`
+   (without it they are kept and the command exits 1).
+
 ## 2.0.1
 
 Production sizing of the job queue's control store. No schema change, no new secret; one host step below (none for
