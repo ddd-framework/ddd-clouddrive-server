@@ -240,6 +240,33 @@ closed by a redesign instead of three patches: **a retry keeps the identity.**
 Also: `testAFailedJobKeepsItsUuidWithoutALedgerEntryAndIsPutBackWithExactlyItsSignedBytes`,
 `testTheAgeExemptionHoldsOnlyForTheUuidOfARecordedFailure`, `testACompletedRetryLeavesNoAuthorizationForACopyInTheFailedQueue`.
 
+A fifth independent review (APPROVE WITH CHANGES, five findings) was closed in the same pass, with tests:
+
+1. **Unbounded age exemption (medium).** The exemption needs a retry and lasts `maxMessageAgeSeconds` from it
+   (`hasAgeExemption()`); the maintenance deletes an unfinished entry after that window; the deaths of a quarantined
+   job stay while its REPEATED_WORKER_DEATH failure is open; new `app:drive:queue:discard-failed`
+   (`DriveQueueDiscardFailed`: uuid into the ledger as DISCARDED, failure closed, row deleted) replaces
+   `messenger:failed:remove`, which the transport now refuses (exit 70). Tests:
+   `testAFailureGrantsNoAgeExemptionBeforeItsRetry`,
+   `testTheAgeExemptionEndsWithItsWindowAndThePruneDeletesTheUnfinishedEntry`,
+   `testTheDeathsOfAQuarantinedJobStayWhileItsFailureIsOpenAndADiscardWritesItsUuidIntoTheLedger`,
+   `testMessengerConsumeOfTheFailedQueueRunsNothingAndFailedRemoveIsRefused`. **Fixed.**
+2. **`drive_failed` consumable (medium).** `get()` on the failed queue hands out nothing (not even a fetch); the
+   subscriber ends a consumer that receives a drive job without a lease. Tests: `messenger:consume drive_failed` as a
+   real process (row untouched, no ledger entry), `testTheFailedQueueHandsOutNoJob`, and a receipt without a lease in
+   the subscriber's leave tests (exit 70). **Fixed.**
+3. **Dead pod plus late reaper stranded the job (medium).** A unique collision with an open lease of the same row
+   past its deadline reaps it on the spot as DIED and attaches; a live holder leaves the row unhandled (back after
+   `redeliver_timeout`), never REPLAYED into `drive_failed`. Test:
+   `testAnExpiredLeaseOfTheSameRowIsReapedAsADeathWhileALiveOneLeavesTheRowUnhandled`. **Fixed.**
+4. **Best-effort failure recording (low).** Recording fails closed: the failure send throws (nothing written to
+   `drive_failed`, the original comes back), a quarantine or delivery-limit move releases the row. Test:
+   `testAFailureThatCannotBeRecordedMovesNothing`. **Fixed.**
+5. **Worker assumption unguarded (low).** `testTheRealWorkerAcknowledgesASymfonyRetrySoTheRetriedUuidIsInTheLedger`
+   runs Symfony's `Worker` with its retry and failure listeners and a failing handler: the retried uuid is in the
+   ledger, the second failure lands in `drive_failed` with its uuid and no ledger entry, the fixed retry runs once.
+   **Fixed.**
+
 Checked and sound: the MAC is verified before any decode (Symfony's `SigningSerializer` looks only at the `type`
 header of an unverified row; the codec reads no class from the data, builds only the three message classes without
 their constructors, nested objects only of schema-named classes, JSON depth 4, 64 KiB read size first in SQL); the
@@ -270,7 +297,7 @@ Client `mgamadeus/ddd-clouddrive` (not changed): direct calls retry only 502/503
 24 h), also 401 / 411 / 415, which never heal. A client release that retries 429 and 408 on idempotent calls is the
 follow-up.
 
-- **Gates:** full suite on PostgreSQL 18 (own compose project, torn down): 436 tests green, 6 skipped (Linux process
+- **Gates:** full suite on PostgreSQL 18 (own compose project, torn down): 444 tests green, 6 skipped (Linux process
   tests on macOS); image test `tests/Image/gateway-and-converter-test.sh` green on an image built from this checkout
   (refusals, long credential, probes, trickle 408, a 64 MiB byte trickle ended after one window, 14 slots + 429,
   killed child's spool, the runner's limits, a conversion under a 0700 scratch, a restart with orphans, a start
@@ -295,7 +322,9 @@ follow-up.
   eligibility (`DriveQueueRetryFailed::findTargetQueueOfEnvelope()`, `OUTCOME_REFUSED_ROW`, removed), "a kill in ACK
   is never counted as a death" (now: corrected when it arrives late), every "1.1.0" (now 2.0.0), "a retry is a new
   delivery with a new uuid" and the one-time authorization (the consume and give-back methods and the command's own stamp list, removed: the retry keeps the
-  identity), "an ack or reject writes the ledger" (only an ack); the client package
+  identity), "an ack or reject writes the ledger" (only an ack), "a failure the store could not record leaves the row
+  without an entry" (no move without it now), "a copy held by another live lease is REPLAYED" (left unhandled now),
+  `messenger:failed:remove` for drive jobs (now `app:drive:queue:discard-failed`); the client package
   documents none of these and links only to the API.
 - **ddd-standards:** the queue MAC is no own token format beside the standard: Symfony's `SigningSerializer` with a
   key derived per purpose from the service's existing signing secrets (no new secret); the gateway uses the service's
@@ -316,6 +345,8 @@ follow-up.
     why, and what do we do with them?" → `ddd-module-clouddrive-server-specialist` (Job queue › Failed jobs).
   - "Our app role may `SET ROLE` to a reporting role; why do the drive consumers fetch nothing?" →
     `ddd-module-clouddrive-server-specialist` (Job queue › Control store role).
+  - "How do I get rid of a job in `drive_failed` for good? `messenger:failed:remove` exits 70." →
+    `ddd-module-clouddrive-server-specialist` (Job queue › Failed jobs, `app:drive:queue:discard-failed`).
   - "How do I retry the jobs in `drive_failed` after fixing the bug? `messenger:failed:retry` exits 70." →
     `ddd-module-clouddrive-server-specialist` (Job queue › Failed jobs, `app:drive:queue:retry-failed`).
   - "A consumer was killed while acknowledging and the job ended up in `drive_failed` as a repeated worker death —

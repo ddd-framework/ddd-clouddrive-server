@@ -497,8 +497,8 @@ fetched more often than `jobs.maxDeliveries` (default 5; 0 = never) of `CloudDri
 again: it moves to `drive_failed` like a failed message (`SentToFailureTransportStamp` of its transport, the error
 `DriveMessageDeliveryLimitExceededException` in an `ErrorDetailsStamp`), and the issues log gets an error naming the
 message class, queue, row id and count. `messenger:failed:show` lists them; from 2.0.0 `app:drive:queue:retry-failed`
-retries them (Job queue › Failed jobs; `messenger:failed:retry` cannot run a drive job); a retry is a new row with its
-own count. No schema change: the count lives in the JSON headers, and a row
+retries them and `app:drive:queue:discard-failed` drops them (Job queue › Failed jobs; `messenger:failed:retry` and
+`messenger:failed:remove` cannot handle a drive job); a retry is a new row with its own count. No schema change: the count lives in the JSON headers, and a row
 without it counts from 0. A job's normal retries (an exception) are new rows too; the count only catches crashes.
 
 ## Job queue
@@ -519,7 +519,8 @@ key signs, every key verifies). The fetch reads the size first: a row above `que
 **Refusals** (`DriveQueueRowRefusedException`, reason in the header `X-Drive-Refusal` of the row, moved to
 `drive_failed`, never deleted): `DECODE_REFUSED` (no valid MAC, an unknown class or field, a wrong type),
 `LEGACY_FORMAT` (a 1.0.x row), `OVERSIZED`, `REPLAYED` (a message uuid the replay ledger has seen, or older than
-`maxMessageAgeSeconds`), `REPEATED_WORKER_DEATH` (the job took its consumer down `maxDeathsPerJob` times, counted per
+`maxMessageAgeSeconds`; a copy whose uuid another live lease holds is not refused but left unhandled, Outcome before
+delete), `REPEATED_WORKER_DEATH` (the job took its consumer down `maxDeathsPerJob` times, counted per
 `originUuid`). `messenger:failed:show` lists them. A refused row is never retried (a replayed copy would run as a new
 delivery); the one exception is `REPEATED_WORKER_DEATH`, named with `app:drive:queue:retry-failed --id` (Failed jobs).
 
@@ -575,9 +576,13 @@ OWNER TO drive_control` for the six tables. **Shared credentials** (no control r
 or with one starting with `prod`): the application's credentials, no check, a warning in the error log and the issues
 log once per process.
 
-**Failed jobs** (`app:drive:queue:retry-failed --id <id>… | --all [--dryRun]`, `DriveQueueRetryFailed`). Symfony's
+**Failed jobs** (`app:drive:queue:retry-failed --id <id>… | --all [--dryRun]`, `DriveQueueRetryFailed`;
+`app:drive:queue:discard-failed --id <id>… | --all [--dryRun]`, `DriveQueueDiscardFailed`). Symfony's
 `messenger:failed:retry` cannot run a drive job: it hands the worker an envelope without a lease, so no replay, age or
-death check could run; the consumer refuses it and ends (exit 70, naming this command).
+death check could run; the consumer refuses it and ends (exit 70, naming the retry command). `messenger:failed:remove`
+would delete a row and leave its uuid without a ledger entry: the transport refuses it (exit 70, naming the discard
+command). `drive_failed` is never consumed: `messenger:consume drive_failed` (or `--all`) gets no job from it, and a
+drive job that reaches a worker without a lease ends the consumer (exit 70). `messenger:failed:show` still lists.
 
 - **A failed job keeps its identity.** A job whose handler failed its retries, one past the delivery limit and one
   quarantined as `REPEATED_WORKER_DEATH` go to `drive_failed` with the uuid that failed
@@ -591,19 +596,32 @@ death check could run; the consumer refuses it and ends (exit 70, naming this co
   so a second failure goes to `drive_failed` again.
 - **What a `failures` entry grants**, until its uuid completes (the ack uses it up): the command moving the row (a row
   without one is left: a refused replay, a saved completed job, a row a writer of the table put there; its
-  `X-Drive-Refusal` header is never read); an exemption from `queue.maxMessageAgeSeconds` for exactly that uuid
-  (`DriveControlStoreService::hasAgeExemption()`; a failed job keeps its send time); for `REPEATED_WORKER_DEATH`, only
-  to a retry naming it (`--id`, never `--all`), its deaths forgotten (the operator's decision after a fix). Using it
-  is idempotent (`DriveControlStoreService::useRetryAuthorization()`), nothing is given back.
+  `X-Drive-Refusal` header is never read); **after a retry**, an exemption from `queue.maxMessageAgeSeconds` for
+  exactly that uuid, for `maxMessageAgeSeconds` from the retry (`DriveControlStoreService::hasAgeExemption()`; a
+  failed job keeps its send time, and a failure that was never retried grants none); for `REPEATED_WORKER_DEATH`,
+  only to a retry naming it (`--id`, never `--all`), its deaths forgotten (the operator's decision after a fix); the
+  deaths of a quarantined job are kept while its failure is open, so a copy put back without `--id` still meets its
+  count. Using it is idempotent (`DriveControlStoreService::useRetryAuthorization()`, the retry time set anew),
+  nothing is given back. The maintenance deletes an entry whose retry window passed without completion (a copy is too
+  old from then on).
 - **Why a writer of the queue table gains nothing.** Running stays once per uuid through the ledger, whoever moved the
   row: a saved failed row put straight into the work queue runs once (before the retry: one of the two copies runs,
   the other is `REPLAYED`; after it: `REPLAYED`); two retries, or a move whose commit answer was lost followed by a
   second retry, leave two copies of one uuid, of which one runs; a retry interrupted before its move leaves the row in
-  `drive_failed`, still retryable. Substituting another signed row while a failure is recorded changes nothing: the
+  `drive_failed`, still retryable. A row whose uuid another open lease holds is left unhandled (never refused into
+`drive_failed`); when that lease is one of the very same row past its deadline (its consumer died; a new pod has
+another consumer id, so only the reaper would close it), it is reaped on the spot as DIED and the row is attached.
+Substituting another signed row while a failure is recorded changes nothing: the
   entry names the uuid the consumer moved, so the worst a substitution gains is an age exemption for a uuid that is
   either in the ledger (refused `REPLAYED`) or has never run (it may run once).
-- A failure the control store could not record (it was away) leaves the row without an entry: logged, never retried,
-  exported by hand. Entries are pruned once their uuid completed (`replayLedgerRetentionSeconds`).
+- **Recording fails closed.** No row moves to `drive_failed` without its entry: a failure send whose entry the
+  control store does not record throws (the worker ends, the original row comes back after `redeliver_timeout`); a
+  quarantine or a delivery-limit move whose entry fails releases the row unhandled. Entries are pruned once their uuid
+  completed (`replayLedgerRetentionSeconds`).
+- **Discarding.** `app:drive:queue:discard-failed` writes the uuid of each row into the ledger as `DISCARDED` and closes
+  its failure (`DriveControlStoreService::discardFailedJob()`), then deletes the row: every copy is refused
+  `REPLAYED`, no retry and no exemption remain. A row that verifies under no key can never run and is deleted without
+  an entry.
 
 **Supervisor** (`app:drive:queue:supervise <transport>`, `DriveQueueSupervise`): the container's main process. It
 starts `messenger:consume <transport>` as its child with a consumer id (`<host>:<transport>`, `--consumerId`), a scratch
@@ -635,7 +653,8 @@ fetched again and refused as `REPLAYED`.
 **Leave checks before the ack** (`DriveQueueWorkerSubscriber`): a handler that left a database transaction open, left
 work for after a commit that never came, or whose fail-closed worker reset failed ends its consumer before the ack
 (exit 70, lease ABANDONED, error in the issues log): the row is fetched again by a clean process. A drive message that
-reaches a worker without the drive transport's receipt ends the consumer too (`messenger:failed:retry` among them).
+reaches a worker without the drive transport's receipt, or with one without a lease, ends the consumer too
+(`messenger:failed:retry` among them).
 
 **Rotating the key** (`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=<new>,<old>`, Keys and credentials): rows of the old key
 still verify; `app:drive:queue:resign` signs them with the new key in place, keeping their identity (`uuid`,
@@ -763,6 +782,8 @@ proxy and monitoring to port 8080; nothing else.
 | `app:drive:feed:new-epoch [--reason=…]` | after a restore of the drive database in place: starts a new restore generation, so every host's feed cursor from before answers 409 `CURSOR_FROM_OTHER_EPOCH` and the host starts its feed over (docs/api.md 3.4); without `--reason` prints the current epoch. A restore into another cluster (system identifier) and a failover or point-in-time recovery (timeline) change the epoch by themselves; a cursor beyond the database's newest transaction is refused in any case |
 | `app:drive:queue:supervise <transport> [--limit] [--timeLimit] [--memoryLimit] [--sleep] [--consumerId] [--scratchRoot] [--maxRestarts]` | the consumer of a `drive_*` transport from 2.0.0: runs `messenger:consume` as its child with phase deadlines, kills, heartbeats and restarts (Job queue › Supervisor) |
 | `app:drive:queue:resign [--dryRun] [--convertLegacyRows \| --returnLegacyRows]` | re-signs rows of an old queue key with the current one, in place, keeping their identity; rows a consumer holds are skipped (Job queue). After every key rotation. `--convertLegacyRows`: once at the 2.0.0 upgrade, converts 1.0.x rows to signed rows; `--returnLegacyRows`: a rollback to 1.0.3 (Rollout / Upgrade) |
+| `app:drive:queue:retry-failed --id <id>… \| --all [--dryRun]` | puts failed drive jobs back into their queue with their identity, only those the control store authorizes (Job queue › Failed jobs; replaces `messenger:failed:retry`) |
+| `app:drive:queue:discard-failed --id <id>… \| --all [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
 | `app:drive:backfill-content-types` | one-off type detection of older blobs |

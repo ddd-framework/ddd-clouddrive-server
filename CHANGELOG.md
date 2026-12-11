@@ -57,7 +57,15 @@ host steps below.
   memory; the row's header is never trusted). The entry also exempts that uuid from `maxMessageAgeSeconds` until it
   completes; the replay ledger still runs every uuid once, so a saved failed row put back, two retries or a lost
   commit answer run the job once. Never a row a consumer refused (except `REPEATED_WORKER_DEATH` by `--id`, its
-  deaths forgotten). **Behaviour change:** `messenger:failed:retry` cannot run a
+  deaths forgotten). After a retry the entry exempts that uuid from `maxMessageAgeSeconds` for
+  `maxMessageAgeSeconds` from the retry (never before one); an unfinished entry is pruned after that window, and the
+  deaths of a quarantined job stay while its failure is open. No row moves to `drive_failed` without its entry
+  (recording fails closed). A copy whose uuid another live lease holds is left unhandled; an expired lease of the
+  same row is reaped on the spot as a death.
+- feat(queue): `app:drive:queue:discard-failed --id <id>… | --all [--dryRun]` (`DriveQueueDiscardFailed`) discards
+  failed drive jobs: their uuid into the replay ledger (`DISCARDED`), then the row deleted. **Behaviour change:**
+  `messenger:failed:remove` is refused for drive jobs (exit 70, naming the new command), and `drive_failed` is never
+  consumed (`messenger:consume drive_failed` gets nothing; a drive job without a lease ends the consumer). **Behaviour change:** `messenger:failed:retry` cannot run a
   drive job (no lease: the consumer refuses it and ends with exit 70, naming the new command).
 - feat(gateway): the web pod admits a call before it reads its body. nginx: limits per source and raw `Authorization`,
   411 for chunked bodies, 415 for form and multipart bodies, 413 above 1 MiB (64 MiB on the four PUT byte routes),
