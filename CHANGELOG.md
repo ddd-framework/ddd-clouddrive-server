@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.1
 
 Production sizing of the job queue's control store. No schema change, no new secret; one host step below (none for
 the backlog: the maintenance deletes it).
