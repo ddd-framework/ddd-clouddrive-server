@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- feat(metrics): `/metrics` adds the gauge `drive_queue_oldest_age_seconds{queue_name}`, one series per queue of
+  `drive_messenger_messages`: the seconds since the oldest message ready for a consumer became available
+  (`delivered_at IS NULL` and `available_at` reached: a leased or a delayed message is not counted), 0 when none and
+  before the Messenger table exists (`DriveMetricsController::findOldestReadyMessageAgeSecondsPerQueue()`). One grouped
+  query over `messenger_messages`. docs/operations.md › Monitoring names an example alert. No host step.
+
 ## 2.0.2
 
 Four findings of an external review of 2.0.1. No schema change; host steps below (a new reason code, a setting for a

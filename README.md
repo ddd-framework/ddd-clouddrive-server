@@ -82,7 +82,8 @@ The variables of `drive.env` (database, bucket, API keys, context public keys, t
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and
 credentials; the settings (scanner, async ingest, store driver and prefix, ZIP limits) are config files, never env.
 Probes: `GET /healthz`, `GET /readyz` (web pods), `app:drive:queue:check-control-store` (consumer pods); metrics:
-`GET /metrics` with a credential.
+`GET /metrics` with a credential (queue counts and the age of the oldest ready message per queue,
+`drive_queue_oldest_age_seconds`; docs/operations.md › Monitoring).
 
 ## As a module
 

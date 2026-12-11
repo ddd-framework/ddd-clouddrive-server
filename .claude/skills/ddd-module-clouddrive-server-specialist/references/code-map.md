@@ -30,7 +30,7 @@ Request and response DTOs are documented with their routes there and in `docs/op
 | `DriveSystemBlobsController` | K6, K7, K9–K17 (SYSTEM only) |
 | `DriveServiceStatusController` | L1 status, L2 settings |
 | `DriveProbesController` | L3 `/healthz`, `/readyz` (no credential) |
-| `DriveMetricsController` | L4 `/metrics` (credential, no context) |
+| `DriveMetricsController` | L4 `/metrics` (credential, no context); `countWaitingMessagesPerQueue()`, `DriveMetricsController::findOldestReadyMessageAgeSecondsPerQueue()` |
 
 JSON controllers extend `DriveServiceController` and carry `#[DriveRoute]`; `DriveRequestSubscriber` enforces it.
 The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`; `includeSystem` of the searches C3 and C4 is `DriveIncludeSystemDtoTrait` (C4: `DriveListCrossSpaceSearchGetRequestDto`).

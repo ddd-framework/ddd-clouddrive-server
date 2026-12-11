@@ -8,8 +8,11 @@ use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\DriveRestoreGenerationsService;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Presentation\Api\Server\CloudDrive\DriveMetricsController;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use DateTimeImmutable;
+use DateTimeZone;
 
 /**
  * What operating the service needs beside its API (docs/operations.md): the release header on every answer, `/metrics`
@@ -75,6 +78,40 @@ class OperationsReadinessTest extends ServerApiTestCase
         foreach (explode("\n", trim($text)) as $line) {
             $this->assertMatchesRegularExpression('/^(# (HELP|TYPE) [a-z_]+ .+|[a-z_]+(\{[a-z_]+="[^"]*"(,[a-z_]+="[^"]*")*\})? -?[0-9.e+]+)$/', $line);
         }
+    }
+
+    public function testOldestReadyMessageAgeCountsOnlyMessagesAConsumerCouldTakeNow(): void
+    {
+        $now = new DateTimeImmutable('2026-01-01 12:00:00', new DateTimeZone('UTC'));
+        $this->assertSame(
+            array_fill_keys(['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', 'drive_failed'], 0),
+            DriveMetricsController::findOldestReadyMessageAgeSecondsPerQueue($now),
+            'every queue of the service, 0 while empty'
+        );
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $insertMessage = static function (string $queueName, string $availableAt, ?string $deliveredAt = null) use ($connection): void {
+            $connection->executeStatement(
+                "INSERT INTO messenger_messages (body, headers, queue_name, created_at, available_at, delivered_at) VALUES ('{}', '{}', ?, ?, ?, ?)",
+                [$queueName, '2026-01-01 11:00:00', $availableAt, $deliveredAt]
+            );
+        };
+        $insertMessage('drive_ingest', '2026-01-01 11:55:00');                         // ready for 300 s: the oldest
+        $insertMessage('drive_ingest', '2026-01-01 11:59:00');                         // ready for 60 s
+        $insertMessage('drive_ingest', '2026-01-01 11:30:00', '2026-01-01 11:58:00');  // under a lease: not counted
+        $insertMessage('drive_render', '2099-01-01 00:00:00');                         // delayed into the future: not counted
+        $insertMessage('drive_transfer', '2026-01-01 12:00:00');                       // available just now
+        $ages = DriveMetricsController::findOldestReadyMessageAgeSecondsPerQueue($now);
+        $this->assertSame(300, $ages['drive_ingest']);
+        $this->assertSame(0, $ages['drive_render'], 'a message delayed into the future is not waiting yet');
+        $this->assertSame(0, $ages['drive_transfer']);
+        $this->assertSame(0, $ages['drive_failed']);
+
+        $text = (string)$this->callApi('GET', '/metrics')->getContent();
+        $this->assertStringContainsString("# TYPE drive_queue_oldest_age_seconds gauge\n", $text);
+        $this->assertMatchesRegularExpression('/^drive_queue_oldest_age_seconds\{queue_name="drive_ingest"\} [1-9][0-9]*$/m', $text);
+        $this->assertStringContainsString('drive_queue_oldest_age_seconds{queue_name="drive_render"} 0', $text);
+        $this->assertStringContainsString('drive_queue_oldest_age_seconds{queue_name="drive_failed"} 0', $text);
+        $this->assertStringContainsString('drive_queue_oldest_age_seconds{queue_name="drive_ingest_bulk"} 0', $text);
     }
 
     // E. The epoch of the feed

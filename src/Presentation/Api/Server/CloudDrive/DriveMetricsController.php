@@ -14,13 +14,16 @@ use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
 use DDD\Presentation\Base\Controller\HttpController;
 use DDD\Presentation\Base\OpenApi\Attributes\Summary;
 use DDD\Presentation\Base\Router\Routes\Get;
+use DateTimeImmutable;
+use DateTimeZone;
+use Doctrine\DBAL\Types\Types;
 use Symfony\Component\HttpFoundation\Response;
 use Throwable;
 
 /**
  * L4: the monitoring's scrape in the Prometheus text format, with the service credential only (no call context; a
  * READ_ONLY credential is enough). Gauges: the waiting messages per queue (every queue of the service, `drive_failed`
- * included, empty ones as 0), the scanner (reachable, signature age, a problem), transfers prepared longer than
+ * included, empty ones as 0), the age of the oldest message ready for a consumer per queue (0 when none), the scanner (reachable, signature age, a problem), transfers prepared longer than
  * `preparedTransferWarningMinutes`, the release (docs/operations.md › Monitoring).
  */
 class DriveMetricsController extends HttpController
@@ -44,6 +47,11 @@ class DriveMetricsController extends HttpController
             $samples[] = [['queue_name' => $queueName], $waitingMessages];
         }
         static::addGauge($lines, 'drive_messenger_messages', 'Messages waiting in the queue (messenger_messages, not delivered).', $samples);
+        $samples = [];
+        foreach (static::findOldestReadyMessageAgeSecondsPerQueue() as $queueName => $oldestReadyMessageAgeSeconds) {
+            $samples[] = [['queue_name' => $queueName], $oldestReadyMessageAgeSeconds];
+        }
+        static::addGauge($lines, 'drive_queue_oldest_age_seconds', 'Seconds since the oldest message ready for a consumer became available (not delivered, available_at reached; 0 when none).', $samples);
         static::addGauge($lines, 'drive_scanner_up', 'The configured malware scanner answers.', [[[], $status->isScannerReachable ? 1 : 0]]);
         if ($status->signatureAgeHours !== null) {
             static::addGauge($lines, 'drive_scanner_signature_age_hours', 'Hours since the scanner signature date.', [[[], $status->signatureAgeHours]]);
@@ -74,6 +82,47 @@ class DriveMetricsController extends HttpController
             $waitingMessagesPerQueue[(string)$queueName] = (int)$waitingMessages;
         }
         return $waitingMessagesPerQueue;
+    }
+
+    /**
+     * Per queue (the same queues as {@see countWaitingMessagesPerQueue()}), the seconds since the oldest message that a
+     * consumer could take now became available: not delivered (`delivered_at IS NULL`, so no message under a lease) and
+     * `available_at` reached (a message delayed into the future, a retry waiting for its backoff, is not counted).
+     * The age counts from `available_at`: for a message sent without delay its creation, for a retried one the end of
+     * its backoff, for one moved to `drive_failed` the move. 0 for a queue without such a message, and for every queue
+     * before the table exists (as the count). One grouped query over `messenger_messages`; the age is computed in PHP
+     * against the same UTC clock the transport writes `available_at` with.
+     *
+     * @return array<string, int>
+     */
+    public static function findOldestReadyMessageAgeSecondsPerQueue(?DateTimeImmutable $now = null): array
+    {
+        $utcTimeZone = new DateTimeZone('UTC');
+        $now = ($now ?? new DateTimeImmutable('now', $utcTimeZone))->setTimezone($utcTimeZone);
+        $oldestReadyMessageAgeSecondsPerQueue = array_fill_keys(DriveDoctrineTransportFactory::QUEUE_NAMES, 0);
+        try {
+            $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllKeyValue(
+                'SELECT queue_name, MIN(available_at) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME
+                . ' WHERE delivered_at IS NULL AND available_at <= ? GROUP BY queue_name',
+                [$now],
+                [Types::DATETIME_IMMUTABLE]
+            );
+        } catch (Throwable) {
+            // the table is created by app:drive:schema:apply; before that every queue is empty
+            $rows = [];
+        }
+        foreach ($rows as $queueName => $oldestAvailableAt) {
+            if (!is_string($oldestAvailableAt) || $oldestAvailableAt === '') {
+                continue;
+            }
+            try {
+                $oldestAvailableAtTime = new DateTimeImmutable($oldestAvailableAt, $utcTimeZone);
+            } catch (Throwable) {
+                continue;
+            }
+            $oldestReadyMessageAgeSecondsPerQueue[(string)$queueName] = max(0, $now->getTimestamp() - $oldestAvailableAtTime->getTimestamp());
+        }
+        return $oldestReadyMessageAgeSecondsPerQueue;
     }
 
     /**

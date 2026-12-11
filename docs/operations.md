@@ -973,9 +973,29 @@ proxy and monitoring to port 8080; nothing else.
 - `GET /metrics` (L4, Prometheus text format 0.0.4) with a host's credential and no call context; a READ_ONLY credential
   is the monitoring's. Gauges: `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` for
   `drive_ingest`, `drive_ingest_bulk`, `drive_render`, `drive_transfer`, `drive_failed` (waiting, 0 when empty),
-  `drive_scanner_up`, `drive_scanner_signature_age_hours` (absent without a date; alert above `maxSignatureAgeHours`),
+  `drive_queue_oldest_age_seconds{queue_name}` for the same queues, `drive_scanner_up`,
+  `drive_scanner_signature_age_hours` (absent without a date; alert above `maxSignatureAgeHours`),
   `drive_scanner_problem`, `drive_transfers_stale`, `drive_renditions_problem`. Suggested alerts: `drive_failed` > 0,
-  `drive_ingest` growing for 15 min, `drive_scanner_up == 0`, `drive_transfers_stale > 0`.
+  a queue whose oldest message waits too long, `drive_scanner_up == 0`, `drive_transfers_stale > 0`.
+- `drive_queue_oldest_age_seconds{queue_name}`: seconds since the oldest message **ready for a consumer** became
+  available, per queue; 0 when the queue has none (and before `messenger_messages` exists, like the count). Ready means
+  not delivered (`delivered_at IS NULL`: a message under a lease, in progress, is not counted) and `available_at`
+  reached (a message delayed into the future — a retry waiting for its backoff — is not counted). The age counts from
+  `available_at`: the send for a message without delay, the end of the backoff for a retry, the move for a row in
+  `drive_failed`. One grouped query (`MIN(available_at) … WHERE delivered_at IS NULL AND available_at <= now GROUP BY
+  queue_name`). Unlike a count, it shows a queue that consumers no longer drain even while it stays short. Alert, e.g.:
+
+  ```yaml
+  - alert: DriveQueueOldestMessageWaiting
+    expr: drive_queue_oldest_age_seconds{queue_name!="drive_failed"} > 600
+    for: 5m
+    annotations:
+      summary: "Drive queue {{ $labels.queue_name }}: the oldest ready message waits for more than 10 minutes"
+  ```
+
+  `drive_failed` is never consumed (its rows go back with `app:drive:queue:retry-failed`), so its age only grows; alert
+  on `drive_messenger_messages{queue_name="drive_failed"} > 0` instead. A bulk queue (`drive_ingest_bulk`) may get a
+  higher threshold.
 - `X-App-Release` on every answer PHP gives (API, byte routes, probes, metrics, errors): the image's `APP_RELEASE`,
   `dev` without one. nginx's own 502/504 and the empty 500 of a PHP fatal carry none.
 - `GET /api/drive/system/status` (L1: scanner, signature age, backlog per transport, renditions, stale PREPARED
