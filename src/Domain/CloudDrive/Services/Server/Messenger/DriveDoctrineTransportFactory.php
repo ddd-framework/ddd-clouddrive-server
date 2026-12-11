@@ -5,8 +5,7 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
-use Symfony\Component\Messenger\Bridge\Doctrine\Transport\Connection;
-use Symfony\Component\Messenger\Bridge\Doctrine\Transport\DoctrineTransport;
+use DDD\Infrastructure\Libs\Config;
 use Symfony\Component\Messenger\Exception\InvalidArgumentException;
 use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
 use Symfony\Component\Messenger\Transport\TransportFactoryInterface;
@@ -19,7 +18,11 @@ use Symfony\Component\Messenger\Transport\TransportInterface;
  * transaction pooling does not carry); the table `messenger_messages` is created by `app:drive:schema:apply`
  * (`auto_setup` off: the application role creates no table at run time).
  *
- * @implements TransportFactoryInterface<DoctrineTransport>
+ * Every fetch counts the row's deliveries ({@see DriveDoctrineConnection}); a job delivered more than
+ * `CloudDrive.Server.settings.jobs.maxDeliveries` times goes to the failed queue ({@see DriveDoctrineTransport};
+ * docs/operations.md › Poison messages).
+ *
+ * @implements TransportFactoryInterface<DriveDoctrineTransport>
  */
 class DriveDoctrineTransportFactory implements TransportFactoryInterface
 {
@@ -27,12 +30,35 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
 
     public const string TABLE_NAME = 'messenger_messages';
 
+    /** The failure transport's queue (`failure_transport` of messenger.yaml) */
+    public const string FAILED_QUEUE_NAME = 'drive_failed';
+
+    /** Deliveries of one queue row before it goes to the failed queue, when the setting is missing */
+    public const int DEFAULT_MAX_DELIVERIES = 5;
+
     /** The queues of the service's transports (app/config/symfony/default/packages/messenger.yaml), the failed one last */
-    public const array QUEUE_NAMES = ['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', 'drive_failed'];
+    public const array QUEUE_NAMES = ['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', self::FAILED_QUEUE_NAME];
 
     public function createTransport(#[\SensitiveParameter] string $dsn, array $options, SerializerInterface $serializer): TransportInterface
     {
-        return new DoctrineTransport(static::createConnection($dsn, $options), $serializer);
+        $driveDoctrineConnection = static::createConnection($dsn, $options);
+        return new DriveDoctrineTransport(
+            $driveDoctrineConnection,
+            $serializer,
+            static::findMaxDeliveries(),
+            static::FAILED_QUEUE_NAME,
+            (string)($options['transport_name'] ?? $driveDoctrineConnection->getQueueName())
+        );
+    }
+
+    /**
+     * `CloudDrive.Server.settings.jobs.maxDeliveries`: how often one queue row is handed to a worker before it goes to
+     * the failed queue (default 5); 0 = never.
+     */
+    public static function findMaxDeliveries(): int
+    {
+        $maxDeliveries = Config::get('CloudDrive.Server.settings.jobs.maxDeliveries');
+        return is_numeric($maxDeliveries) ? max(0, (int)$maxDeliveries) : static::DEFAULT_MAX_DELIVERIES;
     }
 
     public function supports(#[\SensitiveParameter] string $dsn, array $options): bool
@@ -43,7 +69,7 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
     /**
      * @param array<string, mixed> $options
      */
-    public static function createConnection(string $dsn, array $options = []): Connection
+    public static function createConnection(string $dsn, array $options = []): DriveDoctrineConnection
     {
         $query = [];
         parse_str((string)parse_url($dsn, PHP_URL_QUERY), $query);
@@ -51,7 +77,7 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
         if ($queueName === '' || preg_match('/^[a-z0-9_]{1,64}$/', $queueName) !== 1) {
             throw new InvalidArgumentException('The drive transport needs a queue_name of [a-z0-9_].');
         }
-        return new Connection([
+        return new DriveDoctrineConnection([
             'table_name' => self::TABLE_NAME,
             'queue_name' => $queueName,
             'redeliver_timeout' => (int)($options['redeliver_timeout'] ?? $query['redeliver_timeout'] ?? 3600),

@@ -56,8 +56,11 @@ use Throwable;
  *   remote content, no recalculation on load, no Java, no update check, no crash reporter, no recovery;
  * - only the first `maxPages` pages are exported, and the output is taken only when it is a PDF within the size cap;
  * - the working directory is removed whatever happens.
- * Out of PHP's reach, a host's duty: no network for the worker, and another uid for the converter (with the worker's
- * uid it can read `/proc/<php pid>/environ`; `commandPrefix` puts a wrapper that switches the uid before the binary).
+ * - the converter runs under {@see DriveConverterIsolationService}: in the image as its own uid (it cannot read the
+ *   worker's `/proc/<pid>/environ` or another job's directory), in a session of its own, and every process it leaves
+ *   is killed after the job (docs/operations.md › Converter isolation).
+ * Out of PHP's reach, a host's duty: no network for the worker, and SETUID / SETGID in the worker container's
+ * capability bounding set without no_new_privs, so the runner can switch to the converter uid.
  */
 class DriveOfficeRenditionsService extends Service
 {
@@ -719,24 +722,27 @@ class DriveOfficeRenditionsService extends Service
     /**
      * The converter as an isolated process ({@see IsolatedProcess}: argument array, no shell, no inherited
      * environment variable — only PATH, HOME, TMPDIR and LANG, HOME and TMPDIR inside the working directory —, the
-     * timeout as kill switch, the address space cap). With a `commandPrefix` its first word is the process's binary,
-     * and its other words and the resolved converter binary lead the arguments (`setpriv --reuid=… -- /usr/bin/soffice …`).
+     * timeout as kill switch, the address space cap) inside the converter runner of the isolation level
+     * ({@see DriveConverterIsolationService::buildConverterCommand()}). Without the sweep after the run: the render
+     * uses {@see DriveConverterIsolationService::runConverter()}.
      *
+     * @deprecated the render no longer calls it; use DriveConverterIsolationService::runConverter()
      * @param string $sourceFilePath server-generated
      * @throws InternalErrorException a binary that is not installed
      * @throws DriveOfficeRenditionFailedException
      */
     public function createConvertProcess(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $workingDirectory, string $sourceFilePath, string $extension): Process
     {
-        $binary = $driveOfficeRenditionSettings->binary;
-        $arguments = static::buildConvertArguments($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension);
-        if ($driveOfficeRenditionSettings->commandPrefix !== []) {
-            $arguments = [...array_slice($driveOfficeRenditionSettings->commandPrefix, 1), IsolatedProcess::resolveBinary($binary), ...$arguments];
-            $binary = $driveOfficeRenditionSettings->commandPrefix[0];
-        }
+        $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+        $converterCommand = $driveConverterIsolationService->buildConverterCommand(
+            $driveOfficeRenditionSettings,
+            $driveConverterIsolationService->findIsolationLevel($driveOfficeRenditionSettings),
+            $driveOfficeRenditionSettings->binary,
+            static::buildConvertArguments($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension)
+        );
         return IsolatedProcess::create(
-            $binary,
-            $arguments,
+            $converterCommand[0],
+            array_slice($converterCommand, 1),
             $workingDirectory,
             $driveOfficeRenditionSettings->timeoutSeconds,
             $driveOfficeRenditionSettings->addressSpaceBytes
@@ -744,7 +750,9 @@ class DriveOfficeRenditionsService extends Service
     }
 
     /**
-     * Runs the converter and answers where its PDF is expected. Its output goes to the server log only.
+     * Runs the converter under the strongest isolation available ({@see DriveConverterIsolationService}: its own uid
+     * where the image allows it, a session of its own, every leftover process killed) and answers where its PDF is
+     * expected. Its output goes to the server log only.
      *
      * @param string $sourceFilePath server-generated
      * @return string `<working directory>/out/source.pdf`
@@ -757,25 +765,26 @@ class DriveOfficeRenditionsService extends Service
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, 'the output directory cannot be created');
         }
         try {
-            $process = $this->createConvertProcess($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension);
+            $driveConverterRun = $this->getDriveConverterIsolationService()->runConverter(
+                $driveOfficeRenditionSettings,
+                $workingDirectory,
+                $driveOfficeRenditionSettings->binary,
+                static::buildConvertArguments($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension)
+            );
+        } catch (ProcessTimedOutException) {
+            throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_TIMEOUT, sprintf('the converter was stopped after %d seconds', $driveOfficeRenditionSettings->timeoutSeconds));
         } catch (InternalErrorException $internalErrorException) {
             if ($internalErrorException instanceof DriveOfficeRenditionFailedException) {
                 throw $internalErrorException;
             }
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, 'the converter cannot be started: ' . $internalErrorException->getMessage());
         }
-        try {
-            $process->run();
-        } catch (ProcessTimedOutException) {
-            throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_TIMEOUT, sprintf('the converter was stopped after %d seconds', $driveOfficeRenditionSettings->timeoutSeconds));
-        }
-        $exitCode = $process->getExitCode();
+        $exitCode = $driveConverterRun->exitCode;
         if ($exitCode !== 0) {
-            $converterOutput = mb_substr(trim($process->getOutput() . ' ' . $process->getErrorOutput()), 0, 2000);
             // 124 and 137: coreutils `timeout` ended the process group (TERM, then KILL)
             throw DriveOfficeRenditionFailedException::forReason(
                 in_array($exitCode, [124, 137], true) ? self::FAILURE_TIMEOUT : self::FAILURE_CONVERSION,
-                sprintf('the converter ended with exit code %s: %s', (string)$exitCode, $converterOutput)
+                sprintf('the converter ended with exit code %s (%s): %s', (string)$exitCode, $driveConverterRun->isolationLevel, $driveConverterRun->output)
             );
         }
         return $outputDirectory . '/' . pathinfo($sourceFilePath, PATHINFO_FILENAME) . '.pdf';
@@ -978,6 +987,13 @@ class DriveOfficeRenditionsService extends Service
         /** @var WorkerTransportsService $workerTransportsService */
         $workerTransportsService = DDDService::instance()->getService(WorkerTransportsService::class);
         return $workerTransportsService;
+    }
+
+    protected function getDriveConverterIsolationService(): DriveConverterIsolationService
+    {
+        /** @var DriveConverterIsolationService $driveConverterIsolationService */
+        $driveConverterIsolationService = DDDService::instance()->getService(DriveConverterIsolationService::class);
+        return $driveConverterIsolationService;
     }
 
     protected function getDriveNodesService(): DriveNodesService

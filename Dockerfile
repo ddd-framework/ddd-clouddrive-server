@@ -4,6 +4,20 @@
 #   own and the kubelet restarts it; `web` runs both in one container for a local run (it exits when either exits);
 # - workers and crons: `php app/bin/console …`.
 # clamd is not in the image: it runs beside it (CLOUDDRIVE_SERVER_CLAMD_URL). PHP 8.3, PostgreSQL only.
+
+# The converter runner (docker/converter-runner, docs/operations.md › Converter isolation): starts LibreOffice as the
+# converter uid, never the worker's. The uid and gid are compiled in; the runner can switch to no other identity.
+FROM debian:bookworm-slim AS converter-runner
+ARG CONVERTER_UID=10001
+ARG CONVERTER_GID=10001
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY docker/converter-runner/clouddrive-converter-run.c /src/clouddrive-converter-run.c
+RUN gcc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie \
+        -DCONVERTER_UID=${CONVERTER_UID} -DCONVERTER_GID=${CONVERTER_GID} \
+        -o /clouddrive-converter-run /src/clouddrive-converter-run.c
+
 FROM php:8.3-fpm-bookworm AS base
 
 ENV COMPOSER_ALLOW_SUPERUSER=1 \
@@ -14,10 +28,11 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 # apcu: Core's default cache (class lists, reflection, the process-local cache),
 # imagick: Core's PhotoUtils and RasterImageDecoder use Imagick; the drive's own type detection reads magic bytes and needs neither);
 # LibreOffice (writer, calc, impress, no Java) and fonts for the PDF renditions; prlimit (util-linux) caps the
-# converter's address space; file/libmagic for content sniffing; bash for the `web` entrypoint
+# converter's address space; setcap (libcap2-bin) gives the converter runner its capabilities; file/libmagic for
+# content sniffing; bash for the `web` entrypoint
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        nginx ca-certificates curl unzip git util-linux procps file bash \
+        nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin \
         libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
         libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
         fonts-dejavu fonts-liberation2 fonts-noto-core fonts-crosextra-carlito fonts-crosextra-caladea \
@@ -54,6 +69,21 @@ FROM scratch AS lock-file
 COPY --from=lock /srv/clouddrive/composer.lock /composer.lock
 
 FROM base AS image
+
+# The converter's own identity (no home, no shell, member of no other group) and the runner that switches to it:
+# readable and executable by www-data only, with cap_setuid and cap_setgid PERMITTED only (raised by the runner for
+# the switch alone, so a container that drops them still starts it, without switching). www-data joins the
+# converter's group: the job directories belong to both (mode 2770), the worker's own files stay out of reach.
+ARG CONVERTER_UID=10001
+ARG CONVERTER_GID=10001
+COPY --from=converter-runner /clouddrive-converter-run /usr/local/libexec/clouddrive/clouddrive-converter-run
+RUN groupadd --system --gid ${CONVERTER_GID} clouddrive-converter \
+    && useradd --system --uid ${CONVERTER_UID} --gid ${CONVERTER_GID} --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin clouddrive-converter \
+    && usermod --append --groups clouddrive-converter www-data \
+    && chown root:www-data /usr/local/libexec/clouddrive/clouddrive-converter-run \
+    && chmod 0750 /usr/local/libexec/clouddrive/clouddrive-converter-run \
+    && setcap cap_setuid,cap_setgid=p /usr/local/libexec/clouddrive/clouddrive-converter-run
 
 # dependencies first (layer cache): exactly the committed lock; the released client and Core come from Packagist (no
 # path repositories here)

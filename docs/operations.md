@@ -75,6 +75,24 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**After 1.0.2** (no schema change; security fix, a host step for the workers): the Office converter runs as its own uid
+and a job that crashes its worker goes to `drive_failed` after `jobs.maxDeliveries` deliveries (sections Converter
+isolation and Poison messages below). **Host step:** the container of the `drive_render` worker (the only process that
+converts: a web request never runs LibreOffice) keeps `SETUID` and `SETGID` in its capability bounding set and runs without no_new_privs (`allowPrivilegeEscalation` not `false`). A
+deployment that drops ALL capabilities adds the two back for that container only:
+
+```yaml
+securityContext:
+  allowPrivilegeEscalation: true          # file capabilities of the runner; no setuid binary is involved
+  capabilities:
+    drop: ["ALL"]
+    add: ["SETUID", "SETGID"]
+```
+
+Without them the converter still runs (`isolation` `auto`) but as the worker's uid, and the issues log gets a warning
+once per process; `isolation: 'converterUid'` makes every conversion fail instead. No step for the queue: rows written
+before it count their deliveries from their first fetch by the new code.
+
 **0.5.2** (no schema change, no host step): `app:drive:maintain` also sweeps abandoned PENDING blobs
 (`DriveMaintenanceService::sweepAbandonedPendingBlobs()`). A completed upload is PENDING until its file is written;
 when the write never happens (F5 or a server copy, F7, G6, K15, a space transfer, answered with a conflict such as a
@@ -311,7 +329,68 @@ The list is `config/system/workers.yaml` (Core's schema; the kernel points Core 
 `drive_render` (1), `drive_transfer` (1), loop `drive-maintain` (900 s). Consumer command:
 `php app/bin/console messenger:consume <transport> --no-debug --limit=<limit> --time-limit=3600
 --memory-limit=<memoryLimit>`. Fixed replicas (no queue-length scaler for a Doctrine transport). `drive_ingest_bulk`
-has no routing line: a bulk ingest is stamped to it at dispatch. Failed messages land in `drive_failed`.
+has no routing line: a bulk ingest is stamped to it at dispatch. Failed messages land in `drive_failed`, and so does a
+job that took its worker down more than `jobs.maxDeliveries` times (Poison messages). The `drive_render` container
+needs `SETUID` / `SETGID` for the converter uid (Converter isolation).
+
+## Converter isolation
+
+LibreOffice (the Office renditions, `drive_render`) opens foreign files; an exploit inside it must not reach the
+worker. The image runs it through the runner `/usr/local/libexec/clouddrive/clouddrive-converter-run`
+(`docker/converter-runner`, `DriveConverterIsolationService`):
+
+- **Converter uid** (`clouddrive-converter`, uid and gid 10001; build args `CONVERTER_UID` / `CONVERTER_GID`): the
+  runner holds `cap_setuid,cap_setgid` as file capabilities, permitted only, executable by `www-data` alone; it raises
+  them for the switch to that one identity (compiled in, never an argument), then drops every capability before the
+  converter starts. The converter cannot read the worker's `/proc/<pid>/environ` (database and storage credentials),
+  trace or signal the worker, or read its files that are not world-readable. The job directory (below the temp
+  directory) belongs to `www-data` and the group `clouddrive-converter` (mode 2770; `www-data` is a member, the
+  converter is a member of no other group); a crashed job's directory is unreadable to the next job only because it is
+  removed, so conversions of one container run one after another (lock file `clouddrive-converter.lock` in the temp
+  directory).
+- **Every process of the job ends with it:** the converter starts in a session of its own (setsid) with
+  no_new_privs and the parent-death signal; the runner is its child subreaper, so a child that left the session or
+  double-forked still becomes the runner's child and is killed when the converter ends or the timeout hits. After
+  every run, `clouddrive-converter-run sweep <job dir>` (as the converter uid) kills every process of that uid in the
+  container and fails the conversion (UNAVAILABLE) when one survives. Then every process of the worker's uid whose
+  working directory or `HOME` / `TMPDIR` lies in the job directory is killed as well.
+- **Clean environment:** only `PATH`, `HOME`, `TMPDIR` and `LANG` reach the converter (Core's `IsolatedProcess`, and
+  the runner rebuilds the environment from those four again).
+
+Settings (`officeRenditions` of `CloudDrive.Server.settings`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `isolation` | `auto` | `auto`: the converter uid when the runner can switch (its `probe`, once per process), else the worker's uid inside the runner and a warning in the issues log once per process; `converterUid`: the converter uid or no conversion (UNAVAILABLE); `sameUid`: never switch |
+| `converterRunnerBinary` | the image's path | `null`: no runner, the converter starts directly (a kernel of your own without the image) |
+| `commandPrefix` | `[]` | the host's own wrapper; with one the runner never switches (it runs around the wrapper with the worker's uid) |
+
+What a container needs for the converter uid: `SETUID` and `SETGID` in the bounding set (Docker's default set has
+them; a Kubernetes manifest with `drop: ["ALL"]` adds them back, Rollout / Upgrade › After 1.0.2) and no no_new_privs
+(`allowPrivilegeEscalation: false` and Docker's `no-new-privileges` turn file capabilities off). Check a container:
+
+```bash
+/usr/local/libexec/clouddrive/clouddrive-converter-run probe   # "uid=10001 gid=10001", exit 0; exit 3 = no switch here
+```
+
+Isolation levels (`DriveConverterRun::ISOLATION_LEVELS`, in the failure log of a conversion): `CONVERTER_UID`;
+`SAME_UID_RUNNER` (no capabilities: own session, subreaper, clean environment, but an exploit can still read the
+worker's `/proc/<pid>/environ` and trace the worker); `SAME_UID` (no runner: only the leftovers that still point into
+the job directory are found). Network isolation stays the host's: the `drive_render` worker needs no network but the
+database and the bucket.
+
+## Poison messages
+
+A handler that takes its worker down (out of memory, a segfault, a kill) is never a failed attempt for Messenger: the
+row stays delivered and comes back after `redeliver_timeout` (3600 s), forever. The `drive-doctrine://` transports
+(`DriveDoctrineConnection`, `DriveDoctrineTransport`) count every fetch in the row's headers
+(`X-Drive-Delivery-Count`, written in the transaction that marks the row delivered, before any handler runs). A row
+fetched more often than `jobs.maxDeliveries` (default 5; 0 = never) of `CloudDrive.Server.settings` is not handed out
+again: it moves to `drive_failed` like a failed message (`SentToFailureTransportStamp` of its transport, the error
+`DriveMessageDeliveryLimitExceededException` in an `ErrorDetailsStamp`), and the issues log gets an error naming the
+message class, queue, row id and count. `messenger:failed:show` / `messenger:failed:retry` work as for any failed
+message; a retry is a new row with its own count. No schema change: the count lives in the JSON headers, and a row
+without it counts from 0. A job's normal retries (an exception) are new rows too; the count only catches crashes.
 
 ## Who calls the service (all inside the cluster)
 

@@ -49,4 +49,16 @@ class ImageConfigTest extends TestCase
         $this->assertMatchesRegularExpression('/^ARG APP_RELEASE=dev$/m', $dockerfile);
         $this->assertMatchesRegularExpression('/^ENV APP_RELEASE=\$\{APP_RELEASE\}$/m', $dockerfile);
     }
+
+    public function testTheConverterRunsAsItsOwnUid(): void
+    {
+        $dockerfile = (string)file_get_contents(static::DOCKER_DIRECTORY . '/../Dockerfile');
+        $this->assertMatchesRegularExpression('/-DCONVERTER_UID=\$\{CONVERTER_UID\} -DCONVERTER_GID=\$\{CONVERTER_GID\}/', $dockerfile, 'the identity is compiled in, never an argument');
+        $this->assertMatchesRegularExpression('/setcap cap_setuid,cap_setgid=p \/usr\/local\/libexec\/clouddrive\/clouddrive-converter-run/', $dockerfile, 'permitted only: a container that drops them still starts the runner');
+        $this->assertMatchesRegularExpression('/chmod 0750 \/usr\/local\/libexec\/clouddrive\/clouddrive-converter-run/', $dockerfile, 'only www-data may run it');
+        $this->assertMatchesRegularExpression('/usermod --append --groups clouddrive-converter www-data/', $dockerfile);
+        $runnerSource = (string)file_get_contents(static::DOCKER_DIRECTORY . '/converter-runner/clouddrive-converter-run.c');
+        $this->assertStringContainsString('PR_SET_CHILD_SUBREAPER', $runnerSource);
+        $this->assertStringContainsString('kill(-1, SIGKILL)', $runnerSource);
+    }
 }

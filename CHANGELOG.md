@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+- fix(security): the Office converter (LibreOffice, `drive_render`) no longer runs as the worker's uid. Before, a
+  converter exploit through a crafted upload could read the worker's `/proc/<pid>/environ` (database and storage
+  credentials) and other jobs' working directories, and a child that called `setsid()` outlived `timeout -k`. The image
+  now ships the runner `/usr/local/libexec/clouddrive/clouddrive-converter-run` (`docker/converter-runner`, C, file
+  capabilities `cap_setuid,cap_setgid` permitted only, executable by `www-data` alone) and the user
+  `clouddrive-converter` (uid / gid 10001, build args `CONVERTER_UID` / `CONVERTER_GID`; `www-data` joins its group):
+  the runner switches to that one compiled-in identity, drops every capability, starts the converter in a session of
+  its own with no_new_privs, the parent-death signal and only `PATH`, `HOME`, `TMPDIR`, `LANG`, kills every descendant
+  as their child subreaper, and after each job `sweep` kills every process of the converter uid and checks that none is
+  left; job directories are mode 2770 for the converter's group, and conversions of one container run one after another
+  (`DriveConverterIsolationService`, `DriveConverterRun`, `DriveConverterIdentity`). New settings of
+  `officeRenditions`: `isolation` (`auto` default, `converterUid`, `sameUid`) and `converterRunnerBinary`. Without the
+  capabilities, `auto` runs the converter as the worker's uid inside the runner (own session, subreaper, clean
+  environment, leftovers killed) and logs a warning once per process; then an exploit can still read the worker's
+  environment. `DriveOfficeRenditionsService::createConvertProcess()` is deprecated (the render uses
+  `DriveConverterIsolationService::runConverter()`).
+  **Host step:** the `drive_render` worker's container keeps `SETUID` and `SETGID` in its capability bounding set and
+  runs without no_new_privs. Docker's default set has them; a Kubernetes `securityContext` that drops ALL adds them back
+  for that container (`capabilities: { drop: ["ALL"], add: ["SETUID", "SETGID"] }`, `allowPrivilegeEscalation`
+  not `false`). Check with `clouddrive-converter-run probe` in the container (exit 0, `uid=10001 gid=10001`).
+  A kernel of your own without the image: build the runner from `docker/converter-runner` the same way, or set
+  `isolation` knowingly (docs/operations.md › Converter isolation). A host `commandPrefix` keeps working; with one the
+  runner never switches the uid itself.
+- fix(security): a job whose handler takes its worker down (out of memory, a segfault, a kill) no longer comes back
+  every `redeliver_timeout` forever. The `drive-doctrine://` transports count every delivery of a queue row in its
+  JSON headers (`X-Drive-Delivery-Count`, written in the fetch's transaction, before the handler runs;
+  `DriveDoctrineConnection`, `DriveDoctrineTransport`, `DriveDeliveryCountStamp`); a row delivered more than
+  `jobs.maxDeliveries` times (new setting of `CloudDrive.Server.settings`, default 5, 0 = off) moves to `drive_failed`
+  with `SentToFailureTransportStamp` and an `ErrorDetailsStamp` (`DriveMessageDeliveryLimitExceededException`), so
+  `messenger:failed:show` / `retry` work, and the issues log gets an error. No schema change: rows written before count
+  from their first fetch by the new code. A host whose mounted `settings.php` lacks `jobs` gets the default 5.
+
 ## 1.0.2
 
 - fix(working copies): the change feed of a working copy (I11) answered the id of the newest change event it read as

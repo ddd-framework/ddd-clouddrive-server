@@ -61,6 +61,13 @@ return [
     // behind them. Switch on only together with that transport and its consumer (a stamp for a transport that does
     // not exist fails the dispatch); off, every ingest takes the message's routing.
     'bulkIngestTransport' => true,
+    // the job queue (drive-doctrine:// transports): a job whose handler takes the worker down (out of memory, a
+    // segfault, a kill) is never counted as a failed attempt by Messenger and comes back after redeliver_timeout;
+    // every fetch counts it, and a job handed out more than maxDeliveries times goes to `drive_failed` with an error
+    // in the issues log (docs/operations.md › Poison messages); 0 = never
+    'jobs' => [
+        'maxDeliveries' => 5,
+    ],
     // the malware scanner of the ingest, by name (DriveMalwareScanner::getScannerName(), or its class): 'clamscan'
     // (the module's, a process per file, settings below), 'clamd' (the module's, a running clamd, streamed; block
     // `clamd`) or a host's own scanner. Fails closed: an unknown or empty name, a scanner that
@@ -120,9 +127,18 @@ return [
         'maxPages' => 300,
         // the LibreOffice binary: a plain name on /usr/local/bin:/usr/bin:/bin or an absolute path
         'binary' => 'soffice',
-        // words put before the binary, each a separate word (never a shell string), for an image that can switch the
-        // uid or wrap the process, e.g. ['setpriv', '--reuid=65534', '--regid=65534', '--clear-groups', '--'];
-        // empty = the converter runs with the worker's uid (it can then read /proc/<worker pid>/environ)
+        // how the converter is kept away from the worker (docs/operations.md › Converter isolation):
+        // 'auto' = as the converter uid when the image's runner can switch to it (SETUID / SETGID in the container's
+        //          bounding set, no no_new_privs), else as the worker's uid inside the runner, with a warning in the
+        //          issues log once per process;
+        // 'converterUid' = only as the converter uid: without it every conversion fails (UNAVAILABLE);
+        // 'sameUid' = never switch (the runner still gives a session of its own, a clean environment and kills
+        //          every process the converter left)
+        'isolation' => 'auto',
+        // the runner of the image (docker/converter-runner); null = none (the converter is started directly)
+        'converterRunnerBinary' => '/usr/local/libexec/clouddrive/clouddrive-converter-run',
+        // words put before the binary, each a separate word (never a shell string): the host's own wrapper; with one
+        // the runner never switches the uid (the wrapper may), it runs around the wrapper with the worker's uid
         'commandPrefix' => [],
         // the converter's address space cap in bytes (prlimit --as, when installed); LibreOffice reserves far more
         // than it uses, so not below 4 GiB; null = no cap
