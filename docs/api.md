@@ -589,9 +589,9 @@ folder's recursive subtree (no counter is kept for it).
 | Upload parts | part 16 MiB (≥ 5 MiB), single PUT ≤ 16 MiB, ≤ 10 000 parts |
 | Path depth, name | ≤ 64, ≤ 255 chars; no control, text-direction or invisible character in a new or changed name (4.14) |
 | Quota, largest file, versions, trash | per space kind (`CloudDrive.Server.spaceKinds`), per-space override |
-| Request body (from 1.1.0) | ≤ 1 MiB; ≤ 64 MiB on the four PUT byte routes (upload content and parts, working-copy blob content and parts); a `Content-Length` is required (no chunked body), JSON or bytes only |
+| Request body (from 2.0.0) | ≤ 1 MiB; ≤ 64 MiB on the four PUT byte routes (upload content and parts, working-copy blob content and parts); a `Content-Length` is required (no chunked body), JSON or bytes only |
 
-**Refusals of the web gateway (from 1.1.0).** They come before any body byte is read and before the route runs, so a
+**Refusals of the web gateway (from 2.0.0).** They come before any body byte is read and before the route runs, so a
 caller sees them on every route; each closes the connection.
 
 | Status | When | Caller does |

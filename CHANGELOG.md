@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-Single-tenant hardening. One additive schema step (schema `drive_control`), no data move; **a new database role and
+Single-tenant hardening, released as **2.0.0** (breaking: the new control store role is a required deploy step, and
+`messenger:failed:retry` no longer runs drive jobs). One additive schema step (schema `drive_control`), no data move; **a new database role and
 secret for the control store** (`PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD`, required outside dev and test stages);
 host steps below.
 
@@ -14,15 +15,18 @@ host steps below.
   from the queues of its class (`DriveQueueJsonCodec::QUEUE_NAMES_BY_MESSAGE_CLASS`; `queue_name` is not signed). No PHP
   unserialization in a consumer. A refused row goes to `drive_failed` with `X-Drive-Refusal` (`DECODE_REFUSED`,
   `LEGACY_FORMAT`, `OVERSIZED`, `REPLAYED`, `REPEATED_WORKER_DEATH`) and is never deleted.
-  **Behaviour change:** a 1.0.x row is refused by a 1.1.0 consumer (`LEGACY_FORMAT`) until
-  `app:drive:queue:resign --convertLegacyRows` converts it; a 1.0.x consumer deletes a 1.1.0 row it reads (rollback:
+  **Behaviour change:** a 1.0.x row is refused by a 2.0.0 consumer (`LEGACY_FORMAT`) until
+  `app:drive:queue:resign --convertLegacyRows` converts it; a 1.0.x consumer deletes a 2.0.0 row it reads (rollback:
   docs/operations.md › Rollout / Upgrade › Rollback to 1.0.3).
 - feat(queue): control store `drive_control` (`DriveControlStoreService`: leases, deaths per `originUuid`, replay
   ledger, kills, heartbeats) on its own connection (3 s connect timeout, 10 s statement timeout) **with a role of its
   own** (`PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD`; `_HOST` / `_PORT` / `_DATABASE` optional). Before anything is
   consumed, the store checks that the application roles cannot write it (no superuser, no member of the control role,
-  not the schema's owner, no INSERT / UPDATE / DELETE / TRUNCATE / TRIGGER on its tables:
-  `DriveControlStoreService::findTrustBoundaryViolation()`); otherwise the consumers fetch nothing. Shared credentials
+  not the schema's or a table's owner, no CREATE on the schema, no INSERT / UPDATE / DELETE / TRUNCATE / REFERENCES /
+  TRIGGER on its tables and no column right on them, checked for every role the application role can act as, `SET
+  ROLE` without INHERIT included: `DriveControlStoreService::findTrustBoundaryViolation()`); otherwise the consumers
+  fetch nothing. The control connection runs with `search_path` `pg_catalog, pg_temp` and names built-ins as
+  `pg_catalog.*` (no overload another role planted runs as the control role). Shared credentials
   only in a stage of `controlStore.sharedCredentialsStages` (default dev, test, local; never `prod…`), with a warning.
   Attach and completion of one message uuid are serialised (a copy never runs after its original); an ack or reject
   records its outcome in the ledger **before** it deletes the row (a control store that fails there keeps the row:
@@ -35,8 +39,9 @@ host steps below.
 - feat(queue): `app:drive:queue:supervise <transport>` runs `messenger:consume` as its child with phase deadlines
   (FETCH / HANDLE / ACK, `queue.*DeadlineSeconds`), kill records, heartbeats (the deadline loop does no database I/O: a
   kill goes to the consumer's control event file first, `DriveQueueControlEventFile`, then a control agent child,
-  `--controlAgent`, applies it; the next child applies what is pending before it counts deaths, so a kill in ACK is
-  never a death; a stalled agent is replaced after 30 s), restart backoff and a scratch `TMPDIR` emptied after every
+  `--controlAgent`, applies it; the next child applies what is pending before it counts deaths, and a death the reaper
+  recorded before the event arrived is corrected (ACK_KILLED, the count lowered, once); a stalled agent is replaced
+  after 30 s), restart backoff and a scratch `TMPDIR` emptied after every
   job (a conversion gives the converter group search access to its ancestors); a kill in ACK is no death. The consumer ends before the ack (exit 70) when a handler left a
   transaction open, after-commit work pending or its fail-closed reset failed. **Behaviour change:** a job that runs
   past its queue's handle deadline (`drive_render` 300 s, `drive_ingest` 900 s, bulk and transfer 1800 s) is killed;
@@ -46,15 +51,18 @@ host steps below.
   converts 1.0.x rows in place, `--returnLegacyRows` returns them to their queue for a rollback; rows a consumer holds
   are skipped. Without `--convertLegacyRows` an unsigned row is never signed.
 - feat(queue): `app:drive:queue:retry-failed --id <id>… | --all [--dryRun]` (`DriveQueueRetryFailed`) sends failed
-  drive jobs back to their queue as a new delivery (new uuid, same origin), never a row a consumer refused (except
-  `REPEATED_WORKER_DEATH` by `--id`, its deaths forgotten). **Behaviour change:** `messenger:failed:retry` cannot run a
+  drive jobs back to their queue as a new delivery (new uuid, same origin), only with a one-time authorization the
+  consumer recorded in the control store when it moved the row (`failures`, keyed by the failed uuid; the row's
+  header is never trusted), never a row a consumer refused (except `REPEATED_WORKER_DEATH` by `--id`, its deaths
+  forgotten). **Behaviour change:** `messenger:failed:retry` cannot run a
   drive job (no lease: the consumer refuses it and ends with exit 70, naming the new command).
 - feat(gateway): the web pod admits a call before it reads its body. nginx: limits per source and raw `Authorization`,
   411 for chunked bodies, 415 for form and multipart bodies, 413 above 1 MiB (64 MiB on the four PUT byte routes),
   `auth_request` to a second FPM pool `admit` (`app/gateway/admit.php`, no kernel, 401 or a slot of the pod's slot file,
   else 429 / 503). PHP: `enable_post_data_reading = Off`, `DriveGatewaySubscriber` binds the slot to the FPM child,
   reads the body at 64 KiB/s or faster (408), ends a child whose body does not progress at that rate per 30 s window,
-  measured from outside as the child's socket reads (`rchar` of `/proc/<pid>/io`; a trickle the blocked read never
+  measured from outside as the child's socket reads (`rchar` of `/proc/<pid>/io`; the child named by pid and start
+  time, so a reused pid is never signalled; a trickle the blocked read never
   sees, whatever length it declared; the next admission's reconcile, SIGKILL), frees the slot in the last shutdown
   function; a dead child's spool files are deleted before its slot is freed, and a failed sweep keeps the slot. The
   container's start empties the spool before it writes free slots (`admit.php --init <slots file> <count> <spool>`);
@@ -70,7 +78,7 @@ host steps below.
 - feat(database): the drive's scopes connect with a 3 s timeout (`Base.Database.scopes.DEFAULT.connectTimeoutSeconds`
   of the reference kernel; Core's driver): a silent server or a pooler in PAUSE fails the connect instead of hanging.
 
-**Deploy steps** (docs/operations.md › Rollout / Upgrade › 1.1.0):
+**Deploy steps** (docs/operations.md › Rollout / Upgrade › 2.0.0):
 
 1. Scale every `drive_*` consumer to 0 (the maintenance loop may run on).
 2. **New:** create the control store's role (`CREATE ROLE drive_control LOGIN PASSWORD '…'`, `GRANT CONNECT, CREATE ON

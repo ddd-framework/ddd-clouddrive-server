@@ -33,11 +33,11 @@ use Throwable;
  *   the replay ledger and the maximum age still apply to it);
  * - a row whose MAC verifies under no key is left as it is and counted (a consumer refuses it);
  * - a row of 1.0.x (PHP-serialized, unsigned) is left as it is and counted, unless `--convertLegacyRows` (the one-off
- *   step of the 1.1.0 upgrade): then it is read once through {@see DriveQueueLegacyRowDecoder} (an allow-list of
- *   classes) and written as a signed JSON row, and one that a 1.1.0 consumer had already moved to `drive_failed` as
+ *   step of the 2.0.0 upgrade): then it is read once through {@see DriveQueueLegacyRowDecoder} (an allow-list of
+ *   classes) and written as a signed JSON row, and one that a 2.0.0 consumer had already moved to `drive_failed` as
  *   LEGACY_FORMAT goes back to the queue of its message class. Never by default: an unsigned row proves nothing about
  *   its writer, so a later run (a key rotation) must not sign rows a holder of the database credentials inserted;
- * - `--returnLegacyRows` (a rollback to 1.0.x) only takes the 1.0.x rows a 1.1.0 consumer moved to `drive_failed` as
+ * - `--returnLegacyRows` (a rollback to 1.0.x) only takes the 1.0.x rows a 2.0.0 consumer moved to `drive_failed` as
  *   LEGACY_FORMAT back to the queue of their message class, unchanged (a 1.0.x consumer reads them); signed rows are
  *   left.
  *
@@ -68,7 +68,7 @@ class DriveQueueResign extends Command
     {
         $this
             ->addOption('dryRun', null, InputOption::VALUE_NONE, 'Count what would change, change nothing')
-            ->addOption(self::OPTION_CONVERT_LEGACY_ROWS, null, InputOption::VALUE_NONE, 'Also convert 1.0.x rows to signed rows (once, at the upgrade to 1.1.0)')
+            ->addOption(self::OPTION_CONVERT_LEGACY_ROWS, null, InputOption::VALUE_NONE, 'Also convert 1.0.x rows to signed rows (once, at the upgrade to 2.0.0)')
             ->addOption(self::OPTION_RETURN_LEGACY_ROWS, null, InputOption::VALUE_NONE, 'Only take 1.0.x rows refused as LEGACY_FORMAT back to their queue, unchanged (rollback to 1.0.x)');
     }
 

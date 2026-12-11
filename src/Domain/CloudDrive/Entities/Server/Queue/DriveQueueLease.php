@@ -14,7 +14,7 @@ use DDD\Domain\Base\Entities\ValueObject;
  */
 class DriveQueueLease extends ValueObject
 {
-    /** The tenant of a single-tenant deployment (1.1.0 has no other) */
+    /** The tenant of a single-tenant deployment (2.0.0 has no other) */
     public const string DEFAULT_TENANT_ID = 'default';
 
     public const string OUTCOME_ACKED = 'ACKED';

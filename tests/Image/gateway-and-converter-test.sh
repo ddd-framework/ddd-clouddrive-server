@@ -1,6 +1,6 @@
 #!/bin/bash
 # The image's web gateway and converter limits against the shipped nginx, FPM and PHP configuration (H-D4, H-D5, H-D6,
-# S-D2 spool part, R-D3 of the drive's 1.1.0 hardening; docs/operations.md › Web gateway, Converter isolation).
+# S-D2 spool part, R-D3 of the drive's 2.0.0 hardening; docs/operations.md › Web gateway, Converter isolation).
 # Gated: runs only with DDD_CLOUDDRIVE_SERVER_IMAGE_TEST=1 and an image tag (default clouddrive-server:test, built
 # from this checkout). Starts its own container (project name below) without a database: every admitted request that
 # reaches the application after its body fails fast on the database (connection refused), which is all the gateway

@@ -3,7 +3,7 @@
 # image (dev: the synced checkout on the workspace image), labels `app: clouddrive-server, role: worker`, with the
 # service's environment (drive-env), never the application's.
 #
-# consumers — from 1.1.0 `php app/bin/console app:drive:queue:supervise <transport> --limit=<limit> --timeLimit=3600
+# consumers — from 2.0.0 `php app/bin/console app:drive:queue:supervise <transport> --limit=<limit> --timeLimit=3600
 #   --memoryLimit=<memoryLimit>` (drive_render also `--scratchRoot=<scratchDir>`): the supervisor runs
 #   `messenger:consume <transport> --no-debug` as its child with phase deadlines and restarts it (docs/operations.md ›
 #   Job queue). The transports are Doctrine transports in the service's database

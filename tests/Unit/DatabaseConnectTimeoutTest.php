@@ -12,7 +12,7 @@ use PHPUnit\Framework\TestCase;
 use Throwable;
 
 /**
- * H-D3 (1.1.0): a database that accepts the TCP connection and never answers (a silent listener; what a pooler in
+ * H-D3 (2.0.0): a database that accepts the TCP connection and never answers (a silent listener; what a pooler in
  * PAUSE or a hung server looks like to the client) fails the connect within the 3 s connect timeout — for the default
  * scope (`Base.Database.scopes.DEFAULT.connectTimeoutSeconds` of the shipped config, through Core's driver) and for the
  * control store's own connection — instead of libpq's unbounded wait.
