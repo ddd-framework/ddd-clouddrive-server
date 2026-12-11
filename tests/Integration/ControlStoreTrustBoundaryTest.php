@@ -169,7 +169,7 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $this->assertTrue($driveControlStoreService->isAvailable());
         $messageUuid = DriveMessageIdentityStamp::generateUuid();
         $driveQueueLease = $driveControlStoreService->claimLease('hijack-test', 'drive_render', 10);
-        $this->assertTrue($driveControlStoreService->attachMessageToLease($driveQueueLease, '1', $messageUuid, $messageUuid, 60));
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ATTACHED, $driveControlStoreService->attachMessageToLease($driveQueueLease, '1', $messageUuid, $messageUuid, 60));
         $driveControlStoreService->closeLease($driveQueueLease->leaseId, DriveQueueLease::OUTCOME_ACKED, $messageUuid);
         $this->assertTrue($driveControlStoreService->isReplayed($messageUuid));
         $this->assertSame(1, (int)$superuserConnection->fetchOne('SELECT count(*) FROM public.drive_hijack_calls'), 'the control connection never called the overload');

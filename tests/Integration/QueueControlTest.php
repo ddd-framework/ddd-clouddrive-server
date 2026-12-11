@@ -34,6 +34,18 @@ use RuntimeException;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use DDD\Tests\CloudDriveServer\Support\HookedDriveDoctrineTransport;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueRetryFailed;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueDiscardFailed;
+use Symfony\Component\DependencyInjection\ServiceLocator;
+use Symfony\Component\EventDispatcher\EventDispatcher;
+use Symfony\Component\Messenger\EventListener\SendFailedMessageForRetryListener;
+use Symfony\Component\Messenger\EventListener\SendFailedMessageToFailureTransportListener;
+use Symfony\Component\Messenger\EventListener\StopWorkerOnMessageLimitListener;
+use Symfony\Component\Messenger\EventListener\StopWorkerOnTimeLimitListener;
+use Symfony\Component\Messenger\Handler\HandlersLocator;
+use Symfony\Component\Messenger\MessageBus;
+use Symfony\Component\Messenger\Middleware\HandleMessageMiddleware;
+use Symfony\Component\Messenger\Retry\MultiplierRetryStrategy;
+use Symfony\Component\Messenger\Worker;
 use DDD\Tests\CloudDriveServer\Support\InterruptedDriveQueueRetryFailed;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
 use Symfony\Component\Messenger\Stamp\TransportMessageIdStamp;
@@ -386,7 +398,7 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertNotNull($retriedEnvelope->last(DriveQueueReceiptStamp::class)?->leaseId, 'handled under a lease');
         $driveDoctrineTransport->ack($retriedEnvelope);
         $this->assertTrue($this->getDriveControlStoreService()->isReplayed($jobUuid), 'completed: in the ledger');
-        $this->assertFalse($this->getDriveControlStoreService()->hasAgeExemption($jobUuid), 'the age exemption is used up');
+        $this->assertFalse($this->getDriveControlStoreService()->hasAgeExemption($jobUuid, 86400), 'the age exemption is used up');
     }
 
     public function testRetryEligibilityComesFromTheControlStoreNeverFromTheRowsHeader(): void
@@ -561,19 +573,211 @@ class QueueControlTest extends ServerApiTestCase
         $driveDoctrineTransport->ack($retriedEnvelope);
     }
 
+    public function testAFailureGrantsNoAgeExemptionBeforeItsRetry(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(40)));
+        $savedFailedRow = $this->fetchRow($this->failReceivedJob($driveDoctrineTransport, $this->receiveOne($driveDoctrineTransport)));
+        Config::overrideSettingForTest('CloudDrive.Server.settings.queue.maxMessageAgeSeconds', 1);
+        sleep(2);
+        $driveDoctrineTransport = $this->createTransport();
+        // a writer of the queue table puts the saved failed row straight into the work queue: no retry, no exemption
+        $this->insertRow($savedFailedRow['body'], json_decode($savedFailedRow['headers'], true), self::QUEUE_NAME);
+        $this->assertSame(0, $this->handleEveryRowOfQueue($driveDoctrineTransport), 'too old: refused');
+        // the operator's retry opens the window: of the two rows of that uuid exactly one runs
+        $this->assertSame(Command::SUCCESS, (new CommandTester(new DriveQueueRetryFailed()))->execute(['--all' => true]));
+        $this->assertSame(1, $this->handleEveryRowOfQueue($driveDoctrineTransport));
+    }
+
+    public function testTheAgeExemptionEndsWithItsWindowAndThePruneDeletesTheUnfinishedEntry(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(41)));
+        $receivedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $jobUuid = $receivedEnvelope->last(DriveMessageIdentityStamp::class)->uuid;
+        $this->failReceivedJob($driveDoctrineTransport, $receivedEnvelope);
+        $this->assertSame(Command::SUCCESS, (new CommandTester(new DriveQueueRetryFailed()))->execute(['--all' => true]));
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        $this->assertTrue($driveControlStoreService->hasAgeExemption($jobUuid, 60), 'retried just now');
+        $this->getControlConnection()->executeStatement("UPDATE drive_control.failures SET retried_at = now() - interval '2 minutes' WHERE failed_uuid = ?", [$jobUuid]);
+        $this->assertFalse($driveControlStoreService->hasAgeExemption($jobUuid, 60), 'the window from the retry is over');
+        $driveControlStoreService->pruneOldRecords(86400, 60);
+        $this->assertSame(0, (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.failures WHERE failed_uuid = ?', [$jobUuid]), 'an unfinished entry goes after its window');
+    }
+
+    public function testTheDeathsOfAQuarantinedJobStayWhileItsFailureIsOpenAndADiscardWritesItsUuidIntoTheLedger(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(43)));
+        for ($deathIndex = 0; $deathIndex < 3; $deathIndex++) {
+            $envelope = $this->receiveOne($driveDoctrineTransport);
+            $this->getDriveControlStoreService()->recordDeathOfLease($envelope->last(DriveQueueReceiptStamp::class)->leaseId);
+            $this->simulateWorkerCrash();
+        }
+        $identity = $envelope->last(DriveMessageIdentityStamp::class);
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+        $failedRowId = (string)$this->getDatabaseConnection()->fetchOne('SELECT id FROM messenger_messages WHERE queue_name = ?', [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]);
+        $savedFailedRow = $this->fetchRow($failedRowId);
+        $this->getControlConnection()->executeStatement("UPDATE drive_control.deaths SET last_death_at = now() - interval '30 days'");
+        $this->getDriveControlStoreService()->pruneOldRecords(86400, 86400);
+        $this->assertSame(3, $this->getDriveControlStoreService()->countDeaths(self::QUEUE_NAME, $identity->originUuid), 'kept while the quarantine is open');
+        // a copy put back without --id still meets its count
+        $this->insertRow($savedFailedRow['body'], json_decode($savedFailedRow['headers'], true), self::QUEUE_NAME);
+        $this->assertSame(0, $this->handleEveryRowOfQueue($driveDoctrineTransport));
+
+        $commandTester = new CommandTester(new DriveQueueDiscardFailed());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--all' => true]));
+        $this->assertStringContainsString('2 discarded (uuid in the ledger)', $commandTester->getDisplay());
+        $this->assertSame(0, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($identity->uuid), 'discarded: in the ledger');
+        $this->assertNull($this->getDriveControlStoreService()->findRetryableFailure($identity->uuid, true), 'no retry left');
+        $this->getDriveControlStoreService()->pruneOldRecords(86400, 86400);
+        $this->assertSame(0, $this->getDriveControlStoreService()->countDeaths(self::QUEUE_NAME, $identity->originUuid), 'pruned once the failure is closed');
+        // a copy of the discarded job is REPLAYED
+        $this->insertRow($savedFailedRow['body'], json_decode($savedFailedRow['headers'], true), self::QUEUE_NAME);
+        $this->assertSame(0, $this->handleEveryRowOfQueue($driveDoctrineTransport));
+    }
+
+    public function testAnExpiredLeaseOfTheSameRowIsReapedAsADeathWhileALiveOneLeavesTheRowUnhandled(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(42)));
+        $firstEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $firstLeaseId = $firstEnvelope->last(DriveQueueReceiptStamp::class)->leaseId;
+        $originUuid = $firstEnvelope->last(DriveMessageIdentityStamp::class)->originUuid;
+        // the consumer's pod is gone; the row comes back while its lease is still within the deadline
+        $this->simulateWorkerCrash();
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'held by a live lease: left unhandled');
+        $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME), 'never refused');
+        $this->assertSame(0, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+        $this->assertNull($this->fetchLeaseOutcome($firstLeaseId), 'the holder stays open');
+        // past its deadline (no reaper ran: the new pod has another consumer id)
+        $this->getControlConnection()->executeStatement("UPDATE drive_control.leases SET deadline = now() - interval '1 second' WHERE lease_id = ?", [$firstLeaseId]);
+        $this->simulateWorkerCrash();
+        $secondEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $this->assertSame(DriveQueueLease::OUTCOME_DIED, $this->fetchLeaseOutcome($firstLeaseId), 'reaped on the spot');
+        $this->assertSame(1, $this->getDriveControlStoreService()->countDeaths(self::QUEUE_NAME, $originUuid));
+        $driveDoctrineTransport->ack($secondEnvelope);
+        $this->assertSame(0, $this->countRowsOfQueue(self::QUEUE_NAME));
+    }
+
+    public function testAFailureThatCannotBeRecordedMovesNothing(): void
+    {
+        // the handler's failure send: throws, nothing written to drive_failed
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(44)));
+        $receivedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $this->getControlConnection()->executeStatement('ALTER TABLE drive_control.failures RENAME TO failures_away');
+        try {
+            try {
+                $this->failReceivedJob($driveDoctrineTransport, $receivedEnvelope);
+                $this->fail('the failure send must throw');
+            } catch (Throwable) {
+            }
+            $this->assertSame(0, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+            $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME), 'the original stays');
+        } finally {
+            $this->getDriveControlStoreService()->resetConnection();
+            $this->getControlConnection()->executeStatement('ALTER TABLE drive_control.failures_away RENAME TO failures');
+            $this->getDriveControlStoreService()->forgetAvailability();
+        }
+        $this->getDatabaseConnection()->executeStatement('DELETE FROM messenger_messages');
+        // a quarantine whose failure cannot be recorded: the row is released, not moved
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(47)));
+        for ($deathIndex = 0; $deathIndex < 3; $deathIndex++) {
+            $envelope = $this->receiveOne($driveDoctrineTransport);
+            $this->getDriveControlStoreService()->recordDeathOfLease($envelope->last(DriveQueueReceiptStamp::class)->leaseId);
+            $this->simulateWorkerCrash();
+        }
+        $this->getControlConnection()->executeStatement('ALTER TABLE drive_control.failures RENAME TO failures_away');
+        try {
+            $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+            $this->assertSame(0, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), 'not moved without its entry');
+            $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME));
+        } finally {
+            $this->getDriveControlStoreService()->resetConnection();
+            $this->getControlConnection()->executeStatement('ALTER TABLE drive_control.failures_away RENAME TO failures');
+            $this->getDriveControlStoreService()->forgetAvailability();
+        }
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'with its entry it is quarantined');
+        $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+        $this->assertSame(1, (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.failures'));
+    }
+
+    public function testTheFailedQueueHandsOutNoJob(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(45)));
+        $this->failReceivedJob($driveDoctrineTransport, $this->receiveOne($driveDoctrineTransport));
+        $this->assertSame([], $this->receiveAll($this->createTransport(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME)));
+        $this->assertSame(0, (int)$this->getDatabaseConnection()->fetchOne('SELECT count(*) FROM messenger_messages WHERE delivered_at IS NOT NULL'), 'not even fetched');
+    }
+
+    public function testTheRealWorkerAcknowledgesASymfonyRetrySoTheRetriedUuidIsInTheLedger(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $failedTransport = $this->createTransport(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME);
+        $isHandlerFailing = true;
+        $handledVersionIds = [];
+        $messageBus = new MessageBus([new HandleMessageMiddleware(new HandlersLocator([
+            DriveOfficeRenditionMessage::class => [static function (DriveOfficeRenditionMessage $driveOfficeRenditionMessage) use (&$isHandlerFailing, &$handledVersionIds): void {
+                if ($isHandlerFailing) {
+                    throw new RuntimeException('the handler fails');
+                }
+                $handledVersionIds[] = $driveOfficeRenditionMessage->driveFileVersionId;
+            }],
+        ]))]);
+        $eventDispatcher = new EventDispatcher();
+        $eventDispatcher->addSubscriber(new SendFailedMessageForRetryListener(
+            new ServiceLocator([self::QUEUE_NAME => static fn () => $driveDoctrineTransport]),
+            new ServiceLocator([self::QUEUE_NAME => static fn () => new MultiplierRetryStrategy(1, 0)])
+        ));
+        $eventDispatcher->addSubscriber(new SendFailedMessageToFailureTransportListener(new ServiceLocator([self::QUEUE_NAME => static fn () => $failedTransport])));
+        $runWorkerForOneMessage = function () use ($driveDoctrineTransport, $messageBus, $eventDispatcher): void {
+            $stopOnMessageLimitListener = new StopWorkerOnMessageLimitListener(1);
+            $stopOnTimeLimitListener = new StopWorkerOnTimeLimitListener(10);
+            $eventDispatcher->addSubscriber($stopOnMessageLimitListener);
+            $eventDispatcher->addSubscriber($stopOnTimeLimitListener);
+            (new Worker([self::QUEUE_NAME => $driveDoctrineTransport], $messageBus, $eventDispatcher))->run(['sleep' => 100000]);
+            $eventDispatcher->removeSubscriber($stopOnMessageLimitListener);
+            $eventDispatcher->removeSubscriber($stopOnTimeLimitListener);
+        };
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(46)));
+        $firstUuid = $this->decodeRow($this->getDatabaseConnection()->fetchAssociative('SELECT body, headers FROM messenger_messages'))->last(DriveMessageIdentityStamp::class)->uuid;
+
+        // the first failure: Symfony retries (a new row) and the worker acknowledges the first delivery
+        $runWorkerForOneMessage();
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($firstUuid), 'the retried uuid is in the ledger');
+        $retryRow = $this->getDatabaseConnection()->fetchAssociative('SELECT body, headers FROM messenger_messages WHERE queue_name = ?', [self::QUEUE_NAME]);
+        $retryUuid = $this->decodeRow($retryRow)->last(DriveMessageIdentityStamp::class)->uuid;
+        $this->assertNotSame($firstUuid, $retryUuid);
+        // the second failure: retries spent, to drive_failed with that uuid, rejected without a ledger entry
+        $runWorkerForOneMessage();
+        $failedRow = $this->getDatabaseConnection()->fetchAssociative('SELECT body, headers FROM messenger_messages WHERE queue_name = ?', [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]);
+        $this->assertSame($retryUuid, $this->decodeRow($failedRow)->last(DriveMessageIdentityStamp::class)->uuid);
+        $this->assertFalse($this->getDriveControlStoreService()->isReplayed($retryUuid));
+        // fixed: the retry runs it once
+        $isHandlerFailing = false;
+        $this->assertSame(Command::SUCCESS, (new CommandTester(new DriveQueueRetryFailed()))->execute(['--all' => true]));
+        $runWorkerForOneMessage();
+        $this->assertSame([46], $handledVersionIds);
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($retryUuid));
+        $this->assertSame(0, (int)$this->getDatabaseConnection()->fetchOne('SELECT count(*) FROM messenger_messages'));
+    }
+
     public function testACopyCheckedWhileTheOriginalIsHandledCannotAttachAfterItsCompletion(): void
     {
         $driveControlStoreService = $this->getDriveControlStoreService();
         $messageUuid = DriveMessageIdentityStamp::generateUuid();
         $originalLease = $driveControlStoreService->claimLease('consumer-a', self::QUEUE_NAME, 10);
-        $this->assertTrue($driveControlStoreService->attachMessageToLease($originalLease, '1', $messageUuid, $messageUuid, 60));
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ATTACHED, $driveControlStoreService->attachMessageToLease($originalLease, '1', $messageUuid, $messageUuid, 60));
         // consumer B fetched a copy and passed its ledger check while A was still handling the original ...
         $copyLease = $driveControlStoreService->claimLease('consumer-b', self::QUEUE_NAME, 10);
         $this->assertFalse($driveControlStoreService->isReplayed($messageUuid));
         // ... then A completes ...
         $driveControlStoreService->closeLease($originalLease->leaseId, DriveQueueLease::OUTCOME_ACKED, $messageUuid);
         // ... and B's attach sees the completion: the copy is never handled
-        $this->assertFalse($driveControlStoreService->attachMessageToLease($copyLease, '2', $messageUuid, $messageUuid, 60));
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_REPLAYED, $driveControlStoreService->attachMessageToLease($copyLease, '2', $messageUuid, $messageUuid, 60));
     }
 
     protected function createTransport(string $queueName = self::QUEUE_NAME): DriveDoctrineTransport

@@ -11,9 +11,11 @@ use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveFailedQueueCommandRefusedException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveMessageDeliveryLimitExceededException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueDiscardFailed;
 use Doctrine\DBAL\Exception as DBALException;
 use Doctrine\DBAL\Exception\RetryableException;
 use Psr\Log\LogLevel;
@@ -65,6 +67,8 @@ class DriveDoctrineTransport extends DoctrineTransport
         DelayStamp::class,
     ];
 
+    protected bool $isFailedQueueConsumeRefusalLogged = false;
+
     public function __construct(
         protected DriveDoctrineConnection $driveDoctrineConnection,
         protected SerializerInterface $driveSerializer,
@@ -83,6 +87,12 @@ class DriveDoctrineTransport extends DoctrineTransport
     {
         $queueName = $this->driveDoctrineConnection->getQueueName();
         $isFailedQueue = $queueName === $this->failedQueueName;
+        if ($isFailedQueue) {
+            // drive_failed is never consumed (`messenger:consume drive_failed` or `--all`): a row there would run
+            // without a lease, so without replay, age or death check; failed jobs go back by app:drive:queue:retry-failed
+            $this->logFailedQueueConsumeRefusedOnce();
+            return [];
+        }
         $driveQueueSettings = $this->getDriveQueueSettings();
         $driveQueueConsumerService = $this->getDriveQueueConsumerService();
         $driveQueueLease = $isFailedQueue ? null : $this->claimLease($driveQueueConsumerService, $queueName, $driveQueueSettings);
@@ -149,14 +159,26 @@ class DriveDoctrineTransport extends DoctrineTransport
                 }
                 $refusal = $this->findControlRefusal($identity, $queueName, $driveQueueSettings);
                 if ($refusal === null) {
-                    $isAttached = $this->getDriveControlStoreService()->attachMessageToLease(
+                    $attachResult = $this->getDriveControlStoreService()->attachMessageToLease(
                         $driveQueueLease,
                         $messageId,
                         $identity->uuid,
                         $identity->originUuid,
                         $driveQueueSettings->getHandleDeadlineSeconds($queueName)
                     );
-                    $refusal = $isAttached ? null : DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, $identity->uuid . ' is held by another live lease or was handled before');
+                    if ($attachResult === DriveControlStoreService::ATTACH_RESULT_HELD_BY_LIVE_LEASE) {
+                        // another live lease holds the uuid: the row stays as fetched (back after redeliver_timeout,
+                        // checked again: REPLAYED once the holder completed, run once more if it failed), never refused
+                        $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+                        return [];
+                    }
+                    $refusal = $attachResult === DriveControlStoreService::ATTACH_RESULT_ATTACHED ? null : DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, $identity->uuid . ' was handled before');
+                }
+                if ($refusal?->reasonCode === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH) {
+                    // quarantined with its uuid and no ledger entry: after a fix, a retry naming it runs it once more
+                    // (recorded from the identity decoded here, in memory, not from the moved row; a failure to
+                    // record it throws: the row is released, never moved without its entry)
+                    $this->recordFailure(DriveQueueFailure::create($identity->uuid, $identity->originUuid, $queueName, $refusal->reasonCode, DriveControlStoreService::RETRY_SCOPE_BY_ID));
                 }
             } catch (Throwable $throwable) {
                 // fail closed: the checks could not run, so the row goes back unhandled (fetched again once the store
@@ -169,11 +191,6 @@ class DriveDoctrineTransport extends DoctrineTransport
                 return [];
             }
             if ($refusal !== null) {
-                if ($refusal->reasonCode === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH) {
-                    // quarantined with its uuid and no ledger entry: after a fix, a retry naming it runs it once more
-                    // (recorded from the identity decoded here, in memory, not from the moved row)
-                    $this->recordFailureQuietly(DriveQueueFailure::create($identity->uuid, $identity->originUuid, $queueName, $refusal->reasonCode, DriveControlStoreService::RETRY_SCOPE_BY_ID));
-                }
                 $this->refuseRow($messageId, $headers, $refusal, $driveQueueLease);
                 return [];
             }
@@ -181,7 +198,15 @@ class DriveDoctrineTransport extends DoctrineTransport
         if (!$isFailedQueue && $this->isDeliveryLimitExceeded($deliveryCount)) {
             // the 1.0.3 counter stays as a second line (it alone guards the queue without the control store)
             $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
-            $this->moveToFailedQueue($envelope, $messageId, $deliveryCount);
+            try {
+                $this->moveToFailedQueue($envelope, $messageId, $deliveryCount);
+            } catch (Throwable $throwable) {
+                // fail closed: no move without the failure's entry; the row goes back unhandled
+                $this->getDriveControlStoreService()->resetConnection();
+                $this->getDriveControlStoreService()->forgetAvailability();
+                $this->driveDoctrineConnection->releaseFetchedRow($messageId);
+                $this->logControlFailure('recording the failure of a row past the delivery limit; the row was released, not moved', $throwable);
+            }
             return [];
         }
         if (!$isFailedQueue && $envelope->last(SentToFailureTransportStamp::class) !== null) {
@@ -210,7 +235,11 @@ class DriveDoctrineTransport extends DoctrineTransport
      * that failed its retries) keeps its identity ({@see DriveQueueSerializer::encodeKeepingIdentity()}): the failed
      * row carries the uuid that failed, and a reject writes no ledger entry for it, so it may run once more. Its
      * failure is recorded from the bytes encoded here, in memory, before they are written; the queue table is never
-     * read back for it (a writer of the table could have put another signed row there).
+     * read back for it (a writer of the table could have put another signed row there). A failure that cannot be
+     * recorded throws: nothing is written to `drive_failed`, the worker ends, and the original row comes back after
+     * `redeliver_timeout`.
+     *
+     * @throws Throwable the control store did not record the failure
      */
     public function send(Envelope $envelope): Envelope
     {
@@ -238,29 +267,43 @@ class DriveDoctrineTransport extends DoctrineTransport
      */
     protected function recordFailureOfEncodedEnvelope(array $encodedFailedEnvelope, ?string $queueName, string $reason): void
     {
-        try {
-            $failedEnvelope = $this->driveSerializer->decode($encodedFailedEnvelope);
-        } catch (Throwable $throwable) {
-            $this->logControlFailure('reading a failed job to record its failure; it is never retried', $throwable);
-            return;
-        }
+        $failedEnvelope = $this->driveSerializer->decode($encodedFailedEnvelope);
         $identity = $failedEnvelope->last(DriveMessageIdentityStamp::class);
         $targetQueueName = $queueName ?? DriveQueueJsonCodec::findQueueOfFailedEnvelope($failedEnvelope);
         if (!$identity instanceof DriveMessageIdentityStamp || $targetQueueName === null) {
-            return;
+            throw DriveQueueControlException::withMessage('A failed drive job without an identity or a queue: its failure cannot be recorded');
         }
-        $this->recordFailureQuietly(DriveQueueFailure::create($identity->uuid, $identity->originUuid, $targetQueueName, $reason, DriveControlStoreService::RETRY_SCOPE_ANY));
+        $this->recordFailure(DriveQueueFailure::create($identity->uuid, $identity->originUuid, $targetQueueName, $reason, DriveControlStoreService::RETRY_SCOPE_ANY));
     }
 
-    /** Records a failure; a control store that fails leaves the row without authorization (never retried; logged) */
-    protected function recordFailureQuietly(DriveQueueFailure $driveQueueFailure): void
+    /**
+     * Records a failure before its row is moved to `drive_failed`; throws when the control store does not record it,
+     * so the caller moves nothing (fail closed: a moved row without its entry could never be retried)
+     *
+     * @throws Throwable
+     */
+    protected function recordFailure(DriveQueueFailure $driveQueueFailure): void
     {
         try {
             $this->getDriveControlStoreService()->recordFailure($driveQueueFailure);
         } catch (Throwable $throwable) {
             $this->getDriveControlStoreService()->resetConnection();
-            $this->logControlFailure('recording the failure of ' . $driveQueueFailure->failedUuid . '; the row in ' . $this->failedQueueName . ' cannot be retried', $throwable);
+            $this->logControlFailure('recording the failure of ' . $driveQueueFailure->failedUuid . '; the row is not moved to ' . $this->failedQueueName, $throwable);
+            throw $throwable;
         }
+    }
+
+    /** Logs once per transport that `drive_failed` was asked for jobs: it is never consumed */
+    protected function logFailedQueueConsumeRefusedOnce(): void
+    {
+        if ($this->isFailedQueueConsumeRefusalLogged) {
+            return;
+        }
+        $this->isFailedQueueConsumeRefusalLogged = true;
+        $this->logIssue(
+            DriveQueueControlException::withMessage($this->failedQueueName . ' is never consumed: a failed drive job goes back with app:drive:queue:retry-failed'),
+            ['queue' => $this->failedQueueName]
+        );
     }
 
     /**
@@ -284,6 +327,12 @@ class DriveDoctrineTransport extends DoctrineTransport
      */
     public function reject(Envelope $envelope): void
     {
+        if ($this->driveDoctrineConnection->getQueueName() === $this->failedQueueName && $envelope->last(DriveQueueReceiptStamp::class) === null
+            && DriveQueueJsonCodec::isQueueMessageClass($envelope->getMessage()::class)) {
+            // messenger:failed:remove would delete the row and leave its uuid without a ledger entry (a saved copy could
+            // still run): app:drive:queue:discard-failed writes it first
+            throw DriveFailedQueueCommandRefusedException::forCommand('messenger:failed:remove', DriveQueueDiscardFailed::COMMAND_NAME);
+        }
         $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_REJECTED);
         $this->deleteHandledRow($envelope, false);
     }
@@ -332,9 +381,9 @@ class DriveDoctrineTransport extends DoctrineTransport
     protected function findControlRefusal(DriveMessageIdentityStamp $identity, string $queueName, DriveQueueSettings $driveQueueSettings): ?DriveQueueRowRefusedException
     {
         $driveControlStoreService = $this->getDriveControlStoreService();
-        // a failed job keeps its uuid and its send time: its recorded failure exempts exactly that uuid from the age
-        // limit until it completes (the ledger still refuses every copy once it did)
-        if ($identity->sentAt < time() - $driveQueueSettings->maxMessageAgeSeconds && !$driveControlStoreService->hasAgeExemption($identity->uuid)) {
+        // a failed job keeps its uuid and its send time: a retry of its recorded failure exempts exactly that uuid from
+        // the age limit for maxMessageAgeSeconds from the retry, until it completes (the ledger refuses every copy then)
+        if ($identity->sentAt < time() - $driveQueueSettings->maxMessageAgeSeconds && !$driveControlStoreService->hasAgeExemption($identity->uuid, $driveQueueSettings->maxMessageAgeSeconds)) {
             return DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, 'sent ' . (time() - $identity->sentAt) . ' s ago, older than queue.maxMessageAgeSeconds');
         }
         if ($driveControlStoreService->isReplayed($identity->uuid)) {
@@ -468,7 +517,10 @@ class DriveDoctrineTransport extends DoctrineTransport
         $encodedFailedEnvelope = $this->driveSerializer instanceof DriveQueueSerializer
             ? $this->driveSerializer->encodeKeepingIdentity($failedEnvelope)
             : $this->driveSerializer->encode($failedEnvelope);
-        $this->recordFailureOfEncodedEnvelope($encodedFailedEnvelope, $queueName, DriveControlStoreService::FAILURE_REASON_DELIVERY_LIMIT);
+        if (DriveQueueJsonCodec::isQueueMessageClass($envelope->getMessage()::class)) {
+            // fail closed: a drive job is moved only with its failure recorded (throws otherwise; the caller releases)
+            $this->recordFailureOfEncodedEnvelope($encodedFailedEnvelope, $queueName, DriveControlStoreService::FAILURE_REASON_DELIVERY_LIMIT);
+        }
         $this->driveDoctrineConnection->moveToQueue($messageId, $encodedFailedEnvelope, $this->failedQueueName);
         $this->logIssue($driveMessageDeliveryLimitExceededException, [
             'messageClass' => $driveMessageDeliveryLimitExceededException->messageClass,

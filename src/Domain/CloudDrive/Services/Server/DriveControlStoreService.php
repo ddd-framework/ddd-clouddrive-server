@@ -16,6 +16,7 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
@@ -88,6 +89,18 @@ class DriveControlStoreService extends Service
     public const string FAILURE_REASON_HANDLER_FAILED = 'HANDLER_FAILED';
 
     public const string FAILURE_REASON_DELIVERY_LIMIT = 'DELIVERY_LIMIT';
+
+    /** The ledger outcome of a failed job an operator discarded (`app:drive:queue:discard-failed`): it never runs */
+    public const string LEDGER_OUTCOME_DISCARDED = 'DISCARDED';
+
+    /** {@see attachMessageToLease()}: the row is the lease's now */
+    public const string ATTACH_RESULT_ATTACHED = 'ATTACHED';
+
+    /** {@see attachMessageToLease()}: the uuid completed before (in the ledger): the row is refused REPLAYED */
+    public const string ATTACH_RESULT_REPLAYED = 'REPLAYED';
+
+    /** {@see attachMessageToLease()}: another live lease holds the uuid: the row is left unhandled (back after `redeliver_timeout`) */
+    public const string ATTACH_RESULT_HELD_BY_LIVE_LEASE = 'HELD_BY_LIVE_LEASE';
 
     protected ?Connection $controlStoreConnection = null;
 
@@ -315,10 +328,14 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * Attaches the fetched row to the lease and moves its deadline to the handler's. False when another live lease
-     * already holds the same uuid (a row made available again by hand while it is being handled).
+     * Attaches the fetched row to the lease and moves its deadline to the handler's: one of the ATTACH_RESULT_*
+     * constants. A uuid in the ledger is REPLAYED. When another open lease holds the same uuid (the unique index on
+     * live leases): a lease of **this very row** (`message_id`) whose deadline has passed belonged to a consumer that
+     * died with it (the row came back after `redeliver_timeout`; a new pod has another consumer id, so only the reaper
+     * would close it): it is reaped here as DIED (a death of the job) and the row attached. A lease still within its
+     * deadline, or one of another row, keeps the uuid: the row is left unhandled, never refused.
      */
-    public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds): bool
+    public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds, bool $mayReapExpiredLease = true): string
     {
         $connection = $this->getConnection();
         $connection->beginTransaction();
@@ -328,7 +345,7 @@ class DriveControlStoreService extends Service
             $this->lockMessageUuid($messageUuid, $driveQueueLease->tenantId);
             if ($this->isReplayed($messageUuid, $driveQueueLease->tenantId)) {
                 $connection->commit();
-                return false;
+                return self::ATTACH_RESULT_REPLAYED;
             }
             $this->executeControlStatement(
                 'UPDATE %s.leases SET message_id = ?, message_uuid = ?, origin_uuid = ?, deadline = pg_catalog.to_timestamp(?) WHERE lease_id = ? AND closed_at IS NULL',
@@ -339,7 +356,12 @@ class DriveControlStoreService extends Service
             if ($connection->isTransactionActive()) {
                 $connection->rollBack();
             }
-            return false;
+            $expiredLeaseId = $mayReapExpiredLease ? $this->findExpiredLeaseOfRow($messageUuid, $messageId, $driveQueueLease->tenantId) : null;
+            if ($expiredLeaseId === null) {
+                return self::ATTACH_RESULT_HELD_BY_LIVE_LEASE;
+            }
+            $this->recordDeathOfLease($expiredLeaseId);
+            return $this->attachMessageToLease($driveQueueLease, $messageId, $messageUuid, $originUuid, $handleDeadlineSeconds, false);
         } catch (Throwable $throwable) {
             if ($connection->isTransactionActive()) {
                 $connection->rollBack();
@@ -349,7 +371,17 @@ class DriveControlStoreService extends Service
         $driveQueueLease->messageId = $messageId;
         $driveQueueLease->messageUuid = $messageUuid;
         $driveQueueLease->originUuid = $originUuid;
-        return true;
+        return self::ATTACH_RESULT_ATTACHED;
+    }
+
+    /** The open lease holding a uuid for this very row whose deadline has passed; null when there is none */
+    protected function findExpiredLeaseOfRow(string $messageUuid, string $messageId, string $tenantId): ?string
+    {
+        $leaseId = $this->getConnection()->fetchOne(
+            $this->qualify('SELECT lease_id FROM %s.leases WHERE tenant_id = ? AND message_uuid = ? AND message_id = ? AND closed_at IS NULL AND deadline < pg_catalog.now()'),
+            [$tenantId, $messageUuid, $messageId]
+        );
+        return $leaseId === false ? null : (string)$leaseId;
     }
 
     /**
@@ -562,8 +594,9 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * Uses the retry authorization of a uuid (idempotent: the first retry's time is kept, nothing is given back): the
-     * failure it authorizes, or null as {@see findRetryableFailure()}. A move that was interrupted or whose commit
+     * Uses the retry authorization of a uuid (idempotent, nothing is given back; the retry time is set to now, which
+     * opens the uuid's age exemption window, {@see hasAgeExemption()}): the failure it authorizes, or null as
+     * {@see findRetryableFailure()}. A move that was interrupted or whose commit
      * answer was lost leaves the row retryable or already in its queue; a second copy of the uuid is refused as
      * REPLAYED once the first completes.
      */
@@ -573,7 +606,7 @@ class DriveControlStoreService extends Service
             throw DriveQueueControlException::withMessage('The control store is not available: no failed job can be retried');
         }
         $row = $this->getConnection()->fetchAssociative(
-            $this->qualify('UPDATE %s.failures SET retried_at = COALESCE(retried_at, pg_catalog.now())
+            $this->qualify('UPDATE %s.failures SET retried_at = pg_catalog.now()
                 WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL AND (retry_scope = ? OR ?)
                 RETURNING failed_uuid, origin_uuid, queue, reason, retry_scope'),
             [$tenantId, $failedUuid, self::RETRY_SCOPE_ANY, $isNamed ? 'true' : 'false']
@@ -581,13 +614,43 @@ class DriveControlStoreService extends Service
         return $row === false ? null : DriveQueueFailure::create((string)$row['failed_uuid'], (string)$row['origin_uuid'], (string)$row['queue'], (string)$row['reason'], (string)$row['retry_scope']);
     }
 
-    /** Whether a uuid is exempt from `queue.maxMessageAgeSeconds`: a recorded failure it has not completed since */
-    public function hasAgeExemption(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): bool
+    /**
+     * Whether a uuid is exempt from `queue.maxMessageAgeSeconds`: a recorded failure of exactly that uuid that a retry
+     * put back within the last `$windowSeconds` (`queue.maxMessageAgeSeconds` from the retry) and that has not
+     * completed since. A failure never retried grants no exemption; after the window the entry is pruned.
+     */
+    public function hasAgeExemption(string $messageUuid, int $windowSeconds, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): bool
     {
         return $this->isAvailable() && (bool)$this->getConnection()->fetchOne(
-            $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.failures WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL)'),
-            [$tenantId, $messageUuid]
+            $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.failures WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL
+                AND retried_at IS NOT NULL AND retried_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?))'),
+            [$tenantId, $messageUuid, $windowSeconds]
         );
+    }
+
+    /**
+     * Discards a failed job for good (`app:drive:queue:discard-failed`): its uuid goes into the ledger as DISCARDED
+     * (every copy is refused REPLAYED) and its failure counts as completed (no retry, no exemption). Call it before the
+     * row is deleted.
+     */
+    public function discardFailedJob(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
+    {
+        if (!$this->isAvailable()) {
+            throw DriveQueueControlException::withMessage('The control store is not available: ' . $messageUuid . ' cannot be discarded');
+        }
+        $connection = $this->getConnection();
+        $connection->beginTransaction();
+        try {
+            $this->lockMessageUuid($messageUuid, $tenantId);
+            $this->recordInReplayLedger($messageUuid, self::LEDGER_OUTCOME_DISCARDED, $tenantId);
+            $this->executeControlStatement('UPDATE %s.failures SET completed_at = pg_catalog.now() WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL', [$tenantId, $messageUuid]);
+            $connection->commit();
+        } catch (Throwable $throwable) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $throwable;
+        }
     }
 
     /** How often the job of `originUuid` took a consumer down */
@@ -699,17 +762,30 @@ class DriveControlStoreService extends Service
         return count($leaseIds);
     }
 
-    /** Deletes ledger entries, death counters and closed leases older than `$maxAgeSeconds` */
-    public function pruneOldRecords(int $maxAgeSeconds): int
+    /**
+     * Deletes ledger entries, death counters (not those of a quarantined job whose failure is open), closed leases,
+     * completed failures and kill records older than `$maxAgeSeconds`, and failures a retry put back more than
+     * `$retryWindowSeconds` ago that never completed (their age exemption is over)
+     */
+    public function pruneOldRecords(int $maxAgeSeconds, int $retryWindowSeconds): int
     {
         if (!$this->isAvailable()) {
             return 0;
         }
         $deletedRows = 0;
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.replay_ledger WHERE recorded_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
-        $deletedRows += $this->executeControlStatement('DELETE FROM %s.deaths WHERE last_death_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        // the deaths of a quarantined job stay while its REPEATED_WORKER_DEATH failure is open (a copy put back without
+        // --id must still meet its count)
+        $deletedRows += $this->executeControlStatement(
+            'DELETE FROM %s.deaths death WHERE death.last_death_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)
+                AND NOT EXISTS (SELECT 1 FROM %s.failures failure WHERE failure.tenant_id = death.tenant_id AND failure.origin_uuid = death.origin_uuid
+                    AND failure.queue = death.queue AND failure.reason = ? AND failure.completed_at IS NULL)',
+            [$maxAgeSeconds, DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH]
+        );
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.leases WHERE closed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE completed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        // a retry whose job did not complete within its exemption window: the entry goes (a copy is too old from then on)
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE completed_at IS NULL AND retried_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$retryWindowSeconds]);
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.kills WHERE killed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         return $deletedRows;
     }

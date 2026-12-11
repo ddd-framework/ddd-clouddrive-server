@@ -141,7 +141,7 @@ class DriveMaintenanceService extends Service
         if ($reapedLeaseCount > 0) {
             $resultLines[] = sprintf('job queue: %d leases of gone consumers reaped', $reapedLeaseCount);
         }
-        $prunedRecordCount = $driveControlStoreService->pruneOldRecords($driveQueueSettings->replayLedgerRetentionSeconds);
+        $prunedRecordCount = $driveControlStoreService->pruneOldRecords($driveQueueSettings->replayLedgerRetentionSeconds, $driveQueueSettings->maxMessageAgeSeconds);
         if ($prunedRecordCount > 0) {
             $resultLines[] = sprintf('job queue: %d control records past their retention deleted', $prunedRecordCount);
         }

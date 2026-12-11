@@ -23,6 +23,7 @@ use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueDiscardFailed;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueRetryFailed;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use RuntimeException;
@@ -300,6 +301,39 @@ class QueueSupervisorTest extends ServerApiTestCase
         $recordingDriveQueueWorkerSubscriber = new RecordingDriveQueueWorkerSubscriber();
         $recordingDriveQueueWorkerSubscriber->onMessageReceived(new WorkerMessageReceivedEvent(new Envelope(new DriveOfficeRenditionMessage(1)), 'sync'));
         $this->assertSame(70, $recordingDriveQueueWorkerSubscriber->recordedExitCode, 'a drive message that did not come through the drive transport');
+
+        $recordingDriveQueueWorkerSubscriber = new RecordingDriveQueueWorkerSubscriber();
+        $recordingDriveQueueWorkerSubscriber->onMessageReceived(new WorkerMessageReceivedEvent($this->createReceivedEnvelope(), DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+        $this->assertSame(70, $recordingDriveQueueWorkerSubscriber->recordedExitCode, 'a receipt without a lease is never handled');
+    }
+
+    public function testMessengerConsumeOfTheFailedQueueRunsNothingAndFailedRemoveIsRefused(): void
+    {
+        $failedTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=' . DriveDoctrineTransportFactory::FAILED_QUEUE_NAME, [], new DriveQueueSerializer());
+        $failedTransport->send(new Envelope(new DriveOfficeRenditionMessage(987656), [new SentToFailureTransportStamp(self::QUEUE_NAME)]));
+        $databaseConnection = EntityManagerFactory::getInstance()->getConnection();
+        $failedRowBefore = $databaseConnection->fetchAssociative('SELECT id, body, headers, delivered_at FROM messenger_messages');
+
+        [$exitCode, $consoleOutput] = $this->runConsole(['messenger:consume', DriveDoctrineTransportFactory::FAILED_QUEUE_NAME, '--limit=1', '--time-limit=3']);
+        $this->assertSame(0, $exitCode, $consoleOutput);
+        $this->assertSame($failedRowBefore, $databaseConnection->fetchAssociative('SELECT id, body, headers, delivered_at FROM messenger_messages'), 'not fetched, not handled');
+        $this->assertSame(0, (int)ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection()->fetchOne('SELECT count(*) FROM drive_control.replay_ledger'));
+
+        [$exitCode, $consoleOutput] = $this->runConsole(['messenger:failed:remove', (string)$failedRowBefore['id'], '--force', '--no-interaction']);
+        $this->assertSame(70, $exitCode, $consoleOutput);
+        $this->assertStringContainsString(DriveQueueDiscardFailed::COMMAND_NAME, $consoleOutput);
+        $this->assertSame(1, (int)$databaseConnection->fetchOne('SELECT count(*) FROM messenger_messages'), 'the row stays');
+    }
+
+    /**
+     * @param string[] $arguments
+     * @return array{0: int, 1: string} the exit code and the output (test helper)
+     */
+    protected function runConsole(array $arguments): array
+    {
+        $consoleProcess = proc_open([PHP_BINARY, dirname(__DIR__, 2) . '/app/bin/console', ...$arguments], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, array_filter(getenv() + $_ENV, 'is_string'));
+        $consoleOutput = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+        return [proc_close($consoleProcess), $consoleOutput];
     }
 
     public function testTheScratchDirectoryIsEmptiedAfterEveryJobAndAtTheStart(): void

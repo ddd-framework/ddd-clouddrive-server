@@ -98,9 +98,10 @@ class PoisonMessageTest extends ServerApiTestCase
     {
         $failedQueueTransport = $this->createTransport(1, DriveDoctrineTransportFactory::FAILED_QUEUE_NAME);
         $failedQueueTransport->send(new Envelope($this->createProbeMessage()));
-        $this->receiveOne($failedQueueTransport);
-        $this->simulateWorkerCrash();
-        $this->assertCount(1, $this->receiveAll($failedQueueTransport), 'a retry from the failed queue is handed out again');
+        for ($fetchIndex = 0; $fetchIndex < 3; $fetchIndex++) {
+            $this->assertSame([], $this->receiveAll($failedQueueTransport), 'the failed queue is never consumed');
+        }
+        $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), 'nor moved: the row stays');
     }
 
     public function testTheFactoryReadsTheSetting(): void

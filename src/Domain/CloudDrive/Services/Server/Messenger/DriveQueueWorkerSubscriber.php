@@ -33,8 +33,9 @@ use Throwable;
  *
  * - **Phases.** Reports FETCH, HANDLE and ACK with their deadlines to a supervisor ({@see DriveQueueConsumerService});
  *   the supervisor kills the child at a passed deadline.
- * - **Receipt.** A drive message handed to the bus without the transport's {@see DriveQueueReceiptStamp} came another
- *   way (an isolation failure): the consumer ends before the handler (exit {@see EXIT_CODE_ISOLATION_FAILURE}).
+ * - **Receipt.** A drive message handed to the bus without the transport's {@see DriveQueueReceiptStamp}, or with one
+ *   without a lease, came another way (an isolation failure, a consumer of `drive_failed`): the consumer ends before
+ *   the handler (exit {@see EXIT_CODE_ISOLATION_FAILURE}).
  * - **Leave checks before the ack.** A handler that left a database transaction open or work queued for after a
  *   commit never had its change committed: the consumer ends before the ack (exit 70), the row comes back after
  *   `redeliver_timeout`. The same for a fail-closed worker reset that failed (Core's
@@ -91,6 +92,12 @@ class DriveQueueWorkerSubscriber implements EventSubscriberInterface
             $this->endConsumer($envelope, $envelope->last(SentToFailureTransportStamp::class) !== null || $workerMessageReceivedEvent->getReceiverName() === DriveDoctrineTransportFactory::FAILED_QUEUE_NAME
                 ? 'messenger:failed:retry cannot run a drive job (no lease, no replay check); retry it with ' . DriveQueueRetryFailed::COMMAND_NAME
                 : 'a drive message reached the worker without the drive transport\'s receipt (' . $workerMessageReceivedEvent->getReceiverName() . ')');
+            return;
+        }
+        if ($driveQueueReceiptStamp->leaseId === null) {
+            // no lease, no replay, age or death check, no ledger entry at the ack: never handled (drive_failed is never
+            // consumed; its jobs go back with app:drive:queue:retry-failed)
+            $this->endConsumer($envelope, 'a drive job without a lease (' . $workerMessageReceivedEvent->getReceiverName() . '); failed jobs go back with ' . DriveQueueRetryFailed::COMMAND_NAME);
             return;
         }
         $this->reportPhase(
