@@ -22,7 +22,9 @@ use Symfony\Component\HttpKernel\KernelEvents;
  * 3. **Body at a minimum rate.** PHP reads no body before the application (`enable_post_data_reading = Off`), and nginx
  *    streams it unbuffered. The body is read here, before routing and every other listener, at
  *    {@see MIN_BYTES_PER_SECOND} or faster over {@see MIN_RATE_WINDOW_SECONDS} (408 otherwise); nginx's
- *    `client_body_timeout 10s` ends a read that gets nothing. `php://input` keeps the bytes (its spool in
+ *    `client_body_timeout 10s` ends a read that gets nothing. A read that blocks while bytes trickle in never returns
+ *    to that check: the slot carries a body deadline ({@see computeBodyDeadline()}) and the reconcile of the next
+ *    admission ends a child still reading past it. `php://input` keeps the bytes (its spool in
  *    `upload_tmp_dir`), so the controllers read the same body again; the four PUT byte routes stream it from there.
  */
 class DriveGatewaySubscriber implements EventSubscriberInterface
@@ -65,7 +67,9 @@ class DriveGatewaySubscriber implements EventSubscriberInterface
         $refusalResponse = $this->bindAdmission($request) ?? $this->readBodyAtMinimumRate($request);
         if ($refusalResponse !== null) {
             $requestEvent->setResponse($refusalResponse);
+            return;
         }
+        $this->markBodyRead();
     }
 
     /**
@@ -79,7 +83,7 @@ class DriveGatewaySubscriber implements EventSubscriberInterface
             $admissionId = bin2hex(random_bytes(16));
         }
         try {
-            $isBound = $driveAdmissionSlotFile->bind($admissionId, (int)getmypid());
+            $isBound = $driveAdmissionSlotFile->bind($admissionId, (int)getmypid(), DriveAdmissionSlotFile::DEFAULT_TENANT_ID, static::computeBodyDeadline((int)$request->server->get('CONTENT_LENGTH', 0), time()));
         } catch (DriveAdmissionUnavailableException) {
             return static::buildRefusalResponse(Response::HTTP_SERVICE_UNAVAILABLE, self::REASON_GATEWAY_UNAVAILABLE, 'The admission of the service is not available.');
         }
@@ -93,6 +97,29 @@ class DriveGatewaySubscriber implements EventSubscriberInterface
             register_shutdown_function($this->releaseAdmission(...));
         });
         return null;
+    }
+
+    /**
+     * The time by which a body of `$declaredLength` bytes must be read whole: the rate window plus the length at the
+     * minimum rate (0 = no body). Enforced outside this child by the slot file's reconcile, because a blocked read
+     * never returns to the rate check of {@see readBodyAtMinimumRate()} while bytes trickle in.
+     */
+    public static function computeBodyDeadline(int $declaredLength, int $now): int
+    {
+        return $declaredLength > 0 ? $now + self::MIN_RATE_WINDOW_SECONDS + (int)ceil($declaredLength / self::MIN_BYTES_PER_SECOND) : 0;
+    }
+
+    /** The body was read whole: the slot loses its body deadline */
+    public function markBodyRead(): void
+    {
+        if ($this->boundAdmissionId === null || $this->driveAdmissionSlotFile === null) {
+            return;
+        }
+        try {
+            $this->driveAdmissionSlotFile->markBodyRead($this->boundAdmissionId, (int)getmypid());
+        } catch (DriveAdmissionUnavailableException) {
+            // the record keeps its deadline: a request that runs past it is ended like a slow body
+        }
     }
 
     /** Frees this child's slot (its last shutdown function) */

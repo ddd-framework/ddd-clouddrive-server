@@ -13,12 +13,17 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  * lost record must never read as a free slot.
  *
  * - **Records.** `FREE`, `ADMITTED` (answered by `admit`, not yet bound; expires after {@see ADMISSION_TTL_SECONDS}),
- *   `BOUND` (a main-pool child holds it until its last shutdown function ran) and `UNKNOWN` (a record that failed its
- *   checksum, or a missing or short file: occupied).
+ *   `READING_BODY` (a main-pool child reads the body; it must be whole by the record's `bodyDeadline`), `BOUND` (a
+ *   main-pool child holds it until its last shutdown function ran) and `UNKNOWN` (a record that failed its checksum,
+ *   or a missing or short file: occupied).
+ * - **Body deadline.** A child still reading its body after `bodyDeadline` (a trickle that keeps nginx's read timeout
+ *   alive while PHP's read blocks, so the child's own rate check never runs) is ended with SIGKILL by the next
+ *   reconcile; its record is freed once the child is gone, after the spool sweep.
  * - **Reconcile** (before every admission): an `ADMITTED` record past its time is freed; a `BOUND` record whose pid is
  *   no FPM child of this pod any more is freed **after** every spool file no live process holds is deleted; an
  *   `UNKNOWN` record is freed when no live main-pool child is unaccounted for, or after {@see $staleSeconds}
- *   (`request_terminate_timeout`), again after the spool sweep.
+ *   (`request_terminate_timeout`), again after the spool sweep. A sweep that fails (the spool directory unreadable, a
+ *   file that cannot be deleted) frees no record of a child: the capacity stays held until the spool is clean.
  * - **Size.** `slotCount` records = `pm.max_children` − 2 of the main pool: two children always stay for the probes.
  *
  * Plain PHP: no container, no settings (the admit pool runs no kernel). Path, slot count and spool directory come from
@@ -33,16 +38,18 @@ class DriveAdmissionSlotFile
 
     public const string STATE_BOUND = 'B';
 
+    public const string STATE_READING_BODY = 'R';
+
     /** Not a stored state: a record that failed its checksum, or is missing from a short file */
     public const string STATE_UNKNOWN = 'U';
 
     /** Seconds between the admit answer and the bind (the kernel boot runs in between) */
     public const int ADMISSION_TTL_SECONDS = 10;
 
-    /** state (1), pid (4), since (8), admission id (32), tenant (32), crc32 (4) */
-    public const int RECORD_BYTES = 81;
+    /** state (1), pid (4), since (8), admission id (32), tenant (32), body deadline (8), crc32 (4) */
+    public const int RECORD_BYTES = 89;
 
-    public const string RECORD_FORMAT = 'a1Na8a32a32';
+    public const string RECORD_FORMAT = 'a1Na8a32a32a8';
 
     public const string DEFAULT_TENANT_ID = 'default';
 
@@ -137,15 +144,16 @@ class DriveAdmissionSlotFile
     /**
      * Binds an admission to the calling child's pid. An admission that expired (or was freed) is taken again when a
      * slot is free; false = none (the child answers 429 at once). A record the same pid still holds (its shutdown did
-     * not run) is released first.
+     * not run) is released first. With a `$bodyDeadline` (Unix seconds) the record is READING_BODY until
+     * {@see markBodyRead()}; past the deadline the reconcile ends the child.
      *
      * @throws DriveAdmissionUnavailableException
      */
-    public function bind(string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID): bool
+    public function bind(string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID, int $bodyDeadline = 0): bool
     {
-        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId, $tenantId): bool {
+        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId, $tenantId, $bodyDeadline): bool {
             foreach ($records->getElements() as $record) {
-                if ($record->state === self::STATE_BOUND && $record->processId === $processId && $record->admissionId !== $admissionId) {
+                if (static::isHeldByChild($record) && $record->processId === $processId && $record->admissionId !== $admissionId) {
                     $records->replace($record->slotIndex, DriveAdmissionSlotRecord::free($record->slotIndex));
                 }
             }
@@ -157,9 +165,30 @@ class DriveAdmissionSlotFile
                     return false;
                 }
             }
-            $records->replace($admittedRecord->slotIndex, DriveAdmissionSlotRecord::create(self::STATE_BOUND, $processId, time(), $admissionId, $tenantId));
+            $boundRecord = DriveAdmissionSlotRecord::create($bodyDeadline > 0 ? self::STATE_READING_BODY : self::STATE_BOUND, $processId, time(), $admissionId, $tenantId);
+            $boundRecord->bodyDeadline = max(0, $bodyDeadline);
+            $records->replace($admittedRecord->slotIndex, $boundRecord);
             return true;
         });
+    }
+
+    /** The child read its body whole: its record is BOUND (no body deadline any more) */
+    public function markBodyRead(string $admissionId, int $processId): void
+    {
+        $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId): void {
+            $record = $records->findByAdmissionId($admissionId);
+            if ($record !== null && $record->state === self::STATE_READING_BODY && $record->processId === $processId) {
+                $record->state = self::STATE_BOUND;
+                $record->bodyDeadline = 0;
+                $records->replace($record->slotIndex, $record);
+            }
+        });
+    }
+
+    /** Whether a main-pool child holds the record (READING_BODY or BOUND) */
+    public static function isHeldByChild(DriveAdmissionSlotRecord $record): bool
+    {
+        return in_array($record->state, [self::STATE_READING_BODY, self::STATE_BOUND], true);
     }
 
     /** Frees the record of an admission held by `$processId` (the child's last shutdown function) */
@@ -167,7 +196,7 @@ class DriveAdmissionSlotFile
     {
         $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId): void {
             $record = $records->findByAdmissionId($admissionId);
-            if ($record !== null && $record->state === self::STATE_BOUND && $record->processId === $processId) {
+            if ($record !== null && static::isHeldByChild($record) && $record->processId === $processId) {
                 $records->replace($record->slotIndex, DriveAdmissionSlotRecord::free($record->slotIndex));
             }
         });
@@ -190,12 +219,22 @@ class DriveAdmissionSlotFile
     {
         $now = time();
         $liveMainPoolProcessIds = $this->findMainPoolProcessIds();
+        $killedProcessIds = [];
+        foreach ($records->getElements() as $record) {
+            if ($record->state === self::STATE_READING_BODY && $record->bodyDeadline > 0 && $record->bodyDeadline < $now
+                && $record->processId > 0 && in_array($record->processId, $liveMainPoolProcessIds, true) && $this->killProcess($record->processId)) {
+                $killedProcessIds[] = $record->processId;
+            }
+        }
+        if ($killedProcessIds !== []) {
+            $liveMainPoolProcessIds = $this->waitForProcessesToEnd($killedProcessIds);
+        }
         $boundProcessIds = [];
         $recordsToFree = [];
         foreach ($records->getElements() as $record) {
             if ($record->state === self::STATE_ADMITTED && $record->since < $now - self::ADMISSION_TTL_SECONDS) {
                 $recordsToFree[] = $record;
-            } elseif ($record->state === self::STATE_BOUND && $record->processId > 0) {
+            } elseif (static::isHeldByChild($record) && $record->processId > 0) {
                 if (in_array($record->processId, $liveMainPoolProcessIds, true)) {
                     $boundProcessIds[$record->processId] = true;
                 } else {
@@ -222,24 +261,50 @@ class DriveAdmissionSlotFile
         foreach ($recordsToFree as $record) {
             $needsSpoolSweep = $needsSpoolSweep || $record->state !== self::STATE_ADMITTED;
         }
-        if ($needsSpoolSweep) {
-            $this->sweepUnheldSpoolFiles();
-        }
+        // a failed sweep frees no record of a child: its spool files may still be there (fail closed)
+        $isSpoolClean = !$needsSpoolSweep || $this->sweepUnheldSpoolFiles();
         foreach ($recordsToFree as $record) {
-            $records->replace($record->slotIndex, DriveAdmissionSlotRecord::free($record->slotIndex));
+            if ($isSpoolClean || $record->state === self::STATE_ADMITTED) {
+                $records->replace($record->slotIndex, DriveAdmissionSlotRecord::free($record->slotIndex));
+            }
         }
+    }
+
+    /** Ends a main-pool child past its body deadline (SIGKILL); false when the signal could not be sent */
+    protected function killProcess(int $processId): bool
+    {
+        return function_exists('posix_kill') && posix_kill($processId, 9);
+    }
+
+    /**
+     * Waits briefly (at most 1 s) for killed children to be gone (their master reaps them).
+     *
+     * @param int[] $processIds
+     * @return int[] the live main-pool children afterwards
+     */
+    protected function waitForProcessesToEnd(array $processIds): array
+    {
+        $waitUntil = microtime(true) + 1.0;
+        do {
+            $liveMainPoolProcessIds = $this->findMainPoolProcessIds();
+            if (array_intersect($processIds, $liveMainPoolProcessIds) === []) {
+                break;
+            }
+            usleep(20000);
+        } while (microtime(true) < $waitUntil);
+        return $liveMainPoolProcessIds;
     }
 
     /**
      * Deletes every file of the spool directory (PHP's `php://input` spool, `upload_tmp_dir`) that no live process
      * holds open: what a killed child left behind.
      *
-     * @return int the files deleted
+     * @return bool true when no unheld file is left; false when the directory could not be read or a file not deleted
      */
-    public function sweepUnheldSpoolFiles(): int
+    public function sweepUnheldSpoolFiles(): bool
     {
         if ($this->spoolDirectory === null || !is_dir($this->spoolDirectory)) {
-            return 0;
+            return true;
         }
         $spoolDirectory = (string)realpath($this->spoolDirectory);
         $heldPaths = [];
@@ -249,17 +314,21 @@ class DriveAdmissionSlotFile
                 $heldPaths[$target] = true;
             }
         }
-        $deletedFileCount = 0;
-        foreach (@scandir($spoolDirectory) ?: [] as $entryName) {
+        $entryNames = @scandir($spoolDirectory);
+        if ($entryNames === false) {
+            return false;
+        }
+        $isClean = true;
+        foreach ($entryNames as $entryName) {
             $entryPath = $spoolDirectory . '/' . $entryName;
             if ($entryName === '.' || $entryName === '..' || isset($heldPaths[$entryPath]) || !is_file($entryPath) || is_link($entryPath)) {
                 continue;
             }
-            if (@unlink($entryPath)) {
-                $deletedFileCount++;
+            if (!@unlink($entryPath) && file_exists($entryPath)) {
+                $isClean = false;
             }
         }
-        return $deletedFileCount;
+        return $isClean;
     }
 
     /** @return int[] the pids of this pod's main-pool FPM children */
@@ -277,7 +346,7 @@ class DriveAdmissionSlotFile
 
     public static function packRecord(DriveAdmissionSlotRecord $record): string
     {
-        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId);
+        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId, pack('J', $record->bodyDeadline));
         return $body . pack('N', crc32($body));
     }
 
@@ -289,13 +358,14 @@ class DriveAdmissionSlotFile
         }
         $body = substr($bytes, 0, self::RECORD_BYTES - 4);
         $checksum = unpack('N', substr($bytes, -4))[1];
-        $fields = unpack('a1state/NprocessId/a8since/a32admissionId/a32tenantId', $body);
-        if ($checksum !== crc32($body) || !is_array($fields) || !in_array($fields['state'], [self::STATE_FREE, self::STATE_ADMITTED, self::STATE_BOUND], true)) {
+        $fields = unpack('a1state/NprocessId/a8since/a32admissionId/a32tenantId/a8bodyDeadline', $body);
+        if ($checksum !== crc32($body) || !is_array($fields) || !in_array($fields['state'], [self::STATE_FREE, self::STATE_ADMITTED, self::STATE_READING_BODY, self::STATE_BOUND], true)) {
             return DriveAdmissionSlotRecord::unknown($slotIndex, $readAt);
         }
         $since = unpack('J', str_pad($fields['since'], 8, "\0"))[1];
         $record = DriveAdmissionSlotRecord::create($fields['state'], (int)$fields['processId'], (int)$since, rtrim($fields['admissionId'], "\0"), rtrim($fields['tenantId'], "\0"));
         $record->slotIndex = $slotIndex;
+        $record->bodyDeadline = (int)unpack('J', str_pad($fields['bodyDeadline'], 8, "\0"))[1];
         return $record;
     }
 
@@ -336,10 +406,12 @@ class DriveAdmissionSlotFile
                         ? DriveAdmissionSlotRecord::create(self::STATE_BOUND, 0, $record->since, 'unknown-' . $record->slotIndex, self::DEFAULT_TENANT_ID)
                         : $record);
                 }
-                ftruncate($fileHandle, 0);
+                // overwritten in place, never truncated first: a child killed mid-write leaves records that fail
+                // their checksum one by one, not an empty file (every slot UNKNOWN: the pod refusing for staleSeconds)
                 rewind($fileHandle);
                 fwrite($fileHandle, $packedRecords);
                 fflush($fileHandle);
+                ftruncate($fileHandle, strlen($packedRecords));
             }
             return $result;
         } finally {

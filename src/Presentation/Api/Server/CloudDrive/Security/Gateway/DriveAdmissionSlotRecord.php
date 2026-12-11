@@ -18,7 +18,7 @@ class DriveAdmissionSlotRecord
     /** @var string One of DriveAdmissionSlotFile::STATE_* */
     public string $state = DriveAdmissionSlotFile::STATE_FREE;
 
-    /** The main-pool child that holds it (BOUND), else 0 */
+    /** The main-pool child that holds it (READING_BODY, BOUND), else 0 */
     public int $processId = 0;
 
     /** Unix seconds of the admission, the bind, or the first sight of a broken record */
@@ -27,6 +27,9 @@ class DriveAdmissionSlotRecord
     public string $admissionId = '';
 
     public string $tenantId = DriveAdmissionSlotFile::DEFAULT_TENANT_ID;
+
+    /** READING_BODY: Unix seconds by which the body must be read whole (else the reconcile ends the child); else 0 */
+    public int $bodyDeadline = 0;
 
     public static function create(string $state, int $processId, int $since, string $admissionId, string $tenantId): static
     {
