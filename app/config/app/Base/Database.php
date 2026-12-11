@@ -13,6 +13,10 @@ return [
         'DEFAULT' => [
             'driver' => 'pdo_pgsql',
             'doctrineProxyGenerationMode' => 'AUTOGENERATE_FILE_NOT_EXISTS',
+            // Core's PdoPgSqlDriver: a connect (handshake included) fails within 3 s, a dead peer is found by keepalives
+            // (30 s idle, 10 s apart, 3 probes); a server that keeps TCP alive and never answers is bounded only from
+            // outside (FPM's request_terminate_timeout, the queue supervisor's deadlines; docs/operations.md › Timeouts)
+            'connectTimeoutSeconds' => 3,
         ],
     ],
 ];
