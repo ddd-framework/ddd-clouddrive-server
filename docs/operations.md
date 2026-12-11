@@ -75,7 +75,7 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
-**After 1.0.2** (no schema change; security fix, a host step for the workers): the Office converter runs as its own uid
+**1.0.3** (no schema change; security fix, a host step for the workers): the Office converter runs as its own uid
 and a job that crashes its worker goes to `drive_failed` after `jobs.maxDeliveries` deliveries (sections Converter
 isolation and Poison messages below). **Host step:** the container of the `drive_render` worker (the only process that
 converts: a web request never runs LibreOffice) keeps `SETUID` and `SETGID` in its capability bounding set and runs without no_new_privs (`allowPrivilegeEscalation` not `false`). A
@@ -377,7 +377,7 @@ Settings (`officeRenditions` of `CloudDrive.Server.settings`):
 | `commandPrefix` | `[]` | the host's own wrapper; with one the runner never switches (it runs around the wrapper with the worker's uid) |
 
 What a container needs for the converter uid: `SETUID` and `SETGID` in the bounding set (Docker's default set has
-them; a Kubernetes manifest with `drop: ["ALL"]` adds them back, Rollout / Upgrade › After 1.0.2) and no no_new_privs
+them; a Kubernetes manifest with `drop: ["ALL"]` adds them back, Rollout / Upgrade › 1.0.3) and no no_new_privs
 (`allowPrivilegeEscalation: false` and Docker's `no-new-privileges` turn file capabilities off). Check a container:
 
 ```bash
