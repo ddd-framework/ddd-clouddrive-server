@@ -23,8 +23,9 @@ use Throwable;
 /**
  * L4: the monitoring's scrape in the Prometheus text format, with the service credential only (no call context; a
  * READ_ONLY credential is enough). Gauges: the waiting messages per queue (every queue of the service, `drive_failed`
- * included, empty ones as 0), the age of the oldest message ready for a consumer per queue (0 when none), the scanner (reachable, signature age, a problem), transfers prepared longer than
- * `preparedTransferWarningMinutes`, the release (docs/operations.md › Monitoring).
+ * included, empty ones as 0), the age of the oldest message ready for a consumer per queue (0 when none), the scanner
+ * (reachable, signature age, a problem), transfers prepared longer than `preparedTransferWarningMinutes`, the release
+ * (docs/operations.md › Monitoring).
  */
 class DriveMetricsController extends HttpController
 {
