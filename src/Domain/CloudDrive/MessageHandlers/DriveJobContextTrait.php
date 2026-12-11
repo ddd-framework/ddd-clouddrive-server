@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\MessageHandlers;
 
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 
 /**
  * The context a job of the service carries (docs/api.md 4.7): the rights were checked when it was enqueued, under the
@@ -48,6 +49,8 @@ trait DriveJobContextTrait
      */
     public function runWithJobClaims(string $jobName, callable $callable, mixed ...$arguments): mixed
     {
+        // lease fencing: a job whose lease was taken over meanwhile never starts its work (a no-op outside a queue job)
+        DriveQueueConsumerService::assertLeaseOfCurrentJobIsLive('the ' . $jobName . ' job');
         return DriveCallContextService::instance()->runWithClaims($this->buildJobClaims($jobName), $callable, ...$arguments);
     }
 }

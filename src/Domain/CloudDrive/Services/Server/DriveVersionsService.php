@@ -304,6 +304,8 @@ class DriveVersionsService extends EntitiesService
             ? $this->getDriveTypePoliciesService()->buildTypePolicyForSpace($driveSpace, DriveSpace::AUDIENCE_INTERNAL)
             : null;
         $effectiveBlob = $this->getDriveBlobsService()->ingestBlob($driveBlob, $isScanned, $driveTypePolicy, $driveNode instanceof DriveNode ? (string)$driveNode->name : null);
+        // lease fencing: an ingest that outlived its queue lease (taken over) releases nothing
+        DriveQueueConsumerService::assertLeaseOfCurrentJobIsLive('releasing the version');
         $this->releaseVersion($driveFileVersion, $effectiveBlob, $workingCopyKey);
         if (!$isScanned) {
             $this->requeueBlobReleasedUnscannedIfShownWhereScanned($effectiveBlob);

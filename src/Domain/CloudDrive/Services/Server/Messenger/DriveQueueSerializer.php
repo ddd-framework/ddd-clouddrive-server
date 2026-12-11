@@ -41,6 +41,12 @@ class DriveQueueSerializer implements SerializerInterface, MessageTypeAwareSeria
 
     public const string KEY_ID_CONTEXT = 'clouddrive-queue-key-id:';
 
+    /**
+     * The headers of a row besides the `X-Message-Stamp-*` ones that {@see authenticateIdentityOfRow()} keeps: the
+     * signed `type`, the signature and its algorithm, the codec's content type
+     */
+    public const array SIGNED_ROW_HEADER_NAMES = [DriveQueueJsonCodec::TYPE_HEADER, self::SIGNATURE_HEADER, 'Sign-Algo', DriveQueueJsonCodec::CONTENT_TYPE_HEADER];
+
     public function encode(Envelope $envelope): array
     {
         $signingKeys = $this->getSigningKeys();
@@ -83,6 +89,48 @@ class DriveQueueSerializer implements SerializerInterface, MessageTypeAwareSeria
         if (static::isLegacyRow($encodedEnvelope)) {
             throw DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_LEGACY_FORMAT, 'a PHP-serialized row of 1.0.x');
         }
+        return $this->decodeVerifiedRow(is_string($body) ? $body : '', $headers);
+    }
+
+    /**
+     * The identity of a row whose signature verifies, whatever its size and whatever unsigned headers were added to it;
+     * null when no key verifies it (or it is no row of this codec). Reads only the parts the MAC covers (the body,
+     * `type`, the `X-Message-Stamp-*` headers) and the signature: a large unsigned header that makes the row refused as
+     * OVERSIZED in the queue does not hide a job whose identity is authentic (`app:drive:queue:discard-failed` writes
+     * such a uuid into the ledger before it deletes the row). Never used to run a job: a consumer refuses the row.
+     *
+     * @param array<string, mixed> $encodedEnvelope the row's `body` and decoded `headers` (internal helper input)
+     */
+    public function authenticateIdentityOfRow(array $encodedEnvelope): ?DriveMessageIdentityStamp
+    {
+        $body = $encodedEnvelope['body'] ?? null;
+        $headers = is_array($encodedEnvelope['headers'] ?? null) ? $encodedEnvelope['headers'] : [];
+        if (!is_string($body)) {
+            return null;
+        }
+        $signedHeaders = [];
+        foreach ($headers as $headerName => $headerValue) {
+            if (in_array($headerName, self::SIGNED_ROW_HEADER_NAMES, true)
+                || (is_string($headerName) && str_starts_with($headerName, DriveQueueJsonCodec::STAMP_HEADER_PREFIX))) {
+                $signedHeaders[$headerName] = $headerValue;
+            }
+        }
+        try {
+            $identity = $this->decodeVerifiedRow($body, $signedHeaders)->last(DriveMessageIdentityStamp::class);
+        } catch (DriveQueueRowRefusedException) {
+            return null;
+        }
+        return $identity instanceof DriveMessageIdentityStamp ? $identity : null;
+    }
+
+    /**
+     * Verifies the MAC under every queue key and decodes the row (no size or legacy check)
+     *
+     * @param array<string, mixed> $headers
+     * @throws DriveQueueRowRefusedException
+     */
+    protected function decodeVerifiedRow(string $body, array $headers): Envelope
+    {
         if (!is_string($headers[self::SIGNATURE_HEADER] ?? null)) {
             throw DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_DECODE_REFUSED, 'no signature');
         }

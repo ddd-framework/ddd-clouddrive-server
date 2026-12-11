@@ -14,6 +14,7 @@ use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveFailedQueueCommandRefusedException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveMessageDeliveryLimitExceededException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueDiscardFailed;
 use Doctrine\DBAL\Exception as DBALException;
@@ -41,7 +42,9 @@ use Throwable;
  *   it (its uuid, origin and the handler's deadline, inserted in the transaction that checks the ledger under the
  *   uuid's lock, {@see DriveControlStoreService::attachMessageToLease()}): an empty poll writes nothing to the store.
  *   Ack and reject close it **before** they delete the row (an ack also writes the uuid into the replay ledger, the only once-only guard;
- *   a reject does not: a failed job keeps its uuid); a control store that fails there keeps the row.
+ *   a reject does not: a failed job keeps its uuid); a control store that fails there keeps the row. Both are fenced:
+ *   a lease that is no longer live (taken over after its deadline) records nothing and deletes no row
+ *   ({@see DriveControlStoreService::closeLease()} throws {@see DriveQueueLeaseLostException}).
  * - **Size first, then MAC, then schema.** The connection refuses an oversized row in SQL; the serializer refuses a
  *   row whose MAC does not verify or that leaves its flat schema. A refused row is moved RAW (body and MAC untouched)
  *   to `drive_failed` with its reason in {@see DriveDoctrineConnection::REFUSAL_HEADER} — never deleted, never handed
@@ -242,7 +245,8 @@ class DriveDoctrineTransport extends DoctrineTransport
     }
 
     /**
-     * Sends like Symfony's transport. A drive job that Symfony's failure listener sends to the failed queue (a handler
+     * Sends like Symfony's transport; while a job is in hand only under its live lease (lease fencing,
+     * {@see DriveQueueConsumerService::assertCurrentLeaseIsLive()}). A drive job that Symfony's failure listener sends to the failed queue (a handler
      * that failed its retries) keeps its identity ({@see DriveQueueSerializer::encodeKeepingIdentity()}): the failed
      * row carries the uuid that failed, and a reject writes no ledger entry for it, so it may run once more. Its
      * failure is recorded from the bytes encoded here, in memory, before they are written; the queue table is never
@@ -250,10 +254,13 @@ class DriveDoctrineTransport extends DoctrineTransport
      * recorded throws: nothing is written to `drive_failed`, the worker ends, and the original row comes back after
      * `redeliver_timeout`.
      *
-     * @throws Throwable the control store did not record the failure
+     * @throws Throwable the control store did not record the failure, or the job's lease is no longer live
      */
     public function send(Envelope $envelope): Envelope
     {
+        // lease fencing: while a job is in hand, every send (a follow-up job, Symfony's retry, the failure transport's
+        // copy) needs the job's lease still live; a superseded job sends nothing (a no-op outside a job)
+        $this->getDriveQueueConsumerService()->assertCurrentLeaseIsLive('a send to ' . $this->driveDoctrineConnection->getQueueName());
         if ($this->driveDoctrineConnection->getQueueName() !== $this->failedQueueName || $envelope->last(SentToFailureTransportStamp::class) === null
             || !$this->driveSerializer instanceof DriveQueueSerializer
             || !DriveQueueJsonCodec::isQueueMessageClass($envelope->getMessage()::class)) {
@@ -456,6 +463,11 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $outcome,
                 $driveQueueReceiptStamp->messageUuid !== '' ? $driveQueueReceiptStamp->messageUuid : null
             );
+        } catch (DriveQueueLeaseLostException $driveQueueLeaseLostException) {
+            // fencing: a superseded job records no outcome and deletes no row (the live holder's now)
+            $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
+            $this->logIssue($driveQueueLeaseLostException, ['queue' => $this->driveDoctrineConnection->getQueueName(), 'messageId' => $driveQueueReceiptStamp->messageId]);
+            throw $driveQueueLeaseLostException;
         } catch (Throwable $throwable) {
             // the row stays: redelivered after the redeliver timeout; this consumer's open lease counts once as a
             // death of the job (the successor or the reaper closes it)

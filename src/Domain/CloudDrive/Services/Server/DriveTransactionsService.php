@@ -13,7 +13,9 @@ use Throwable;
  * Runs a method of the caller in a transaction of the domain connection, with its arguments passed on (the caller
  * hands `$this->method(...)`, no closure): {@see runInTransaction()} opens a transaction, or inside an open one a
  * savepoint of its own (a failed work rolls back to it and leaves the outer transaction usable),
- * {@see runInCurrentOrNewTransaction()} joins an open transaction as it is and opens one only when none is open.
+ * {@see runInCurrentOrNewTransaction()} joins an open transaction as it is and opens one only when none is open. Inside
+ * a queue job a transaction of its own commits only while the job still holds the live lease of its message
+ * ({@see DriveQueueConsumerService::assertCurrentLeaseIsLive()}; it is rolled back otherwise).
  */
 class DriveTransactionsService extends Service
 {
@@ -43,6 +45,8 @@ class DriveTransactionsService extends Service
         $connection->beginTransaction();
         try {
             $result = $work(...$arguments);
+            // lease fencing: a queue job whose lease was taken over commits nothing (a no-op outside a job)
+            DriveQueueConsumerService::assertLeaseOfCurrentJobIsLive('the commit of a drive transaction');
             $connection->commit();
             return $result;
         } catch (Throwable $throwable) {

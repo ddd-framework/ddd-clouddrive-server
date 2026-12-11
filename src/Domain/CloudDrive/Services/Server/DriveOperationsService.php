@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Server\Operations\DriveOperation;
@@ -163,9 +164,17 @@ class DriveOperationsService extends EntitiesService
         );
     }
 
-    /** {@see extendCurrentLease()} for code without the service at hand (the long loops of H2, K8, I10, F5) */
+    /**
+     * {@see extendCurrentLease()} for code without the service at hand (the long loops of H2, K8, I10, F5). These are
+     * the progress points of long work, so inside a queue job they also fence the job's queue lease
+     * ({@see DriveQueueConsumerService::assertCurrentLeaseIsLive()}): a job whose lease was taken over stops here,
+     * before it writes what its long step found. A no-op for the queue lease outside a job.
+     *
+     * @throws DriveQueueLeaseLostException
+     */
     public static function extendLeaseOfCurrentOperation(): void
     {
+        DriveQueueConsumerService::assertLeaseOfCurrentJobIsLive('the next step of long work');
         /** @var DriveOperationsService $driveOperationsService */
         $driveOperationsService = DDDService::instance()->getService(self::class);
         $driveOperationsService->extendCurrentLease();

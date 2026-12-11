@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Support;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveCallBinding;
@@ -29,6 +30,10 @@ abstract class ServerApiTestCase extends TestCase
         ServerTestDatabaseSchema::emptyAllTables();
         DriveCallContextService::instance()->reset();
         DDDService::instance()->deactivateCaches();
+        // a test that left a fetched job unacknowledged leaves no job in hand for the next one (lease fencing)
+        /** @var DriveQueueConsumerService $driveQueueConsumerService */
+        $driveQueueConsumerService = DDDService::instance()->getService(DriveQueueConsumerService::class);
+        $driveQueueConsumerService->setCurrentLeaseId(null);
     }
 
     /**

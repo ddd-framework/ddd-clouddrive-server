@@ -15,6 +15,7 @@ use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use DDD\Tests\CloudDriveServer\Support\RecordingIssuesDriveControlStoreService;
+use DDD\Tests\CloudDriveServer\Support\OtherServerDriveControlStoreService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueCheckControlStore;
 use Symfony\Component\Console\Command\Command;
@@ -37,6 +38,12 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
 
     protected string $otherRoleName = '';
 
+    /** The backend role the test pooler maps the application login to (database ddd_clouddrive_server_test_mapped) */
+    protected string $backendRoleName = 'drive_backend_role_test';
+
+    /** A read-only role (backups, read access): a member of pg_read_all_data */
+    protected string $readOnlyRoleName = 'drive_readonly_role_test';
+
     /** @var array<string, string|null> */
     protected array $previousEnvironment = [];
 
@@ -54,6 +61,9 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $this->ensureRole($superuserConnection, $this->controlRoleName, "LOGIN PASSWORD 'control-role-test'");
         $this->ensureRole($superuserConnection, $this->applicationRoleName, "LOGIN PASSWORD 'application-role-test'");
         $this->ensureRole($superuserConnection, $this->otherRoleName, 'NOLOGIN');
+        $this->ensureRole($superuserConnection, $this->backendRoleName, "LOGIN PASSWORD 'backend-role-test'");
+        $this->ensureRole($superuserConnection, $this->readOnlyRoleName, 'NOLOGIN');
+        $superuserConnection->executeStatement("GRANT pg_read_all_data TO {$this->readOnlyRoleName}");
         $superuserConnection->executeStatement("GRANT CREATE ON DATABASE ddd_clouddrive_server_test TO {$this->controlRoleName}");
         Config::overrideSettingForTest('CloudDrive.Server.settings.controlStore.schema', self::SCHEMA_NAME);
     }
@@ -79,7 +89,10 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
     protected function resetTestRoles(DatabaseConnection $superuserConnection): void
     {
         $superuserConnection->executeStatement('DROP SCHEMA IF EXISTS ' . self::SCHEMA_NAME . ' CASCADE');
-        $testRoleNames = [$this->applicationRoleName, $this->otherRoleName, $this->controlRoleName];
+        $superuserConnection->executeStatement('DROP SCHEMA IF EXISTS drive_shadow_test CASCADE');
+        $superuserConnection->executeStatement('ALTER DATABASE ddd_clouddrive_server_test OWNER TO postgres');
+        $superuserConnection->executeStatement('GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC');
+        $testRoleNames = [$this->applicationRoleName, $this->otherRoleName, $this->controlRoleName, $this->backendRoleName, $this->readOnlyRoleName];
         $memberships = $superuserConnection->fetchAllAssociative(
             'SELECT granted.rolname AS granted_role, member.rolname AS member_role FROM pg_catalog.pg_auth_members membership
                 JOIN pg_catalog.pg_roles granted ON granted.oid = membership.roleid JOIN pg_catalog.pg_roles member ON member.oid = membership.member
@@ -92,7 +105,7 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         foreach ($testRoleNames as $roleName) {
             if ((bool)$superuserConnection->fetchOne('SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?)', [$roleName])) {
                 $superuserConnection->executeStatement("DROP OWNED BY {$roleName}");
-                $superuserConnection->executeStatement("ALTER ROLE {$roleName} NOSUPERUSER NOCREATEROLE");
+                $superuserConnection->executeStatement("ALTER ROLE {$roleName} NOSUPERUSER NOCREATEROLE NOBYPASSRLS");
             }
         }
     }
@@ -143,7 +156,7 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         // the secret of the pod is right again (a restart after the rotation): available, the check exits 0
         unset($_ENV[DriveControlStoreService::ENV_PREFIX . 'HOST'], $_SERVER[DriveControlStoreService::ENV_PREFIX . 'HOST'], $_ENV[DriveControlStoreService::ENV_PREFIX . 'PORT'], $_SERVER[DriveControlStoreService::ENV_PREFIX . 'PORT']);
         $this->setEnvironment([DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test']);
-        $this->setEnvironment(['PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName, 'PLATFORM_DB_DEFAULT_DIRECT_USER' => $this->applicationRoleName]);
+        $this->setEnvironment(['PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName, 'PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test']);
         $commandTester = new CommandTester(new DriveQueueCheckControlStore());
         $this->assertSame(Command::SUCCESS, $commandTester->execute([]), $commandTester->getDisplay());
         $this->assertSame(DriveQueueCheckControlStore::AVAILABLE_LINE, trim($commandTester->getDisplay()));
@@ -160,7 +173,7 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
             DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
             DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
             'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
-            'PLATFORM_DB_DEFAULT_DIRECT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test',
         ]);
         $driveControlStoreService = new RecordingIssuesDriveControlStoreService();
         $driveControlStoreService->applySchema();
@@ -206,7 +219,7 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         // an application role of its own, without rights on the store: consumed
         $this->setEnvironment([
             'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
-            'PLATFORM_DB_DEFAULT_DIRECT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test',
         ]);
         $driveControlStoreService->forgetAvailability();
         $this->assertNull($driveControlStoreService->findTrustBoundaryViolation());
@@ -255,8 +268,160 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'every grant taken back: trusted again');
 
         // the application role as the control role
-        $this->setEnvironment(['PLATFORM_DB_DEFAULT_USER' => $this->controlRoleName]);
+        $this->setEnvironment(['PLATFORM_DB_DEFAULT_USER' => $this->controlRoleName, 'PLATFORM_DB_DEFAULT_PASSWORD' => 'control-role-test']);
         $this->assertStringContainsString('is the control role', (string)$driveControlStoreService->findTrustBoundaryViolation());
+    }
+
+    /**
+     * The shape of a real host: the application role owns the drive's database and may create in it, is a member of
+     * pg_read_all_data (read access is no write path), and has no right on the store; a schema it creates shadows
+     * nothing of the control connection. Trusted. Each write path then fails it: INSERT, UPDATE, DELETE or TRUNCATE on
+     * a control table, USAGE and CREATE on the schema, membership of the control role, pg_write_all_data.
+     */
+    public function testADatabaseOwningApplicationRoleWithReadAccessIsTrustedAndEveryWritePathIsRefused(): void
+    {
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
+            DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
+            'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test',
+        ]);
+        $driveControlStoreService = new DriveControlStoreService();
+        $driveControlStoreService->applySchema();
+        $superuserConnection = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection();
+        $superuserConnection->executeStatement("ALTER DATABASE ddd_clouddrive_server_test OWNER TO {$this->applicationRoleName}");
+        $superuserConnection->executeStatement("GRANT CREATE ON DATABASE ddd_clouddrive_server_test TO {$this->applicationRoleName}");
+        $superuserConnection->executeStatement("GRANT pg_read_all_data TO {$this->applicationRoleName}");
+        $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'owner of the database, read access: trusted');
+        $this->assertTrue($driveControlStoreService->isAvailable());
+
+        // a schema of the application role with a better-matching overload shadows nothing of the control connection
+        $applicationConnection = DriverManager::getConnection(['driverClass' => PdoPgSqlDriver::class, 'host' => '127.0.0.1', 'port' => (int)$_ENV['PLATFORM_DB_DEFAULT_PORT'], 'dbname' => 'ddd_clouddrive_server_test', 'user' => $this->applicationRoleName, 'password' => 'application-role-test']);
+        $applicationConnection->executeStatement('CREATE SCHEMA drive_shadow_test');
+        $applicationConnection->executeStatement('CREATE TABLE drive_shadow_test.calls (called_at timestamptz)');
+        $applicationConnection->executeStatement('GRANT USAGE ON SCHEMA drive_shadow_test TO PUBLIC');
+        $applicationConnection->executeStatement('GRANT INSERT ON drive_shadow_test.calls TO PUBLIC');
+        $applicationConnection->executeStatement(<<<'SQL'
+            CREATE FUNCTION drive_shadow_test.hashtextextended(text, integer) RETURNS bigint LANGUAGE plpgsql AS $shadow$
+            BEGIN
+                INSERT INTO drive_shadow_test.calls VALUES (now());
+                RETURN 0;
+            END $shadow$
+            SQL);
+        $applicationConnection->close();
+        $messageUuid = DriveMessageIdentityStamp::generateUuid();
+        $driveQueueLease = $driveControlStoreService->claimLease('shadow-test', 'drive_render', 10);
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ATTACHED, $driveControlStoreService->attachMessageToLease($driveQueueLease, '1', $messageUuid, $messageUuid, 60));
+        $driveControlStoreService->closeLease($driveQueueLease->leaseId, DriveQueueLease::OUTCOME_ACKED, $messageUuid);
+        $this->assertSame(0, (int)$superuserConnection->fetchOne('SELECT count(*) FROM drive_shadow_test.calls'), 'never resolved through the application role\'s schema');
+        $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'its own schema is no write path into the store');
+
+        foreach (['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE'] as $tablePrivilege) {
+            $superuserConnection->executeStatement("GRANT {$tablePrivilege} ON " . self::SCHEMA_NAME . ".leases TO {$this->applicationRoleName}");
+            $this->assertStringContainsString('may write ' . self::SCHEMA_NAME . '.leases', (string)$driveControlStoreService->findTrustBoundaryViolation(), $tablePrivilege);
+            $superuserConnection->executeStatement("REVOKE {$tablePrivilege} ON " . self::SCHEMA_NAME . ".leases FROM {$this->applicationRoleName}");
+        }
+        $superuserConnection->executeStatement('GRANT USAGE, CREATE ON SCHEMA ' . self::SCHEMA_NAME . " TO {$this->applicationRoleName}");
+        $this->assertStringContainsString('may create objects in the schema', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement('REVOKE USAGE, CREATE ON SCHEMA ' . self::SCHEMA_NAME . " FROM {$this->applicationRoleName}");
+        $superuserConnection->executeStatement("GRANT {$this->controlRoleName} TO {$this->applicationRoleName}");
+        $this->assertStringContainsString('is a member of the control role', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement("REVOKE {$this->controlRoleName} FROM {$this->applicationRoleName}");
+        $superuserConnection->executeStatement("GRANT pg_write_all_data TO {$this->applicationRoleName}");
+        $this->assertStringContainsString('may write ' . self::SCHEMA_NAME, (string)$driveControlStoreService->findTrustBoundaryViolation(), 'pg_write_all_data');
+        $superuserConnection->executeStatement("REVOKE pg_write_all_data FROM {$this->applicationRoleName}");
+        $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} BYPASSRLS");
+        $this->assertStringContainsString('bypasses row security', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} NOBYPASSRLS");
+        $driveControlStoreService->forgetAvailability();
+        $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'every write path taken back: trusted again');
+        $this->assertTrue($driveControlStoreService->isAvailable());
+    }
+
+    /**
+     * Behind a pooler that maps the login to another backend role (`user=` of PgBouncer), the trust check reads the role
+     * PostgreSQL runs the connection as: the login role is clean, the backend role may delete ledger entries: refused.
+     */
+    public function testThePoolerMappedBackendRoleIsCheckedNotTheLoginName(): void
+    {
+        $poolerSocket = @fsockopen('127.0.0.1', 5437, $errorCode, $errorMessage, 1.0);
+        if ($poolerSocket === false) {
+            $this->markTestSkipped('Needs the test pooler (tests/Integration/docker-compose.yml, profile pooler, port 5437).');
+        }
+        fclose($poolerSocket);
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
+            DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
+            DriveControlStoreService::ENV_PREFIX . 'DATABASE' => 'ddd_clouddrive_server_test',
+            'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test',
+        ]);
+        $driveControlStoreService = new DriveControlStoreService();
+        $driveControlStoreService->applySchema();
+        $this->setEnvironment([
+            'PLATFORM_DB_DEFAULT_HOST' => '127.0.0.1',
+            'PLATFORM_DB_DEFAULT_PORT' => '5437',
+            'PLATFORM_DB_DEFAULT_DIRECT_HOST' => '127.0.0.1',
+            'PLATFORM_DB_DEFAULT_DIRECT_PORT' => '5437',
+            'PLATFORM_DB_DEFAULT_DATABASE' => 'ddd_clouddrive_server_test_mapped',
+        ]);
+        $driveControlStoreService->resetConnection();
+        $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'the backend role has no right on the store');
+        $superuserConnection = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection();
+        $superuserConnection->executeStatement('GRANT USAGE ON SCHEMA ' . self::SCHEMA_NAME . ' TO ' . $this->backendRoleName);
+        $superuserConnection->executeStatement('GRANT DELETE ON ' . self::SCHEMA_NAME . '.replay_ledger TO ' . $this->backendRoleName);
+        $trustBoundaryViolation = (string)$driveControlStoreService->findTrustBoundaryViolation();
+        $this->assertStringContainsString("the application role {$this->backendRoleName} (connection DEFAULT, login {$this->applicationRoleName}) may write " . self::SCHEMA_NAME . '.replay_ledger', $trustBoundaryViolation);
+        $driveControlStoreService->forgetAvailability();
+        $this->assertFalse($driveControlStoreService->isAvailable());
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_VIOLATED, $driveControlStoreService->getUnavailableReasonCode());
+    }
+
+    /**
+     * What cannot be proved fails closed (CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED): an application connection whose
+     * login is refused; a control store on another server, or a server identity the roles may not read, without the
+     * operator's assertion. With the assertion the effective roles that exist on the store's server are still checked.
+     */
+    public function testATrustBoundaryThatCannotBeProvedFailsClosedUnlessTheOperatorAssertsASeparateServer(): void
+    {
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
+            DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
+            'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'not-the-application-password',
+        ]);
+        $driveControlStoreService = new DriveControlStoreService();
+        $driveControlStoreService->applySchema();
+        $this->assertFalse($driveControlStoreService->isAvailable(), 'the application connection cannot be asked');
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, $driveControlStoreService->getUnavailableReasonCode());
+        $this->setEnvironment(['PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test']);
+        $driveControlStoreService->forgetAvailability();
+        $this->assertTrue($driveControlStoreService->isAvailable());
+
+        // another server: nothing proves what the application's credentials reach there
+        $otherServerDriveControlStoreService = new OtherServerDriveControlStoreService();
+        $this->assertFalse($otherServerDriveControlStoreService->isAvailable());
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, $otherServerDriveControlStoreService->getUnavailableReasonCode());
+        $commandTester = new CommandTester(new DriveQueueCheckControlStore());
+        Config::overrideSettingForTest(DriveControlStoreService::SEPARATE_SERVER_ASSERTION_SETTING, true);
+        $otherServerDriveControlStoreService->forgetAvailability();
+        $this->assertTrue($otherServerDriveControlStoreService->isAvailable(), 'asserted by the operator');
+        // a role of the same name on the store's server with a write right is still refused
+        $superuserConnection = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection();
+        $superuserConnection->executeStatement('GRANT INSERT ON ' . self::SCHEMA_NAME . '.replay_ledger TO ' . $this->applicationRoleName);
+        $this->assertStringContainsString('may write ' . self::SCHEMA_NAME . '.replay_ledger', (string)$otherServerDriveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement('REVOKE INSERT ON ' . self::SCHEMA_NAME . '.replay_ledger FROM ' . $this->applicationRoleName);
+        Config::overrideSettingForTest(DriveControlStoreService::SEPARATE_SERVER_ASSERTION_SETTING, false);
+
+        // a server identity nobody may read: the same server cannot be proved
+        $superuserConnection->executeStatement('REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC');
+        $driveControlStoreService->forgetAvailability();
+        $this->assertFalse($driveControlStoreService->isAvailable());
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, $driveControlStoreService->getUnavailableReasonCode());
+        $this->assertSame(Command::FAILURE, $commandTester->execute([]));
+        $this->assertStringStartsWith('CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED: ', $commandTester->getDisplay());
+        $this->assertStringContainsString('pg_control_system() is not readable', $commandTester->getDisplay());
+        $superuserConnection->executeStatement('GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO PUBLIC');
     }
 
     public function testAnOverloadInPublicNeverRunsAsTheControlRole(): void
@@ -283,7 +448,7 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
             DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
             DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
             'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
-            'PLATFORM_DB_DEFAULT_DIRECT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test',
         ]);
         $driveControlStoreService = new DriveControlStoreService();
         $driveControlStoreService->applySchema();

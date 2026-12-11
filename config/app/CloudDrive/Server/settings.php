@@ -106,6 +106,13 @@ return [
     'controlStore' => [
         'schema' => 'drive_control',
         'sharedCredentialsStages' => ['dev', 'test', 'local'],
+        // the operator's assertion for a control store on ANOTHER PostgreSQL server than the application's connections
+        // (or one whose server identity, pg_control_system(), the roles may not read): the application's credentials
+        // reach no role of the control server (no pooler route, no login of the same name and password there). Without
+        // it such a store fails closed (CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED); with it, the effective roles of the
+        // application's connections that exist on the control server are still checked (docs/operations.md › Control
+        // store role)
+        'applicationCredentialsCannotReachControlServer' => false,
     ],
     // the malware scanner of the ingest, by name (DriveMalwareScanner::getScannerName(), or its class): 'clamscan'
     // (the module's, a process per file, settings below), 'clamd' (the module's, a running clamd, streamed; block

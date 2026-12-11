@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentDelivery;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
@@ -555,10 +556,16 @@ class DriveOfficeRenditionsService extends Service
             $this->writeProfile($workingDirectory);
             $renditionFilePath = $this->convertToPdf($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension);
             $this->requirePdfOutput($renditionFilePath);
+            // lease fencing: a conversion that outlived its lease (taken over) stores nothing
+            DriveQueueConsumerService::assertLeaseOfCurrentJobIsLive('storing the rendition');
             $objectStorage->putObjectIfAbsent(static::buildRenditionStorageKey($storageKey), (string)file_get_contents($renditionFilePath), DriveContentGrantsService::PDF_CONTENT_TYPE);
             $objectStorage->deleteObjects([static::buildFailureMarkerStorageKey($storageKey), $pendingMarkerStorageKey]);
             return DriveOfficeRendition::create(DriveOfficeRendition::STATE_READY);
         } catch (Throwable $throwable) {
+            if ($throwable instanceof DriveQueueLeaseLostException) {
+                // a superseded job writes no failure marker either: the live holder decides
+                throw $throwable;
+            }
             $reasonCode = $throwable instanceof DriveOfficeRenditionFailedException ? $throwable->reasonCode : self::FAILURE_UNAVAILABLE;
             $this->logRenditionFailureOfContent($driveFileVersion, $driveBlob, $reasonCode, $throwable::class . ': ' . $throwable->getMessage());
             $this->storeFailureMarker($objectStorage, $storageKey, $reasonCode);

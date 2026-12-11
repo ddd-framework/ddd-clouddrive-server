@@ -23,6 +23,9 @@ use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
+use DDD\Domain\CloudDrive\Services\Server\DriveTransactionsService;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueWorkerSubscriber;
 use DDD\Tests\CloudDriveServer\Support\LostCommitAnswerDriveControlStoreService;
 use DDD\Tests\CloudDriveServer\Support\SmallBatchDriveControlStoreService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
@@ -854,6 +857,130 @@ class QueueControlTest extends ServerApiTestCase
         // a copy of the discarded job is REPLAYED
         $this->insertRow($savedFailedRow['body'], json_decode($savedFailedRow['headers'], true), self::QUEUE_NAME);
         $this->assertSame(0, $this->handleEveryRowOfQueue($driveDoctrineTransport));
+    }
+
+    /**
+     * The reviewer's case: an authentic failed job with a large unsigned header is refused OVERSIZED by the decode, but
+     * its signed part verifies: the discard writes its uuid into the ledger before the delete, so a stored copy without
+     * the header is REPLAYED. A row whose identity cannot be authenticated is kept, never reported as discarded;
+     * `--deleteUnverified` deletes it explicitly.
+     */
+    public function testADiscardOfAnOversizedAuthenticRowWritesItsUuidAndAnUnverifiedRowIsKept(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(61)));
+        $receivedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $jobUuid = $receivedEnvelope->last(DriveMessageIdentityStamp::class)->uuid;
+        $failedRowId = $this->failReceivedJob($driveDoctrineTransport, $receivedEnvelope);
+        $savedFailedRow = $this->fetchRow($failedRowId);
+        $paddedHeaders = json_decode($savedFailedRow['headers'], true);
+        $paddedHeaders['X-Padding'] = str_repeat('p', DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES + 1024);
+        $this->getDatabaseConnection()->executeStatement('UPDATE messenger_messages SET headers = ? WHERE id = ?', [json_encode($paddedHeaders), $failedRowId]);
+        try {
+            (new DriveQueueSerializer())->decode(['body' => $savedFailedRow['body'], 'headers' => $paddedHeaders]);
+            $this->fail('the padded row must be refused');
+        } catch (DriveQueueRowRefusedException $driveQueueRowRefusedException) {
+            $this->assertSame(DriveQueueRowRefusedException::REASON_OVERSIZED, $driveQueueRowRefusedException->reasonCode);
+        }
+        $this->assertSame($jobUuid, (new DriveQueueSerializer())->authenticateIdentityOfRow(['body' => $savedFailedRow['body'], 'headers' => $paddedHeaders])?->uuid);
+
+        $commandTester = new CommandTester(new DriveQueueDiscardFailed());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--id' => [$failedRowId]]), $commandTester->getDisplay());
+        $this->assertStringContainsString('OVERSIZED, its signed part verifies: discarded', $commandTester->getDisplay());
+        $this->assertSame(0, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($jobUuid), 'DISCARDED in the ledger before the delete');
+        // the stored copy without the extra header never runs
+        $this->insertRow($savedFailedRow['body'], json_decode($savedFailedRow['headers'], true), self::QUEUE_NAME);
+        $this->assertSame(0, $this->handleEveryRowOfQueue($driveDoctrineTransport));
+
+        // a row whose MAC verifies under no key: kept and reported, the command exits 1
+        $forgedHeaders = json_decode($savedFailedRow['headers'], true);
+        $forgedHeaders[DriveQueueSerializer::SIGNATURE_HEADER] = 'v2:' . str_repeat('0', 64);
+        $this->insertRow($savedFailedRow['body'], $forgedHeaders, DriveDoctrineTransportFactory::FAILED_QUEUE_NAME);
+        $forgedRowId = (string)$this->getDatabaseConnection()->fetchOne('SELECT id FROM messenger_messages WHERE queue_name = ? ORDER BY id DESC LIMIT 1', [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]);
+        $commandTester = new CommandTester(new DriveQueueDiscardFailed());
+        $this->assertSame(Command::FAILURE, $commandTester->execute(['--id' => [$forgedRowId]]));
+        $this->assertStringContainsString('its identity cannot be authenticated: kept', $commandTester->getDisplay());
+        $this->assertStringContainsString('0 discarded', $commandTester->getDisplay());
+        $this->assertNotFalse($this->getDatabaseConnection()->fetchOne('SELECT id FROM messenger_messages WHERE id = ?', [$forgedRowId]), 'kept');
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--id' => [$forgedRowId], '--deleteUnverified' => true]));
+        $this->assertStringContainsString('deleted without a ledger entry (--deleteUnverified)', $commandTester->getDisplay());
+        $this->assertFalse($this->getDatabaseConnection()->fetchOne('SELECT id FROM messenger_messages WHERE id = ?', [$forgedRowId]));
+    }
+
+    /**
+     * Lease fencing (docs/operations.md › Job queue › Lease fencing): two consumers of one row. The first stalls past
+     * its deadline while a database writer resets `delivered_at`; while its supervisor still beats, nobody takes the
+     * row over; once its heartbeat is stale the second consumer takes it over (the first lease DIED). The first
+     * worker's late transaction, follow-up send, ack and reject are refused, its row and the ledger stay untouched;
+     * the second one completes the job once.
+     */
+    public function testATakenOverLeaseFencesTheStaleWorkersWritesSendsAndAck(): void
+    {
+        $driveQueueConsumerService = $this->getDriveQueueConsumerService();
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(71)));
+        $firstEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $firstLeaseId = $firstEnvelope->last(DriveQueueReceiptStamp::class)->leaseId;
+        $jobUuid = $firstEnvelope->last(DriveMessageIdentityStamp::class)->uuid;
+        $this->assertSame($firstLeaseId, $driveQueueConsumerService->getCurrentLeaseId());
+        $driveQueueConsumerService->assertCurrentLeaseIsLive('a write of the live holder');
+
+        // the first worker stalls past its deadline; a writer of the table hands the row out again
+        $this->getControlConnection()->executeStatement("UPDATE drive_control.leases SET deadline = now() - interval '1 second' WHERE lease_id = ?", [$firstLeaseId]);
+        $this->getDriveControlStoreService()->writeHeartbeat($driveQueueConsumerService->getConsumerId(), self::QUEUE_NAME, getmypid(), DriveQueueConsumerService::PHASE_HANDLE);
+        $this->simulateWorkerCrash();
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'its supervisor still beats: it ends the child itself, no takeover');
+        $this->assertNull($this->fetchLeaseOutcome($firstLeaseId));
+        $this->getControlConnection()->executeStatement("UPDATE drive_control.heartbeats SET beat_at = now() - interval '10 minutes' WHERE consumer_id = ?", [$driveQueueConsumerService->getConsumerId()]);
+        $this->simulateWorkerCrash();
+        $secondEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $secondLeaseId = $secondEnvelope->last(DriveQueueReceiptStamp::class)->leaseId;
+        $this->assertNotSame($firstLeaseId, $secondLeaseId);
+        $this->assertSame(DriveQueueLease::OUTCOME_DIED, $this->fetchLeaseOutcome($firstLeaseId), 'taken over');
+
+        // the first worker wakes up (its process still holds its own lease as the job in hand)
+        $driveQueueConsumerService->setCurrentLeaseId($firstLeaseId);
+        try {
+            $driveQueueConsumerService->assertCurrentLeaseIsLive('a late write');
+            $this->fail('a superseded lease must refuse its writes');
+        } catch (DriveQueueLeaseLostException) {
+        }
+        /** @var DriveTransactionsService $driveTransactionsService */
+        $driveTransactionsService = DDDService::instance()->getService(DriveTransactionsService::class);
+        try {
+            $driveTransactionsService->runInTransaction(fn (): int => $this->getDatabaseConnection()->executeStatement(
+                "INSERT INTO messenger_messages (body, headers, queue_name, created_at, available_at) VALUES ('late', '{}', 'fence_probe', now(), now())"
+            ));
+            $this->fail('the late transaction must not commit');
+        } catch (DriveQueueLeaseLostException) {
+        }
+        $this->assertSame(0, $this->countRowsOfQueue('fence_probe'), 'rolled back');
+        try {
+            $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(72)));
+            $this->fail('a superseded job sends nothing');
+        } catch (DriveQueueLeaseLostException) {
+        }
+        $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME), 'no follow-up row');
+        $this->assertNotNull((new DriveQueueWorkerSubscriber())->findLostLeaseRefusal($firstEnvelope), 'the consumer ends before retry and ack');
+        foreach (['ack', 'reject'] as $settleMethodName) {
+            try {
+                $driveDoctrineTransport->{$settleMethodName}($firstEnvelope);
+                $this->fail('the ' . $settleMethodName . ' of a superseded lease is refused');
+            } catch (DriveQueueLeaseLostException) {
+            }
+            $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME), 'the live holder\'s row stays');
+            $this->assertFalse($this->getDriveControlStoreService()->isReplayed($jobUuid), 'no ledger entry from the stale worker');
+        }
+        $this->assertSame(DriveQueueLease::OUTCOME_DIED, $this->fetchLeaseOutcome($firstLeaseId), 'the stale lease is not rewritten');
+
+        // the live holder completes the job once
+        $driveQueueConsumerService->setCurrentLeaseId($secondLeaseId);
+        $this->assertNull((new DriveQueueWorkerSubscriber())->findLostLeaseRefusal($secondEnvelope));
+        $driveDoctrineTransport->ack($secondEnvelope);
+        $this->assertSame(0, $this->countRowsOfQueue(self::QUEUE_NAME));
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($jobUuid));
+        $this->assertSame(DriveQueueLease::OUTCOME_ACKED, $this->fetchLeaseOutcome($secondLeaseId));
     }
 
     public function testAnExpiredLeaseOfTheSameRowIsReapedAsADeathWhileALiveOneLeavesTheRowUnhandled(): void

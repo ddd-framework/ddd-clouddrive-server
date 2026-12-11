@@ -7,8 +7,10 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueuePhaseReport;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use Throwable;
 
 /**
@@ -93,6 +95,44 @@ class DriveQueueConsumerService extends Service
     public function getCurrentLeaseId(): ?string
     {
         return $this->currentLeaseId;
+    }
+
+    /**
+     * **Lease fencing** (docs/operations.md › Job queue › Lease fencing): throws when the job in hand no longer holds the
+     * live lease of its message (another consumer took the row over after the deadline, or the reaper closed the
+     * lease), so a stale worker stops before an effectful write. A no-op outside a drive job (no current lease: a web
+     * request, a command, an ingest inside the request). Called before a drive transaction commits
+     * ({@see DriveTransactionsService::runInTransaction()}), before a job's work starts and before it stores its
+     * result, and before every send while a job is in hand; the ack and reject are fenced in the control store's own
+     * transaction ({@see DriveControlStoreService::closeLease()}). A check here and the commit after it are two
+     * databases: a takeover in between is not caught here, only at the ack.
+     *
+     * @throws DriveQueueLeaseLostException the lease is not live
+     * @throws DriveQueueControlException the control store is not available (fail closed: the write does not happen)
+     */
+    public function assertCurrentLeaseIsLive(string $operation): void
+    {
+        if ($this->currentLeaseId === null) {
+            return;
+        }
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        if (!$driveControlStoreService->isLeaseLive($this->currentLeaseId)) {
+            throw DriveQueueLeaseLostException::forLease($this->currentLeaseId, $operation);
+        }
+    }
+
+    /**
+     * {@see assertCurrentLeaseIsLive()} on the container's consumer service (for code that holds no service)
+     *
+     * @throws DriveQueueLeaseLostException
+     * @throws DriveQueueControlException
+     */
+    public static function assertLeaseOfCurrentJobIsLive(string $operation): void
+    {
+        /** @var DriveQueueConsumerService $driveQueueConsumerService */
+        $driveQueueConsumerService = DDDService::instance()->getService(self::class);
+        $driveQueueConsumerService->assertCurrentLeaseIsLive($operation);
     }
 
     /**

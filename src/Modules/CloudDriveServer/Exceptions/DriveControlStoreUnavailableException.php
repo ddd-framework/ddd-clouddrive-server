@@ -12,7 +12,8 @@ use Throwable;
  * The control store of the job queue is not available, with the reason as a stable code ({@see $reasonCode}, the
  * issues-log context key `reasonCode` and the group discriminator, so each reason is its own issue group and an alert
  * can tell a rotated password from an unreachable server; docs/operations.md › Job queue › Control store alerts).
- * Logged, never thrown to a caller.
+ * Logged; thrown only by the trust check ({@see REASON_TRUST_BOUNDARY_UNVERIFIED}), whose callers turn it into the store's
+ * unavailable reason or a failed `app:drive:schema:apply`.
  */
 class DriveControlStoreUnavailableException extends DriveQueueControlException implements IssuesGroupDiscriminatorInterface
 {
@@ -34,12 +35,20 @@ class DriveControlStoreUnavailableException extends DriveQueueControlException i
     /** Connected, but an application role could write the store (Control store role) */
     public const string REASON_TRUST_BOUNDARY_VIOLATED = 'CONTROL_STORE_TRUST_BOUNDARY_VIOLATED';
 
+    /**
+     * Connected, but the trust boundary cannot be proved (Control store role): an application connection that cannot
+     * be opened or asked for its effective roles, or one that reaches another server than the store (or one whose
+     * server identity cannot be read) without the operator's assertion `controlStore.applicationCredentialsCannotReachControlServer`
+     */
+    public const string REASON_TRUST_BOUNDARY_UNVERIFIED = 'CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED';
+
     public const array REASON_CODES = [
         self::REASON_AUTH_FAILED,
         self::REASON_UNREACHABLE,
         self::REASON_SCHEMA_MISSING,
         self::REASON_NOT_WRITABLE,
         self::REASON_TRUST_BOUNDARY_VIOLATED,
+        self::REASON_TRUST_BOUNDARY_UNVERIFIED,
     ];
 
     /** SQLSTATEs of a refused write: read_only_sql_transaction, insufficient_privilege, disk_full */
@@ -56,10 +65,14 @@ class DriveControlStoreUnavailableException extends DriveQueueControlException i
 
     public string $reasonCode = self::REASON_UNREACHABLE;
 
+    /** The detail of {@see $reasonCode} (without the code) */
+    public string $reasonDetail = '';
+
     public static function withReason(string $reasonCode, string $detail): static
     {
         $driveControlStoreUnavailableException = new static('The control store of the job queue is not available: the consumers fetch nothing until it is back (' . $reasonCode . ': ' . $detail . ')');
         $driveControlStoreUnavailableException->reasonCode = $reasonCode;
+        $driveControlStoreUnavailableException->reasonDetail = $detail;
         return $driveControlStoreUnavailableException;
     }
 

@@ -39,7 +39,8 @@ use Throwable;
  * - **Leave checks before the ack.** A handler that left a database transaction open or work queued for after a
  *   commit never had its change committed: the consumer ends before the ack (exit 70), the row comes back after
  *   `redeliver_timeout`. The same for a fail-closed worker reset that failed (Core's
- *   {@see WorkerStateResetFailedException}): the process may hold state of another scope.
+ *   {@see WorkerStateResetFailedException}): the process may hold state of another scope. And for a job whose lease is
+ *   no longer live (lease fencing, {@see findLostLeaseRefusal()}): no retry, no ack.
  * - **Scratch.** The consumer's scratch directory is emptied after every job.
  *
  * Runs before Messenger's retry listener (priority 100) so an exit happens before any send or ack.
@@ -149,12 +150,35 @@ class DriveQueueWorkerSubscriber implements EventSubscriberInterface
         return null;
     }
 
+    /**
+     * Lease fencing before the ack and before Symfony's retry: a job whose lease is no longer live (another consumer
+     * took the row over after the deadline) ends its consumer here, so neither a retry is sent nor the ack tried (the
+     * ack would be refused anyway, {@see DriveControlStoreService::closeLease()}). Null while the lease is live, and
+     * when the store cannot answer (the ack then fails closed and keeps the row).
+     */
+    public function findLostLeaseRefusal(Envelope $envelope): ?string
+    {
+        $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
+        if (!$driveQueueReceiptStamp instanceof DriveQueueReceiptStamp || $driveQueueReceiptStamp->leaseId === null) {
+            return null;
+        }
+        try {
+            /** @var DriveControlStoreService $driveControlStoreService */
+            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+            return $driveControlStoreService->isLeaseLive($driveQueueReceiptStamp->leaseId)
+                ? null
+                : 'the lease ' . $driveQueueReceiptStamp->leaseId . ' was taken over or closed while the handler ran (no retry, no ack: the live holder runs the job)';
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
     protected function checkLeave(Envelope $envelope, ?Throwable $throwable): void
     {
         if (!$envelope->getMessage() instanceof DriveQueueMessageInterface) {
             return;
         }
-        $leaveRefusal = $this->findLeaveRefusal($throwable);
+        $leaveRefusal = $this->findLeaveRefusal($throwable) ?? $this->findLostLeaseRefusal($envelope);
         if ($leaveRefusal !== null) {
             $this->endConsumer($envelope, $leaveRefusal);
         }

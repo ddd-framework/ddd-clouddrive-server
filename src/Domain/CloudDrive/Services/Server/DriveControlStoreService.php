@@ -9,6 +9,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueFailure;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLeases;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveMessageIdentityStamp;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Infrastructure\Libs\Config;
@@ -17,6 +18,7 @@ use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
@@ -34,11 +36,14 @@ use Throwable;
  *   of its own); host, port and database default to the service's direct ones (`PLATFORM_DB_DEFAULT_DIRECT_HOST`, …)
  *   unless `PLATFORM_DB_DRIVE_CONTROL_HOST` / `_PORT` / `_DATABASE` name others. `app:drive:schema:apply` creates the
  *   schema and tables with that role, so they are its own, and revokes PUBLIC.
- * - **Trust boundary, checked before anything is consumed** ({@see findTrustBoundaryViolation()}): the application
- *   roles (`PLATFORM_DB_DEFAULT_USER`, `PLATFORM_DB_DEFAULT_DIRECT_USER`) must not be the control role or a member of
- *   it, not a superuser, not the schema's owner, and hold no INSERT, UPDATE, DELETE, TRUNCATE or TRIGGER right on a
- *   table of the store (`has_table_privilege`). Otherwise the store counts as not available: a holder of the
- *   application's credentials could delete a ledger entry and replay a signed row, so nothing is consumed.
+ * - **Trust boundary, checked before anything is consumed** ({@see findTrustBoundaryViolation()}): the roles
+ *   PostgreSQL runs the application's connections as (`session_user` / `current_user` of the pooled and the direct
+ *   connection, behind a pooler the mapped backend role) must not be the control role or a member of it, not a
+ *   superuser, not the schema's owner, and hold no INSERT, UPDATE, DELETE, TRUNCATE or TRIGGER right on a table of
+ *   the store (`has_table_privilege`). Otherwise the store counts as not available: a holder of the application's
+ *   credentials could delete a ledger entry and replay a signed row, so nothing is consumed. A boundary that cannot be
+ *   proved (an application connection that cannot be asked, another server without the operator's assertion) fails
+ *   closed too (`CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`).
  * - **Shared credentials** (no control role set) only in a stage of `controlStore.sharedCredentialsStages` (default
  *   dev, test, local; a `prod…` or missing stage never): the application's credentials, no trust check, an
  *   issues-log warning per process ({@see isSharedCredentialsStage()}).
@@ -75,6 +80,21 @@ class DriveControlStoreService extends Service
 
     /** The search path of the control connection: built-ins only, never a schema another role can create in */
     public const string TRUSTED_SEARCH_PATH = 'pg_catalog, pg_temp';
+
+    /** The pooled application connection (`PLATFORM_DB_DEFAULT_HOST` / `_PORT`) */
+    public const string APPLICATION_CONNECTION_DEFAULT = 'DEFAULT';
+
+    /** The direct application connection (`PLATFORM_DB_DEFAULT_DIRECT_HOST` / `_DIRECT_PORT`, Core's named locks) */
+    public const string APPLICATION_CONNECTION_DIRECT = 'DIRECT';
+
+    /** The application connections whose effective roles the trust check reads */
+    public const array APPLICATION_CONNECTION_NAMES = [self::APPLICATION_CONNECTION_DEFAULT, self::APPLICATION_CONNECTION_DIRECT];
+
+    /**
+     * The operator's assertion that the application's credentials reach no role of a control store on another server
+     * (bool, default false; {@see findTrustBoundaryViolation()})
+     */
+    public const string SEPARATE_SERVER_ASSERTION_SETTING = 'CloudDrive.Server.settings.controlStore.applicationCredentialsCannotReachControlServer';
 
     /** Stages that may run on shared credentials when the setting names none */
     public const array DEFAULT_SHARED_CREDENTIALS_STAGES = ['dev', 'test', 'local'];
@@ -160,6 +180,10 @@ class DriveControlStoreService extends Service
             } elseif ($notWritableReason !== null) {
                 $this->logUnavailable(DriveControlStoreUnavailableException::REASON_NOT_WRITABLE, $notWritableReason);
             }
+        } catch (DriveControlStoreUnavailableException $driveControlStoreUnavailableException) {
+            // the trust check could not prove the boundary (its own reason code)
+            $this->isAvailableMemo = false;
+            $this->logUnavailable($driveControlStoreUnavailableException->reasonCode, $driveControlStoreUnavailableException->reasonDetail);
         } catch (Throwable $throwable) {
             $this->isAvailableMemo = false;
             $this->resetConnection();
@@ -249,6 +273,22 @@ class DriveControlStoreService extends Service
     /**
      * Why the application's database credentials could change the store (docs/operations.md › Job queue › Control
      * store role); null when they cannot, or when this stage runs on shared credentials.
+     *
+     * Checked against the roles PostgreSQL really runs the application as, not the configured login names: each
+     * application connection ({@see APPLICATION_CONNECTION_NAMES}: the pooled one and the direct one, opened as Core
+     * opens them) is opened with the process's credentials and asked for its `session_user` and `current_user` (behind
+     * a pooler that maps the login to a backend role, `user=` of PgBouncer, these are the backend role). Each of them,
+     * and the configured login name when a role of that name exists on the store's server, is checked with every role
+     * it can act as ({@see findApplicationRoleViolation()}).
+     *
+     * **Fail closed** ({@see DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED}, thrown): an
+     * application connection that cannot be opened or asked; an effective role that is missing on the store's server
+     * while the connection reaches that server; a connection that reaches **another server** than the store (its
+     * `pg_control_system()` identifier differs, or either side may not read it), unless the operator asserts
+     * `controlStore.applicationCredentialsCannotReachControlServer` ({@see SEPARATE_SERVER_ASSERTION_SETTING}): there
+     * the effective roles that exist on the store's server are still checked, the rest cannot be.
+     *
+     * @throws DriveControlStoreUnavailableException the boundary cannot be verified (REASON_TRUST_BOUNDARY_UNVERIFIED)
      */
     public function findTrustBoundaryViolation(): ?string
     {
@@ -261,41 +301,151 @@ class DriveControlStoreService extends Service
         }
         $connection = $this->getConnection();
         $controlRoleName = (string)$connection->fetchOne('SELECT current_user');
-        foreach ($this->getApplicationRoleNames() as $applicationRoleName) {
-            if ($applicationRoleName === $controlRoleName) {
-                return "the application role {$applicationRoleName} is the control role";
-            }
-            if ($connection->fetchOne('SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?', [$applicationRoleName]) === false) {
-                // not a role of this server: its credentials cannot reach the store
+        $controlServerIdentity = $this->findServerIdentity($connection);
+        $isSeparateServerAsserted = Config::get(self::SEPARATE_SERVER_ASSERTION_SETTING) === true;
+        foreach (self::APPLICATION_CONNECTION_NAMES as $connectionName) {
+            $loginRoleName = (string)(Config::getEnv('PLATFORM_DB_DEFAULT_USER') ?: '');
+            $applicationConnection = $this->openApplicationConnection($connectionName);
+            if ($applicationConnection === null) {
+                // not configured in this process: the application has no such connection to use
                 continue;
             }
-            // every role the application role can act as: itself, inherited roles and those it may SET ROLE to
-            // (a membership without INHERIT included: pg_has_role … 'MEMBER')
-            $assumableRoles = $connection->fetchAllAssociative(
-                'SELECT role.oid, role.rolname, role.rolsuper, role.rolcreaterole FROM pg_catalog.pg_roles role WHERE pg_catalog.pg_has_role(?, role.oid, \'MEMBER\') ORDER BY role.rolname = ? DESC, role.rolname',
-                [$applicationRoleName, $applicationRoleName]
-            );
-            // the role-wide reasons first (superuser, the control role, CREATEROLE), then the rights on the store
-            foreach ([true, false] as $isRoleWidePass) {
-                foreach ($assumableRoles as $assumableRole) {
-                    $roleViolation = $isRoleWidePass
-                        ? $this->findRoleWideViolation((string)$assumableRole['rolname'], (bool)$assumableRole['rolsuper'], (bool)$assumableRole['rolcreaterole'], $controlRoleName)
-                        : $this->findRoleViolation((string)$assumableRole['rolname']);
-                    if ($roleViolation === null) {
-                        continue;
-                    }
-                    return "the application role {$applicationRoleName}" . ((string)$assumableRole['rolname'] === $applicationRoleName ? '' : ' (as ' . $assumableRole['rolname'] . ')') . ' ' . $roleViolation;
+            try {
+                $sessionRoles = $applicationConnection->fetchAssociative('SELECT session_user AS session_role, current_user AS current_role');
+                $applicationServerIdentity = $this->findServerIdentity($applicationConnection);
+            } catch (Throwable $throwable) {
+                throw DriveControlStoreUnavailableException::withReason(
+                    DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
+                    "the application connection {$connectionName} (login {$loginRoleName}) cannot be opened or asked for its roles: " . $throwable::class . ': ' . $throwable->getMessage()
+                );
+            } finally {
+                try {
+                    $applicationConnection->close();
+                } catch (Throwable) {
                 }
+            }
+            $isSameServer = $controlServerIdentity !== null && $applicationServerIdentity === $controlServerIdentity;
+            $effectiveRoleNames = array_values(array_unique(array_filter([(string)($sessionRoles['session_role'] ?? ''), (string)($sessionRoles['current_role'] ?? '')])));
+            if ($effectiveRoleNames === []) {
+                throw DriveControlStoreUnavailableException::withReason(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, "the application connection {$connectionName} named no role");
+            }
+            $checkedRoleNames = $effectiveRoleNames;
+            if ($loginRoleName !== '' && !in_array($loginRoleName, $checkedRoleNames, true) && $this->isRoleOfServer($loginRoleName)) {
+                // a pooler maps the login to another role; a role of the login's name on the store's server would take
+                // the same credentials on a direct login
+                $checkedRoleNames[] = $loginRoleName;
+            }
+            foreach ($checkedRoleNames as $checkedRoleName) {
+                $roleLabel = "the application role {$checkedRoleName}" . ($checkedRoleName === $loginRoleName ? '' : " (connection {$connectionName}, login {$loginRoleName})");
+                if ($checkedRoleName === $controlRoleName) {
+                    return "{$roleLabel} is the control role";
+                }
+                if (!$this->isRoleOfServer($checkedRoleName)) {
+                    if ($isSameServer) {
+                        throw DriveControlStoreUnavailableException::withReason(
+                            DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
+                            "{$roleLabel} is not a role of the store's server although the connection reaches it"
+                        );
+                    }
+                    continue;
+                }
+                $roleViolation = $this->findApplicationRoleViolation($checkedRoleName, $controlRoleName);
+                if ($roleViolation !== null) {
+                    return "{$roleLabel} {$roleViolation}";
+                }
+            }
+            if (!$isSameServer && !$isSeparateServerAsserted) {
+                throw DriveControlStoreUnavailableException::withReason(
+                    DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
+                    "the application connection {$connectionName} (as " . implode(', ', $effectiveRoleNames) . ') '
+                    . ($controlServerIdentity === null || $applicationServerIdentity === null
+                        ? 'cannot be told apart from the store\'s server (pg_control_system() is not readable)'
+                        : 'reaches another server than the store')
+                    . ': what its credentials reach there cannot be checked; assert it with the setting '
+                    . self::SEPARATE_SERVER_ASSERTION_SETTING . ' (docs/operations.md › Control store role)'
+                );
             }
         }
         return null;
     }
 
     /**
-     * Why a role the application role can act as is out of bounds as a whole: a superuser, the control role itself,
-     * CREATEROLE (it can grant itself any membership); null otherwise.
+     * Why an application role (an effective role of an application connection) could change the store, through itself
+     * or any role it can act as (inherited roles and those it may `SET ROLE` to: `pg_has_role … 'MEMBER'`); null when
+     * it cannot. Role-wide reasons first (superuser, the control role, CREATEROLE), then the rights on the store.
      */
-    protected function findRoleWideViolation(string $roleName, bool $isSuperuser, bool $canCreateRoles, string $controlRoleName): ?string
+    protected function findApplicationRoleViolation(string $applicationRoleName, string $controlRoleName): ?string
+    {
+        $assumableRoles = $this->getConnection()->fetchAllAssociative(
+            'SELECT role.oid, role.rolname, role.rolsuper, role.rolcreaterole, role.rolbypassrls FROM pg_catalog.pg_roles role WHERE pg_catalog.pg_has_role(?, role.oid, \'MEMBER\') ORDER BY role.rolname = ? DESC, role.rolname',
+            [$applicationRoleName, $applicationRoleName]
+        );
+        foreach ([true, false] as $isRoleWidePass) {
+            foreach ($assumableRoles as $assumableRole) {
+                $roleViolation = $isRoleWidePass
+                    ? $this->findRoleWideViolation((string)$assumableRole['rolname'], (bool)$assumableRole['rolsuper'], (bool)$assumableRole['rolcreaterole'], $controlRoleName, (bool)$assumableRole['rolbypassrls'])
+                    : $this->findRoleViolation((string)$assumableRole['rolname']);
+                if ($roleViolation === null) {
+                    continue;
+                }
+                return ((string)$assumableRole['rolname'] === $applicationRoleName ? '' : '(as ' . $assumableRole['rolname'] . ') ') . $roleViolation;
+            }
+        }
+        return null;
+    }
+
+    /** Whether a role of this name exists on the store's server */
+    protected function isRoleOfServer(string $roleName): bool
+    {
+        return $this->getConnection()->fetchOne('SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?', [$roleName]) !== false;
+    }
+
+    /**
+     * The identity of the PostgreSQL cluster a connection reaches (`system_identifier` of `pg_control_system()`, the
+     * same on a primary and its standbys); null when the connection's role may not read it.
+     */
+    public function findServerIdentity(Connection $connection): ?string
+    {
+        if (!(bool)$connection->fetchOne('SELECT pg_catalog.has_function_privilege(\'pg_catalog.pg_control_system()\', \'EXECUTE\')')) {
+            return null;
+        }
+        $systemIdentifier = $connection->fetchOne('SELECT system_identifier::text FROM pg_catalog.pg_control_system()');
+        return is_string($systemIdentifier) && $systemIdentifier !== '' ? $systemIdentifier : null;
+    }
+
+    /**
+     * Opens an application connection ({@see APPLICATION_CONNECTION_NAMES}) as Core opens it, with the process's
+     * credentials (`PLATFORM_DB_DEFAULT_USER` / `_PASSWORD` / `_DATABASE`): DEFAULT on `PLATFORM_DB_DEFAULT_HOST` /
+     * `_PORT` (the pooled one), DIRECT on `PLATFORM_DB_DEFAULT_DIRECT_HOST` / `_DIRECT_PORT` (default 5432, Core's named
+     * locks). Null when its host is not configured. The caller closes it.
+     */
+    protected function openApplicationConnection(string $connectionName): ?Connection
+    {
+        $isDirect = $connectionName === self::APPLICATION_CONNECTION_DIRECT;
+        $host = (string)(Config::getEnv($isDirect ? 'PLATFORM_DB_DEFAULT_DIRECT_HOST' : 'PLATFORM_DB_DEFAULT_HOST') ?: '');
+        if ($host === '') {
+            return null;
+        }
+        $port = (string)(Config::getEnv($isDirect ? 'PLATFORM_DB_DEFAULT_DIRECT_PORT' : 'PLATFORM_DB_DEFAULT_PORT') ?: '5432');
+        return DriverManager::getConnection([
+            'driverClass' => PdoPgSqlDriver::class,
+            'host' => $host,
+            'port' => (int)$port,
+            'dbname' => (string)(Config::getEnv('PLATFORM_DB_DEFAULT_DATABASE') ?: ''),
+            'user' => (string)(Config::getEnv('PLATFORM_DB_DEFAULT_USER') ?: ''),
+            'password' => (string)(Config::getEnv('PLATFORM_DB_DEFAULT_PASSWORD') ?: ''),
+            'application_name' => 'clouddrive-control-store-trust-check',
+            PdoPgSqlDriver::PARAM_CONNECT_TIMEOUT_SECONDS => self::CONNECT_TIMEOUT_SECONDS,
+            PdoPgSqlDriver::PARAM_TCP_USER_TIMEOUT_MILLISECONDS => self::STATEMENT_TIMEOUT_MILLISECONDS,
+        ]);
+    }
+
+    /**
+     * Why a role the application role can act as is out of bounds as a whole: a superuser, the control role itself,
+     * CREATEROLE (it can grant itself any membership), BYPASSRLS (no write right by itself, but an escalation attribute
+     * an application role has no business holding: refused like the others); null otherwise.
+     */
+    protected function findRoleWideViolation(string $roleName, bool $isSuperuser, bool $canCreateRoles, string $controlRoleName, bool $canBypassRowSecurity = false): ?string
     {
         if ($isSuperuser) {
             return 'is a superuser';
@@ -305,6 +455,9 @@ class DriveControlStoreService extends Service
         }
         if ($canCreateRoles) {
             return 'may create roles (CREATEROLE: it can grant itself a membership)';
+        }
+        if ($canBypassRowSecurity) {
+            return 'bypasses row security (BYPASSRLS)';
         }
         return null;
     }
@@ -352,8 +505,10 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * The roles of the application's credentials (`PLATFORM_DB_DEFAULT_USER`, `PLATFORM_DB_DEFAULT_DIRECT_USER`)
+     * The configured login names of the application (`PLATFORM_DB_DEFAULT_USER`, `PLATFORM_DB_DEFAULT_DIRECT_USER`).
      *
+     * @deprecated since 2.0.2: the trust check no longer goes by login names (a pooler may map a login to another
+     *     role); it reads the effective roles of the application connections ({@see findTrustBoundaryViolation()}).
      * @return string[]
      */
     public function getApplicationRoleNames(): array
@@ -435,7 +590,9 @@ class DriveControlStoreService extends Service
      * live leases): a lease of **this very row** (`message_id`) whose deadline has passed belonged to a consumer that
      * died with it (the row came back after `redeliver_timeout`; a new pod has another consumer id, so only the reaper
      * would close it): it is reaped here as DIED (a death of the job) and the row attached. A lease still within its
-     * deadline, or one of another row, keeps the uuid: the row is left unhandled, never refused.
+     * deadline, one whose consumer still has a fresh heartbeat, or one of another row, keeps the uuid: the row is left
+     * unhandled, never refused. A taken-over lease is closed before the new one is written: the old worker's writes,
+     * sends and ack are fenced from then on ({@see isLeaseLive()}, {@see closeLease()}).
      */
     public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds, bool $mayReapExpiredLease = true): string
     {
@@ -481,19 +638,29 @@ class DriveControlStoreService extends Service
         return self::ATTACH_RESULT_ATTACHED;
     }
 
-    /** The open lease holding a uuid for this very row whose deadline has passed; null when there is none */
+    /**
+     * The open lease holding a uuid for this very row whose deadline has passed and whose consumer has no fresh
+     * heartbeat (its supervisor is gone or never ran: a supervisor that still beats kills its child at the deadline,
+     * and its next child records the death itself); null when there is none. The takeover proves no process end: the
+     * old worker may still run, which the fencing of its writes, sends and ack catches ({@see isLeaseLive()}).
+     */
     protected function findExpiredLeaseOfRow(string $messageUuid, string $messageId, string $tenantId): ?string
     {
         $leaseId = $this->getConnection()->fetchOne(
-            $this->qualify('SELECT lease_id FROM %s.leases WHERE tenant_id = ? AND message_uuid = ? AND message_id = ? AND closed_at IS NULL AND deadline < pg_catalog.now()'),
-            [$tenantId, $messageUuid, $messageId]
+            $this->qualify('SELECT lease.lease_id FROM %s.leases lease
+                LEFT JOIN %s.heartbeats heartbeat ON heartbeat.consumer_id = lease.consumer_id
+                WHERE lease.tenant_id = ? AND lease.message_uuid = ? AND lease.message_id = ? AND lease.closed_at IS NULL AND lease.deadline < pg_catalog.now()
+                  AND (heartbeat.beat_at IS NULL OR heartbeat.beat_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?))'),
+            [$tenantId, $messageUuid, $messageId, DriveQueueSettings::fromConfig()->heartbeatStaleSeconds]
         );
         return $leaseId === false ? null : (string)$leaseId;
     }
 
     /**
      * Closes a live lease. `$messageUuid` names the handled message of an ack or reject: then the outcome must be
-     * recorded (an unavailable store throws, the row stays). Only an ack writes the uuid into the replay ledger (a
+     * recorded (an unavailable store throws, the row stays), and only while the lease is still live (**fencing**: a
+     * lease taken over or reaped meanwhile throws {@see DriveQueueLeaseLostException} in the same transaction as the
+     * ledger write, so a stale worker's ack writes no ledger entry and deletes no row). Only an ack writes the uuid into the replay ledger (a
      * copy is refused as REPLAYED from then on) and uses up its failure's age exemption; a reject writes no ledger
      * entry: a failed job keeps its uuid in `drive_failed` and may run once more (docs/operations.md › Failed jobs).
      */
@@ -513,7 +680,12 @@ class DriveControlStoreService extends Service
             if ($isWritingLedger) {
                 $this->lockMessageUuid($messageUuid);
             }
-            $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [$outcome, $leaseId]);
+            $closedLeaseCount = $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [$outcome, $leaseId]);
+            if ($messageUuid !== null && $closedLeaseCount !== 1) {
+                // fencing: an ack or reject of a lease that is no longer live (taken over after its deadline, reaped)
+                // records nothing, and the caller deletes no row (the row is the live holder's now)
+                throw DriveQueueLeaseLostException::forLease($leaseId, 'the ' . $outcome . ' of ' . $messageUuid);
+            }
             if ($isWritingLedger) {
                 $this->recordInReplayLedger($messageUuid, $outcome);
                 $this->executeControlStatement('UPDATE %s.failures SET completed_at = pg_catalog.now() WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL', [DriveQueueLease::DEFAULT_TENANT_ID, $messageUuid]);
@@ -537,6 +709,23 @@ class DriveControlStoreService extends Service
     {
         $this->requireAvailable('closing the possibly written lease ' . $leaseId);
         $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [$outcome, $leaseId]);
+    }
+
+    /**
+     * Whether a lease is still the live one of its message (open: not closed by an ack, a reject, a takeover after its
+     * deadline or the reaper). The lease id is the fencing token: each admission writes a new one, at most one lease
+     * per message uuid is open (the unique index `leases_live_message`), and a closed lease never opens again, so a
+     * running job whose lease is not live has been superseded.
+     *
+     * @throws DriveQueueControlException the store is not available (never answered as "live")
+     */
+    public function isLeaseLive(string $leaseId): bool
+    {
+        $this->requireAvailable('the lease ' . $leaseId);
+        return (bool)$this->getConnection()->fetchOne(
+            $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.leases WHERE lease_id = ? AND closed_at IS NULL)'),
+            [$leaseId]
+        );
     }
 
     /** A transaction lock per message uuid (attach and close of one uuid never interleave) */
