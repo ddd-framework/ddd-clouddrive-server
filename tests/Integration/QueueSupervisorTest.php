@@ -23,6 +23,10 @@ use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
 use RuntimeException;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Event\WorkerRunningEvent;
+use Symfony\Component\Messenger\Event\WorkerStartedEvent;
+use Symfony\Component\Messenger\MessageBusInterface;
+use Symfony\Component\Messenger\Worker;
 use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
 use Symfony\Component\Messenger\Event\WorkerMessageHandledEvent;
 use Symfony\Component\Messenger\Event\WorkerMessageReceivedEvent;
@@ -158,6 +162,32 @@ class QueueSupervisorTest extends ServerApiTestCase
         $recordingDriveQueueWorkerSubscriber = new RecordingDriveQueueWorkerSubscriber();
         $recordingDriveQueueWorkerSubscriber->onMessageReceived(new WorkerMessageReceivedEvent(new Envelope(new DriveOfficeRenditionMessage(1)), 'sync'));
         $this->assertSame(70, $recordingDriveQueueWorkerSubscriber->recordedExitCode, 'a drive message that did not come through the drive transport');
+    }
+
+    public function testTheScratchDirectoryIsEmptiedAfterEveryJobAndAtTheStart(): void
+    {
+        $scratchDirectory = $this->scratchRoot . '/scratch-test';
+        @mkdir($scratchDirectory . '/nested', 0700, true);
+        file_put_contents($scratchDirectory . '/left-by-a-job', 'x');
+        file_put_contents($scratchDirectory . '/nested/deeper', 'x');
+        $previousScratchDirectory = getenv(DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV);
+        putenv(DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV . '=' . $scratchDirectory);
+        try {
+            $recordingDriveQueueWorkerSubscriber = new RecordingDriveQueueWorkerSubscriber();
+            $worker = new Worker([], $this->createMock(MessageBusInterface::class));
+            $recordingDriveQueueWorkerSubscriber->onWorkerRunning(new WorkerRunningEvent($worker, true));
+            $this->assertFileExists($scratchDirectory . '/left-by-a-job', 'an idle round empties nothing');
+
+            $recordingDriveQueueWorkerSubscriber->onWorkerRunning(new WorkerRunningEvent($worker, false));
+            $this->assertSame([], array_values(array_diff(scandir($scratchDirectory) ?: [], ['.', '..'])), 'a job ended: its scratch is gone');
+            $this->assertDirectoryExists($scratchDirectory, 'the directory itself stays');
+
+            file_put_contents($scratchDirectory . '/left-before-a-restart', 'x');
+            $recordingDriveQueueWorkerSubscriber->onWorkerStarted(new WorkerStartedEvent($worker));
+            $this->assertFileDoesNotExist($scratchDirectory . '/left-before-a-restart', 'a new consumer starts with an empty scratch');
+        } finally {
+            putenv($previousScratchDirectory === false ? DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV : DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV . '=' . $previousScratchDirectory);
+        }
     }
 
     /**
