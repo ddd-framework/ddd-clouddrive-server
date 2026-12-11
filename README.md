@@ -74,7 +74,8 @@ a control store row (the maintenance deletes the 2.0.0 backlog); restart the wor
 Secret changes. 2.0.2 changes no table: the control store's trust check reads the roles PostgreSQL runs the
 application's connections as (a store on another server needs `controlStore.applicationCredentialsCannotReachControlServer`,
 else `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`), a job whose lease was taken over is fenced, and
-`app:drive:queue:discard-failed` keeps rows it cannot authenticate. [docs/operations.md](docs/operations.md) ›
+`app:drive:queue:discard-failed` keeps rows it cannot authenticate; switch the consumers together (a 2.0.1 consumer is
+not fenced). [docs/operations.md](docs/operations.md) ›
 Rollout / Upgrade, › Job queue.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
