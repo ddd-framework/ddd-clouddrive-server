@@ -1,1 +1,3 @@
 "postgres" "ddd-clouddrive-server-test"
+"drive_control_role_test" "control-role-test"
+"drive_application_role_test" "application-role-test"

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use Doctrine\DBAL\Connection as DatabaseConnection;
 use Doctrine\DBAL\DriverManager;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveMessageIdentityStamp;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
@@ -36,14 +37,17 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $suffix = (string)getmypid();
-        $this->controlRoleName = 'drive_control_role_' . $suffix;
-        $this->applicationRoleName = 'drive_application_role_' . $suffix;
-        $this->otherRoleName = 'drive_other_role_' . $suffix;
+        // fixed names: the login roles are listed in the test pooler's auth file (tests/Integration/pgbouncer/userlist.txt)
+        $this->controlRoleName = 'drive_control_role_test';
+        $this->applicationRoleName = 'drive_application_role_test';
+        $this->otherRoleName = 'drive_other_role_test';
         $superuserConnection = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection();
-        $superuserConnection->executeStatement("CREATE ROLE {$this->controlRoleName} LOGIN PASSWORD 'control-role-test'");
-        $superuserConnection->executeStatement("CREATE ROLE {$this->applicationRoleName} LOGIN PASSWORD 'application-role-test'");
-        $superuserConnection->executeStatement("CREATE ROLE {$this->otherRoleName} NOLOGIN");
+        // the roles outlive a test (a pooler keeps server connections of a login role; a role dropped and created
+        // again under its name would meet them): each test resets them instead
+        $this->resetTestRoles($superuserConnection);
+        $this->ensureRole($superuserConnection, $this->controlRoleName, "LOGIN PASSWORD 'control-role-test'");
+        $this->ensureRole($superuserConnection, $this->applicationRoleName, "LOGIN PASSWORD 'application-role-test'");
+        $this->ensureRole($superuserConnection, $this->otherRoleName, 'NOLOGIN');
         $superuserConnection->executeStatement("GRANT CREATE ON DATABASE ddd_clouddrive_server_test TO {$this->controlRoleName}");
         Config::overrideSettingForTest('CloudDrive.Server.settings.controlStore.schema', self::SCHEMA_NAME);
     }
@@ -58,11 +62,37 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $superuserConnection->executeStatement('DROP SCHEMA IF EXISTS ' . self::SCHEMA_NAME . ' CASCADE');
         $superuserConnection->executeStatement('DROP TABLE IF EXISTS public.drive_hijack_calls');
         $superuserConnection->executeStatement('DROP FUNCTION IF EXISTS public.hashtextextended(text, integer)');
-        foreach ([$this->applicationRoleName, $this->otherRoleName, $this->controlRoleName] as $roleName) {
-            $superuserConnection->executeStatement("DROP OWNED BY {$roleName}");
-            $superuserConnection->executeStatement("DROP ROLE IF EXISTS {$roleName}");
-        }
+        $this->resetTestRoles($superuserConnection);
         parent::tearDown();
+    }
+
+    /** Takes every right, membership and attribute of the test roles back (left over by an aborted run too) */
+    protected function resetTestRoles(DatabaseConnection $superuserConnection): void
+    {
+        $superuserConnection->executeStatement('DROP SCHEMA IF EXISTS ' . self::SCHEMA_NAME . ' CASCADE');
+        $testRoleNames = [$this->applicationRoleName, $this->otherRoleName, $this->controlRoleName];
+        $memberships = $superuserConnection->fetchAllAssociative(
+            'SELECT granted.rolname AS granted_role, member.rolname AS member_role FROM pg_catalog.pg_auth_members membership
+                JOIN pg_catalog.pg_roles granted ON granted.oid = membership.roleid JOIN pg_catalog.pg_roles member ON member.oid = membership.member
+                WHERE granted.rolname = ANY(?::text[]) OR member.rolname = ANY(?::text[])',
+            ['{' . implode(',', $testRoleNames) . '}', '{' . implode(',', $testRoleNames) . '}']
+        );
+        foreach ($memberships as $membership) {
+            $superuserConnection->executeStatement('REVOKE ' . $membership['granted_role'] . ' FROM ' . $membership['member_role']);
+        }
+        foreach ($testRoleNames as $roleName) {
+            if ((bool)$superuserConnection->fetchOne('SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?)', [$roleName])) {
+                $superuserConnection->executeStatement("DROP OWNED BY {$roleName}");
+                $superuserConnection->executeStatement("ALTER ROLE {$roleName} NOSUPERUSER NOCREATEROLE");
+            }
+        }
+    }
+
+    protected function ensureRole(DatabaseConnection $superuserConnection, string $roleName, string $roleOptions): void
+    {
+        if (!(bool)$superuserConnection->fetchOne('SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?)', [$roleName])) {
+            $superuserConnection->executeStatement("CREATE ROLE {$roleName} {$roleOptions}");
+        }
     }
 
     public function testTheStoreOfItsOwnRoleIsConsumedOnlyWhileTheApplicationRoleCannotWriteIt(): void

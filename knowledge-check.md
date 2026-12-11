@@ -179,7 +179,9 @@ A third independent review (REJECT, six findings; the release is 2.0.0) was clos
    (tables always carry the schema). Checked: all control SQL runs through `DriveControlStoreService` on that
    connection (the schema step included); the application connection never touches the store. Test:
    `testAnOverloadInPublicNeverRunsAsTheControlRole` (the overload fires under the default path and not on the
-   control connection through claim, attach, close and the ledger check). **Fixed.**
+   control connection through claim, attach, close and the ledger check). **Fixed.** (Changed before the tag: the
+   session `SET` leaked through PgBouncer in transaction mode to the application's connections of the same pool;
+   search path and timeout are now set per transaction, see the pooler fix below.)
 2. **Privilege check (high).** The check now walks every role the application role can act as
    (`pg_has_role … 'MEMBER'`: inherited and `SET ROLE`-only memberships) and refuses a superuser, the control role,
    CREATEROLE, the owner of the schema or a table, CREATE on the schema, INSERT / UPDATE / DELETE / TRUNCATE /
@@ -266,6 +268,18 @@ A fifth independent review (APPROVE WITH CHANGES, five findings) was closed in t
    runs Symfony's `Worker` with its retry and failure listeners and a failing handler: the retried uuid is in the
    ledger, the second failure lands in `drive_failed` with its uuid and no ledger entry, the fixed retry runs once.
    **Fixed.**
+
+**Pooler regression before the tag.** CI's run through PgBouncer (transaction mode) failed: the control connection's
+session `SET search_path TO pg_catalog, pg_temp` (and `SET statement_timeout`) stayed on the pooler's server
+connection and reached the application's connections of the same pool (`relation "messenger_messages" does not
+exist`). `DriveControlStoreConnection` (the control connection's DBAL `wrapperClass`) now runs every statement in a
+transaction that sets both with `set_config(…, true)`; nothing is set for the session. Test:
+`testTheControlConnectionLeavesNoSessionStateForTheApplicationsConnectionsOfThePool` (through the pooler it fails with
+the old session SET and passes now); the hijack test stays green. The trust-boundary tests' login roles have fixed
+names listed in the test pooler's auth file and are reset, not dropped, between tests (a pooled server connection of
+a dropped and recreated role kept the old identity). No other session `SET` in the service; Core's PostgreSQL
+timeouts and isolation are `SET LOCAL` / `SET TRANSACTION` (its only session statement is `SET NAMES`, the client
+encoding, when a charset is configured).
 
 Checked and sound: the MAC is verified before any decode (Symfony's `SigningSerializer` looks only at the `type`
 header of an unverified row; the codec reads no class from the data, builds only the three message classes without

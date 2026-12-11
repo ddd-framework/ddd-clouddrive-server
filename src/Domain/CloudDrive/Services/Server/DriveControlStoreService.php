@@ -950,15 +950,16 @@ class DriveControlStoreService extends Service
             'user' => (string)(Config::getEnv($credentialsPrefix . 'USER') ?: ''),
             'password' => (string)(Config::getEnv($credentialsPrefix . 'PASSWORD') ?: ''),
             'application_name' => 'clouddrive-control-store',
+            // no session state: every statement in a transaction that sets search path and timeout for itself only
+            'wrapperClass' => DriveControlStoreConnection::class,
             PdoPgSqlDriver::PARAM_CONNECT_TIMEOUT_SECONDS => self::CONNECT_TIMEOUT_SECONDS,
             PdoPgSqlDriver::PARAM_TCP_USER_TIMEOUT_MILLISECONDS => self::STATEMENT_TIMEOUT_MILLISECONDS,
         ]);
-        // a trusted search path before any other statement: no function, operator or type of a schema another role
-        // can create in (an overload in public that matches better than the built-in) ever runs as the control role;
-        // the control SQL also names every built-in as pg_catalog.* and every table with its schema
-        $controlStoreConnection->executeStatement('SET search_path TO ' . self::TRUSTED_SEARCH_PATH);
-        // bounded: a statement waiting on a lock or a stalled backend ends, it never holds its caller
-        $controlStoreConnection->executeStatement('SET statement_timeout = ' . self::STATEMENT_TIMEOUT_MILLISECONDS);
+        // the trusted search path (no function, operator or type of a schema another role can create in ever runs as
+        // the control role; the control SQL also names every built-in as pg_catalog.* and every table with its
+        // schema) and the statement timeout (a statement waiting on a lock or a stalled backend ends) are set per
+        // transaction by DriveControlStoreConnection, never for the session: a transaction pooler would hand a session
+        // setting to the application's connections of the same pool
         $this->controlStoreConnection = $controlStoreConnection;
         return $this->controlStoreConnection;
     }

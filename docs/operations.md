@@ -380,14 +380,21 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
 
 The service keeps no session state, so it runs through a transaction pooler as in production:
 
-- no session `SET` (only `SET LOCAL` and `SET TRANSACTION` inside a transaction: Core's timeouts and isolation);
+- no session `SET` (only `SET LOCAL` and `SET TRANSACTION` inside a transaction: Core's timeouts and isolation). The
+  control store's connection runs every statement in a transaction that sets its `search_path` and
+  `statement_timeout` with `set_config(…, true)` (`DriveControlStoreConnection`): a session setting would stay on the
+  pooler's server connection and reach the application's connections of the same pool (its `search_path`
+  `pg_catalog, pg_temp` hid every table of the application);
 - locks: only `pg_advisory_xact_lock` (released at commit); no session advisory lock, no `LISTEN`;
 - Messenger: Doctrine transport with `use_notify: false` (polling), `SELECT … FOR UPDATE SKIP LOCKED` in a transaction;
 - prepared statements: the suite passes with PgBouncer's `max_prepared_statements` 200 and 0.
 
 Proved by running the whole integration suite through PgBouncer 1.24.1 in transaction mode:
 `tests/Integration/docker-compose.yml`, profile `pooler`, port 5437; `PoolerSafeTransportTest` checks send/get/ack,
-no advisory lock after a transaction and no `LISTEN`. Core requires `PLATFORM_DB_DEFAULT_DIRECT_HOST` at boot (its named
+no advisory lock after a transaction and no `LISTEN`;
+`QueueControlTest::testTheControlConnectionLeavesNoSessionStateForTheApplicationsConnectionsOfThePool` checks that the
+application's connections keep their `search_path` and `statement_timeout` after control operations. The test roles of
+`ControlStoreTrustBoundaryTest` log in through the pooler too (listed in `tests/Integration/pgbouncer/userlist.txt`). Core requires `PLATFORM_DB_DEFAULT_DIRECT_HOST` at boot (its named
 locks take a non-pooled connection); the service takes no named lock.
 
 ## Workers
@@ -530,11 +537,12 @@ fetched row, with its deadline; closed as ACKED, REJECTED, RELEASED, ACK_KILLED,
 `heartbeats` of the supervisors, `failures` (the failed jobs of `drive_failed` by uuid, Failed jobs). About 335 bytes per message, some 48 MB a day at the measured rate; the maintenance
 loop reaps leases of dead consumers and prunes old rows. Its own connection with its own role (Control store role; 3 s
 connect timeout, statements end after 10 s; Timeouts), to the drive's database through the direct host unless
-`PLATFORM_DB_DRIVE_CONTROL_HOST` names another. The connection sets `search_path` to `pg_catalog, pg_temp` before any
-other statement, and the control SQL names every built-in as `pg_catalog.*` and every table with its schema: a
-function, operator or type another role created (an overload in `public` that matches better than a built-in) never
-runs as the control role. The connection is a session of its own on the direct host (a transaction pooler would
-drop the setting).
+`PLATFORM_DB_DRIVE_CONTROL_HOST` names another. Every control statement runs in a transaction that first sets
+`search_path` to `pg_catalog, pg_temp` and the statement timeout for that transaction only (`set_config(…, true)`,
+`DriveControlStoreConnection`; a statement outside a transaction gets one of its own), and the control SQL names every
+built-in as `pg_catalog.*` and every table with its schema: a function, operator or type another role created (an
+overload in `public` that matches better than a built-in) never runs as the control role. Nothing is set for the
+session, so the connection may run through a transaction pooler (Pooler).
 
 **Without the control store** (unreachable, the schema step not run, or its trust boundary not kept) the queue fails
 closed: the consumers fetch

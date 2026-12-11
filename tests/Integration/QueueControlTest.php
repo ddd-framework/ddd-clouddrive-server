@@ -765,6 +765,33 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertSame(0, (int)$this->getDatabaseConnection()->fetchOne('SELECT count(*) FROM messenger_messages'));
     }
 
+    public function testTheControlConnectionLeavesNoSessionStateForTheApplicationsConnectionsOfThePool(): void
+    {
+        // run through PgBouncer in transaction mode (port 5437) this is the regression of a session SET on the control
+        // connection reaching the application's connections of the same pool
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        $driveControlStoreService->resetConnection();
+        $databaseConnection = $this->getDatabaseConnection();
+        $applicationSearchPath = (string)$databaseConnection->fetchOne('SHOW search_path');
+        $applicationStatementTimeout = (string)$databaseConnection->fetchOne('SHOW statement_timeout');
+        for ($operationIndex = 0; $operationIndex < 20; $operationIndex++) {
+            $driveQueueLease = $driveControlStoreService->claimLease('pooler-test', self::QUEUE_NAME, 10);
+            $messageUuid = DriveMessageIdentityStamp::generateUuid();
+            $driveControlStoreService->attachMessageToLease($driveQueueLease, (string)$operationIndex, $messageUuid, $messageUuid, 60);
+            $driveControlStoreService->closeLease($driveQueueLease->leaseId, DriveQueueLease::OUTCOME_ACKED, $messageUuid);
+            $this->assertTrue($driveControlStoreService->isReplayed($messageUuid));
+            $this->assertSame('pg_catalog, pg_temp', $driveControlStoreService->getConnection()->fetchOne('SHOW search_path'), 'the control SQL runs on the trusted path');
+            // the application's connection still finds its unqualified tables and keeps its own timeout
+            $this->assertSame(0, (int)$databaseConnection->fetchOne('SELECT count(*) FROM messenger_messages'));
+            $this->assertSame($applicationSearchPath, (string)$databaseConnection->fetchOne('SHOW search_path'));
+            $this->assertSame($applicationStatementTimeout, (string)$databaseConnection->fetchOne('SHOW statement_timeout'));
+        }
+        // the control connection's own session, read past its wrapper, has no setting of the control store either
+        $nativeConnection = $driveControlStoreService->getConnection()->getNativeConnection();
+        $this->assertSame($applicationSearchPath, (string)$nativeConnection->query('SHOW search_path')->fetchColumn());
+        $this->assertSame($applicationStatementTimeout, (string)$nativeConnection->query('SHOW statement_timeout')->fetchColumn());
+    }
+
     public function testACopyCheckedWhileTheOriginalIsHandledCannotAttachAfterItsCompletion(): void
     {
         $driveControlStoreService = $this->getDriveControlStoreService();

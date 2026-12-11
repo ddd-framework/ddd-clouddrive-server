@@ -25,7 +25,9 @@ host steps below.
   not the schema's or a table's owner, no CREATE on the schema, no INSERT / UPDATE / DELETE / TRUNCATE / REFERENCES /
   TRIGGER on its tables and no column right on them, checked for every role the application role can act as, `SET
   ROLE` without INHERIT included: `DriveControlStoreService::findTrustBoundaryViolation()`); otherwise the consumers
-  fetch nothing. The control connection runs with `search_path` `pg_catalog, pg_temp` and names built-ins as
+  fetch nothing. Every control statement runs in a transaction with `search_path` `pg_catalog, pg_temp` and its
+  statement timeout set for that transaction only (`DriveControlStoreConnection`; nothing for the session, so a
+  transaction pooler hands no setting to the application's connections), and the control SQL names built-ins as
   `pg_catalog.*` (no overload another role planted runs as the control role). Shared credentials
   only in a stage of `controlStore.sharedCredentialsStages` (default dev, test, local; never `prod…`), with a warning.
   Attach and completion of one message uuid are serialised (a copy never runs after its original; the replay ledger
