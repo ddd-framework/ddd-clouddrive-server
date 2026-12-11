@@ -152,6 +152,7 @@ class DriveDoctrineTransport extends DoctrineTransport
             return [];
         }
         if (!$isFailedQueue && $driveQueueLease !== null && $identity instanceof DriveMessageIdentityStamp) {
+            $isAttachAttempted = false;
             try {
                 if ($this->getDriveControlStoreService()->isRowOfCompletedLease($messageId, $identity->uuid)) {
                     // its consumer recorded the outcome and died before the delete: the delete is finished here
@@ -161,6 +162,7 @@ class DriveDoctrineTransport extends DoctrineTransport
                 }
                 $refusal = $this->findControlRefusal($identity, $queueName, $driveQueueSettings);
                 if ($refusal === null) {
+                    $isAttachAttempted = true;
                     $attachResult = $this->getDriveControlStoreService()->attachMessageToLease(
                         $driveQueueLease,
                         $messageId,
@@ -186,13 +188,16 @@ class DriveDoctrineTransport extends DoctrineTransport
                     $this->recordFailure(DriveQueueFailure::create($identity->uuid, $identity->originUuid, $queueName, $refusal->reasonCode, DriveControlStoreService::RETRY_SCOPE_BY_ID));
                 }
             } catch (Throwable $throwable) {
-                // fail closed: the checks could not run, so the row goes back unhandled (fetched again once the store
-                // answers) and this consumer fetches nothing until then
-                $this->getDriveControlStoreService()->resetConnection();
-                $this->getDriveControlStoreService()->forgetAvailability();
-                $this->driveDoctrineConnection->releaseFetchedRow($messageId);
-                // an attach whose commit answer was lost may have written the lease: close it (a no-op when it was not)
-                $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED, true);
+                // fail closed: the checks could not run, so the row goes back unhandled with its delivery count as
+                // before this fetch, and this consumer fetches nothing for AVAILABILITY_RECHECK_SECONDS (never the same
+                // row again and again while its admission cannot be written)
+                $this->getDriveControlStoreService()->markUnavailableAfterFailure($throwable);
+                $this->driveDoctrineConnection->releaseFetchedRow($messageId, $deliveryCount);
+                if ($isAttachAttempted && !$driveQueueLease->hasMessage()) {
+                    // an attach whose commit answer was lost may have written the lease: closed before the next fetch
+                    $driveQueueConsumerService->rememberPossiblyWrittenLeaseId($driveQueueLease->leaseId);
+                }
+                $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
                 $this->logControlFailure('checking a fetched row; the row was released unhandled', $throwable);
                 return [];
             }
@@ -207,10 +212,10 @@ class DriveDoctrineTransport extends DoctrineTransport
             try {
                 $this->moveToFailedQueue($envelope, $messageId, $deliveryCount);
             } catch (Throwable $throwable) {
-                // fail closed: no move without the failure's entry; the row goes back unhandled
-                $this->getDriveControlStoreService()->resetConnection();
-                $this->getDriveControlStoreService()->forgetAvailability();
-                $this->driveDoctrineConnection->releaseFetchedRow($messageId);
+                // fail closed: no move without the failure's entry; the row goes back unhandled (its count as before
+                // this fetch: the next fetch passes the limit again and retries the move)
+                $this->getDriveControlStoreService()->markUnavailableAfterFailure($throwable);
+                $this->driveDoctrineConnection->releaseFetchedRow($messageId, $deliveryCount);
                 $this->logControlFailure('recording the failure of a row past the delivery limit; the row was released, not moved', $throwable);
             }
             return [];
@@ -420,12 +425,14 @@ class DriveDoctrineTransport extends DoctrineTransport
                 return null;
             }
             $driveQueueConsumerService->recordPredecessorDeathsOnce($driveControlStoreService);
+            // a lease an attach may have written before its commit answer was lost: closed first (throws when it cannot)
+            $driveQueueConsumerService->closePossiblyWrittenLeases($driveControlStoreService);
             return $driveControlStoreService->claimLease($driveQueueConsumerService->getConsumerId(), $queueName, $driveQueueSettings->fetchDeadlineSeconds);
         } catch (Throwable $throwable) {
-            // the store went away before the fetch (predecessor deaths, pending control events): nothing is fetched (fail closed)
-            $driveControlStoreService->resetConnection();
-            $driveControlStoreService->forgetAvailability();
-            $this->logControlFailure('preparing a fetch (pending control events, predecessor deaths)', $throwable);
+            // the store went away before the fetch (pending control events, predecessor deaths, a possibly written
+            // lease): nothing is fetched (fail closed) until the next availability check
+            $driveControlStoreService->markUnavailableAfterFailure($throwable);
+            $this->logControlFailure('preparing a fetch (pending control events, predecessor deaths, a possibly written lease)', $throwable);
             return null;
         }
     }
@@ -471,13 +478,13 @@ class DriveDoctrineTransport extends DoctrineTransport
 
     /**
      * Closes a lease that will not be acked or rejected. A lease without a message was never written (it exists in
-     * memory only until a row is attached): nothing goes to the store, unless `$mayBeWritten` (an attach that failed
-     * after it may have committed).
+     * memory only until a row is attached): nothing goes to the store. (An attach that failed after it may have
+     * committed is closed before the next fetch: {@see DriveQueueConsumerService::rememberPossiblyWrittenLeaseId()}.)
      */
-    protected function closeLeaseQuietly(?DriveQueueLease $driveQueueLease, string $outcome, bool $mayBeWritten = false): void
+    protected function closeLeaseQuietly(?DriveQueueLease $driveQueueLease, string $outcome): void
     {
         $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
-        if ($driveQueueLease === null || (!$driveQueueLease->hasMessage() && !$mayBeWritten)) {
+        if ($driveQueueLease === null || !$driveQueueLease->hasMessage()) {
             return;
         }
         try {

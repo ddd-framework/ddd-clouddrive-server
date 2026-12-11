@@ -112,14 +112,29 @@ class DriveDoctrineConnection extends Connection
 
     /**
      * Makes a fetched row available again at once (`delivered_at` cleared), unhandled: the queue control could not
-     * check it. Its delivery count stays.
+     * check it. Its delivery count goes back to `$deliveryCount - 1` (the count before this fetch; `$deliveryCount` is
+     * the count the fetch wrote): a fetch that was never admitted is no delivery, so a control store that fails at
+     * the attach never moves a job towards `jobs.maxDeliveries`.
      */
-    public function releaseFetchedRow(string $messageId): void
+    public function releaseFetchedRow(string $messageId, int $deliveryCount): void
     {
+        $tableName = $this->configuration['table_name'];
+        $storedHeaders = $this->driverConnection->fetchOne(sprintf('SELECT headers FROM %s WHERE id = ?', $tableName), [$messageId], [Types::STRING]);
+        $headers = is_string($storedHeaders) ? json_decode($storedHeaders, true, 4) : null;
+        if (!is_array($headers)) {
+            $this->driverConnection->executeStatement(sprintf('UPDATE %s SET delivered_at = NULL WHERE id = ?', $tableName), [$messageId], [Types::STRING]);
+            return;
+        }
+        $previousDeliveryCount = max(0, $deliveryCount - 1);
+        if ($previousDeliveryCount === 0) {
+            unset($headers[self::DELIVERY_COUNT_HEADER]);
+        } else {
+            $headers[self::DELIVERY_COUNT_HEADER] = (string)$previousDeliveryCount;
+        }
         $this->driverConnection->executeStatement(
-            sprintf('UPDATE %s SET delivered_at = NULL WHERE id = ?', $this->configuration['table_name']),
-            [$messageId],
-            [Types::STRING]
+            sprintf('UPDATE %s SET delivered_at = NULL, headers = ? WHERE id = ?', $tableName),
+            [json_encode($headers, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), $messageId],
+            [Types::STRING, Types::STRING]
         );
     }
 

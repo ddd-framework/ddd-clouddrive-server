@@ -15,18 +15,27 @@ the backlog: the maintenance deletes it).
   leaves none, and its row comes back after `redeliver_timeout` either way); deaths stay per `originUuid`, the ledger
   check stays under the uuid's lock, a kill in FETCH before the attach is no death and one after it is, ACK kills and
   the event file are unchanged. Before a fetch the consumer still requires a reachable, trusted store (the memoised
-  check; it fetches nothing otherwise); a store that went away unnoticed is met at the attach and the row goes back
-  unhandled, as in 2.0.0 for a store failing between claim and attach. The only regular writes of an idle consumer
-  are its heartbeat, one row per consumer updated every `heartbeatSeconds` (5 s).
-- fix(queue): `app:drive:maintain` deletes closed leases without a message at once
-  (`DriveControlStoreService::pruneClosedLeasesWithoutMessage()`, the RELEASED and ABANDONED rows of 2.0.0) and closed
+  check, which now also requires a writable store: not in recovery, INSERT / UPDATE / DELETE of the control role on
+  every table; it fetches nothing otherwise). A store that fails at a fetched row anyway is marked not available for
+  30 s, and the row goes back unhandled **with its delivery count as before the fetch**
+  (`DriveDoctrineConnection::releaseFetchedRow($messageId, $deliveryCount)`): a store that answers reads but refuses
+  writes never moves a job to `drive_failed` as `DELIVERY_LIMIT`. The checks of a fetched row (`isReplayed()`,
+  `countDeaths()`, `hasAgeExemption()`, `isRowOfCompletedLease()`) throw when the store is not available instead of
+  answering "no objection" (the row is released; in 2.0.0 they answered no / 0). An attach whose commit answer was
+  lost is closed before the consumer's next fetch (`DriveQueueConsumerService::rememberPossiblyWrittenLeaseId()`). The
+  only regular writes of an idle consumer are its heartbeat, one row per consumer updated every `heartbeatSeconds`
+  (5 s).
+- fix(queue): `app:drive:maintain` deletes closed leases without a message whatever their age
+  (`DriveControlStoreService::pruneClosedLeasesWithoutMessage()`, the RELEASED and ABANDONED rows of 2.0.0: one keyset
+  pass over the primary key per run, after every other prune; a failing batch is logged and retried next run, the
+  maintenance exits as before) and closed
   leases past `replayLedgerRetentionSeconds` in batches of 10,000 (at most 1,000,000 per kind and run, each batch its
   own statement under the 10 s statement timeout; 2.0.0 deleted them in one statement, which a backlog of millions
   could run past), and heartbeats of consumers gone longer than the retention (one row per pod name was never
   pruned).
 - feat(queue): an unavailable control store is logged with a stable reason code: `CONTROL_STORE_AUTH_FAILED` (a
   refused login: wrong or rotated password, unknown role, no `pg_hba` entry), `CONTROL_STORE_UNREACHABLE`,
-  `CONTROL_STORE_SCHEMA_MISSING`, `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (`DriveControlStoreUnavailableException`, issues-log
+  `CONTROL_STORE_SCHEMA_MISSING`, `CONTROL_STORE_NOT_WRITABLE`, `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (`DriveControlStoreUnavailableException`, issues-log
   context `reasonCode`, one issue group per reason; a new reason is logged at once, the same one every 10 minutes per
   process). `app:drive:queue:check-control-store` checks the store with the pod's credentials (exit 0
   `CONTROL_STORE_AVAILABLE`, exit 1 `<REASON_CODE>: <detail>`, nothing logged): the readiness probe of the consumer

@@ -18,6 +18,13 @@ use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueJsonCodec;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueReceiptStamp;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
 use DDD\Infrastructure\Libs\Config;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDeliveryCountStamp;
+use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Tests\CloudDriveServer\Support\LostCommitAnswerDriveControlStoreService;
+use DDD\Tests\CloudDriveServer\Support\SmallBatchDriveControlStoreService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueResign;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
@@ -292,6 +299,136 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertNull($leaseRow['outcome']);
         $driveDoctrineTransport->ack($envelope);
         $this->assertSame(1, (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.leases'), 'one lease per message');
+    }
+
+    /**
+     * A store that answers reads but refuses writes (a standby after a failover, a revoked right, a full disk) never
+     * moves a job towards the delivery limit: the fetch it could not admit is released with its count as before, and
+     * the consumer fetches nothing until the next availability check
+     */
+    public function testAStoreThatRefusesWritesLeavesTheDeliveryCountUnchanged(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(22)));
+        $this->getDatabaseConnection()->executeStatement(
+            "UPDATE messenger_messages SET headers = (headers::jsonb || jsonb_build_object(CAST(? AS text), '2'))::text",
+            [DriveDoctrineConnection::DELIVERY_COUNT_HEADER]
+        );
+        $controlConnection = $this->getControlConnection();
+        $controlConnection->executeStatement("CREATE FUNCTION drive_control.refuse_write() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'cannot execute INSERT in a read-only transaction' USING ERRCODE = '25006'; END \$\$");
+        $controlConnection->executeStatement('CREATE TRIGGER refuse_write BEFORE INSERT ON drive_control.leases FOR EACH ROW EXECUTE FUNCTION drive_control.refuse_write()');
+        try {
+            for ($pollIndex = 0; $pollIndex < 10; $pollIndex++) {
+                $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+            }
+            $this->assertSame(DriveControlStoreUnavailableException::REASON_NOT_WRITABLE, $this->getDriveControlStoreService()->getUnavailableReasonCode());
+            // a poll after every availability check, too: each fetch it cannot admit is given back
+            for ($pollIndex = 0; $pollIndex < 3; $pollIndex++) {
+                $this->getDriveControlStoreService()->forgetAvailability();
+                $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+            }
+            $this->assertSame('2', $this->fetchDeliveryCountHeader(), 'never counted as a delivery');
+            $this->assertNull($this->getDatabaseConnection()->fetchOne('SELECT delivered_at FROM messenger_messages'), 'released, not held');
+            $this->assertSame(0, (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.leases'));
+        } finally {
+            $this->getControlConnection()->executeStatement('DROP TRIGGER IF EXISTS refuse_write ON drive_control.leases');
+            $this->getControlConnection()->executeStatement('DROP FUNCTION IF EXISTS drive_control.refuse_write()');
+        }
+        $this->getDriveControlStoreService()->forgetAvailability();
+        $envelope = $this->receiveOne($driveDoctrineTransport);
+        $this->assertSame(3, $envelope->last(DriveDeliveryCountStamp::class)?->deliveryCount, 'the first admitted fetch is the third delivery');
+    }
+
+    /**
+     * An attach whose commit answer was lost (the lease written, the consumer never told) is closed before the next
+     * fetch: it never holds the row's uuid against its own consumer, nor ends as a death of a job that never ran
+     */
+    public function testALeaseWhoseAttachAnswerWasLostIsClosedBeforeTheNextFetch(): void
+    {
+        $lostCommitAnswerDriveControlStoreService = new LostCommitAnswerDriveControlStoreService();
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue(self::QUEUE_NAME);
+        $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $lostCommitAnswerDriveControlStoreService;
+        $hookedDriveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(23)));
+        $this->assertSame([], $this->receiveAll($hookedDriveDoctrineTransport));
+        $possiblyWrittenLeaseIds = $this->getDriveQueueConsumerService()->getPossiblyWrittenLeaseIds();
+        $this->assertCount(1, $possiblyWrittenLeaseIds);
+        $this->assertNull($this->fetchLeaseOutcome($possiblyWrittenLeaseIds[0]), 'written and open: the commit went through');
+        $this->assertSame([], $this->receiveAll($hookedDriveDoctrineTransport), 'nothing fetched until the next availability check');
+
+        $lostCommitAnswerDriveControlStoreService->isLosingCommitAnswers = false;
+        $lostCommitAnswerDriveControlStoreService->forgetAvailability();
+        $envelope = $this->receiveOne($hookedDriveDoctrineTransport);
+        $this->assertSame(DriveQueueLease::OUTCOME_RELEASED, $this->fetchLeaseOutcome($possiblyWrittenLeaseIds[0]), 'closed before the fetch');
+        $this->assertSame([], $this->getDriveQueueConsumerService()->getPossiblyWrittenLeaseIds());
+        $this->assertSame(1, $envelope->last(DriveDeliveryCountStamp::class)?->deliveryCount);
+        $hookedDriveDoctrineTransport->ack($envelope);
+        $this->assertSame(0, $lostCommitAnswerDriveControlStoreService->countDeaths(self::QUEUE_NAME, $envelope->last(DriveMessageIdentityStamp::class)->originUuid));
+    }
+
+    /** A check that cannot reach the store throws: never "not replayed", "no deaths", "no exemption" or "not completed" */
+    public function testTheChecksOfAFetchedRowThrowWhileTheStoreIsNotAvailable(): void
+    {
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        $uuid = DriveMessageIdentityStamp::generateUuid();
+        ServerTestDatabaseSchema::dropControlStore();
+        try {
+            $driveControlStoreService->forgetAvailability();
+            foreach ([
+                'isReplayed' => fn () => $driveControlStoreService->isReplayed($uuid),
+                'countDeaths' => fn () => $driveControlStoreService->countDeaths(self::QUEUE_NAME, $uuid),
+                'hasAgeExemption' => fn () => $driveControlStoreService->hasAgeExemption($uuid, 60),
+                'isRowOfCompletedLease' => fn () => $driveControlStoreService->isRowOfCompletedLease('1', $uuid),
+            ] as $checkName => $check) {
+                $thrown = null;
+                try {
+                    $check();
+                } catch (DriveQueueControlException $driveQueueControlException) {
+                    $thrown = $driveQueueControlException;
+                }
+                $this->assertInstanceOf(DriveQueueControlException::class, $thrown, $checkName . ' answered without the store');
+            }
+        } finally {
+            ServerTestDatabaseSchema::recreateControlStore();
+            $driveControlStoreService->forgetAvailability();
+        }
+    }
+
+    /**
+     * The backlog prune walks the primary key once per run (keyset), runs after every other prune and never fails the
+     * run: a failing batch leaves the other prunes done
+     */
+    public function testTheBacklogPruneRunsLastAndAFailureLeavesTheOtherPrunesDone(): void
+    {
+        $controlConnection = $this->getControlConnection();
+        $controlConnection->executeStatement(
+            "INSERT INTO drive_control.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline, closed_at, outcome)
+             SELECT gen_random_uuid(), 'idle-consumer', 'default', ?, now(), now(), now(), 'RELEASED' FROM generate_series(1, 30)",
+            [self::QUEUE_NAME]
+        );
+        $controlConnection->executeStatement("INSERT INTO drive_control.heartbeats (consumer_id, queue, phase, beat_at) VALUES ('pod-gone-long-ago', ?, 'IDLE', now() - interval '30 days')", [self::QUEUE_NAME]);
+        $controlConnection->executeStatement("CREATE FUNCTION drive_control.refuse_delete() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN RAISE EXCEPTION 'canceling statement due to statement timeout' USING ERRCODE = '57014'; END \$\$");
+        $controlConnection->executeStatement('CREATE TRIGGER refuse_delete BEFORE DELETE ON drive_control.leases FOR EACH ROW EXECUTE FUNCTION drive_control.refuse_delete()');
+        try {
+            $this->assertSame(1, $this->getDriveControlStoreService()->pruneOldRecords(8 * 86400, 7 * 86400), 'the heartbeat went, the failing backlog batch is caught');
+        } finally {
+            $this->getControlConnection()->executeStatement('DROP TRIGGER IF EXISTS refuse_delete ON drive_control.leases');
+            $this->getControlConnection()->executeStatement('DROP FUNCTION IF EXISTS drive_control.refuse_delete()');
+        }
+        $this->assertSame(30, (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.leases'));
+        $this->assertSame(30, $this->getDriveControlStoreService()->pruneClosedLeasesWithoutMessage());
+    }
+
+    /** The keyset pass of the backlog prune deletes every closed lease without a message over several batches */
+    public function testTheBacklogPruneWalksSeveralBatchesOnce(): void
+    {
+        $this->getControlConnection()->executeStatement(
+            "INSERT INTO drive_control.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline, closed_at, outcome)
+             SELECT gen_random_uuid(), 'idle-consumer', 'default', ?, now(), now(), now(), 'RELEASED' FROM generate_series(1, 25)",
+            [self::QUEUE_NAME]
+        );
+        $smallBatchDriveControlStoreService = new SmallBatchDriveControlStoreService();
+        $this->assertSame(25, $smallBatchDriveControlStoreService->pruneClosedLeasesWithoutMessage(), 'batches of 4: seven batches, one pass');
+        $this->assertSame(0, (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.leases'));
     }
 
     /** A refused row and a replayed copy are moved without a lease row; only the handled message leaves one */
@@ -1026,6 +1163,19 @@ class QueueControlTest extends ServerApiTestCase
     protected function fetchWriteTransactionHorizon(): string
     {
         return (string)$this->getControlConnection()->fetchOne('SELECT pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())');
+    }
+
+    protected function fetchDeliveryCountHeader(): ?string
+    {
+        $headers = json_decode((string)$this->getDatabaseConnection()->fetchOne('SELECT headers FROM messenger_messages'), true);
+        return $headers[DriveDoctrineConnection::DELIVERY_COUNT_HEADER] ?? null;
+    }
+
+    protected function getDriveQueueConsumerService(): DriveQueueConsumerService
+    {
+        /** @var DriveQueueConsumerService $driveQueueConsumerService */
+        $driveQueueConsumerService = DDDService::instance()->getService(DriveQueueConsumerService::class);
+        return $driveQueueConsumerService;
     }
 
     protected function getControlConnection(): DatabaseConnection

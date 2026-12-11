@@ -578,9 +578,22 @@ before every fetch and closed it RELEASED when no row came (one row per poll: ~1
 - the unique index on live leases (one live lease per uuid), the reaping of an expired lease of the same row, the
   ledger check under the uuid's lock, deaths per `originUuid`, ACK kills through the event file and the reaper are
   unchanged;
-- the one difference: an empty poll no longer proves the store is reachable. A store that went away unnoticed is met
-  at the attach and the row goes back unhandled; then the consumer fetches nothing until the store is back (the 2.0.0
-  path of a store failing between claim and attach).
+- an empty poll no longer proves the store can be written, so the availability check does: besides the tables and
+  the trust boundary it requires a server that is not in recovery (`pg_is_in_recovery()`: a standby after a failover)
+  and INSERT, UPDATE and DELETE of the control role on every table (`DriveControlStoreService::findNotWritableReason()`;
+  else `CONTROL_STORE_NOT_WRITABLE`, nothing fetched);
+- a store that fails at a fetched row anyway (gone unnoticed, a write refused, a full disk) is marked not available
+  for 30 s (`DriveControlStoreService::markUnavailableAfterFailure()`): the row goes back unhandled **with its delivery
+  count as before the fetch** (`DriveDoctrineConnection::releaseFetchedRow()`; a fetch never admitted is no delivery,
+  so a store that keeps refusing never moves a job to `drive_failed` as `DELIVERY_LIMIT`), and the consumer fetches
+  nothing until the next check;
+- the checks of a fetched row (`isReplayed()`, `countDeaths()`, `hasAgeExemption()`, `isRowOfCompletedLease()`)
+  throw when the store is not available, never answering "no objection": the row goes back unhandled;
+- an attach that fails after it may have committed (its commit answer lost) leaves a lease the consumer was never
+  told about: the consumer remembers its id and closes it RELEASED before its next fetch
+  (`DriveQueueConsumerService::rememberPossiblyWrittenLeaseId()`, `closePossiblyWrittenLeases()`,
+  `DriveControlStoreService::closeLeaseIfWritten()`), so it never holds the row's uuid against its own consumer nor
+  ends as a death of a job that never ran.
 
 A long-lived lease row per consumer, updated per fetch, was the other way: it would turn one empty-poll INSERT into an
 UPDATE per poll (no growth, but still a write and a dead tuple per poll), and it would have to carry the message of
@@ -607,8 +620,12 @@ So about **380 bytes per message for 8 days**, nothing per poll:
 
 Each message writes two transactions to the store (the attach, then the ack with its ledger entry). Under 2.0.0 an idle
 drive with five consumers grew by ~1.1 million leases (~234 bytes each, ~260 MB) a day, ~2 GB kept over the 8 days.
-The maintenance (`app:drive:maintain`, every 900 s) deletes closed leases without a message at once and closed leases
-past the retention in batches of 10,000, at most 1,000,000 per kind and run (`DriveControlStoreService::pruneOldRecords()`).
+The maintenance (`app:drive:maintain`, every 900 s) deletes closed leases past the retention in batches of 10,000, at
+most 1,000,000 per run, and, after every other prune, closed leases without a message whatever their age: one pass over
+the primary key per run (keyset: each batch of 10,000 continues after the last id deleted, at most 100 batches), no
+index needed; a batch that fails (the statement timeout on a very large table) is logged as a warning and tried again
+next run, the other prunes have run and the maintenance exits as before (`DriveControlStoreService::pruneOldRecords()`,
+`pruneClosedLeasesWithoutMessage()`).
 
 **Control store alerts.** When the store is not available, every process that needs it (consumer child, control agent,
 maintenance run) writes an ERROR to Core's issues log (channel `issues`, ECS JSON line on stderr with the reference
@@ -623,14 +640,15 @@ kernel), at once for a new reason and then at most every 10 minutes per process 
   `pg_hba.conf` entry; detail e.g. `Doctrine\DBAL\Exception\ConnectionException: An exception occurred in the driver:
   SQLSTATE[08006] [7] connection to server at "<host>", port 5432 failed: FATAL:  password authentication failed for
   user "drive_control"`); `CONTROL_STORE_UNREACHABLE` (no connection, timeout, a failing statement);
-  `CONTROL_STORE_SCHEMA_MISSING` (`app:drive:schema:apply` not run); `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (Control
-  store role).
+  `CONTROL_STORE_SCHEMA_MISSING` (`app:drive:schema:apply` not run); `CONTROL_STORE_NOT_WRITABLE` (the server is in
+  recovery, the control role lacks INSERT, UPDATE or DELETE on a table, or a write was refused: SQLSTATE 25006, 42501,
+  53100); `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (Control store role).
 
 Alert on `reasonCode = CONTROL_STORE_AUTH_FAILED` (or on `error.type` above for any reason). A failure while a fetched
 row is checked or an outcome recorded is logged as `DriveQueueControlException` `The control store failed while …`;
 the next availability check then logs the reason. **Readiness:** the consumer pods take
 `php app/bin/console app:drive:queue:check-control-store --no-debug` as an exec readiness probe (a fresh login with the
-pod's credentials, the schema and trust checks; prints `CONTROL_STORE_AVAILABLE`, exit 0, or `<reasonCode>: <detail>`,
+pod's credentials, the schema, trust and write checks; prints `CONTROL_STORE_AVAILABLE`, exit 0, or `<reasonCode>: <detail>`,
 exit 1; writes nothing to the issues log), e.g. `periodSeconds: 30`, `timeoutSeconds: 15`, `failureThreshold: 2`: a
 pod with a rotated-away password turns not ready (`kube_pod_status_ready`), which an alert can watch; the consumers
 have no Service, so readiness takes no traffic away. `/readyz` of the web pods checks the drive database only and

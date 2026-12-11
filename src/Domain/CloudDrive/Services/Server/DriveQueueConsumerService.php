@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueuePhaseReport;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Infrastructure\Services\Service;
@@ -48,6 +49,9 @@ class DriveQueueConsumerService extends Service
 
     /** The lease of the job in hand (from the transport's fetch until its ack) */
     protected ?string $currentLeaseId = null;
+
+    /** @var string[] Leases an attach may have written before its commit answer was lost; closed before the next fetch */
+    protected array $possiblyWrittenLeaseIds = [];
 
     public function getConsumerId(): string
     {
@@ -115,6 +119,35 @@ class DriveQueueConsumerService extends Service
         }
         $driveControlStoreService->recordDeathsOfLiveLeasesOfConsumer($this->getConsumerId());
         $this->arePredecessorDeathsRecorded = true;
+    }
+
+    /**
+     * Remembers a lease whose attach failed after it may have committed (a lost commit answer): left open with its
+     * message it would hold the row's uuid (HELD_BY_LIVE_LEASE on every fetch of this live consumer) and end as a death
+     * of a job that never ran. {@see closePossiblyWrittenLeases()} closes it before the next fetch.
+     */
+    public function rememberPossiblyWrittenLeaseId(string $leaseId): void
+    {
+        $this->possiblyWrittenLeaseIds[$leaseId] = $leaseId;
+    }
+
+    /**
+     * Closes the remembered leases RELEASED (a no-op for one that was never written); each one closed is forgotten.
+     *
+     * @throws Throwable the store could not close one: the caller fetches nothing, the rest stay remembered
+     */
+    public function closePossiblyWrittenLeases(DriveControlStoreService $driveControlStoreService): void
+    {
+        foreach ($this->possiblyWrittenLeaseIds as $leaseId) {
+            $driveControlStoreService->closeLeaseIfWritten($leaseId, DriveQueueLease::OUTCOME_RELEASED);
+            unset($this->possiblyWrittenLeaseIds[$leaseId]);
+        }
+    }
+
+    /** @return string[] the leases {@see rememberPossiblyWrittenLeaseId()} keeps until they are closed */
+    public function getPossiblyWrittenLeaseIds(): array
+    {
+        return array_values($this->possiblyWrittenLeaseIds);
     }
 
     /** The child's scratch directory (its TMPDIR), when a supervisor gave one */

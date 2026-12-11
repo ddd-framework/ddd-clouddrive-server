@@ -149,6 +149,32 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $this->assertSame(DriveQueueCheckControlStore::AVAILABLE_LINE, trim($commandTester->getDisplay()));
     }
 
+    /**
+     * A store the control role may read but not write is not available (CONTROL_STORE_NOT_WRITABLE): the consumers fetch
+     * nothing instead of fetching rows they cannot admit; the readiness check names it
+     */
+    public function testAStoreTheControlRoleCannotWriteIsNotAvailable(): void
+    {
+        ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection()->executeStatement("ALTER ROLE {$this->applicationRoleName} NOSUPERUSER");
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
+            DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
+            'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_DIRECT_USER' => $this->applicationRoleName,
+        ]);
+        $driveControlStoreService = new RecordingIssuesDriveControlStoreService();
+        $driveControlStoreService->applySchema();
+        $this->assertTrue($driveControlStoreService->isAvailable());
+        $driveControlStoreService->getConnection()->executeStatement('REVOKE INSERT ON ' . self::SCHEMA_NAME . '.leases FROM ' . $this->controlRoleName);
+        $driveControlStoreService->forgetAvailability();
+        $this->assertFalse($driveControlStoreService->isAvailable());
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_NOT_WRITABLE, $driveControlStoreService->getUnavailableReasonCode());
+        $this->assertNull($driveControlStoreService->claimLease('read-only-test', 'drive_render', 10), 'no lease, no fetch');
+        $commandTester = new CommandTester(new DriveQueueCheckControlStore());
+        $this->assertSame(Command::FAILURE, $commandTester->execute([]));
+        $this->assertStringStartsWith('CONTROL_STORE_NOT_WRITABLE: the control role may not INSERT, UPDATE and DELETE ' . self::SCHEMA_NAME . '.leases', $commandTester->getDisplay());
+    }
+
     public function testTheReasonCodeOfAThrowable(): void
     {
         $this->assertSame(DriveControlStoreUnavailableException::REASON_AUTH_FAILED, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(
@@ -157,6 +183,8 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $this->assertSame(DriveControlStoreUnavailableException::REASON_AUTH_FAILED, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('FATAL:  no pg_hba.conf entry for host "10.0.0.1"')));
         $this->assertSame(DriveControlStoreUnavailableException::REASON_UNREACHABLE, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('SQLSTATE[08006] [7] connection to server at "db", port 5432 failed: Connection refused')));
         $this->assertSame(DriveControlStoreUnavailableException::REASON_UNREACHABLE, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('canceling statement due to statement timeout')));
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_NOT_WRITABLE, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('SQLSTATE[25006]: Read only sql transaction: 7 ERROR:  cannot execute INSERT in a read-only transaction')));
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_NOT_WRITABLE, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('ERROR:  could not extend file "base/16384/16400": No space left on device')));
     }
 
     public function testTheStoreOfItsOwnRoleIsConsumedOnlyWhileTheApplicationRoleCannotWriteIt(): void

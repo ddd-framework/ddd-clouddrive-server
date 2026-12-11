@@ -25,6 +25,12 @@ class DriveControlStoreUnavailableException extends DriveQueueControlException i
     /** Connected, but the tables of the store are missing (`app:drive:schema:apply` not run) */
     public const string REASON_SCHEMA_MISSING = 'CONTROL_STORE_SCHEMA_MISSING';
 
+    /**
+     * Connected, but the store cannot be written: a server in recovery (standby), a control role without INSERT,
+     * UPDATE or DELETE on a table, a write refused (read-only transaction, permission, disk full)
+     */
+    public const string REASON_NOT_WRITABLE = 'CONTROL_STORE_NOT_WRITABLE';
+
     /** Connected, but an application role could write the store (Control store role) */
     public const string REASON_TRUST_BOUNDARY_VIOLATED = 'CONTROL_STORE_TRUST_BOUNDARY_VIOLATED';
 
@@ -32,8 +38,15 @@ class DriveControlStoreUnavailableException extends DriveQueueControlException i
         self::REASON_AUTH_FAILED,
         self::REASON_UNREACHABLE,
         self::REASON_SCHEMA_MISSING,
+        self::REASON_NOT_WRITABLE,
         self::REASON_TRUST_BOUNDARY_VIOLATED,
     ];
+
+    /** SQLSTATEs of a refused write: read_only_sql_transaction, insufficient_privilege, disk_full */
+    public const array NOT_WRITABLE_SQLSTATES = ['25006', '42501', '53100'];
+
+    /** What PostgreSQL says when it refuses a write of a store it can read */
+    public const string NOT_WRITABLE_MESSAGE_PATTERN = '/read-only transaction|permission denied for (table|relation|schema)|No space left on device|could not extend file/i';
 
     /** SQLSTATE class 28 (invalid authorization specification); pdo_pgsql reports a refused login as 08006 */
     public const array AUTH_FAILED_SQLSTATES = ['28P01', '28000'];
@@ -50,15 +63,19 @@ class DriveControlStoreUnavailableException extends DriveQueueControlException i
         return $driveControlStoreUnavailableException;
     }
 
-    /** {@see REASON_AUTH_FAILED} when the throwable (or one it wraps) is a refused login, else {@see REASON_UNREACHABLE} */
+    /**
+     * {@see REASON_AUTH_FAILED} when the throwable (or one it wraps) is a refused login, {@see REASON_NOT_WRITABLE} when
+     * it is a refused write, else {@see REASON_UNREACHABLE}
+     */
     public static function findReasonCodeOfThrowable(Throwable $throwable): string
     {
         for ($cause = $throwable; $cause !== null; $cause = $cause->getPrevious()) {
-            if ($cause instanceof DriverException && in_array($cause->getSQLState(), self::AUTH_FAILED_SQLSTATES, true)) {
+            $sqlState = $cause instanceof DriverException ? $cause->getSQLState() : null;
+            if (in_array($sqlState, self::AUTH_FAILED_SQLSTATES, true) || preg_match(self::AUTH_FAILED_MESSAGE_PATTERN, $cause->getMessage()) === 1) {
                 return self::REASON_AUTH_FAILED;
             }
-            if (preg_match(self::AUTH_FAILED_MESSAGE_PATTERN, $cause->getMessage()) === 1) {
-                return self::REASON_AUTH_FAILED;
+            if (in_array($sqlState, self::NOT_WRITABLE_SQLSTATES, true) || preg_match(self::NOT_WRITABLE_MESSAGE_PATTERN, $cause->getMessage()) === 1) {
+                return self::REASON_NOT_WRITABLE;
             }
         }
         return self::REASON_UNREACHABLE;
