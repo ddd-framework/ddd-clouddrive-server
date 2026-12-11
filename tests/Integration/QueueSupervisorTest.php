@@ -20,6 +20,11 @@ use DDD\Tests\CloudDriveServer\Support\RecordingDriveQueueWorkerSubscriber;
 use DDD\Tests\CloudDriveServer\Support\ScriptedChildDriveQueueSupervise;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueRetryFailed;
+use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use RuntimeException;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Messenger\Envelope;
@@ -33,7 +38,8 @@ use Symfony\Component\Messenger\Event\WorkerMessageReceivedEvent;
 
 /**
  * The supervisor's deadlines and the consumer's leave checks (D2; docs/operations.md › Job queue): a child past its
- * HANDLE deadline is killed and its lease stays open for the death count, a kill in ACK closes the lease ACK_KILLED,
+ * HANDLE deadline is killed and its lease stays open for the death count, a kill in ACK closes the lease ACK_KILLED
+ * (through the event file, whether the agent or the next child applies it; a stalled agent is replaced),
  * the scratch directory is emptied, heartbeats are written; a handler that left a transaction or after-commit work
  * open, a drive message without the transport's receipt and a failed fail-closed reset end the consumer before the ack.
  */
@@ -107,6 +113,101 @@ class QueueSupervisorTest extends ServerApiTestCase
         $this->runSupervisor([DriveQueuePhaseReport::create('ACK', self::QUEUE_NAME, $driveQueueLease->leaseId, time() + 1)->toLine()]);
         $this->assertSame(DriveQueueLease::OUTCOME_ACK_KILLED, $driveControlStoreService->getConnection()->fetchOne('SELECT outcome FROM drive_control.leases WHERE lease_id = ?', [$driveQueueLease->leaseId]));
         $this->assertSame(0, $driveControlStoreService->recordDeathsOfLiveLeasesOfConsumer('test-host:drive_render'));
+    }
+
+    public function testAnAckKillIsNoDeathEvenWhenTheAgentNeverWroteIt(): void
+    {
+        $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();
+        $driveQueueLease = $driveControlStoreService->claimLease('test-host:drive_render', self::QUEUE_NAME, 10);
+        $driveControlStoreService->attachMessageToLease($driveQueueLease, '3', '33333333-3333-4333-8333-333333333333', '33333333-3333-4333-8333-333333333333', 1);
+        $scriptedChildDriveQueueSupervise = $this->createSupervisor([DriveQueuePhaseReport::create('ACK', self::QUEUE_NAME, $driveQueueLease->leaseId, time() + 1)->toLine()]);
+        // the agent never writes (a stalled control store): the kill is only in the consumer's event file
+        $scriptedChildDriveQueueSupervise->isControlAgentStalled = true;
+        (new CommandTester($scriptedChildDriveQueueSupervise))->execute($this->buildSupervisorArguments());
+        $this->assertSame(0, (int)$driveControlStoreService->getConnection()->fetchOne('SELECT count(*) FROM drive_control.kills'));
+        $this->assertNull($this->fetchLeaseOutcome($driveQueueLease->leaseId), 'the lease is still open');
+        $scratchDirectory = $this->scratchRoot . '/test-host_drive_render';
+        $driveQueueControlEventFile = DriveQueueControlEventFile::forScratchDirectory($scratchDirectory);
+        $this->assertSame(1, $driveQueueControlEventFile->readEvents()->count(), 'the kill waits in the event file');
+
+        // the next child starts before any agent wrote: it applies the event before it counts deaths
+        $this->runPredecessorDeathCount($scratchDirectory);
+        $this->assertSame(DriveQueueLease::OUTCOME_ACK_KILLED, $this->fetchLeaseOutcome($driveQueueLease->leaseId));
+        $this->assertSame(0, $driveControlStoreService->countDeaths(self::QUEUE_NAME, '33333333-3333-4333-8333-333333333333'), 'no death of a handled job');
+        $this->assertSame(['ACK'], $driveControlStoreService->getConnection()->fetchFirstColumn('SELECT phase FROM drive_control.kills'));
+        $this->assertSame(0, $driveQueueControlEventFile->readEvents()->count(), 'applied once, removed');
+
+        // an agent or a child that applies the same event again changes nothing (idempotent by the event uuid)
+        $driveQueueControlEventFile->append(DriveQueueControlEvent::fromLine(DriveQueueControlEvent::createKill('test-host:drive_render', self::QUEUE_NAME, 'ACK', $driveQueueLease->leaseId)->toLine()));
+        $this->assertTrue($driveControlStoreService->applyControlEventsOfFile($driveQueueControlEventFile));
+        $this->assertSame(DriveQueueLease::OUTCOME_ACK_KILLED, $this->fetchLeaseOutcome($driveQueueLease->leaseId));
+    }
+
+    public function testAChildThatCannotApplyThePendingEventsCountsNoDeathAndFetchesNothing(): void
+    {
+        $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();
+        $driveQueueLease = $driveControlStoreService->claimLease('test-host:drive_render', self::QUEUE_NAME, 10);
+        $driveControlStoreService->attachMessageToLease($driveQueueLease, '4', '44444444-4444-4444-8444-444444444444', '44444444-4444-4444-8444-444444444444', 1);
+        $scratchDirectory = $this->scratchRoot . '/test-host_drive_render';
+        @mkdir($scratchDirectory, 0700, true);
+        DriveQueueControlEventFile::forScratchDirectory($scratchDirectory)->append(DriveQueueControlEvent::createKill('test-host:drive_render', self::QUEUE_NAME, 'ACK', $driveQueueLease->leaseId));
+        $driveControlStoreService->getConnection()->executeStatement('ALTER TABLE drive_control.kills RENAME TO kills_away');
+        try {
+            $this->runPredecessorDeathCount($scratchDirectory);
+            $this->fail('pending events that cannot be applied stop the death count');
+        } catch (DriveQueueControlException) {
+        } finally {
+            $driveControlStoreService->getConnection()->executeStatement('ALTER TABLE drive_control.kills_away RENAME TO kills');
+        }
+        $this->assertNull($this->fetchLeaseOutcome($driveQueueLease->leaseId), 'not counted as a death');
+        $this->assertSame(0, $driveControlStoreService->countDeaths(self::QUEUE_NAME, '44444444-4444-4444-8444-444444444444'));
+        $this->runPredecessorDeathCount($scratchDirectory);
+        $this->assertSame(DriveQueueLease::OUTCOME_ACK_KILLED, $this->fetchLeaseOutcome($driveQueueLease->leaseId), 'applied once the store answers');
+    }
+
+    public function testAStalledControlAgentIsReplacedAndItsPendingEventsApplied(): void
+    {
+        $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();
+        $driveQueueLease = $driveControlStoreService->claimLease('test-host:drive_render', self::QUEUE_NAME, 10);
+        $driveControlStoreService->attachMessageToLease($driveQueueLease, '5', '55555555-5555-4555-8555-555555555555', '55555555-5555-4555-8555-555555555555', 1);
+        $scratchDirectory = $this->scratchRoot . '/test-host_drive_render';
+        @mkdir($scratchDirectory, 0700, true);
+        $pendingKill = DriveQueueControlEvent::createKill('test-host:drive_render', self::QUEUE_NAME, 'ACK', $driveQueueLease->leaseId);
+        $pendingKill->occurredAt = time() - 60;
+        DriveQueueControlEventFile::forScratchDirectory($scratchDirectory)->append($pendingKill);
+        // a child that runs 12 s quietly; the first agent stalls, the supervisor replaces it after 2 s
+        $scriptedChildDriveQueueSupervise = $this->createSupervisor([]);
+        $scriptedChildDriveQueueSupervise->childSleepSeconds = 12;
+        $scriptedChildDriveQueueSupervise->stalledControlAgentStarts = 1;
+        $scriptedChildDriveQueueSupervise->controlAgentStallSeconds = 2;
+        (new CommandTester($scriptedChildDriveQueueSupervise))->execute($this->buildSupervisorArguments());
+        $this->assertGreaterThanOrEqual(2, $scriptedChildDriveQueueSupervise->controlAgentStarts, 'the stalled agent was replaced');
+        $this->assertSame(DriveQueueLease::OUTCOME_ACK_KILLED, $this->fetchLeaseOutcome($driveQueueLease->leaseId), 'the new agent applied the pending kill');
+        $this->assertSame(0, DriveQueueControlEventFile::forScratchDirectory($scratchDirectory)->readEvents()->count());
+    }
+
+    public function testAFailedJobIsRetriedByTheDriveCommandAndHandledByARealConsumerWhileMessengersRetryRefuses(): void
+    {
+        $failedTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=' . DriveDoctrineTransportFactory::FAILED_QUEUE_NAME, [], new DriveQueueSerializer());
+        $failedTransport->send(new Envelope(new DriveOfficeRenditionMessage(987655), [new SentToFailureTransportStamp(self::QUEUE_NAME)]));
+        $databaseConnection = EntityManagerFactory::getInstance()->getConnection();
+        $failedRowId = (string)$databaseConnection->fetchOne('SELECT id FROM messenger_messages');
+
+        // Symfony's retry hands the worker an envelope without a lease: the consumer refuses it and ends, the row stays
+        $consoleProcess = proc_open([PHP_BINARY, dirname(__DIR__, 2) . '/app/bin/console', 'messenger:failed:retry', $failedRowId, '--force', '--no-interaction'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, array_filter(getenv() + $_ENV, 'is_string'));
+        $consoleOutput = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+        $this->assertSame(70, proc_close($consoleProcess), $consoleOutput);
+        $this->assertStringContainsString(DriveQueueRetryFailed::COMMAND_NAME, $consoleOutput);
+        $this->assertSame([DriveDoctrineTransportFactory::FAILED_QUEUE_NAME], $databaseConnection->fetchFirstColumn('SELECT queue_name FROM messenger_messages'), 'the failed row is untouched');
+
+        $this->assertSame(0, (new CommandTester(new DriveQueueRetryFailed()))->execute(['--id' => [$failedRowId]]));
+        $commandTester = new CommandTester(new AppConsoleDriveQueueSupervise());
+        $commandTester->execute(['transport' => self::QUEUE_NAME, '--consumerId' => 'test-host:drive_render', '--scratchRoot' => $this->scratchRoot, '--maxRestarts' => '1', '--limit' => '1', '--timeLimit' => '30']);
+        $this->assertSame(0, (int)$databaseConnection->fetchOne('SELECT count(*) FROM messenger_messages'), 'handled and acknowledged by messenger:consume');
+        $this->assertSame(
+            [DriveQueueLease::OUTCOME_ACKED],
+            ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection()->fetchFirstColumn('SELECT outcome FROM drive_control.leases WHERE message_uuid IS NOT NULL')
+        );
     }
 
     public function testAChildThatEndsCleanlyIsNotKilled(): void
@@ -226,6 +327,27 @@ class QueueSupervisorTest extends ServerApiTestCase
     protected function buildSupervisorArguments(): array
     {
         return ['transport' => self::QUEUE_NAME, '--consumerId' => 'test-host:drive_render', '--scratchRoot' => $this->scratchRoot, '--maxRestarts' => '1'];
+    }
+
+    /** The start of the consumer's next child: its predecessor's pending events and deaths */
+    protected function runPredecessorDeathCount(string $scratchDirectory): void
+    {
+        @mkdir($scratchDirectory, 0700, true);
+        $previousScratchDirectory = getenv(DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV);
+        putenv(DriveQueueConsumerService::CONSUMER_ID_ENV . '=test-host:drive_render');
+        putenv(DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV . '=' . $scratchDirectory);
+        try {
+            (new DriveQueueConsumerService())->recordPredecessorDeathsOnce(ServerTestDatabaseSchema::getDriveControlStoreService());
+        } finally {
+            putenv(DriveQueueConsumerService::CONSUMER_ID_ENV);
+            putenv($previousScratchDirectory === false ? DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV : DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV . '=' . $previousScratchDirectory);
+        }
+    }
+
+    protected function fetchLeaseOutcome(string $leaseId): ?string
+    {
+        $outcome = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection()->fetchOne('SELECT outcome FROM drive_control.leases WHERE lease_id = ?', [$leaseId]);
+        return $outcome === false || $outcome === null ? null : (string)$outcome;
     }
 
     protected function createReceivedEnvelope(): Envelope

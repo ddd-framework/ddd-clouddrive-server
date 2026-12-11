@@ -29,6 +29,11 @@ use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
+use Throwable;
+use RuntimeException;
+use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
+use DDD\Tests\CloudDriveServer\Support\HookedDriveDoctrineTransport;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueRetryFailed;
 
 /**
  * The job queue's control (D2; docs/operations.md › Job queue) on the test PostgreSQL: leases, the replay ledger,
@@ -266,6 +271,135 @@ class QueueControlTest extends ServerApiTestCase
         }
         $this->getDriveControlStoreService()->forgetAvailability();
         $this->assertSame(18, $this->receiveOne($driveDoctrineTransport)->getMessage()->driveFileVersionId, 'consumed once the store is back');
+    }
+
+    public function testAnAckWhoseControlStoreFailsKeepsTheRowUntilItsOutcomeIsRecorded(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(22)));
+        $envelope = $this->receiveOne($driveDoctrineTransport);
+        $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
+        $this->getControlConnection()->executeStatement('ALTER TABLE drive_control.replay_ledger RENAME TO replay_ledger_away');
+        $ackFailure = null;
+        try {
+            $driveDoctrineTransport->ack($envelope);
+        } catch (Throwable $throwable) {
+            $ackFailure = $throwable;
+        } finally {
+            $this->getControlConnection()->executeStatement('ALTER TABLE drive_control.replay_ledger_away RENAME TO replay_ledger');
+        }
+        $this->assertNotNull($ackFailure, 'no ack without its ledger entry');
+        $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME), 'the row is kept: never deleted without its ledger entry');
+        $this->assertFalse($this->getDriveControlStoreService()->isReplayed($driveQueueReceiptStamp->messageUuid));
+        $this->assertNull($this->fetchLeaseOutcome($driveQueueReceiptStamp->leaseId), 'the lease stays open');
+
+        // the successor counts the open lease once; the row comes back and is handled again (at least once)
+        $this->getDriveControlStoreService()->recordDeathOfLease($driveQueueReceiptStamp->leaseId);
+        $this->simulateWorkerCrash();
+        $redeliveredEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $this->assertSame($driveQueueReceiptStamp->messageUuid, $redeliveredEnvelope->last(DriveQueueReceiptStamp::class)?->messageUuid);
+        $driveDoctrineTransport->ack($redeliveredEnvelope);
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($driveQueueReceiptStamp->messageUuid));
+        $this->assertSame(0, $this->countRowsOfQueue(self::QUEUE_NAME));
+    }
+
+    public function testAControlStoreFailureRightAfterTheDeleteLosesNoLedgerEntry(): void
+    {
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue(self::QUEUE_NAME);
+        $hookedDriveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(23)));
+        $copiedRowId = $this->copyOnlyRowOfQueue(self::QUEUE_NAME);
+        $copiedRowBody = (string)$this->getDatabaseConnection()->fetchOne('SELECT body FROM messenger_messages WHERE id = ?', [$copiedRowId]);
+        $envelope = $this->receiveOne($hookedDriveDoctrineTransport);
+        $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
+        $controlConnection = $this->getControlConnection();
+        $hookedDriveDoctrineTransport->afterRowDelete = static function () use ($controlConnection): void {
+            // the store breaks the moment the row is gone: any write after the delete would fail
+            $controlConnection->executeStatement('ALTER TABLE drive_control.replay_ledger RENAME TO replay_ledger_away');
+            $controlConnection->executeStatement('ALTER TABLE drive_control.leases RENAME TO leases_away');
+        };
+        try {
+            $hookedDriveDoctrineTransport->ack($envelope);
+        } finally {
+            $controlConnection->executeStatement('ALTER TABLE IF EXISTS drive_control.replay_ledger_away RENAME TO replay_ledger');
+            $controlConnection->executeStatement('ALTER TABLE IF EXISTS drive_control.leases_away RENAME TO leases');
+        }
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($driveQueueReceiptStamp->messageUuid), 'recorded before the delete');
+        $this->assertSame('ACKED', $this->fetchLeaseOutcome($driveQueueReceiptStamp->leaseId));
+        $this->assertSame([], $this->receiveAll($this->createTransport()), 'the saved copy is never handled');
+        $this->assertRefusedRaw($copiedRowId, DriveQueueRowRefusedException::REASON_REPLAYED, $copiedRowBody);
+    }
+
+    public function testARowWhoseOutcomeWasRecordedButNotDeletedIsDeletedWhenItComesBack(): void
+    {
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue(self::QUEUE_NAME);
+        $hookedDriveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(24)));
+        $envelope = $this->receiveOne($hookedDriveDoctrineTransport);
+        $hookedDriveDoctrineTransport->beforeRowDelete = static function (): void {
+            throw new RuntimeException('the consumer died between the recorded outcome and the delete');
+        };
+        try {
+            $hookedDriveDoctrineTransport->ack($envelope);
+            $this->fail('the simulated death ends the ack');
+        } catch (RuntimeException) {
+        }
+        $this->assertTrue($this->getDriveControlStoreService()->isReplayed($envelope->last(DriveQueueReceiptStamp::class)->messageUuid));
+        $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME));
+        $this->simulateWorkerCrash();
+        $this->assertSame([], $this->receiveAll($this->createTransport()), 'handled once');
+        $this->assertSame(0, $this->countRowsOfQueue(self::QUEUE_NAME), 'the delete is finished');
+        $this->assertSame(0, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), 'nothing moved to drive_failed');
+    }
+
+    public function testTheRetryCommandSendsAFailedJobBackAsANewDeliveryAndNeverARefusedRow(): void
+    {
+        $failedEnvelope = new Envelope(new DriveOfficeRenditionMessage(25), [new SentToFailureTransportStamp(self::QUEUE_NAME), new RedeliveryStamp(3)]);
+        $this->createTransport(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME)->send($failedEnvelope);
+        $failedRow = $this->getDatabaseConnection()->fetchAssociative('SELECT id, body, headers FROM messenger_messages WHERE queue_name = ?', [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]);
+        $failedIdentity = (new DriveQueueSerializer())->decode(['body' => $failedRow['body'], 'headers' => json_decode($failedRow['headers'], true)])->last(DriveMessageIdentityStamp::class);
+        // a replayed copy refused into drive_failed
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(26)));
+        $copiedRowId = $this->copyOnlyRowOfQueue(self::QUEUE_NAME);
+        $driveDoctrineTransport->ack($this->receiveOne($driveDoctrineTransport));
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+        $this->assertRefusedRaw($copiedRowId, DriveQueueRowRefusedException::REASON_REPLAYED, null);
+
+        $commandTester = new CommandTester(new DriveQueueRetryFailed());
+        $this->assertSame(Command::FAILURE, $commandTester->execute(['--id' => [$copiedRowId]]), 'a refused row is never retried');
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--all' => true]));
+        $this->assertStringContainsString('1 retried as a new delivery, 1 refused by a consumer', $commandTester->getDisplay());
+        $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), 'the refused copy stays in drive_failed');
+
+        $retriedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $retriedIdentity = $retriedEnvelope->last(DriveMessageIdentityStamp::class);
+        $this->assertSame(25, $retriedEnvelope->getMessage()->driveFileVersionId);
+        $this->assertNotSame($failedIdentity->uuid, $retriedIdentity->uuid, 'a new delivery');
+        $this->assertSame($failedIdentity->originUuid, $retriedIdentity->originUuid, 'the same job: its deaths still count');
+        $this->assertNull($retriedEnvelope->last(SentToFailureTransportStamp::class));
+        $this->assertNotNull($retriedEnvelope->last(DriveQueueReceiptStamp::class)?->leaseId, 'handled under a lease');
+        $driveDoctrineTransport->ack($retriedEnvelope);
+    }
+
+    public function testARepeatedWorkerDeathIsRetriedOnlyByIdAndForgetsItsDeaths(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(27)));
+        for ($deathIndex = 0; $deathIndex < 3; $deathIndex++) {
+            $envelope = $this->receiveOne($driveDoctrineTransport);
+            $this->getDriveControlStoreService()->recordDeathOfLease($envelope->last(DriveQueueReceiptStamp::class)->leaseId);
+            $this->simulateWorkerCrash();
+        }
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+        $failedRowId = (string)$this->getDatabaseConnection()->fetchOne('SELECT id FROM messenger_messages WHERE queue_name = ?', [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]);
+        $this->assertRefusedRaw($failedRowId, DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH, null);
+
+        $commandTester = new CommandTester(new DriveQueueRetryFailed());
+        $commandTester->execute(['--all' => true]);
+        $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), '--all leaves a poison job');
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--id' => [$failedRowId]]));
+        $retriedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $this->assertSame(27, $retriedEnvelope->getMessage()->driveFileVersionId, 'its deaths were forgotten: handled again');
+        $driveDoctrineTransport->ack($retriedEnvelope);
     }
 
     public function testACopyCheckedWhileTheOriginalIsHandledCannotAttachAfterItsCompletion(): void

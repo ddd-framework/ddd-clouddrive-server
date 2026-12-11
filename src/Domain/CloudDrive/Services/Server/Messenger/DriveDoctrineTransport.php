@@ -35,7 +35,8 @@ use Throwable;
  *
  * - **Lease first.** Before a fetch the consumer claims a lease in the control store ({@see DriveControlStoreService});
  *   the fetched row's uuid and origin are attached to it and the deadline moves to the handler's. Ack and reject close
- *   it and write the uuid into the replay ledger.
+ *   it and write the uuid into the replay ledger **before** they delete the row; a control store that fails there
+ *   keeps the row.
  * - **Size first, then MAC, then schema.** The connection refuses an oversized row in SQL; the serializer refuses a
  *   row whose MAC does not verify or that leaves its flat schema. A refused row is moved RAW (body and MAC untouched)
  *   to `drive_failed` with its reason in {@see DriveDoctrineConnection::REFUSAL_HEADER} — never deleted, never handed
@@ -130,6 +131,12 @@ class DriveDoctrineTransport extends DoctrineTransport
         }
         if (!$isFailedQueue && $driveQueueLease !== null && $identity instanceof DriveMessageIdentityStamp) {
             try {
+                if ($this->getDriveControlStoreService()->isRowOfCompletedLease($messageId, $identity->uuid)) {
+                    // its consumer recorded the outcome and died before the delete: the delete is finished here
+                    $this->driveDoctrineConnection->ack($messageId);
+                    $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+                    return [];
+                }
                 $refusal = $this->findControlRefusal($identity, $queueName, $driveQueueSettings);
                 if ($refusal === null) {
                     $isAttached = $this->getDriveControlStoreService()->attachMessageToLease(
@@ -181,16 +188,29 @@ class DriveDoctrineTransport extends DoctrineTransport
             )];
     }
 
+    /**
+     * The terminal identity first, then the row: the lease is closed and the uuid written into the replay ledger
+     * ({@see recordTerminalOutcome()}) before the row is deleted. A control store that fails there throws and the row
+     * stays (redelivered after the redeliver timeout: at least once, never a deleted row without its ledger entry);
+     * a failure after the delete loses nothing.
+     *
+     * @throws Throwable the control store failed: the row is not deleted
+     */
     public function ack(Envelope $envelope): void
     {
-        parent::ack($envelope);
-        $this->closeLeaseOfEnvelope($envelope, DriveQueueLease::OUTCOME_ACKED);
+        $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_ACKED);
+        $this->deleteHandledRow($envelope, true);
     }
 
+    /**
+     * Like {@see ack()}: the ledger entry before the row is deleted.
+     *
+     * @throws Throwable
+     */
     public function reject(Envelope $envelope): void
     {
-        parent::reject($envelope);
-        $this->closeLeaseOfEnvelope($envelope, DriveQueueLease::OUTCOME_REJECTED);
+        $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_REJECTED);
+        $this->deleteHandledRow($envelope, false);
     }
 
     /**
@@ -278,11 +298,17 @@ class DriveDoctrineTransport extends DoctrineTransport
         }
     }
 
-    protected function closeLeaseOfEnvelope(Envelope $envelope, string $outcome): void
+    /**
+     * Closes the envelope's lease with `$outcome` and writes its uuid into the replay ledger (one transaction of the
+     * control store), before the row is deleted.
+     *
+     * @throws Throwable the control store failed: logged, rethrown, the row stays
+     */
+    protected function recordTerminalOutcome(Envelope $envelope, string $outcome): void
     {
         $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
-        $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
         if (!$driveQueueReceiptStamp instanceof DriveQueueReceiptStamp || $driveQueueReceiptStamp->leaseId === null) {
+            $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
             return;
         }
         try {
@@ -292,10 +318,22 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $driveQueueReceiptStamp->messageUuid !== '' ? $driveQueueReceiptStamp->messageUuid : null
             );
         } catch (Throwable $throwable) {
-            // the row is acknowledged already; the open lease is closed by the next child (a death of a handled job,
-            // counted once) or reaped
+            // the row stays: redelivered after the redeliver timeout; this consumer's open lease counts once as a
+            // death of the job (the successor or the reaper closes it)
             $this->getDriveControlStoreService()->resetConnection();
-            $this->logControlFailure('closing a lease', $throwable);
+            $this->logControlFailure('recording the ' . $outcome . ' outcome before deleting the row; the row is kept', $throwable);
+            throw $throwable;
+        }
+        $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
+    }
+
+    /** Deletes the handled row (Symfony's ack / reject), after {@see recordTerminalOutcome()} */
+    protected function deleteHandledRow(Envelope $envelope, bool $isAcknowledged): void
+    {
+        if ($isAcknowledged) {
+            parent::ack($envelope);
+        } else {
+            parent::reject($envelope);
         }
     }
 
@@ -370,7 +408,7 @@ class DriveDoctrineTransport extends DoctrineTransport
 
     protected function logControlFailure(string $operation, Throwable $throwable): void
     {
-        $this->logIssue(DriveQueueControlException::withMessage(sprintf('The control store failed while %s (%s: %s); the job continues', $operation, $throwable::class, $throwable->getMessage())), [
+        $this->logIssue(DriveQueueControlException::withMessage(sprintf('The control store failed while %s (%s: %s)', $operation, $throwable::class, $throwable->getMessage())), [
             'queue' => $this->driveDoctrineConnection->getQueueName(),
         ]);
     }

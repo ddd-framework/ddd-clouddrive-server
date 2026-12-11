@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueuePhaseReport;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Infrastructure\Services\Service;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
 use Throwable;
 
 /**
@@ -91,18 +93,28 @@ class DriveQueueConsumerService extends Service
 
     /**
      * Records the deaths of the leases the previous child of this consumer left open (once per process; a supervised
-     * child only: an unsupervised consumer's id is its own and its leases are reaped by app:drive:maintain).
+     * child only: an unsupervised consumer's id is its own and its leases are reaped by app:drive:maintain). The
+     * pending events of the supervisor's control event file are applied first, so a lease killed in ACK is closed
+     * ACK_KILLED before deaths are counted; events that cannot be applied throw (nothing is counted or fetched).
+     *
+     * @throws DriveQueueControlException
      */
     public function recordPredecessorDeathsOnce(DriveControlStoreService $driveControlStoreService): void
     {
         if ($this->arePredecessorDeathsRecorded) {
             return;
         }
-        $this->arePredecessorDeathsRecorded = true;
         if ((string)(getenv(self::CONSUMER_ID_ENV) ?: '') === '') {
+            $this->arePredecessorDeathsRecorded = true;
             return;
         }
+        // the supervisor's terminal events first (a kill in ACK is no death), whether or not its agent wrote them
+        $scratchDirectory = $this->findScratchDirectory();
+        if ($scratchDirectory !== null && !$driveControlStoreService->applyControlEventsOfFile(DriveQueueControlEventFile::forScratchDirectory($scratchDirectory))) {
+            throw DriveQueueControlException::withMessage('The pending control events of consumer ' . $this->getConsumerId() . ' could not be applied: no death is counted, nothing is fetched');
+        }
         $driveControlStoreService->recordDeathsOfLiveLeasesOfConsumer($this->getConsumerId());
+        $this->arePredecessorDeathsRecorded = true;
     }
 
     /** The child's scratch directory (its TMPDIR), when a supervisor gave one */

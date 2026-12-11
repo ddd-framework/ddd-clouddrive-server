@@ -14,6 +14,7 @@ use DDD\Domain\Base\Repo\DB\Database\Diff\DBTableDiff;
 use DDD\Domain\Common\Services\DatabaseSchemaDiffService;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
@@ -33,7 +34,9 @@ use Throwable;
  * `DriveExternal*` tables are left out by `Base.Repo.database.excludedTables`), applied when it only adds or changes —
  * a diff that drops a table or a column stops the job unless `--allowDestructive` (columns only unreleased builds
  * created are dropped before the diff: {@see WITHDRAWN_DEVELOPMENT_COLUMNS}); the Messenger table of the jobs; the
- * control store of the job queue ({@see DriveControlStoreService::buildSchemaStatements()}, additive, idempotent).
+ * control store of the job queue ({@see DriveControlStoreService::buildSchemaStatements()}, additive, idempotent;
+ * created with the control store's own role, then its trust boundary is checked: exit 1 when the application role
+ * could write it).
  * `--dryRun` prints the statements only: it runs the ensure statements and the diff inside one transaction that it
  * rolls back (PostgreSQL DDL is transactional), so on an empty database the diff sees the collation and functions it
  * would get, and nothing stays behind.
@@ -256,13 +259,22 @@ class DriveSchemaApply extends Command
             /** @var DriveControlStoreService $driveControlStoreService */
             $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
             if ($isDryRun) {
-                $output->writeln('-- the control store of the job queue (schema ' . $driveControlStoreService->getSchemaName() . ($driveControlStoreService->hasOwnDatabase() ? ', its own database' : '') . ')');
+                $output->writeln('-- the control store of the job queue (schema ' . $driveControlStoreService->getSchemaName() . ', ' . ($driveControlStoreService->hasOwnCredentials() ? 'created by its own role ' . DriveControlStoreService::ENV_PREFIX . 'USER' : 'shared credentials') . ')');
                 foreach ($driveControlStoreService->buildSchemaStatements() as $controlStoreStatement) {
                     $output->writeln(preg_replace('/\s+/', ' ', $controlStoreStatement) . ';');
                 }
             } else {
                 $driveControlStoreService->applySchema();
                 $symfonyStyle->text('Control store ' . $driveControlStoreService->getSchemaName() . ' ready.');
+                // the consumers fetch nothing while the application role could rewrite the store: said here, at deploy
+                $trustBoundaryViolation = $driveControlStoreService->findTrustBoundaryViolation();
+                if ($trustBoundaryViolation !== null) {
+                    $symfonyStyle->error('The control store\'s trust boundary is not kept, the consumers will fetch nothing: ' . $trustBoundaryViolation . ' (docs/operations.md › Control store role).');
+                    return Command::FAILURE;
+                }
+                if (!$driveControlStoreService->hasOwnCredentials()) {
+                    $symfonyStyle->warning('The control store runs on the application\'s credentials (stage ' . (string)Config::getStage() . '). Never in production: set ' . DriveControlStoreService::ENV_PREFIX . 'USER / _PASSWORD.');
+                }
             }
         } catch (Throwable $throwable) {
             $symfonyStyle->error($throwable::class . ': ' . $throwable->getMessage());

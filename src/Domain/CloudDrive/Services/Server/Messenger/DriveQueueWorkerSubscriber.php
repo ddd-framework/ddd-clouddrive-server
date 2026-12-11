@@ -13,7 +13,9 @@ use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueRetryFailed;
 use DDD\Symfony\Messenger\Exceptions\WorkerStateResetFailedException;
 use Psr\Log\LogLevel;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
@@ -23,6 +25,7 @@ use Symfony\Component\Messenger\Event\WorkerMessageReceivedEvent;
 use Symfony\Component\Messenger\Event\WorkerRunningEvent;
 use Symfony\Component\Messenger\Event\WorkerStartedEvent;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use Throwable;
 
 /**
@@ -85,7 +88,9 @@ class DriveQueueWorkerSubscriber implements EventSubscriberInterface
         }
         $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
         if (!$driveQueueReceiptStamp instanceof DriveQueueReceiptStamp) {
-            $this->endConsumer($envelope, 'a drive message reached the worker without the drive transport\'s receipt (' . $workerMessageReceivedEvent->getReceiverName() . ')');
+            $this->endConsumer($envelope, $envelope->last(SentToFailureTransportStamp::class) !== null || $workerMessageReceivedEvent->getReceiverName() === DriveDoctrineTransportFactory::FAILED_QUEUE_NAME
+                ? 'messenger:failed:retry cannot run a drive job (no lease, no replay check); retry it with ' . DriveQueueRetryFailed::COMMAND_NAME
+                : 'a drive message reached the worker without the drive transport\'s receipt (' . $workerMessageReceivedEvent->getReceiverName() . ')');
             return;
         }
         $this->reportPhase(
@@ -154,6 +159,7 @@ class DriveQueueWorkerSubscriber implements EventSubscriberInterface
      */
     protected function endConsumer(Envelope $envelope, string $reason): void
     {
+        @fwrite(STDERR, 'The drive consumer ends before the ack: ' . $reason . "\n");
         $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
         try {
             if ($driveQueueReceiptStamp instanceof DriveQueueReceiptStamp && $driveQueueReceiptStamp->leaseId !== null) {

@@ -1,0 +1,44 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Tests\CloudDriveServer\Support;
+
+use Closure;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransport;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
+use Symfony\Component\Messenger\Envelope;
+
+/**
+ * The drive transport with hooks around the delete of a handled row: a consumer that dies between the recorded outcome
+ * and the delete (`$beforeRowDelete` throws), a control store that fails right after the delete (`$afterRowDelete`).
+ */
+class HookedDriveDoctrineTransport extends DriveDoctrineTransport
+{
+    public ?Closure $beforeRowDelete = null;
+
+    public ?Closure $afterRowDelete = null;
+
+    public static function forQueue(string $queueName): static
+    {
+        return new static(
+            DriveDoctrineTransportFactory::createConnection(DriveDoctrineTransportFactory::DSN_SCHEME . 'default?queue_name=' . $queueName),
+            new DriveQueueSerializer(),
+            DriveDoctrineTransportFactory::DEFAULT_MAX_DELIVERIES,
+            DriveDoctrineTransportFactory::FAILED_QUEUE_NAME,
+            $queueName
+        );
+    }
+
+    protected function deleteHandledRow(Envelope $envelope, bool $isAcknowledged): void
+    {
+        if ($this->beforeRowDelete !== null) {
+            ($this->beforeRowDelete)();
+        }
+        parent::deleteHandledRow($envelope, $isAcknowledged);
+        if ($this->afterRowDelete !== null) {
+            ($this->afterRowDelete)();
+        }
+    }
+}

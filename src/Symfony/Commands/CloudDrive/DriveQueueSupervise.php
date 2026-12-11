@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace DDD\Symfony\Commands\CloudDrive;
 
-use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueuePhaseReport;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Infrastructure\Services\DDDService;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -27,16 +28,25 @@ use Throwable;
  * the row comes back after redeliver_timeout); a kill or death in HANDLE leaves the lease open, and the next child
  * records it as a death of the job (three deaths move it to drive_failed).
  *
+ * **Terminal events are never lost.** A kill is first appended to the consumer's control event file
+ * ({@see DriveQueueControlEventFile}, `<scratchRoot>/<consumer>.control-events`: a local write, no database) and only
+ * then handed on. The control agent applies the file; the next child applies what is still pending **before** it
+ * counts its predecessor's deaths, and fetches nothing while it cannot. An ACK kill therefore always closes ACK_KILLED,
+ * however late the agent is.
+ *
  * The child gets a scratch directory of its own as TMPDIR, emptied after every job and before every restart. A child
  * that ends is restarted after a backoff (1 s, doubling per quick end up to `queue.restartBackoffMaxSeconds`, reset
  * after a child ran `queue.restartBackoffResetSeconds`); a child that ended cleanly (time or message limit) restarts at
  * once. TERM, INT and QUIT are passed to the child; the supervisor ends when the child has ended.
  *
- * **No database I/O in the deadline loop.** Heartbeats (every `queue.heartbeatSeconds`) and kill records go to a
- * control agent: this command started again with `--controlAgent` as a second child, fed one JSON line per record
- * through a non-blocking pipe. A control store that stalls blocks the agent, never the deadlines: the pipe fills and
- * further records are dropped (the heartbeats go stale, which the reaper reads as a gone consumer). An agent that ended
- * is started again at the next record.
+ * **No database I/O in the deadline loop.** Heartbeats (every `queue.heartbeatSeconds`) go to a control agent: this
+ * command started again with `--controlAgent` as a second child, fed one JSON line per record through a non-blocking
+ * pipe; a kill sends it a nudge to apply the event file (it also applies it every {@see CONTROL_AGENT_POLL_SECONDS}).
+ * A control store that stalls blocks the agent, never the deadlines: the pipe fills and heartbeats are dropped (they
+ * go stale, which the reaper reads as a gone consumer); the agent's statements end after
+ * {@see DriveControlStoreService::STATEMENT_TIMEOUT_MILLISECONDS}, and an agent that leaves an event pending for
+ * {@see CONTROL_AGENT_STALL_SECONDS} is killed and started again (the events stay in the file). An agent that ended is
+ * started again at the next record.
  */
 #[AsCommand(name: self::COMMAND_NAME, description: 'Runs one drive queue consumer under a supervisor that enforces phase deadlines and restarts it')]
 class DriveQueueSupervise extends Command
@@ -57,7 +67,17 @@ class DriveQueueSupervise extends Command
 
     public const string CONTROL_OPERATION_HEARTBEAT = 'heartbeat';
 
-    public const string CONTROL_OPERATION_KILL = 'kill';
+    /** A nudge: apply the control event file now */
+    public const string CONTROL_OPERATION_APPLY_EVENTS = 'applyEvents';
+
+    /** Seconds between the agent's own reads of the control event file */
+    public const int CONTROL_AGENT_POLL_SECONDS = 2;
+
+    /** Seconds an event may stay pending before the supervisor replaces its agent */
+    public const int CONTROL_AGENT_STALL_SECONDS = 30;
+
+    /** Seconds between the supervisor's checks of the control event file */
+    public const int CONTROL_AGENT_CHECK_SECONDS = 5;
 
     /** @var resource|null the control agent's process */
     protected mixed $controlAgentProcess = null;
@@ -66,6 +86,11 @@ class DriveQueueSupervise extends Command
     protected mixed $controlAgentInput = null;
 
     protected ?InputInterface $supervisorInput = null;
+
+    protected ?DriveQueueControlEventFile $driveQueueControlEventFile = null;
+
+    /** Unix seconds the running control agent was started */
+    protected int $controlAgentStartedAt = 0;
 
     protected bool $isStopRequested = false;
 
@@ -98,11 +123,12 @@ class DriveQueueSupervise extends Command
             $output->writeln('<error>The consumer id holds letters, digits and _ . : - only.</error>');
             return Command::INVALID;
         }
+        $scratchDirectory = rtrim((string)$input->getOption('scratchRoot'), '/') . '/' . preg_replace('/[^A-Za-z0-9_.\-]/', '_', $consumerId);
         if ((bool)$input->getOption('controlAgent')) {
-            return $this->runControlAgent($consumerId);
+            return $this->runControlAgent($consumerId, DriveQueueControlEventFile::forScratchDirectory($scratchDirectory));
         }
         $this->supervisorInput = $input;
-        $scratchDirectory = rtrim((string)$input->getOption('scratchRoot'), '/') . '/' . preg_replace('/[^A-Za-z0-9_.\-]/', '_', $consumerId);
+        $this->driveQueueControlEventFile = DriveQueueControlEventFile::forScratchDirectory($scratchDirectory);
         if (!is_dir($scratchDirectory) && !@mkdir($scratchDirectory, 0700, true) && !is_dir($scratchDirectory)) {
             $output->writeln('<error>Cannot create the scratch directory ' . $scratchDirectory . '</error>');
             return Command::FAILURE;
@@ -162,6 +188,7 @@ class DriveQueueSupervise extends Command
         $leaseId = null;
         $phaseDeadline = time() + $driveQueueSettings->fetchDeadlineSeconds + 30;
         $lastHeartbeatAt = 0;
+        $lastControlAgentCheckAt = time();
         $pendingPhaseText = '';
         $exitCode = null;
         while (true) {
@@ -194,6 +221,10 @@ class DriveQueueSupervise extends Command
             if (time() - $lastHeartbeatAt >= $driveQueueSettings->heartbeatSeconds) {
                 $lastHeartbeatAt = time();
                 $this->sendToControlAgent(['operation' => self::CONTROL_OPERATION_HEARTBEAT, 'queue' => $transportName, 'childProcessId' => $childProcessId, 'phase' => $phase]);
+            }
+            if (time() - $lastControlAgentCheckAt >= self::CONTROL_AGENT_CHECK_SECONDS) {
+                $lastControlAgentCheckAt = time();
+                $this->restartControlAgentWhenStalled(time());
             }
             if (!$this->isStopRequested && time() > $phaseDeadline) {
                 $this->killChildAtDeadline($output, $childProcess, $childProcessId, $consumerId, $transportName, $phase, $leaseId);
@@ -261,7 +292,36 @@ class DriveQueueSupervise extends Command
                 usleep(50000);
             }
         }
-        $this->sendToControlAgent(['operation' => self::CONTROL_OPERATION_KILL, 'queue' => $transportName, 'phase' => $phase, 'leaseId' => $leaseId]);
+        // the event file first (local, synchronous): the agent or the next child applies it, nothing is lost
+        $driveQueueControlEvent = DriveQueueControlEvent::createKill($consumerId, $transportName, $phase, $leaseId);
+        if ($this->driveQueueControlEventFile === null || !$this->driveQueueControlEventFile->append($driveQueueControlEvent)) {
+            $output->writeln('<error>consumer ' . $consumerId . ': the kill could not be written to the control event file</error>');
+        }
+        $this->sendToControlAgent(['operation' => self::CONTROL_OPERATION_APPLY_EVENTS]);
+    }
+
+    /**
+     * Replaces a control agent that left an event pending for {@see getControlAgentStallSeconds()} (stuck on the
+     * control store): it is killed and started again, the events stay in the file. True when it was replaced. Reads
+     * only the local event file.
+     */
+    public function restartControlAgentWhenStalled(int $now): bool
+    {
+        if ($this->driveQueueControlEventFile === null || $now - $this->controlAgentStartedAt < $this->getControlAgentStallSeconds()) {
+            return false;
+        }
+        foreach ($this->driveQueueControlEventFile->readEvents()->getElements() as $driveQueueControlEvent) {
+            if ($driveQueueControlEvent->occurredAt <= $now - $this->getControlAgentStallSeconds()) {
+                $this->stopControlAgent(0);
+                return $this->startControlAgent();
+            }
+        }
+        return false;
+    }
+
+    protected function getControlAgentStallSeconds(): int
+    {
+        return self::CONTROL_AGENT_STALL_SECONDS;
     }
 
     /**
@@ -298,6 +358,7 @@ class DriveQueueSupervise extends Command
         stream_set_blocking($pipes[0], false);
         $this->controlAgentProcess = $controlAgentProcess;
         $this->controlAgentInput = $pipes[0];
+        $this->controlAgentStartedAt = time();
         return true;
     }
 
@@ -339,37 +400,60 @@ class DriveQueueSupervise extends Command
             (string)$input->getArgument('transport'),
             '--controlAgent',
             '--consumerId=' . (string)($input->getOption('consumerId') ?: ((gethostname() ?: 'host') . ':' . $input->getArgument('transport'))),
+            '--scratchRoot=' . (string)$input->getOption('scratchRoot'),
             '--no-debug',
         ];
     }
 
     /**
-     * The agent's loop: one JSON control record per line of standard input, written to the control store; a record
-     * that fails is dropped (the connection is opened again for the next). Ends at the end of its input.
+     * The agent's loop: heartbeats from standard input (one JSON line each; one that fails is dropped), the consumer's
+     * control event file applied at every nudge and every {@see CONTROL_AGENT_POLL_SECONDS} (an event that fails stays
+     * in the file). Ends at the end of its input, after a last pass over the file.
      */
-    protected function runControlAgent(string $consumerId): int
+    protected function runControlAgent(string $consumerId, DriveQueueControlEventFile $driveQueueControlEventFile): int
     {
         /** @var DriveControlStoreService $driveControlStoreService */
         $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
-        while (($line = fgets(STDIN)) !== false) {
-            $controlRecord = json_decode($line, true);
-            if (!is_array($controlRecord) || !is_string($controlRecord['queue'] ?? null) || !is_string($controlRecord['phase'] ?? null)) {
-                continue;
+        $pendingInput = '';
+        $isInputOpen = true;
+        $lastEventPassAt = 0;
+        while ($isInputOpen) {
+            $readStreams = [STDIN];
+            $writeStreams = $exceptStreams = null;
+            $isApplyRequested = false;
+            if (@stream_select($readStreams, $writeStreams, $exceptStreams, self::CONTROL_AGENT_POLL_SECONDS) > 0) {
+                $readChunk = fread(STDIN, 8192);
+                if ($readChunk === false || ($readChunk === '' && feof(STDIN))) {
+                    $isInputOpen = false;
+                } else {
+                    $pendingInput .= $readChunk;
+                }
             }
-            try {
-                if (($controlRecord['operation'] ?? null) === self::CONTROL_OPERATION_HEARTBEAT) {
-                    $driveControlStoreService->writeHeartbeat($consumerId, $controlRecord['queue'], is_int($controlRecord['childProcessId'] ?? null) ? $controlRecord['childProcessId'] : null, $controlRecord['phase']);
-                } elseif (($controlRecord['operation'] ?? null) === self::CONTROL_OPERATION_KILL) {
-                    $leaseId = is_string($controlRecord['leaseId'] ?? null) ? $controlRecord['leaseId'] : null;
-                    $driveControlStoreService->recordKill($consumerId, $controlRecord['queue'], $controlRecord['phase'], $leaseId, $controlRecord['phase'] . ' deadline passed');
-                    if ($leaseId !== null && $controlRecord['phase'] === DriveQueueConsumerService::PHASE_ACK) {
-                        // the handler finished: no death of the job, the row comes back after redeliver_timeout
-                        $driveControlStoreService->closeLease($leaseId, DriveQueueLease::OUTCOME_ACK_KILLED);
+            while (($lineEnd = strpos($pendingInput, "\n")) !== false) {
+                $controlRecord = json_decode(substr($pendingInput, 0, $lineEnd), true);
+                $pendingInput = substr($pendingInput, $lineEnd + 1);
+                if (!is_array($controlRecord)) {
+                    continue;
+                }
+                if (($controlRecord['operation'] ?? null) === self::CONTROL_OPERATION_APPLY_EVENTS) {
+                    $isApplyRequested = true;
+                } elseif (($controlRecord['operation'] ?? null) === self::CONTROL_OPERATION_HEARTBEAT && is_string($controlRecord['queue'] ?? null) && is_string($controlRecord['phase'] ?? null)) {
+                    try {
+                        $driveControlStoreService->writeHeartbeat($consumerId, $controlRecord['queue'], is_int($controlRecord['childProcessId'] ?? null) ? $controlRecord['childProcessId'] : null, $controlRecord['phase']);
+                    } catch (Throwable) {
+                        $driveControlStoreService->resetConnection();
+                        $driveControlStoreService->forgetAvailability();
                     }
                 }
-            } catch (Throwable) {
-                $driveControlStoreService->resetConnection();
-                $driveControlStoreService->forgetAvailability();
+            }
+            if (strlen($pendingInput) > 65536) {
+                $pendingInput = '';
+            }
+            if ($isApplyRequested || !$isInputOpen || time() - $lastEventPassAt >= self::CONTROL_AGENT_POLL_SECONDS) {
+                $lastEventPassAt = time();
+                if (is_file($driveQueueControlEventFile->path) && filesize($driveQueueControlEventFile->path) > 0) {
+                    $driveControlStoreService->applyControlEventsOfFile($driveQueueControlEventFile);
+                }
             }
         }
         return Command::SUCCESS;

@@ -99,10 +99,13 @@ return [
         'restartBackoffResetSeconds' => 600,
     ],
     // the control store of the job queue (leases, deaths, replay ledger, kills, heartbeats): a schema of the service's
-    // database (reached through PLATFORM_DB_DEFAULT_DIRECT_*), or its own database when PLATFORM_DB_DRIVE_CONTROL_HOST
-    // is set (recommended: a role the application role is not). Created by app:drive:schema:apply.
+    // database (its direct host, or PLATFORM_DB_DRIVE_CONTROL_HOST / _PORT / _DATABASE), reached with a role of its own
+    // (PLATFORM_DB_DRIVE_CONTROL_USER / _PASSWORD) that the application role cannot write as: checked before anything
+    // is consumed. Created by app:drive:schema:apply with that role. Only the stages of sharedCredentialsStages (exact,
+    // or `<stage>-…`; never a `prod…` stage) may run it on the application's credentials, with a warning.
     'controlStore' => [
         'schema' => 'drive_control',
+        'sharedCredentialsStages' => ['dev', 'test', 'local'],
     ],
     // the malware scanner of the ingest, by name (DriveMalwareScanner::getScannerName(), or its class): 'clamscan'
     // (the module's, a process per file, settings below), 'clamd' (the module's, a running clamd, streamed; block

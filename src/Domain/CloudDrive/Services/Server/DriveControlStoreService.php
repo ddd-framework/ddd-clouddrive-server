@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLeases;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveMessageIdentityStamp;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
@@ -25,17 +27,24 @@ use Throwable;
  * the database credentials writes (`delivered_at`, headers): its own schema (`controlStore.schema`, default
  * `drive_control`), reached through its own connection that is never a Core scope.
  *
- * - **Where.** `PLATFORM_DB_DRIVE_CONTROL_HOST` / `_PORT` / `_DATABASE` / `_USER` / `_PASSWORD` when set (a database
- *   or a role of its own, the recommended setup: the application role cannot write it); else the service's own
- *   database through its direct host (`PLATFORM_DB_DEFAULT_DIRECT_HOST`, …).
+ * - **Its own role.** The store is reached with the role of `PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD` (a secret
+ *   of its own); host, port and database default to the service's direct ones (`PLATFORM_DB_DEFAULT_DIRECT_HOST`, …)
+ *   unless `PLATFORM_DB_DRIVE_CONTROL_HOST` / `_PORT` / `_DATABASE` name others. `app:drive:schema:apply` creates the
+ *   schema and tables with that role, so they are its own, and revokes PUBLIC.
+ * - **Trust boundary, checked before anything is consumed** ({@see findTrustBoundaryViolation()}): the application
+ *   roles (`PLATFORM_DB_DEFAULT_USER`, `PLATFORM_DB_DEFAULT_DIRECT_USER`) must not be the control role or a member of
+ *   it, not a superuser, not the schema's owner, and hold no INSERT, UPDATE, DELETE, TRUNCATE or TRIGGER right on a
+ *   table of the store (`has_table_privilege`). Otherwise the store counts as not available: a holder of the
+ *   application's credentials could delete a ledger entry and replay a signed row, so nothing is consumed.
+ * - **Shared credentials** (no control role set) only in a stage of `controlStore.sharedCredentialsStages` (default
+ *   dev, test, local; a `prod…` or missing stage never): the application's credentials, no trust check, an
+ *   issues-log warning per process ({@see isSharedCredentialsStage()}).
  * - **Schema.** Created by `app:drive:schema:apply` ({@see buildSchemaStatements()}).
- * - **Before the schema (or unreachable).** {@see isAvailable()} is false: the consumers fetch nothing (fail closed:
- *   no job runs without its replay, age and death checks), an issues-log error at most every
- *   {@see UNAVAILABLE_LOG_INTERVAL_SECONDS}. Checked again after {@see AVAILABILITY_RECHECK_SECONDS}.
- * - **Credentials.** With the default (the service's own database and role) a holder of the application's database
- *   credentials can also write the ledger; the replay check then binds only writers without those rights. A control
- *   store of its own (`PLATFORM_DB_DRIVE_CONTROL_*`, a role the application role is not) is the deployment that closes
- *   it ({@see hasOwnDatabase()}).
+ * - **Before the schema (or unreachable, or untrusted).** {@see isAvailable()} is false: the consumers fetch nothing
+ *   (fail closed: no job runs without its replay, age and death checks), an issues-log error at most every
+ *   {@see UNAVAILABLE_LOG_INTERVAL_SECONDS}. Checked again after {@see AVAILABILITY_RECHECK_SECONDS}; a verified
+ *   store again after {@see TRUST_RECHECK_SECONDS}.
+ * - **Bounded.** Connect timeout {@see CONNECT_TIMEOUT_SECONDS}, statements end after {@see STATEMENT_TIMEOUT_MILLISECONDS}.
  */
 class DriveControlStoreService extends Service
 {
@@ -49,6 +58,17 @@ class DriveControlStoreService extends Service
 
     public const int CONNECT_TIMEOUT_SECONDS = 3;
 
+    public const int STATEMENT_TIMEOUT_MILLISECONDS = 10000;
+
+    /** Seconds after which a verified store's trust boundary is checked again */
+    public const int TRUST_RECHECK_SECONDS = 300;
+
+    /** The rights an application role must not hold on a table of the store */
+    public const string FORBIDDEN_TABLE_PRIVILEGES = 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER';
+
+    /** Stages that may run on shared credentials when the setting names none */
+    public const array DEFAULT_SHARED_CREDENTIALS_STAGES = ['dev', 'test', 'local'];
+
     /** The tables of the control store, in creation order */
     public const array TABLE_NAMES = ['leases', 'deaths', 'replay_ledger', 'kills', 'heartbeats'];
 
@@ -60,13 +80,17 @@ class DriveControlStoreService extends Service
 
     protected int $unavailableLoggedAt = 0;
 
+    protected bool $isSharedCredentialsWarningLogged = false;
+
     /**
      * Whether the control store is reachable and has its tables; memoised per process, rechecked after
      * {@see AVAILABILITY_RECHECK_SECONDS} when it was not.
      */
     public function isAvailable(): bool
     {
-        if ($this->isAvailableMemo === true || ($this->isAvailableMemo === false && time() - $this->availabilityCheckedAt < self::AVAILABILITY_RECHECK_SECONDS)) {
+        $secondsSinceCheck = time() - $this->availabilityCheckedAt;
+        if (($this->isAvailableMemo === true && $secondsSinceCheck < self::TRUST_RECHECK_SECONDS)
+            || ($this->isAvailableMemo === false && $secondsSinceCheck < self::AVAILABILITY_RECHECK_SECONDS)) {
             return $this->isAvailableMemo;
         }
         $this->availabilityCheckedAt = time();
@@ -75,9 +99,12 @@ class DriveControlStoreService extends Service
                 'SELECT count(*) FROM unnest(CAST(? AS text[])) AS expected(name) WHERE to_regclass(? || \'.\' || expected.name) IS NULL',
                 ['{' . implode(',', self::TABLE_NAMES) . '}', $this->getSchemaName()]
             );
-            $this->isAvailableMemo = $missingTableCount === 0;
-            if (!$this->isAvailableMemo) {
+            $trustBoundaryViolation = $missingTableCount === 0 ? $this->findTrustBoundaryViolation() : null;
+            $this->isAvailableMemo = $missingTableCount === 0 && $trustBoundaryViolation === null;
+            if ($missingTableCount > 0) {
                 $this->logUnavailable('the tables of schema ' . $this->getSchemaName() . ' are missing (run app:drive:schema:apply)');
+            } elseif ($trustBoundaryViolation !== null) {
+                $this->logUnavailable('its trust boundary is not kept: ' . $trustBoundaryViolation);
             }
         } catch (Throwable $throwable) {
             $this->isAvailableMemo = false;
@@ -85,6 +112,102 @@ class DriveControlStoreService extends Service
             $this->logUnavailable($throwable::class . ': ' . $throwable->getMessage());
         }
         return $this->isAvailableMemo;
+    }
+
+    /**
+     * Why the application's database credentials could change the store (docs/operations.md › Job queue › Control
+     * store role); null when they cannot, or when this stage runs on shared credentials.
+     */
+    public function findTrustBoundaryViolation(): ?string
+    {
+        if (!$this->hasOwnCredentials()) {
+            if (!$this->isSharedCredentialsStage()) {
+                return 'no role of its own (set ' . self::ENV_PREFIX . 'USER and ' . self::ENV_PREFIX . 'PASSWORD); shared credentials are refused in stage ' . (Config::getStage() ?? '(none)');
+            }
+            $this->logSharedCredentialsWarning();
+            return null;
+        }
+        $connection = $this->getConnection();
+        $controlRoleName = (string)$connection->fetchOne('SELECT current_user');
+        foreach ($this->getApplicationRoleNames() as $applicationRoleName) {
+            if ($applicationRoleName === $controlRoleName) {
+                return "the application role {$applicationRoleName} is the control role";
+            }
+            $applicationRole = $connection->fetchAssociative('SELECT rolsuper FROM pg_roles WHERE rolname = ?', [$applicationRoleName]);
+            if ($applicationRole === false) {
+                // not a role of this server: its credentials cannot reach the store
+                continue;
+            }
+            if ((bool)$applicationRole['rolsuper']) {
+                return "the application role {$applicationRoleName} is a superuser";
+            }
+            if ((bool)$connection->fetchOne('SELECT pg_has_role(?, ?, \'MEMBER\')', [$applicationRoleName, $controlRoleName])) {
+                return "the application role {$applicationRoleName} is a member of the control role {$controlRoleName}";
+            }
+            if ((bool)$connection->fetchOne('SELECT pg_has_role(?, nspowner, \'MEMBER\') FROM pg_namespace WHERE nspname = ?', [$applicationRoleName, $this->getSchemaName()])) {
+                return "the application role {$applicationRoleName} owns the schema " . $this->getSchemaName();
+            }
+            foreach (self::TABLE_NAMES as $tableName) {
+                if ((bool)$connection->fetchOne('SELECT has_table_privilege(?, ?, ?)', [$applicationRoleName, $this->getSchemaName() . '.' . $tableName, self::FORBIDDEN_TABLE_PRIVILEGES])) {
+                    return "the application role {$applicationRoleName} may write " . $this->getSchemaName() . '.' . $tableName;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The roles of the application's credentials (`PLATFORM_DB_DEFAULT_USER`, `PLATFORM_DB_DEFAULT_DIRECT_USER`)
+     *
+     * @return string[]
+     */
+    public function getApplicationRoleNames(): array
+    {
+        $applicationRoleNames = [];
+        foreach (['PLATFORM_DB_DEFAULT_USER', 'PLATFORM_DB_DEFAULT_DIRECT_USER'] as $variableName) {
+            $roleName = (string)(Config::getEnv($variableName) ?: '');
+            if ($roleName !== '' && !in_array($roleName, $applicationRoleNames, true)) {
+                $applicationRoleNames[] = $roleName;
+            }
+        }
+        return $applicationRoleNames;
+    }
+
+    /**
+     * Whether this process's stage may run the store on the application's credentials: a stage named in
+     * `controlStore.sharedCredentialsStages` (default {@see DEFAULT_SHARED_CREDENTIALS_STAGES}), exactly or as
+     * `<name>-…`; never without a stage, never a stage starting with `prod`.
+     */
+    public function isSharedCredentialsStage(): bool
+    {
+        $stage = Config::getStage();
+        if ($stage === null || str_starts_with(strtolower($stage), 'prod')) {
+            return false;
+        }
+        $sharedCredentialsStages = Config::get('CloudDrive.Server.settings.controlStore.sharedCredentialsStages');
+        foreach (is_array($sharedCredentialsStages) ? $sharedCredentialsStages : self::DEFAULT_SHARED_CREDENTIALS_STAGES as $sharedCredentialsStage) {
+            if (is_string($sharedCredentialsStage) && $sharedCredentialsStage !== '' && ($stage === $sharedCredentialsStage || str_starts_with($stage, $sharedCredentialsStage . '-'))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    protected function logSharedCredentialsWarning(): void
+    {
+        if ($this->isSharedCredentialsWarningLogged) {
+            return;
+        }
+        $this->isSharedCredentialsWarningLogged = true;
+        $warning = 'The control store of the job queue runs on the application\'s database credentials (stage ' . (string)Config::getStage()
+            . '): a holder of them can rewrite the replay ledger. Never in production: set ' . self::ENV_PREFIX . 'USER / ' . self::ENV_PREFIX . 'PASSWORD.';
+        error_log($warning);
+        try {
+            /** @var IssuesLogService $issuesLogService */
+            $issuesLogService = DDDService::instance()->getService(IssuesLogService::class);
+            $issuesLogService->logThrowable(DriveQueueControlException::withMessage($warning), LogLevel::WARNING, ['schema' => $this->getSchemaName()], false, IssuesLogService::LOG_MESSAGE_SECTION_MESSENGER);
+        } catch (Throwable) {
+        }
     }
 
     /** Forgets the availability memo (tests, after a schema apply) */
@@ -156,6 +279,10 @@ class DriveControlStoreService extends Service
     public function closeLease(string $leaseId, string $outcome, ?string $messageUuidForLedger = null): void
     {
         if (!$this->isAvailable()) {
+            if ($messageUuidForLedger !== null) {
+                // an ack or reject must never delete its row without the ledger entry
+                throw DriveQueueControlException::withMessage('The control store is not available: the ' . $outcome . ' outcome of ' . $messageUuidForLedger . ' cannot be recorded');
+            }
             return;
         }
         $connection = $this->getConnection();
@@ -198,6 +325,87 @@ class DriveControlStoreService extends Service
             $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.replay_ledger WHERE tenant_id = ? AND message_uuid = ?)'),
             [$tenantId, $messageUuid]
         );
+    }
+
+    /**
+     * Whether a row is the very row a lease completed (same row id, same uuid, its uuid in the ledger): its consumer
+     * recorded the outcome and died before it deleted the row. Such a row is deleted, not refused.
+     */
+    public function isRowOfCompletedLease(string $messageId, string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): bool
+    {
+        return $this->isAvailable() && (bool)$this->getConnection()->fetchOne(
+            $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.leases lease JOIN %s.replay_ledger ledger ON ledger.tenant_id = lease.tenant_id AND ledger.message_uuid = lease.message_uuid
+                WHERE lease.tenant_id = ? AND lease.message_id = ? AND lease.message_uuid = ? AND ledger.outcome IN (?, ?))'),
+            [$tenantId, $messageId, $messageUuid, DriveQueueLease::OUTCOME_ACKED, DriveQueueLease::OUTCOME_REJECTED]
+        );
+    }
+
+    /**
+     * Applies one terminal event of a supervisor (idempotent by its uuid): the kill record, and for a kill in ACK the
+     * lease closed ACK_KILLED (no death of the job). One transaction.
+     */
+    public function applyControlEvent(DriveQueueControlEvent $driveQueueControlEvent): void
+    {
+        if (!$this->isAvailable()) {
+            throw DriveQueueControlException::withMessage('The control store is not available: the control event ' . $driveQueueControlEvent->eventUuid . ' stays pending');
+        }
+        $connection = $this->getConnection();
+        $connection->beginTransaction();
+        try {
+            $this->executeControlStatement(
+                'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, ?, ?, ?, ?, ?, to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
+                [$driveQueueControlEvent->eventUuid, $driveQueueControlEvent->consumerId, DriveQueueLease::DEFAULT_TENANT_ID, $driveQueueControlEvent->queueName, $driveQueueControlEvent->phase, $driveQueueControlEvent->leaseId, $driveQueueControlEvent->phase . ' deadline passed', $driveQueueControlEvent->occurredAt]
+            );
+            if ($driveQueueControlEvent->isAckKill()) {
+                // the handler finished: no death of the job; the row (if its delete did not run) comes back after
+                // redeliver_timeout and is deleted there when its outcome was recorded, else handled again
+                $this->executeControlStatement('UPDATE %s.leases SET closed_at = now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [DriveQueueLease::OUTCOME_ACK_KILLED, $driveQueueControlEvent->leaseId]);
+            }
+            $connection->commit();
+        } catch (Throwable $throwable) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $throwable;
+        }
+    }
+
+    /**
+     * Applies the pending events of a consumer's control event file and removes them from it; true when none is left
+     * pending. Never throws: an event that fails stays in the file.
+     */
+    public function applyControlEventsOfFile(DriveQueueControlEventFile $driveQueueControlEventFile): bool
+    {
+        $appliedEventUuids = [];
+        $isEveryEventApplied = true;
+        foreach ($driveQueueControlEventFile->readEvents()->getElements() as $driveQueueControlEvent) {
+            try {
+                $this->applyControlEvent($driveQueueControlEvent);
+                $appliedEventUuids[] = $driveQueueControlEvent->eventUuid;
+            } catch (Throwable) {
+                $this->resetConnection();
+                $isEveryEventApplied = false;
+                break;
+            }
+        }
+        if ($appliedEventUuids !== []) {
+            $driveQueueControlEventFile->removeAppliedEvents($appliedEventUuids);
+        }
+        return $isEveryEventApplied;
+    }
+
+    /**
+     * Forgets the deaths of a job (`app:drive:queue:retry-failed` of a job refused as REPEATED_WORKER_DEATH: an
+     * operator's decision after a fix).
+     *
+     * @throws DriveQueueControlException the control store is not available
+     */
+    public function forgetDeathsOfJob(string $queueName, string $originUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
+    {
+        if (!$this->isAvailable()) {
+            throw DriveQueueControlException::withMessage('The control store is not available: the deaths of ' . $originUuid . ' cannot be forgotten');
+        }
+        $this->executeControlStatement('DELETE FROM %s.deaths WHERE tenant_id = ? AND queue = ? AND origin_uuid = ?', [$tenantId, $queueName, $originUuid]);
     }
 
     /** How often the job of `originUuid` took a consumer down */
@@ -323,18 +531,6 @@ class DriveControlStoreService extends Service
         return $deletedRows;
     }
 
-    /** A supervisor killed its consumer child at a passed deadline */
-    public function recordKill(string $consumerId, string $queueName, string $phase, ?string $leaseId, string $reason): void
-    {
-        if (!$this->isAvailable()) {
-            return;
-        }
-        $this->executeControlStatement(
-            'INSERT INTO %s.kills (consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, ?, ?, ?, ?, now())',
-            [$consumerId, DriveQueueLease::DEFAULT_TENANT_ID, $queueName, $phase, $leaseId, mb_substr($reason, 0, 500)]
-        );
-    }
-
     /** A supervisor's heartbeat (live consumers are those with a fresh one) */
     public function writeHeartbeat(string $consumerId, string $queueName, ?int $childProcessId, string $phase): void
     {
@@ -403,6 +599,7 @@ class DriveControlStoreService extends Service
             'CREATE INDEX IF NOT EXISTS replay_ledger_recorded_at ON %s.replay_ledger (recorded_at)',
             'CREATE TABLE IF NOT EXISTS %s.kills (
                 kill_id bigserial PRIMARY KEY,
+                event_id uuid NULL,
                 consumer_id text NOT NULL,
                 tenant_id text NOT NULL,
                 queue text NOT NULL,
@@ -411,6 +608,8 @@ class DriveControlStoreService extends Service
                 reason text NOT NULL,
                 killed_at timestamptz NOT NULL
             )',
+            'ALTER TABLE %s.kills ADD COLUMN IF NOT EXISTS event_id uuid NULL',
+            'CREATE UNIQUE INDEX IF NOT EXISTS kills_event ON %s.kills (event_id)',
             'CREATE TABLE IF NOT EXISTS %s.heartbeats (
                 consumer_id text PRIMARY KEY,
                 queue text NOT NULL,
@@ -418,6 +617,10 @@ class DriveControlStoreService extends Service
                 phase text NOT NULL,
                 beat_at timestamptz NOT NULL
             )',
+            // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
+            'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
+            'REVOKE ALL ON ALL TABLES IN SCHEMA %s FROM PUBLIC',
+            'REVOKE ALL ON ALL SEQUENCES IN SCHEMA %s FROM PUBLIC',
         ]);
     }
 
@@ -453,10 +656,10 @@ class DriveControlStoreService extends Service
         return is_string($schemaName) && preg_match('/^[a-z_][a-z0-9_]{0,62}$/', $schemaName) === 1 ? $schemaName : self::DEFAULT_SCHEMA;
     }
 
-    /** Whether the control store has connection values of its own ({@see ENV_PREFIX}) */
-    public function hasOwnDatabase(): bool
+    /** Whether the control store has a role of its own (`PLATFORM_DB_DRIVE_CONTROL_USER`, {@see ENV_PREFIX}) */
+    public function hasOwnCredentials(): bool
     {
-        return (string)(Config::getEnv(self::ENV_PREFIX . 'HOST') ?: '') !== '';
+        return (string)(Config::getEnv(self::ENV_PREFIX . 'USER') ?: '') !== '';
     }
 
     /** The control store's own connection (never a Core scope, never the active one) */
@@ -465,21 +668,23 @@ class DriveControlStoreService extends Service
         if ($this->controlStoreConnection !== null) {
             return $this->controlStoreConnection;
         }
-        $prefix = $this->hasOwnDatabase() ? self::ENV_PREFIX : 'PLATFORM_DB_DEFAULT_';
-        $hostVariable = $this->hasOwnDatabase() ? 'HOST' : 'DIRECT_HOST';
-        $portVariable = $this->hasOwnDatabase() ? 'PORT' : 'DIRECT_PORT';
-        $host = (string)(Config::getEnv($prefix . $hostVariable) ?: Config::getEnv($prefix . 'HOST') ?: '');
-        $port = (string)(Config::getEnv($prefix . $portVariable) ?: Config::getEnv($prefix . 'PORT') ?: '5432');
-        $this->controlStoreConnection = DriverManager::getConnection([
+        $credentialsPrefix = $this->hasOwnCredentials() ? self::ENV_PREFIX : 'PLATFORM_DB_DEFAULT_';
+        $host = (string)(Config::getEnv(self::ENV_PREFIX . 'HOST') ?: Config::getEnv('PLATFORM_DB_DEFAULT_DIRECT_HOST') ?: Config::getEnv('PLATFORM_DB_DEFAULT_HOST') ?: '');
+        $port = (string)(Config::getEnv(self::ENV_PREFIX . 'PORT') ?: Config::getEnv('PLATFORM_DB_DEFAULT_DIRECT_PORT') ?: Config::getEnv('PLATFORM_DB_DEFAULT_PORT') ?: '5432');
+        $controlStoreConnection = DriverManager::getConnection([
             'driverClass' => PdoPgSqlDriver::class,
             'host' => $host,
             'port' => (int)$port,
-            'dbname' => (string)(Config::getEnv($prefix . 'DATABASE') ?: ''),
-            'user' => (string)(Config::getEnv($prefix . 'USER') ?: ''),
-            'password' => (string)(Config::getEnv($prefix . 'PASSWORD') ?: ''),
+            'dbname' => (string)(Config::getEnv(self::ENV_PREFIX . 'DATABASE') ?: Config::getEnv('PLATFORM_DB_DEFAULT_DATABASE') ?: ''),
+            'user' => (string)(Config::getEnv($credentialsPrefix . 'USER') ?: ''),
+            'password' => (string)(Config::getEnv($credentialsPrefix . 'PASSWORD') ?: ''),
             'application_name' => 'clouddrive-control-store',
             PdoPgSqlDriver::PARAM_CONNECT_TIMEOUT_SECONDS => self::CONNECT_TIMEOUT_SECONDS,
+            PdoPgSqlDriver::PARAM_TCP_USER_TIMEOUT_MILLISECONDS => self::STATEMENT_TIMEOUT_MILLISECONDS,
         ]);
+        // bounded: a statement waiting on a lock or a stalled backend ends, it never holds its caller
+        $controlStoreConnection->executeStatement('SET statement_timeout = ' . self::STATEMENT_TIMEOUT_MILLISECONDS);
+        $this->controlStoreConnection = $controlStoreConnection;
         return $this->controlStoreConnection;
     }
 

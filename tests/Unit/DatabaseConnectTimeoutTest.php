@@ -84,7 +84,7 @@ class DatabaseConnectTimeoutTest extends TestCase
             DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'none',
         ]);
         $driveControlStoreService = new DriveControlStoreService();
-        $this->assertTrue($driveControlStoreService->hasOwnDatabase());
+        $this->assertTrue($driveControlStoreService->hasOwnCredentials());
         $this->assertConnectFailsWithinSeconds(static fn () => $driveControlStoreService->getConnection()->executeQuery('SELECT 1'), 6.0);
     }
 
