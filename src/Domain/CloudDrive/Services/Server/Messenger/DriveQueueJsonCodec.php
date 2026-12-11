@@ -147,6 +147,27 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
     }
 
     /**
+     * The queue a failed drive job goes back to: the transport it failed on (when that queue takes its class), else
+     * the queue of its class (a bulk ingest: drive_ingest_bulk); null for a message that is no drive job.
+     */
+    public static function findQueueOfFailedEnvelope(Envelope $envelope): ?string
+    {
+        $message = $envelope->getMessage();
+        $queueNames = self::QUEUE_NAMES_BY_MESSAGE_CLASS[$message::class] ?? null;
+        if ($queueNames === null) {
+            return null;
+        }
+        $originalReceiverName = $envelope->last(SentToFailureTransportStamp::class)?->getOriginalReceiverName();
+        if (is_string($originalReceiverName) && in_array($originalReceiverName, $queueNames, true)) {
+            return $originalReceiverName;
+        }
+        if ($message instanceof DriveIngestVersionMessage && $message->isBulk && in_array('drive_ingest_bulk', $queueNames, true)) {
+            return 'drive_ingest_bulk';
+        }
+        return $queueNames[0];
+    }
+
+    /**
      * Whether a message class may be fetched from a queue ({@see QUEUE_NAMES_BY_MESSAGE_CLASS}); a queue that is none of
      * the drive's work queues (a host's own transport, the failed queue) and a class that is no drive message (which the
      * drive serializer never decodes) are not restricted here.

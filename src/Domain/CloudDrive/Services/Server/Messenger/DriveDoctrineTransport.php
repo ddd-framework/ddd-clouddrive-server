@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueFailure;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
@@ -30,7 +31,7 @@ use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
 use Throwable;
 
 /**
- * Symfony's Doctrine transport on a {@see DriveDoctrineConnection}, with the queue control of 1.1.0
+ * Symfony's Doctrine transport on a {@see DriveDoctrineConnection}, with the queue control of 2.0.0
  * (docs/operations.md › Job queue):
  *
  * - **Lease first.** Before a fetch the consumer claims a lease in the control store ({@see DriveControlStoreService});
@@ -161,6 +162,8 @@ class DriveDoctrineTransport extends DoctrineTransport
             if ($refusal !== null) {
                 if ($refusal->reasonCode === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH) {
                     $this->getDriveControlStoreService()->recordInReplayLedger($identity->uuid, $refusal->reasonCode);
+                    // a poison job may be retried after a fix, but only by a retry naming it
+                    $this->recordFailureQuietly(DriveQueueFailure::create($identity->uuid, $identity->originUuid, $queueName, $refusal->reasonCode, DriveControlStoreService::RETRY_SCOPE_BY_ID));
                 }
                 $this->refuseRow($messageId, $headers, $refusal, $driveQueueLease);
                 return [];
@@ -186,6 +189,58 @@ class DriveDoctrineTransport extends DoctrineTransport
                     $identity?->originUuid ?? ''
                 )
             )];
+    }
+
+    /**
+     * Sends like Symfony's transport. A drive job sent to the failed queue by Symfony's failure listener (a handler
+     * that failed its retries) gets its failure recorded in the control store, keyed by the failed row's uuid: the
+     * authorization `app:drive:queue:retry-failed` needs (a row without one is never retried).
+     */
+    public function send(Envelope $envelope): Envelope
+    {
+        $sentEnvelope = parent::send($envelope);
+        $failedQueueRowId = $sentEnvelope->last(TransportMessageIdStamp::class)?->getId();
+        if ($this->driveDoctrineConnection->getQueueName() === $this->failedQueueName && $failedQueueRowId !== null
+            && $envelope->last(SentToFailureTransportStamp::class) !== null && DriveQueueJsonCodec::isQueueMessageClass($envelope->getMessage()::class)) {
+            $sentRows = $this->driveDoctrineConnection->findRawRows(1, (string)$failedQueueRowId);
+            if ($sentRows !== []) {
+                $this->recordFailureOfEncodedEnvelope(['body' => (string)$sentRows[0]['body'], 'headers' => $sentRows[0]['headers']], null, DriveControlStoreService::FAILURE_REASON_HANDLER_FAILED);
+            }
+        }
+        return $sentEnvelope;
+    }
+
+    /**
+     * Records the failure of an encoded failed envelope under its own (new) uuid, retryable by any retry; the queue is
+     * `$queueName` or the one the envelope names ({@see DriveQueueJsonCodec::findQueueOfFailedEnvelope()}).
+     *
+     * @param array<string, mixed> $encodedFailedEnvelope the serializer's `body` and `headers`
+     */
+    protected function recordFailureOfEncodedEnvelope(array $encodedFailedEnvelope, ?string $queueName, string $reason): void
+    {
+        try {
+            $failedEnvelope = $this->driveSerializer->decode($encodedFailedEnvelope);
+        } catch (Throwable $throwable) {
+            $this->logControlFailure('reading a failed job to record its failure; it is never retried', $throwable);
+            return;
+        }
+        $identity = $failedEnvelope->last(DriveMessageIdentityStamp::class);
+        $targetQueueName = $queueName ?? DriveQueueJsonCodec::findQueueOfFailedEnvelope($failedEnvelope);
+        if (!$identity instanceof DriveMessageIdentityStamp || $targetQueueName === null) {
+            return;
+        }
+        $this->recordFailureQuietly(DriveQueueFailure::create($identity->uuid, $identity->originUuid, $targetQueueName, $reason, DriveControlStoreService::RETRY_SCOPE_ANY));
+    }
+
+    /** Records a failure; a control store that fails leaves the row without authorization (never retried; logged) */
+    protected function recordFailureQuietly(DriveQueueFailure $driveQueueFailure): void
+    {
+        try {
+            $this->getDriveControlStoreService()->recordFailure($driveQueueFailure);
+        } catch (Throwable $throwable) {
+            $this->getDriveControlStoreService()->resetConnection();
+            $this->logControlFailure('recording the failure of ' . $driveQueueFailure->failedUuid . '; the row in ' . $this->failedQueueName . ' cannot be retried', $throwable);
+        }
     }
 
     /**
@@ -387,7 +442,9 @@ class DriveDoctrineTransport extends DoctrineTransport
                 new RedeliveryStamp(0),
                 ErrorDetailsStamp::create($driveMessageDeliveryLimitExceededException)
             );
-        $this->driveDoctrineConnection->moveToQueue($messageId, $this->driveSerializer->encode($failedEnvelope), $this->failedQueueName);
+        $encodedFailedEnvelope = $this->driveSerializer->encode($failedEnvelope);
+        $this->recordFailureOfEncodedEnvelope($encodedFailedEnvelope, $queueName, DriveControlStoreService::FAILURE_REASON_DELIVERY_LIMIT);
+        $this->driveDoctrineConnection->moveToQueue($messageId, $encodedFailedEnvelope, $this->failedQueueName);
         $this->logIssue($driveMessageDeliveryLimitExceededException, [
             'messageClass' => $driveMessageDeliveryLimitExceededException->messageClass,
             'queue' => $driveMessageDeliveryLimitExceededException->queueName,

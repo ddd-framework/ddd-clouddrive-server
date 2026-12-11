@@ -143,6 +143,29 @@ class QueueSupervisorTest extends ServerApiTestCase
         $this->assertSame(DriveQueueLease::OUTCOME_ACK_KILLED, $this->fetchLeaseOutcome($driveQueueLease->leaseId));
     }
 
+    public function testALateAckKillCorrectsADeathTheReaperRecordedFirst(): void
+    {
+        $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();
+        $driveQueueLease = $driveControlStoreService->claimLease('test-host:drive_render', self::QUEUE_NAME, 10);
+        $jobUuid = '66666666-6666-4666-8666-666666666666';
+        $driveControlStoreService->attachMessageToLease($driveQueueLease, '6', $jobUuid, $jobUuid, 1);
+        $ackKill = DriveQueueControlEvent::createKill('test-host:drive_render', self::QUEUE_NAME, 'ACK', $driveQueueLease->leaseId);
+        // the store was away: the kill waits in the event file, the heartbeats went stale, the reaper came first
+        $this->assertSame(1, $driveControlStoreService->recordDeathOfLease($driveQueueLease->leaseId));
+        $this->assertSame(DriveQueueLease::OUTCOME_DIED, $this->fetchLeaseOutcome($driveQueueLease->leaseId));
+        $driveControlStoreService->applyControlEvent($ackKill);
+        $this->assertSame(DriveQueueLease::OUTCOME_ACK_KILLED, $this->fetchLeaseOutcome($driveQueueLease->leaseId), 'the death is corrected');
+        $this->assertSame(0, $driveControlStoreService->countDeaths(self::QUEUE_NAME, $jobUuid), 'and taken off the job\'s count');
+        // applied again (the agent and the next child both had it): nothing changes
+        $driveControlStoreService->applyControlEvent($ackKill);
+        $driveControlStoreService->applyControlEvent(DriveQueueControlEvent::createKill('test-host:drive_render', self::QUEUE_NAME, 'ACK', $driveQueueLease->leaseId));
+        $this->assertSame(0, $driveControlStoreService->countDeaths(self::QUEUE_NAME, $jobUuid));
+        // a real death of the same job afterwards still counts
+        $nextLease = $driveControlStoreService->claimLease('test-host:drive_render', self::QUEUE_NAME, 10);
+        $driveControlStoreService->attachMessageToLease($nextLease, '7', '77777777-7777-4777-8777-777777777777', $jobUuid, 1);
+        $this->assertSame(1, $driveControlStoreService->recordDeathOfLease($nextLease->leaseId));
+    }
+
     public function testAChildThatCannotApplyThePendingEventsCountsNoDeathAndFetchesNothing(): void
     {
         $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();

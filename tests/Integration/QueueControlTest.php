@@ -99,7 +99,7 @@ class QueueControlTest extends ServerApiTestCase
         $legacyRow = (new PhpSerializer())->encode(new Envelope(new DriveOfficeRenditionMessage(12), [new RedeliveryStamp(1)]));
         $this->insertRow($legacyRow['body'], ['type' => DriveOfficeRenditionMessage::class], self::QUEUE_NAME);
         $driveDoctrineTransport = $this->createTransport();
-        $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'a 1.1.0 consumer never unserializes');
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'a 2.0.0 consumer never unserializes');
         $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
 
         $commandTester = new CommandTester(new DriveQueueResign());
@@ -367,7 +367,7 @@ class QueueControlTest extends ServerApiTestCase
         $commandTester = new CommandTester(new DriveQueueRetryFailed());
         $this->assertSame(Command::FAILURE, $commandTester->execute(['--id' => [$copiedRowId]]), 'a refused row is never retried');
         $this->assertSame(Command::SUCCESS, $commandTester->execute(['--all' => true]));
-        $this->assertStringContainsString('1 retried as a new delivery, 1 refused by a consumer', $commandTester->getDisplay());
+        $this->assertStringContainsString('1 retried as a new delivery, 1 without a retry authorization', $commandTester->getDisplay());
         $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), 'the refused copy stays in drive_failed');
 
         $retriedEnvelope = $this->receiveOne($driveDoctrineTransport);
@@ -378,6 +378,44 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertNull($retriedEnvelope->last(SentToFailureTransportStamp::class));
         $this->assertNotNull($retriedEnvelope->last(DriveQueueReceiptStamp::class)?->leaseId, 'handled under a lease');
         $driveDoctrineTransport->ack($retriedEnvelope);
+    }
+
+    public function testRetryEligibilityComesFromTheControlStoreNeverFromTheRowsHeader(): void
+    {
+        // a replayed copy refused into drive_failed, its refusal header then removed by a writer of the queue table
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(28)));
+        $copiedRowId = $this->copyOnlyRowOfQueue(self::QUEUE_NAME);
+        $driveDoctrineTransport->ack($this->receiveOne($driveDoctrineTransport));
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+        $this->getDatabaseConnection()->executeStatement("UPDATE messenger_messages SET headers = (headers::jsonb - 'X-Drive-Refusal')::text WHERE id = ?", [$copiedRowId]);
+        // a saved, completed job inserted straight into drive_failed (MAC unchanged)
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(29)));
+        $savedRow = $this->getDatabaseConnection()->fetchAssociative('SELECT body, headers FROM messenger_messages WHERE queue_name = ?', [self::QUEUE_NAME]);
+        $driveDoctrineTransport->ack($this->receiveOne($driveDoctrineTransport));
+        $this->insertRow($savedRow['body'], json_decode($savedRow['headers'], true), DriveDoctrineTransportFactory::FAILED_QUEUE_NAME);
+
+        $commandTester = new CommandTester(new DriveQueueRetryFailed());
+        $commandTester->execute(['--all' => true]);
+        $this->assertStringContainsString('0 retried as a new delivery, 2 without a retry authorization', $commandTester->getDisplay());
+        $this->assertSame(Command::FAILURE, $commandTester->execute(['--id' => [$copiedRowId]]), 'named or not: no authorization, no retry');
+        $this->assertSame(0, $this->countRowsOfQueue(self::QUEUE_NAME));
+        $this->assertSame(2, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), 'both stay in drive_failed');
+    }
+
+    public function testARetryAuthorizationIsConsumedOnceSoACopyOfARetriedRowStays(): void
+    {
+        $this->createTransport(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME)->send(new Envelope(new DriveOfficeRenditionMessage(30), [new SentToFailureTransportStamp(self::QUEUE_NAME)]));
+        $failedRow = $this->getDatabaseConnection()->fetchAssociative('SELECT body, headers FROM messenger_messages WHERE queue_name = ?', [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]);
+        $commandTester = new CommandTester(new DriveQueueRetryFailed());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--all' => true]));
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->ack($this->receiveOne($driveDoctrineTransport));
+        // the saved failed row put back: its authorization is spent
+        $this->insertRow($failedRow['body'], json_decode($failedRow['headers'], true), DriveDoctrineTransportFactory::FAILED_QUEUE_NAME);
+        $commandTester->execute(['--all' => true]);
+        $this->assertStringContainsString('0 retried as a new delivery, 1 without a retry authorization', $commandTester->getDisplay());
+        $this->assertSame(0, $this->countRowsOfQueue(self::QUEUE_NAME));
     }
 
     public function testARepeatedWorkerDeathIsRetriedOnlyByIdAndForgetsItsDeaths(): void

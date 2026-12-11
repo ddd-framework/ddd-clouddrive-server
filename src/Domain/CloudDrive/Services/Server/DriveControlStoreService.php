@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueFailure;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLeases;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveMessageIdentityStamp;
@@ -64,13 +65,29 @@ class DriveControlStoreService extends Service
     public const int TRUST_RECHECK_SECONDS = 300;
 
     /** The rights an application role must not hold on a table of the store */
-    public const string FORBIDDEN_TABLE_PRIVILEGES = 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER';
+    public const string FORBIDDEN_TABLE_PRIVILEGES = 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER';
+
+    /** The rights an application role must not hold on any column of a table of the store */
+    public const string FORBIDDEN_COLUMN_PRIVILEGES = 'INSERT, UPDATE, REFERENCES';
+
+    /** The search path of the control connection: built-ins only, never a schema another role can create in */
+    public const string TRUSTED_SEARCH_PATH = 'pg_catalog, pg_temp';
 
     /** Stages that may run on shared credentials when the setting names none */
     public const array DEFAULT_SHARED_CREDENTIALS_STAGES = ['dev', 'test', 'local'];
 
     /** The tables of the control store, in creation order */
-    public const array TABLE_NAMES = ['leases', 'deaths', 'replay_ledger', 'kills', 'heartbeats'];
+    public const array TABLE_NAMES = ['leases', 'deaths', 'replay_ledger', 'kills', 'heartbeats', 'failures'];
+
+    /** A failed job any retry may send back (`--all` or `--id`) */
+    public const string RETRY_SCOPE_ANY = 'ANY';
+
+    /** A failed job only a retry naming it may send back (`--id`: a job refused as REPEATED_WORKER_DEATH) */
+    public const string RETRY_SCOPE_BY_ID = 'BY_ID';
+
+    public const string FAILURE_REASON_HANDLER_FAILED = 'HANDLER_FAILED';
+
+    public const string FAILURE_REASON_DELIVERY_LIMIT = 'DELIVERY_LIMIT';
 
     protected ?Connection $controlStoreConnection = null;
 
@@ -96,7 +113,7 @@ class DriveControlStoreService extends Service
         $this->availabilityCheckedAt = time();
         try {
             $missingTableCount = (int)$this->getConnection()->fetchOne(
-                'SELECT count(*) FROM unnest(CAST(? AS text[])) AS expected(name) WHERE to_regclass(? || \'.\' || expected.name) IS NULL',
+                'SELECT pg_catalog.count(*) FROM pg_catalog.unnest(CAST(? AS text[])) AS expected(name) WHERE pg_catalog.to_regclass(? || \'.\' || expected.name) IS NULL',
                 ['{' . implode(',', self::TABLE_NAMES) . '}', $this->getSchemaName()]
             );
             $trustBoundaryViolation = $missingTableCount === 0 ? $this->findTrustBoundaryViolation() : null;
@@ -133,24 +150,87 @@ class DriveControlStoreService extends Service
             if ($applicationRoleName === $controlRoleName) {
                 return "the application role {$applicationRoleName} is the control role";
             }
-            $applicationRole = $connection->fetchAssociative('SELECT rolsuper FROM pg_roles WHERE rolname = ?', [$applicationRoleName]);
-            if ($applicationRole === false) {
+            if ($connection->fetchOne('SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?', [$applicationRoleName]) === false) {
                 // not a role of this server: its credentials cannot reach the store
                 continue;
             }
-            if ((bool)$applicationRole['rolsuper']) {
-                return "the application role {$applicationRoleName} is a superuser";
-            }
-            if ((bool)$connection->fetchOne('SELECT pg_has_role(?, ?, \'MEMBER\')', [$applicationRoleName, $controlRoleName])) {
-                return "the application role {$applicationRoleName} is a member of the control role {$controlRoleName}";
-            }
-            if ((bool)$connection->fetchOne('SELECT pg_has_role(?, nspowner, \'MEMBER\') FROM pg_namespace WHERE nspname = ?', [$applicationRoleName, $this->getSchemaName()])) {
-                return "the application role {$applicationRoleName} owns the schema " . $this->getSchemaName();
-            }
-            foreach (self::TABLE_NAMES as $tableName) {
-                if ((bool)$connection->fetchOne('SELECT has_table_privilege(?, ?, ?)', [$applicationRoleName, $this->getSchemaName() . '.' . $tableName, self::FORBIDDEN_TABLE_PRIVILEGES])) {
-                    return "the application role {$applicationRoleName} may write " . $this->getSchemaName() . '.' . $tableName;
+            // every role the application role can act as: itself, inherited roles and those it may SET ROLE to
+            // (a membership without INHERIT included: pg_has_role … 'MEMBER')
+            $assumableRoles = $connection->fetchAllAssociative(
+                'SELECT role.oid, role.rolname, role.rolsuper, role.rolcreaterole FROM pg_catalog.pg_roles role WHERE pg_catalog.pg_has_role(?, role.oid, \'MEMBER\') ORDER BY role.rolname = ? DESC, role.rolname',
+                [$applicationRoleName, $applicationRoleName]
+            );
+            // the role-wide reasons first (superuser, the control role, CREATEROLE), then the rights on the store
+            foreach ([true, false] as $isRoleWidePass) {
+                foreach ($assumableRoles as $assumableRole) {
+                    $roleViolation = $isRoleWidePass
+                        ? $this->findRoleWideViolation((string)$assumableRole['rolname'], (bool)$assumableRole['rolsuper'], (bool)$assumableRole['rolcreaterole'], $controlRoleName)
+                        : $this->findRoleViolation((string)$assumableRole['rolname']);
+                    if ($roleViolation === null) {
+                        continue;
+                    }
+                    return "the application role {$applicationRoleName}" . ((string)$assumableRole['rolname'] === $applicationRoleName ? '' : ' (as ' . $assumableRole['rolname'] . ')') . ' ' . $roleViolation;
                 }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Why a role the application role can act as is out of bounds as a whole: a superuser, the control role itself,
+     * CREATEROLE (it can grant itself any membership); null otherwise.
+     */
+    protected function findRoleWideViolation(string $roleName, bool $isSuperuser, bool $canCreateRoles, string $controlRoleName): ?string
+    {
+        if ($isSuperuser) {
+            return 'is a superuser';
+        }
+        if ($roleName === $controlRoleName) {
+            return "is a member of the control role {$controlRoleName}";
+        }
+        if ($canCreateRoles) {
+            return 'may create roles (CREATEROLE: it can grant itself a membership)';
+        }
+        return null;
+    }
+
+    /**
+     * Why one role the application role can act as could change the store; null when it cannot: the schema's owner,
+     * CREATE on the schema, a table it owns or may write ({@see FORBIDDEN_TABLE_PRIVILEGES}), a column it may write
+     * ({@see FORBIDDEN_COLUMN_PRIVILEGES}).
+     */
+    protected function findRoleViolation(string $roleName): ?string
+    {
+        $connection = $this->getConnection();
+        $schemaName = $this->getSchemaName();
+        $schemaRights = $connection->fetchAssociative(
+            'SELECT namespace.nspowner = role.oid AS is_owner, pg_catalog.has_schema_privilege(role.oid, namespace.oid, \'CREATE\') AS may_create
+             FROM pg_catalog.pg_namespace namespace, pg_catalog.pg_roles role WHERE namespace.nspname = ? AND role.rolname = ?',
+            [$schemaName, $roleName]
+        );
+        if ($schemaRights !== false && (bool)$schemaRights['is_owner']) {
+            return "owns the schema {$schemaName}";
+        }
+        if ($schemaRights !== false && (bool)$schemaRights['may_create']) {
+            return "may create objects in the schema {$schemaName}";
+        }
+        foreach (self::TABLE_NAMES as $tableName) {
+            $tableRights = $connection->fetchAssociative(
+                'SELECT pg_catalog.pg_has_role(?, class.relowner, \'MEMBER\') AS is_owner,
+                        pg_catalog.has_table_privilege(?, class.oid, ?) AS may_write_table,
+                        pg_catalog.has_any_column_privilege(?, class.oid, ?) AS may_write_column
+                 FROM pg_catalog.pg_class class JOIN pg_catalog.pg_namespace namespace ON namespace.oid = class.relnamespace
+                 WHERE namespace.nspname = ? AND class.relname = ?',
+                [$roleName, $roleName, self::FORBIDDEN_TABLE_PRIVILEGES, $roleName, self::FORBIDDEN_COLUMN_PRIVILEGES, $schemaName, $tableName]
+            );
+            if ($tableRights === false) {
+                continue;
+            }
+            if ((bool)$tableRights['is_owner']) {
+                return "owns {$schemaName}.{$tableName}";
+            }
+            if ((bool)$tableRights['may_write_table'] || (bool)$tableRights['may_write_column']) {
+                return "may write {$schemaName}.{$tableName}";
             }
         }
         return null;
@@ -228,7 +308,7 @@ class DriveControlStoreService extends Service
         $now = time();
         $driveQueueLease = DriveQueueLease::create(DriveMessageIdentityStamp::generateUuid(), $consumerId, $queueName, $now, $now + $deadlineSeconds);
         $this->executeControlStatement(
-            'INSERT INTO %s.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline) VALUES (?, ?, ?, ?, to_timestamp(?), to_timestamp(?))',
+            'INSERT INTO %s.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline) VALUES (?, ?, ?, ?, pg_catalog.to_timestamp(?), pg_catalog.to_timestamp(?))',
             [$driveQueueLease->leaseId, $consumerId, $driveQueueLease->tenantId, $queueName, $driveQueueLease->admittedAt, $driveQueueLease->deadline]
         );
         return $driveQueueLease;
@@ -251,7 +331,7 @@ class DriveControlStoreService extends Service
                 return false;
             }
             $this->executeControlStatement(
-                'UPDATE %s.leases SET message_id = ?, message_uuid = ?, origin_uuid = ?, deadline = to_timestamp(?) WHERE lease_id = ? AND closed_at IS NULL',
+                'UPDATE %s.leases SET message_id = ?, message_uuid = ?, origin_uuid = ?, deadline = pg_catalog.to_timestamp(?) WHERE lease_id = ? AND closed_at IS NULL',
                 [$messageId, $messageUuid, $originUuid, time() + $handleDeadlineSeconds, $driveQueueLease->leaseId]
             );
             $connection->commit();
@@ -291,7 +371,7 @@ class DriveControlStoreService extends Service
             if ($messageUuidForLedger !== null) {
                 $this->lockMessageUuid($messageUuidForLedger);
             }
-            $this->executeControlStatement('UPDATE %s.leases SET closed_at = now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [$outcome, $leaseId]);
+            $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [$outcome, $leaseId]);
             if ($messageUuidForLedger !== null) {
                 $this->recordInReplayLedger($messageUuidForLedger, $outcome);
             }
@@ -307,14 +387,14 @@ class DriveControlStoreService extends Service
     /** A transaction lock per message uuid (attach and close of one uuid never interleave) */
     protected function lockMessageUuid(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
-        $this->getConnection()->fetchOne('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', ['clouddrive-queue-message:' . $tenantId . ':' . $messageUuid]);
+        $this->getConnection()->fetchOne('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(?, 0))', ['clouddrive-queue-message:' . $tenantId . ':' . $messageUuid]);
     }
 
     /** Writes a uuid into the replay ledger (a row moved to `drive_failed` too) */
     public function recordInReplayLedger(string $messageUuid, string $outcome, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
         $this->executeControlStatement(
-            'INSERT INTO %s.replay_ledger (tenant_id, message_uuid, outcome, recorded_at) VALUES (?, ?, ?, now()) ON CONFLICT DO NOTHING',
+            'INSERT INTO %s.replay_ledger (tenant_id, message_uuid, outcome, recorded_at) VALUES (?, ?, ?, pg_catalog.now()) ON CONFLICT DO NOTHING',
             [$tenantId, $messageUuid, $outcome]
         );
     }
@@ -353,13 +433,11 @@ class DriveControlStoreService extends Service
         $connection->beginTransaction();
         try {
             $this->executeControlStatement(
-                'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, ?, ?, ?, ?, ?, to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
+                'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, ?, ?, ?, ?, ?, pg_catalog.to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
                 [$driveQueueControlEvent->eventUuid, $driveQueueControlEvent->consumerId, DriveQueueLease::DEFAULT_TENANT_ID, $driveQueueControlEvent->queueName, $driveQueueControlEvent->phase, $driveQueueControlEvent->leaseId, $driveQueueControlEvent->phase . ' deadline passed', $driveQueueControlEvent->occurredAt]
             );
             if ($driveQueueControlEvent->isAckKill()) {
-                // the handler finished: no death of the job; the row (if its delete did not run) comes back after
-                // redeliver_timeout and is deleted there when its outcome was recorded, else handled again
-                $this->executeControlStatement('UPDATE %s.leases SET closed_at = now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [DriveQueueLease::OUTCOME_ACK_KILLED, $driveQueueControlEvent->leaseId]);
+                $this->reconcileAckKillOfLease((string)$driveQueueControlEvent->leaseId);
             }
             $connection->commit();
         } catch (Throwable $throwable) {
@@ -367,6 +445,38 @@ class DriveControlStoreService extends Service
                 $connection->rollBack();
             }
             throw $throwable;
+        }
+    }
+
+    /**
+     * A kill in ACK is no death of the job (the handler finished; the row, if its delete did not run, comes back after
+     * redeliver_timeout and is deleted there when its outcome was recorded, else handled again). The lease is locked:
+     * an open one is closed ACK_KILLED; one a successor or the reaper already closed DIED (the event arrived late) is
+     * corrected to ACK_KILLED and its job's death count lowered by one. Once ACK_KILLED nothing changes again
+     * (idempotent). Runs inside the caller's transaction.
+     */
+    protected function reconcileAckKillOfLease(string $leaseId): void
+    {
+        $leaseRow = $this->getConnection()->fetchAssociative(
+            $this->qualify('SELECT tenant_id, queue, origin_uuid, closed_at IS NULL AS is_open, outcome FROM %s.leases WHERE lease_id = ? FOR UPDATE'),
+            [$leaseId]
+        );
+        if ($leaseRow === false) {
+            return;
+        }
+        if ((bool)$leaseRow['is_open']) {
+            $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_ACK_KILLED, $leaseId]);
+            return;
+        }
+        if ($leaseRow['outcome'] !== DriveQueueLease::OUTCOME_DIED) {
+            return;
+        }
+        $this->executeControlStatement('UPDATE %s.leases SET outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_ACK_KILLED, $leaseId]);
+        if ($leaseRow['origin_uuid'] !== null) {
+            $this->executeControlStatement(
+                'UPDATE %s.deaths SET death_count = GREATEST(death_count - 1, 0) WHERE tenant_id = ? AND queue = ? AND origin_uuid = ?',
+                [$leaseRow['tenant_id'], $leaseRow['queue'], $leaseRow['origin_uuid']]
+            );
         }
     }
 
@@ -408,6 +518,66 @@ class DriveControlStoreService extends Service
         $this->executeControlStatement('DELETE FROM %s.deaths WHERE tenant_id = ? AND queue = ? AND origin_uuid = ?', [$tenantId, $queueName, $originUuid]);
     }
 
+    /**
+     * Records that the consumer moved a job to `drive_failed` and whether it may be retried (idempotent). This entry,
+     * keyed by the failed row's uuid, is the only proof `app:drive:queue:retry-failed` accepts: a row in `drive_failed`
+     * without one (inserted by a database writer, a saved copy, a row refused as a replay) is never retried.
+     */
+    public function recordFailure(DriveQueueFailure $driveQueueFailure, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
+    {
+        if (!$this->isAvailable()) {
+            throw DriveQueueControlException::withMessage('The control store is not available: the failure of ' . $driveQueueFailure->failedUuid . ' cannot be recorded (the row is never retried)');
+        }
+        $this->executeControlStatement(
+            'INSERT INTO %s.failures (tenant_id, failed_uuid, origin_uuid, queue, reason, retry_scope, recorded_at) VALUES (?, ?, ?, ?, ?, ?, pg_catalog.now()) ON CONFLICT DO NOTHING',
+            [$tenantId, $driveQueueFailure->failedUuid, $driveQueueFailure->originUuid, $driveQueueFailure->queueName, $driveQueueFailure->reason, $driveQueueFailure->retryScope]
+        );
+    }
+
+    /**
+     * The recorded failure of a failed row's uuid that may still be retried (`$isNamed`: the retry names the row);
+     * null when there is none, it was retried, or its scope needs a named retry.
+     */
+    public function findRetryableFailure(string $failedUuid, bool $isNamed, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): ?DriveQueueFailure
+    {
+        if (!$this->isAvailable()) {
+            throw DriveQueueControlException::withMessage('The control store is not available: no failed job can be retried');
+        }
+        $row = $this->getConnection()->fetchAssociative(
+            $this->qualify('SELECT failed_uuid, origin_uuid, queue, reason, retry_scope FROM %s.failures
+                WHERE tenant_id = ? AND failed_uuid = ? AND retried_at IS NULL AND (retry_scope = ? OR ?)'),
+            [$tenantId, $failedUuid, self::RETRY_SCOPE_ANY, $isNamed ? 'true' : 'false']
+        );
+        return $row === false ? null : DriveQueueFailure::create((string)$row['failed_uuid'], (string)$row['origin_uuid'], (string)$row['queue'], (string)$row['reason'], (string)$row['retry_scope']);
+    }
+
+    /**
+     * Consumes the one-time retry authorization of a failed row's uuid, atomically (one UPDATE … RETURNING): the
+     * failure it authorizes, or null when there is none, it was consumed already, or its scope needs a named retry.
+     */
+    public function consumeRetryAuthorization(string $failedUuid, bool $isNamed, string $retriedAsUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): ?DriveQueueFailure
+    {
+        if (!$this->isAvailable()) {
+            throw DriveQueueControlException::withMessage('The control store is not available: no failed job can be retried');
+        }
+        $row = $this->getConnection()->fetchAssociative(
+            $this->qualify('UPDATE %s.failures SET retried_at = pg_catalog.now(), retried_as = ?
+                WHERE tenant_id = ? AND failed_uuid = ? AND retried_at IS NULL AND (retry_scope = ? OR ?)
+                RETURNING failed_uuid, origin_uuid, queue, reason, retry_scope'),
+            [$retriedAsUuid, $tenantId, $failedUuid, self::RETRY_SCOPE_ANY, $isNamed ? 'true' : 'false']
+        );
+        return $row === false ? null : DriveQueueFailure::create((string)$row['failed_uuid'], (string)$row['origin_uuid'], (string)$row['queue'], (string)$row['reason'], (string)$row['retry_scope']);
+    }
+
+    /** Gives back an authorization consumed for `$retriedAsUuid` whose move did not happen (the move rolled back) */
+    public function restoreRetryAuthorization(string $failedUuid, string $retriedAsUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
+    {
+        $this->executeControlStatement(
+            'UPDATE %s.failures SET retried_at = NULL, retried_as = NULL WHERE tenant_id = ? AND failed_uuid = ? AND retried_as = ?',
+            [$tenantId, $failedUuid, $retriedAsUuid]
+        );
+    }
+
     /** How often the job of `originUuid` took a consumer down */
     public function countDeaths(string $queueName, string $originUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): int
     {
@@ -441,14 +611,14 @@ class DriveControlStoreService extends Service
                 return null;
             }
             if ($leaseRow['origin_uuid'] === null) {
-                $this->executeControlStatement('UPDATE %s.leases SET closed_at = now(), outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_ABANDONED, $leaseId]);
+                $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_ABANDONED, $leaseId]);
                 $connection->commit();
                 return null;
             }
-            $this->executeControlStatement('UPDATE %s.leases SET closed_at = now(), outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_DIED, $leaseId]);
+            $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_DIED, $leaseId]);
             $deathCount = (int)$connection->fetchOne(
-                $this->qualify('INSERT INTO %s.deaths (tenant_id, queue, origin_uuid, death_count, last_death_at) VALUES (?, ?, ?, 1, now())
-                    ON CONFLICT (tenant_id, queue, origin_uuid) DO UPDATE SET death_count = %s.deaths.death_count + 1, last_death_at = now()
+                $this->qualify('INSERT INTO %s.deaths (tenant_id, queue, origin_uuid, death_count, last_death_at) VALUES (?, ?, ?, 1, pg_catalog.now())
+                    ON CONFLICT (tenant_id, queue, origin_uuid) DO UPDATE SET death_count = %s.deaths.death_count + 1, last_death_at = pg_catalog.now()
                     RETURNING death_count'),
                 [$leaseRow['tenant_id'], $leaseRow['queue'], $leaseRow['origin_uuid']]
             );
@@ -507,8 +677,8 @@ class DriveControlStoreService extends Service
         $leaseIds = $this->getConnection()->fetchFirstColumn(
             $this->qualify('SELECT lease.lease_id FROM %s.leases lease
                 LEFT JOIN %s.heartbeats heartbeat ON heartbeat.consumer_id = lease.consumer_id
-                WHERE lease.closed_at IS NULL AND lease.deadline < now() - make_interval(secs => ?)
-                  AND (heartbeat.beat_at IS NULL OR heartbeat.beat_at < now() - make_interval(secs => ?))'),
+                WHERE lease.closed_at IS NULL AND lease.deadline < pg_catalog.now() - pg_catalog.make_interval(secs => ?)
+                  AND (heartbeat.beat_at IS NULL OR heartbeat.beat_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?))'),
             [$graceSeconds, $heartbeatStaleSeconds]
         );
         foreach ($leaseIds as $leaseId) {
@@ -524,10 +694,11 @@ class DriveControlStoreService extends Service
             return 0;
         }
         $deletedRows = 0;
-        $deletedRows += $this->executeControlStatement('DELETE FROM %s.replay_ledger WHERE recorded_at < now() - make_interval(secs => ?)', [$maxAgeSeconds]);
-        $deletedRows += $this->executeControlStatement('DELETE FROM %s.deaths WHERE last_death_at < now() - make_interval(secs => ?)', [$maxAgeSeconds]);
-        $deletedRows += $this->executeControlStatement('DELETE FROM %s.leases WHERE closed_at < now() - make_interval(secs => ?)', [$maxAgeSeconds]);
-        $deletedRows += $this->executeControlStatement('DELETE FROM %s.kills WHERE killed_at < now() - make_interval(secs => ?)', [$maxAgeSeconds]);
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.replay_ledger WHERE recorded_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.deaths WHERE last_death_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.leases WHERE closed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE retried_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.kills WHERE killed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         return $deletedRows;
     }
 
@@ -538,8 +709,8 @@ class DriveControlStoreService extends Service
             return;
         }
         $this->executeControlStatement(
-            'INSERT INTO %s.heartbeats (consumer_id, queue, child_pid, phase, beat_at) VALUES (?, ?, ?, ?, now())
-             ON CONFLICT (consumer_id) DO UPDATE SET queue = EXCLUDED.queue, child_pid = EXCLUDED.child_pid, phase = EXCLUDED.phase, beat_at = now()',
+            'INSERT INTO %s.heartbeats (consumer_id, queue, child_pid, phase, beat_at) VALUES (?, ?, ?, ?, pg_catalog.now())
+             ON CONFLICT (consumer_id) DO UPDATE SET queue = EXCLUDED.queue, child_pid = EXCLUDED.child_pid, phase = EXCLUDED.phase, beat_at = pg_catalog.now()',
             [$consumerId, $queueName, $childProcessId, $phase]
         );
     }
@@ -551,7 +722,7 @@ class DriveControlStoreService extends Service
             return 0;
         }
         return (int)$this->getConnection()->fetchOne(
-            $this->qualify('SELECT count(*) FROM %s.heartbeats WHERE queue = ? AND beat_at >= now() - make_interval(secs => ?)'),
+            $this->qualify('SELECT pg_catalog.count(*) FROM %s.heartbeats WHERE queue = ? AND beat_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)'),
             [$queueName, $freshSeconds]
         );
     }
@@ -597,6 +768,18 @@ class DriveControlStoreService extends Service
                 PRIMARY KEY (tenant_id, message_uuid)
             )',
             'CREATE INDEX IF NOT EXISTS replay_ledger_recorded_at ON %s.replay_ledger (recorded_at)',
+            'CREATE TABLE IF NOT EXISTS %s.failures (
+                tenant_id text NOT NULL,
+                failed_uuid uuid NOT NULL,
+                origin_uuid uuid NOT NULL,
+                queue text NOT NULL,
+                reason text NOT NULL,
+                retry_scope text NOT NULL,
+                recorded_at timestamptz NOT NULL,
+                retried_at timestamptz NULL,
+                retried_as uuid NULL,
+                PRIMARY KEY (tenant_id, failed_uuid)
+            )',
             'CREATE TABLE IF NOT EXISTS %s.kills (
                 kill_id bigserial PRIMARY KEY,
                 event_id uuid NULL,
@@ -682,6 +865,10 @@ class DriveControlStoreService extends Service
             PdoPgSqlDriver::PARAM_CONNECT_TIMEOUT_SECONDS => self::CONNECT_TIMEOUT_SECONDS,
             PdoPgSqlDriver::PARAM_TCP_USER_TIMEOUT_MILLISECONDS => self::STATEMENT_TIMEOUT_MILLISECONDS,
         ]);
+        // a trusted search path before any other statement: no function, operator or type of a schema another role
+        // can create in (an overload in public that matches better than the built-in) ever runs as the control role;
+        // the control SQL also names every built-in as pg_catalog.* and every table with its schema
+        $controlStoreConnection->executeStatement('SET search_path TO ' . self::TRUSTED_SEARCH_PATH);
         // bounded: a statement waiting on a lock or a stalled backend ends, it never holds its caller
         $controlStoreConnection->executeStatement('SET statement_timeout = ' . self::STATEMENT_TIMEOUT_MILLISECONDS);
         $this->controlStoreConnection = $controlStoreConnection;

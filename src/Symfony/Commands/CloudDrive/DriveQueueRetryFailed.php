@@ -21,7 +21,6 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Style\SymfonyStyle;
 use Symfony\Component\Messenger\Bridge\Doctrine\Transport\DoctrineReceivedStamp;
-use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
 use Symfony\Component\Messenger\Stamp\ErrorDetailsStamp;
 use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
@@ -34,15 +33,17 @@ use Throwable;
  * drive's replacement of `messenger:failed:retry`, which cannot run a drive job (it hands the worker an envelope
  * without a lease, so no replay, age or death check could run; the consumer refuses it and ends).
  *
- * The row is verified (MAC), stripped of its failure stamps and signed again as a **new delivery**: a new uuid (the
- * failed uuid stays in the replay ledger), the same origin (its deaths still count), sent now. Move and delete are one
- * transaction ({@see DriveDoctrineConnection::moveToQueue()}); the consumers then run it under a lease like any job.
- *
- * - A row a consumer **refused** (header {@see DriveDoctrineConnection::REFUSAL_HEADER}: forged, replayed, oversized,
- *   legacy, of another queue) is never retried: a replayed copy would run as a new delivery. A 1.0.x row goes through
- *   `app:drive:queue:resign --convertLegacyRows`.
- * - The one exception: a job refused as REPEATED_WORKER_DEATH, when named with `--id` (never with `--all`); its deaths
- *   are forgotten (the control store must be available), the operator's decision after a fix.
+ * - **Authorization from the control store only.** A row is retried only when the control store holds its failure
+ *   (`failures`, keyed by the failed row's uuid, written by the consumer that moved it there:
+ *   {@see DriveControlStoreService::recordFailure()}); the row's `X-Drive-Refusal` header is not under the MAC and is
+ *   never read for this. The authorization is consumed atomically and once
+ *   ({@see DriveControlStoreService::consumeRetryAuthorization()}): a saved copy of a retried row, a saved completed
+ *   job inserted into `drive_failed`, a refused replay whose header was removed all have none and stay.
+ * - **A new delivery.** The row is verified (MAC), stripped of its failure stamps and signed again: a new uuid, the
+ *   same origin (its deaths still count), sent now, to the queue the control store recorded; move and delete are one
+ *   transaction ({@see DriveDoctrineConnection::moveToQueue()}); a consumer then runs it under a lease.
+ * - A job refused as REPEATED_WORKER_DEATH is authorized for a retry naming it (`--id`, never `--all`); its deaths are
+ *   forgotten (the operator's decision after a fix).
  */
 #[AsCommand(name: self::COMMAND_NAME, description: 'Sends failed drive jobs back to their queue as a new delivery (replaces messenger:failed:retry for the drive queues)')]
 class DriveQueueRetryFailed extends Command
@@ -51,7 +52,7 @@ class DriveQueueRetryFailed extends Command
 
     public const string OUTCOME_RETRIED = 'retried';
 
-    public const string OUTCOME_REFUSED_ROW = 'refusedRow';
+    public const string OUTCOME_NOT_AUTHORIZED = 'notAuthorized';
 
     public const string OUTCOME_UNVERIFIED = 'unverified';
 
@@ -73,7 +74,7 @@ class DriveQueueRetryFailed extends Command
     {
         $this
             ->addOption('id', null, InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'The id of a failed row (repeatable; messenger:failed:show lists them)')
-            ->addOption('all', null, InputOption::VALUE_NONE, 'Every failed row that was not refused')
+            ->addOption('all', null, InputOption::VALUE_NONE, 'Every failed row the control store authorizes for a retry')
             ->addOption('dryRun', null, InputOption::VALUE_NONE, 'Say what would be retried, change nothing');
     }
 
@@ -99,7 +100,7 @@ class DriveQueueRetryFailed extends Command
                 $rows[] = $foundRows[0] ?? ['id' => $messageId, 'body' => null, 'headers' => []];
             }
         }
-        $outcomeCounts = [self::OUTCOME_RETRIED => 0, self::OUTCOME_REFUSED_ROW => 0, self::OUTCOME_UNVERIFIED => 0, self::OUTCOME_NOT_FOUND => 0];
+        $outcomeCounts = [self::OUTCOME_RETRIED => 0, self::OUTCOME_NOT_AUTHORIZED => 0, self::OUTCOME_UNVERIFIED => 0, self::OUTCOME_NOT_FOUND => 0];
         try {
             foreach ($rows as $row) {
                 $outcome = $this->retryRow($failedConnection, $driveQueueSerializer, $row, !$isRetryingAll, $isDryRun, $output);
@@ -110,15 +111,15 @@ class DriveQueueRetryFailed extends Command
             return Command::FAILURE;
         }
         $symfonyStyle->text(sprintf(
-            '%d %s, %d refused by a consumer (never retried), %d that verify under no key, %d not found in %s.',
+            '%d %s, %d without a retry authorization in the control store (left), %d that verify under no key, %d not found in %s.',
             $outcomeCounts[self::OUTCOME_RETRIED],
             $isDryRun ? 'would be retried' : 'retried as a new delivery',
-            $outcomeCounts[self::OUTCOME_REFUSED_ROW],
+            $outcomeCounts[self::OUTCOME_NOT_AUTHORIZED],
             $outcomeCounts[self::OUTCOME_UNVERIFIED],
             $outcomeCounts[self::OUTCOME_NOT_FOUND],
             DriveDoctrineTransportFactory::FAILED_QUEUE_NAME
         ));
-        if ($outcomeCounts[self::OUTCOME_NOT_FOUND] > 0 || ($outcomeCounts[self::OUTCOME_UNVERIFIED] + $outcomeCounts[self::OUTCOME_REFUSED_ROW] > 0 && !$isRetryingAll)) {
+        if ($outcomeCounts[self::OUTCOME_NOT_FOUND] > 0 || ($outcomeCounts[self::OUTCOME_UNVERIFIED] + $outcomeCounts[self::OUTCOME_NOT_AUTHORIZED] > 0 && !$isRetryingAll)) {
             $symfonyStyle->warning('Not every named row was retried.');
             return Command::FAILURE;
         }
@@ -139,12 +140,6 @@ class DriveQueueRetryFailed extends Command
             return self::OUTCOME_NOT_FOUND;
         }
         $headers = is_array($row['headers'] ?? null) ? $row['headers'] : [];
-        $refusalReason = $headers[DriveDoctrineConnection::REFUSAL_HEADER] ?? null;
-        $isForgettingDeaths = $refusalReason === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH && $isNamed;
-        if ($refusalReason !== null && !$isForgettingDeaths) {
-            $output->writeln("  {$messageId}: refused by a consumer ({$refusalReason}), never retried");
-            return self::OUTCOME_REFUSED_ROW;
-        }
         try {
             $envelope = $driveQueueSerializer->decode(['body' => $row['body'], 'headers' => $headers]);
         } catch (DriveQueueRowRefusedException $driveQueueRowRefusedException) {
@@ -156,33 +151,33 @@ class DriveQueueRetryFailed extends Command
             $output->writeln("  {$messageId}: no drive job, left");
             return self::OUTCOME_UNVERIFIED;
         }
-        $targetQueueName = static::findTargetQueueOfEnvelope($envelope);
-        $output->writeln(sprintf('  %s: %s → %s (origin %s)%s', $messageId, $envelope->getMessage()::class, $targetQueueName, $identity->originUuid, $isForgettingDeaths ? ', its deaths forgotten' : ''));
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        // encode() of an envelope with an identity: a new uuid, the same origin, sent now
+        $retryEnvelope = $driveQueueSerializer->encode($envelope->withoutAll(...self::FAILURE_STAMP_CLASSES));
+        $retriedAsUuid = (string)$driveQueueSerializer->decode($retryEnvelope)->last(DriveMessageIdentityStamp::class)?->uuid;
+        $driveQueueFailure = $isDryRun
+            ? $driveControlStoreService->findRetryableFailure($identity->uuid, $isNamed)
+            : $driveControlStoreService->consumeRetryAuthorization($identity->uuid, $isNamed, $retriedAsUuid);
+        if ($driveQueueFailure === null || !in_array($driveQueueFailure->queueName, DriveQueueJsonCodec::QUEUE_NAMES_BY_MESSAGE_CLASS[$envelope->getMessage()::class] ?? [], true)) {
+            $output->writeln("  {$messageId}: no retry authorization in the control store (refused, retried before, or not moved there by a consumer), left");
+            return self::OUTCOME_NOT_AUTHORIZED;
+        }
+        $isForgettingDeaths = $driveQueueFailure->reason === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH;
+        $output->writeln(sprintf('  %s: %s → %s (origin %s, %s)%s', $messageId, $envelope->getMessage()::class, $driveQueueFailure->queueName, $identity->originUuid, $driveQueueFailure->reason, $isForgettingDeaths ? ', its deaths forgotten' : ''));
         if ($isDryRun) {
             return self::OUTCOME_RETRIED;
         }
         if ($isForgettingDeaths) {
-            /** @var DriveControlStoreService $driveControlStoreService */
-            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
-            $driveControlStoreService->forgetDeathsOfJob($targetQueueName, $identity->originUuid);
+            $driveControlStoreService->forgetDeathsOfJob($driveQueueFailure->queueName, $identity->originUuid);
         }
-        // encode() of an envelope with an identity: a new uuid, the same origin, sent now
-        $failedConnection->moveToQueue($messageId, $driveQueueSerializer->encode($envelope->withoutAll(...self::FAILURE_STAMP_CLASSES)), $targetQueueName);
+        try {
+            $failedConnection->moveToQueue($messageId, $retryEnvelope, $driveQueueFailure->queueName);
+        } catch (Throwable $throwable) {
+            // the move rolled back: the row is still in drive_failed, so its authorization is given back
+            $driveControlStoreService->restoreRetryAuthorization($identity->uuid, $retriedAsUuid);
+            throw $throwable;
+        }
         return self::OUTCOME_RETRIED;
-    }
-
-    /**
-     * The queue a failed job goes back to: the transport it failed on (when that queue takes its class), else the
-     * queue of its class.
-     */
-    public static function findTargetQueueOfEnvelope(Envelope $envelope): string
-    {
-        $originalReceiverName = $envelope->last(SentToFailureTransportStamp::class)?->getOriginalReceiverName();
-        if (is_string($originalReceiverName) && $originalReceiverName !== DriveDoctrineTransportFactory::FAILED_QUEUE_NAME
-            && in_array($originalReceiverName, DriveDoctrineTransportFactory::QUEUE_NAMES, true)
-            && DriveQueueJsonCodec::isMessageClassOfQueue($envelope->getMessage()::class, $originalReceiverName)) {
-            return $originalReceiverName;
-        }
-        return DriveQueueResign::findQueueOfEnvelope($envelope);
     }
 }

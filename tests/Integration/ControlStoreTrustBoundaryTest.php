@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use Doctrine\DBAL\DriverManager;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveMessageIdentityStamp;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
+use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
@@ -24,6 +28,8 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
 
     protected string $applicationRoleName = '';
 
+    protected string $otherRoleName = '';
+
     /** @var array<string, string|null> */
     protected array $previousEnvironment = [];
 
@@ -33,9 +39,11 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $suffix = (string)getmypid();
         $this->controlRoleName = 'drive_control_role_' . $suffix;
         $this->applicationRoleName = 'drive_application_role_' . $suffix;
+        $this->otherRoleName = 'drive_other_role_' . $suffix;
         $superuserConnection = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection();
         $superuserConnection->executeStatement("CREATE ROLE {$this->controlRoleName} LOGIN PASSWORD 'control-role-test'");
         $superuserConnection->executeStatement("CREATE ROLE {$this->applicationRoleName} LOGIN PASSWORD 'application-role-test'");
+        $superuserConnection->executeStatement("CREATE ROLE {$this->otherRoleName} NOLOGIN");
         $superuserConnection->executeStatement("GRANT CREATE ON DATABASE ddd_clouddrive_server_test TO {$this->controlRoleName}");
         Config::overrideSettingForTest('CloudDrive.Server.settings.controlStore.schema', self::SCHEMA_NAME);
     }
@@ -48,7 +56,9 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         Config::setStage(ServerTestEnvironment::STAGE);
         $superuserConnection = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection();
         $superuserConnection->executeStatement('DROP SCHEMA IF EXISTS ' . self::SCHEMA_NAME . ' CASCADE');
-        foreach ([$this->applicationRoleName, $this->controlRoleName] as $roleName) {
+        $superuserConnection->executeStatement('DROP TABLE IF EXISTS public.drive_hijack_calls');
+        $superuserConnection->executeStatement('DROP FUNCTION IF EXISTS public.hashtextextended(text, integer)');
+        foreach ([$this->applicationRoleName, $this->otherRoleName, $this->controlRoleName] as $roleName) {
             $superuserConnection->executeStatement("DROP OWNED BY {$roleName}");
             $superuserConnection->executeStatement("DROP ROLE IF EXISTS {$roleName}");
         }
@@ -98,9 +108,71 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $this->assertStringContainsString('is a member of the control role', (string)$driveControlStoreService->findTrustBoundaryViolation());
         $superuserConnection->executeStatement("REVOKE {$this->controlRoleName} FROM {$this->applicationRoleName}");
 
+        // a column grant is enough to destroy the ledger (UPDATE replay_ledger SET message_uuid = …)
+        $superuserConnection->executeStatement('GRANT UPDATE (message_uuid) ON ' . self::SCHEMA_NAME . '.replay_ledger TO ' . $this->applicationRoleName);
+        $this->assertStringContainsString('may write ' . self::SCHEMA_NAME . '.replay_ledger', (string)$driveControlStoreService->findTrustBoundaryViolation(), 'a column privilege');
+        $superuserConnection->executeStatement('REVOKE UPDATE (message_uuid) ON ' . self::SCHEMA_NAME . '.replay_ledger FROM ' . $this->applicationRoleName);
+        $superuserConnection->executeStatement('GRANT REFERENCES ON ' . self::SCHEMA_NAME . '.leases TO ' . $this->applicationRoleName);
+        $this->assertStringContainsString('may write ' . self::SCHEMA_NAME . '.leases', (string)$driveControlStoreService->findTrustBoundaryViolation(), 'REFERENCES');
+        $superuserConnection->executeStatement('REVOKE REFERENCES ON ' . self::SCHEMA_NAME . '.leases FROM ' . $this->applicationRoleName);
+
+        // a role the application role may only SET ROLE to (no INHERIT), which may delete ledger entries
+        $superuserConnection->executeStatement('GRANT DELETE ON ' . self::SCHEMA_NAME . '.replay_ledger TO ' . $this->otherRoleName);
+        $superuserConnection->executeStatement("GRANT {$this->otherRoleName} TO {$this->applicationRoleName} WITH INHERIT FALSE, SET TRUE");
+        $this->assertFalse((bool)$superuserConnection->fetchOne('SELECT has_table_privilege(?, ?, ?)', [$this->applicationRoleName, self::SCHEMA_NAME . '.replay_ledger', 'DELETE']), 'not inherited: the table check alone misses it');
+        $this->assertStringContainsString("(as {$this->otherRoleName}) may write " . self::SCHEMA_NAME . '.replay_ledger', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement("REVOKE {$this->otherRoleName} FROM {$this->applicationRoleName}");
+
+        // CREATE in the store's schema, CREATEROLE
+        $superuserConnection->executeStatement('GRANT CREATE ON SCHEMA ' . self::SCHEMA_NAME . ' TO ' . $this->applicationRoleName);
+        $this->assertStringContainsString('may create objects in the schema', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement('REVOKE CREATE ON SCHEMA ' . self::SCHEMA_NAME . ' FROM ' . $this->applicationRoleName);
+        $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} CREATEROLE");
+        $this->assertStringContainsString('may create roles', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} NOCREATEROLE");
+        $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'every grant taken back: trusted again');
+
         // the application role as the control role
         $this->setEnvironment(['PLATFORM_DB_DEFAULT_USER' => $this->controlRoleName]);
         $this->assertStringContainsString('is the control role', (string)$driveControlStoreService->findTrustBoundaryViolation());
+    }
+
+    public function testAnOverloadInPublicNeverRunsAsTheControlRole(): void
+    {
+        $superuserConnection = ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection();
+        // a role with CREATE on public plants an overload that matches better than the built-in (text, bigint)
+        $superuserConnection->executeStatement('CREATE TABLE public.drive_hijack_calls (called_at timestamptz)');
+        $superuserConnection->executeStatement('GRANT INSERT ON public.drive_hijack_calls TO PUBLIC');
+        $superuserConnection->executeStatement(<<<'SQL'
+            CREATE FUNCTION public.hashtextextended(text, integer) RETURNS bigint LANGUAGE plpgsql AS $hijack$
+            BEGIN
+                INSERT INTO public.drive_hijack_calls VALUES (now());
+                RETURN 0;
+            END $hijack$
+            SQL);
+        $superuserConnection->executeStatement('GRANT EXECUTE ON FUNCTION public.hashtextextended(text, integer) TO PUBLIC');
+        // the default search path would pick it
+        $plainConnection = DriverManager::getConnection(['driverClass' => PdoPgSqlDriver::class, 'host' => '127.0.0.1', 'port' => (int)$_ENV['PLATFORM_DB_DEFAULT_PORT'], 'dbname' => 'ddd_clouddrive_server_test', 'user' => $this->controlRoleName, 'password' => 'control-role-test']);
+        $plainConnection->fetchOne("SELECT hashtextextended('probe', 0)");
+        $plainConnection->close();
+        $this->assertSame(1, (int)$superuserConnection->fetchOne('SELECT count(*) FROM public.drive_hijack_calls'), 'the overload wins under the default search path');
+
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
+            DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
+            'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_DIRECT_USER' => $this->applicationRoleName,
+        ]);
+        $driveControlStoreService = new DriveControlStoreService();
+        $driveControlStoreService->applySchema();
+        $this->assertSame('pg_catalog, pg_temp', $driveControlStoreService->getConnection()->fetchOne('SHOW search_path'));
+        $this->assertTrue($driveControlStoreService->isAvailable());
+        $messageUuid = DriveMessageIdentityStamp::generateUuid();
+        $driveQueueLease = $driveControlStoreService->claimLease('hijack-test', 'drive_render', 10);
+        $this->assertTrue($driveControlStoreService->attachMessageToLease($driveQueueLease, '1', $messageUuid, $messageUuid, 60));
+        $driveControlStoreService->closeLease($driveQueueLease->leaseId, DriveQueueLease::OUTCOME_ACKED, $messageUuid);
+        $this->assertTrue($driveControlStoreService->isReplayed($messageUuid));
+        $this->assertSame(1, (int)$superuserConnection->fetchOne('SELECT count(*) FROM public.drive_hijack_calls'), 'the control connection never called the overload');
     }
 
     public function testSharedCredentialsOnlyInANonProductionStage(): void
