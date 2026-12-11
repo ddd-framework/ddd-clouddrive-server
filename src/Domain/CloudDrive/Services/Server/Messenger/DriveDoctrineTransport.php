@@ -42,8 +42,9 @@ use Throwable;
  *   to a worker — and the issues log gets an error.
  * - **Replay and deaths.** A row whose uuid is in the ledger, or older than `queue.maxMessageAgeSeconds`, is REPLAYED;
  *   a job (`originUuid`) that took a consumer down `queue.maxDeathsPerJob` times is REPEATED_WORKER_DEATH.
- * - **Without the control store** (code before schema, store unreachable) the transport runs as 1.0.3: the delivery
- *   counter of the row headers and `jobs.maxDeliveries` ({@see DriveDeliveryCountStamp}).
+ * - **Without the control store** (code before schema, store unreachable) the transport fails closed: it fetches
+ *   nothing, and a row fetched before the store failed is released unhandled. The 1.0.3 delivery counter of the row
+ *   headers and `jobs.maxDeliveries` ({@see DriveDeliveryCountStamp}) stay on as a second line.
  *
  * Every received envelope carries a {@see DriveQueueReceiptStamp}. The failed queue is never checked: its rows are
  * listed and retried by `messenger:failed:*`, and a refused row in it is listed as such, never deleted.
@@ -74,6 +75,11 @@ class DriveDoctrineTransport extends DoctrineTransport
         $driveQueueSettings = $this->getDriveQueueSettings();
         $driveQueueConsumerService = $this->getDriveQueueConsumerService();
         $driveQueueLease = $isFailedQueue ? null : $this->claimLease($driveQueueConsumerService, $queueName, $driveQueueSettings);
+        if (!$isFailedQueue && $driveQueueLease === null) {
+            // fail closed: without a lease there is no replay, age or death check, so nothing is fetched (the control
+            // store is tried again after DriveControlStoreService::AVAILABILITY_RECHECK_SECONDS; logged there)
+            return [];
+        }
         $driveQueueConsumerService->setCurrentLeaseId($driveQueueLease?->leaseId);
         try {
             $doctrineEnvelope = $this->driveDoctrineConnection->get($driveQueueSettings->maxRowBytes);
@@ -106,19 +112,44 @@ class DriveDoctrineTransport extends DoctrineTransport
             }
             return [];
         }
+        if (!$isFailedQueue && !DriveQueueJsonCodec::isMessageClassOfQueue($envelope->getMessage()::class, $queueName)) {
+            // the MAC does not cover queue_name: a signed job moved to another queue by a database writer
+            $this->refuseRow(
+                $messageId,
+                $headers,
+                DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_DECODE_REFUSED, $envelope->getMessage()::class . ' is no job of queue ' . $queueName),
+                $driveQueueLease
+            );
+            return [];
+        }
         $identity = $envelope->last(DriveMessageIdentityStamp::class);
         $deliveryCount = $this->driveDoctrineConnection->takeDeliveryCountOfFetchedMessage($messageId);
+        if (!$isFailedQueue && $driveQueueLease !== null && !$identity instanceof DriveMessageIdentityStamp && DriveQueueJsonCodec::isQueueMessageClass($envelope->getMessage()::class)) {
+            $this->refuseRow($messageId, $headers, DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_DECODE_REFUSED, 'a drive job without its identity'), $driveQueueLease);
+            return [];
+        }
         if (!$isFailedQueue && $driveQueueLease !== null && $identity instanceof DriveMessageIdentityStamp) {
-            $refusal = $this->findControlRefusal($identity, $queueName, $driveQueueSettings);
-            if ($refusal === null) {
-                $isAttached = $this->getDriveControlStoreService()->attachMessageToLease(
-                    $driveQueueLease,
-                    $messageId,
-                    $identity->uuid,
-                    $identity->originUuid,
-                    $driveQueueSettings->getHandleDeadlineSeconds($queueName)
-                );
-                $refusal = $isAttached ? null : DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, 'another live lease holds ' . $identity->uuid);
+            try {
+                $refusal = $this->findControlRefusal($identity, $queueName, $driveQueueSettings);
+                if ($refusal === null) {
+                    $isAttached = $this->getDriveControlStoreService()->attachMessageToLease(
+                        $driveQueueLease,
+                        $messageId,
+                        $identity->uuid,
+                        $identity->originUuid,
+                        $driveQueueSettings->getHandleDeadlineSeconds($queueName)
+                    );
+                    $refusal = $isAttached ? null : DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, $identity->uuid . ' is held by another live lease or was handled before');
+                }
+            } catch (Throwable $throwable) {
+                // fail closed: the checks could not run, so the row goes back unhandled (fetched again once the store
+                // answers) and this consumer fetches nothing until then
+                $this->getDriveControlStoreService()->resetConnection();
+                $this->getDriveControlStoreService()->forgetAvailability();
+                $this->driveDoctrineConnection->releaseFetchedRow($messageId);
+                $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+                $this->logControlFailure('checking a fetched row; the row was released unhandled', $throwable);
+                return [];
             }
             if ($refusal !== null) {
                 if ($refusal->reasonCode === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH) {
@@ -239,7 +270,7 @@ class DriveDoctrineTransport extends DoctrineTransport
             $driveQueueConsumerService->recordPredecessorDeathsOnce($driveControlStoreService);
             return $driveControlStoreService->claimLease($driveQueueConsumerService->getConsumerId(), $queueName, $driveQueueSettings->fetchDeadlineSeconds);
         } catch (Throwable $throwable) {
-            // the store went away between the check and the claim: this fetch runs as 1.0.3 did
+            // the store went away between the check and the claim: nothing is fetched (fail closed)
             $driveControlStoreService->resetConnection();
             $driveControlStoreService->forgetAvailability();
             $this->logControlFailure('claiming a lease', $throwable);

@@ -111,6 +111,19 @@ class DriveDoctrineConnection extends Connection
     }
 
     /**
+     * Makes a fetched row available again at once (`delivered_at` cleared), unhandled: the queue control could not
+     * check it. Its delivery count stays.
+     */
+    public function releaseFetchedRow(string $messageId): void
+    {
+        $this->driverConnection->executeStatement(
+            sprintf('UPDATE %s SET delivered_at = NULL WHERE id = ?', $this->configuration['table_name']),
+            [$messageId],
+            [Types::STRING]
+        );
+    }
+
+    /**
      * Rows of this queue with their headers decoded, never their bodies decoded (the listing of `messenger:failed:*`;
      * a refused row is listed by the transport, not deleted).
      *

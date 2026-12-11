@@ -29,9 +29,13 @@ use Throwable;
  *   or a role of its own, the recommended setup: the application role cannot write it); else the service's own
  *   database through its direct host (`PLATFORM_DB_DEFAULT_DIRECT_HOST`, …).
  * - **Schema.** Created by `app:drive:schema:apply` ({@see buildSchemaStatements()}).
- * - **Before the schema (or unreachable).** {@see isAvailable()} is false: the transport runs as 1.0.3 did (the
- *   delivery counter in the row headers, `jobs.maxDeliveries`), no lease, no replay check, an issues-log error at most
- *   every {@see UNAVAILABLE_LOG_INTERVAL_SECONDS}. Checked again after {@see AVAILABILITY_RECHECK_SECONDS}.
+ * - **Before the schema (or unreachable).** {@see isAvailable()} is false: the consumers fetch nothing (fail closed:
+ *   no job runs without its replay, age and death checks), an issues-log error at most every
+ *   {@see UNAVAILABLE_LOG_INTERVAL_SECONDS}. Checked again after {@see AVAILABILITY_RECHECK_SECONDS}.
+ * - **Credentials.** With the default (the service's own database and role) a holder of the application's database
+ *   credentials can also write the ledger; the replay check then binds only writers without those rights. A control
+ *   store of its own (`PLATFORM_DB_DRIVE_CONTROL_*`, a role the application role is not) is the deployment that closes
+ *   it ({@see hasOwnDatabase()}).
  */
 class DriveControlStoreService extends Service
 {
@@ -113,13 +117,31 @@ class DriveControlStoreService extends Service
      */
     public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds): bool
     {
+        $connection = $this->getConnection();
+        $connection->beginTransaction();
         try {
+            // admission and completion of one uuid are serialised: a copy checked while the original was being handled
+            // sees the original's ledger entry here, after the lock, never a gap between its check and its attach
+            $this->lockMessageUuid($messageUuid, $driveQueueLease->tenantId);
+            if ($this->isReplayed($messageUuid, $driveQueueLease->tenantId)) {
+                $connection->commit();
+                return false;
+            }
             $this->executeControlStatement(
                 'UPDATE %s.leases SET message_id = ?, message_uuid = ?, origin_uuid = ?, deadline = to_timestamp(?) WHERE lease_id = ? AND closed_at IS NULL',
                 [$messageId, $messageUuid, $originUuid, time() + $handleDeadlineSeconds, $driveQueueLease->leaseId]
             );
+            $connection->commit();
         } catch (UniqueConstraintViolationException) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
             return false;
+        } catch (Throwable $throwable) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $throwable;
         }
         $driveQueueLease->messageId = $messageId;
         $driveQueueLease->messageUuid = $messageUuid;
@@ -139,6 +161,9 @@ class DriveControlStoreService extends Service
         $connection = $this->getConnection();
         $connection->beginTransaction();
         try {
+            if ($messageUuidForLedger !== null) {
+                $this->lockMessageUuid($messageUuidForLedger);
+            }
             $this->executeControlStatement('UPDATE %s.leases SET closed_at = now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [$outcome, $leaseId]);
             if ($messageUuidForLedger !== null) {
                 $this->recordInReplayLedger($messageUuidForLedger, $outcome);
@@ -150,6 +175,12 @@ class DriveControlStoreService extends Service
             }
             throw $throwable;
         }
+    }
+
+    /** A transaction lock per message uuid (attach and close of one uuid never interleave) */
+    protected function lockMessageUuid(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
+    {
+        $this->getConnection()->fetchOne('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', ['clouddrive-queue-message:' . $tenantId . ':' . $messageUuid]);
     }
 
     /** Writes a uuid into the replay ledger (a row moved to `drive_failed` too) */
@@ -499,7 +530,7 @@ class DriveControlStoreService extends Service
             /** @var IssuesLogService $issuesLogService */
             $issuesLogService = DDDService::instance()->getService(IssuesLogService::class);
             $issuesLogService->logThrowable(
-                DriveQueueControlException::withMessage('The control store of the job queue is not available: the queue runs without leases, deaths and replay checks (' . $reason . ')'),
+                DriveQueueControlException::withMessage('The control store of the job queue is not available: the consumers fetch nothing until it is back (' . $reason . ')'),
                 LogLevel::ERROR,
                 ['schema' => $this->getSchemaName()],
                 false,

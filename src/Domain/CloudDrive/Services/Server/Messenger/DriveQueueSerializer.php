@@ -51,6 +51,25 @@ class DriveQueueSerializer implements SerializerInterface, MessageTypeAwareSeria
     }
 
     /**
+     * Signs a decoded row again with the current key, keeping its identity (`uuid`, `originUuid`, `sentAt`; only
+     * `keyId` changes): a re-sign is no new send, so the replay ledger and `queue.maxMessageAgeSeconds` still refuse a
+     * copy of a handled row (`app:drive:queue:resign` after a key rotation). An envelope without an identity gets a
+     * new one.
+     *
+     * @return array<string, mixed>
+     */
+    public function encodeKeepingIdentity(Envelope $envelope): array
+    {
+        $signingKey = $this->getSigningKeys()[0];
+        $previousIdentity = $envelope->last(DriveMessageIdentityStamp::class);
+        $identity = $previousIdentity instanceof DriveMessageIdentityStamp
+            ? new DriveMessageIdentityStamp($previousIdentity->uuid, $previousIdentity->originUuid, $previousIdentity->sentAt, static::buildKeyId($signingKey))
+            : DriveMessageIdentityStamp::forSend(null, static::buildKeyId($signingKey));
+        $envelope = $envelope->withoutAll(DriveMessageIdentityStamp::class)->with($identity);
+        return $this->createSigningSerializer($signingKey)->encode($envelope);
+    }
+
+    /**
      * @throws DriveQueueRowRefusedException
      */
     public function decode(array $encodedEnvelope): Envelope

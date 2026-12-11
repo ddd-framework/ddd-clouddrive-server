@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
@@ -13,6 +14,7 @@ use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineConnection;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransport;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveMessageIdentityStamp;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueJsonCodec;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueReceiptStamp;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
 use DDD\Infrastructure\Libs\Config;
@@ -22,6 +24,7 @@ use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use Doctrine\DBAL\Connection as DatabaseConnection;
+use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
@@ -96,6 +99,11 @@ class QueueControlTest extends ServerApiTestCase
 
         $commandTester = new CommandTester(new DriveQueueResign());
         $this->assertSame(0, $commandTester->execute([]));
+        $this->assertStringContainsString('0 rows of 1.0.x converted', $commandTester->getDisplay());
+        $this->assertStringContainsString('1 left as they are', $commandTester->getDisplay(), 'an unsigned row is never signed without the upgrade option');
+        $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+
+        $this->assertSame(0, $commandTester->execute(['--' . DriveQueueResign::OPTION_CONVERT_LEGACY_ROWS => true]));
         $this->assertStringContainsString('1 rows of 1.0.x converted', $commandTester->getDisplay());
         $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME), 'back in the queue of its message class');
         $envelope = $this->receiveOne($driveDoctrineTransport);
@@ -103,8 +111,66 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertSame(12, $envelope->getMessage()->driveFileVersionId);
         $this->assertSame(1, $envelope->last(RedeliveryStamp::class)?->getRetryCount());
 
-        $commandTester->execute([]);
+        $commandTester->execute(['--' . DriveQueueResign::OPTION_CONVERT_LEGACY_ROWS => true]);
         $this->assertStringContainsString('0 rows of 1.0.x converted', $commandTester->getDisplay());
+    }
+
+    public function testARollbackReturnsRefusedLegacyRowsToTheirQueueUnchanged(): void
+    {
+        $legacyRow = (new PhpSerializer())->encode(new Envelope(new DriveOfficeRenditionMessage(19)));
+        $this->insertRow($legacyRow['body'], [], self::QUEUE_NAME);
+        $this->assertSame([], $this->receiveAll($this->createTransport()));
+        $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+
+        $commandTester = new CommandTester(new DriveQueueResign());
+        $this->assertSame(Command::INVALID, $commandTester->execute(['--' . DriveQueueResign::OPTION_CONVERT_LEGACY_ROWS => true, '--' . DriveQueueResign::OPTION_RETURN_LEGACY_ROWS => true]));
+        $this->assertSame(0, $commandTester->execute(['--' . DriveQueueResign::OPTION_RETURN_LEGACY_ROWS => true]));
+        $this->assertStringContainsString('1 returned to their queue', $commandTester->getDisplay());
+        $row = $this->getDatabaseConnection()->fetchAssociative('SELECT body, headers, queue_name FROM messenger_messages');
+        $this->assertSame(self::QUEUE_NAME, $row['queue_name']);
+        $this->assertSame($legacyRow['body'], $row['body'], 'unchanged: a 1.0.x consumer reads it');
+        $this->assertArrayNotHasKey(DriveDoctrineConnection::REFUSAL_HEADER, json_decode($row['headers'], true));
+    }
+
+    public function testAResignKeepsTheIdentitySoACopyOfAHandledRowStaysRefused(): void
+    {
+        $oldSecret = base64_encode(random_bytes(32));
+        $previousSecrets = (string)($_SERVER['CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS'] ?? '');
+        try {
+            $this->setSecrets($oldSecret);
+            $driveDoctrineTransport = $this->createTransport();
+            $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(20)));
+            $copiedRowId = $this->copyOnlyRowOfQueue(self::QUEUE_NAME);
+            $envelope = $this->receiveOne($driveDoctrineTransport);
+            $handledUuid = (string)$envelope->last(DriveMessageIdentityStamp::class)?->uuid;
+            $driveDoctrineTransport->ack($envelope);
+
+            $this->setSecrets($previousSecrets . ',' . $oldSecret);
+            $commandTester = new CommandTester(new DriveQueueResign());
+            $commandTester->execute([]);
+            $this->assertStringContainsString('1 re-signed', $commandTester->getDisplay());
+            $resignedRow = $this->getDatabaseConnection()->fetchAssociative('SELECT body, headers FROM messenger_messages WHERE id = ?', [$copiedRowId]);
+            $resignedEnvelope = (new DriveQueueSerializer())->decode(['body' => $resignedRow['body'], 'headers' => json_decode($resignedRow['headers'], true)]);
+            $this->assertSame($handledUuid, $resignedEnvelope->last(DriveMessageIdentityStamp::class)?->uuid, 'a re-sign is no new send');
+
+            $this->setSecrets($previousSecrets);
+            $this->assertSame([], $this->receiveAll($this->createTransport()), 'the re-signed copy is still a replay');
+            $this->assertRefusedRaw($copiedRowId, DriveQueueRowRefusedException::REASON_REPLAYED, null);
+        } finally {
+            $this->setSecrets($previousSecrets);
+        }
+    }
+
+    public function testASignedJobMovedToAnotherQueueIsRefused(): void
+    {
+        $this->createTransport()->send(new Envelope(new DriveOfficeRenditionMessage(21)));
+        $rowId = (string)$this->getDatabaseConnection()->fetchOne('SELECT id FROM messenger_messages');
+        // a holder of the database credentials moves a rendition into the ingest consumers (queue_name is not signed)
+        $this->getDatabaseConnection()->executeStatement("UPDATE messenger_messages SET queue_name = 'drive_ingest'");
+        $this->assertSame([], $this->receiveAll($this->createTransport('drive_ingest')));
+        $this->assertRefusedRaw($rowId, DriveQueueRowRefusedException::REASON_DECODE_REFUSED, null);
+        $this->assertTrue(DriveQueueJsonCodec::isMessageClassOfQueue(DriveIngestVersionMessage::class, 'drive_ingest_bulk'));
+        $this->assertTrue(DriveQueueJsonCodec::isMessageClassOfQueue(DriveOfficeRenditionMessage::class, 'a_host_queue'));
     }
 
     public function testTheResignCommandResignsRowsOfAnOldKey(): void
@@ -119,7 +185,9 @@ class QueueControlTest extends ServerApiTestCase
             $commandTester->execute([]);
             $this->assertStringContainsString('1 re-signed', $commandTester->getDisplay());
             $this->setSecrets($previousSecrets);
-            $this->assertSame(13, $this->receiveOne($this->createTransport())->getMessage()->driveFileVersionId, 'the old key may leave the list');
+            $resignedEnvelope = $this->receiveOne($this->createTransport());
+            $this->assertSame(13, $resignedEnvelope->getMessage()->driveFileVersionId, 'the old key may leave the list');
+            $this->assertSame((new DriveQueueSerializer())->getCurrentKeyId(), $resignedEnvelope->last(DriveMessageIdentityStamp::class)?->keyId);
         } finally {
             $this->setSecrets($previousSecrets);
         }
@@ -183,27 +251,44 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertRefusedRaw($rowId, DriveQueueRowRefusedException::REASON_REPLAYED, null);
     }
 
-    public function testWithoutTheControlStoreTheQueueRunsAsBefore(): void
+    public function testWithoutTheControlStoreNothingIsFetched(): void
     {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(18)));
         ServerTestDatabaseSchema::dropControlStore();
         try {
-            $driveDoctrineTransport = $this->createTransport();
-            $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(18)));
-            $envelope = $this->receiveOne($driveDoctrineTransport);
-            $this->assertNull($envelope->last(DriveQueueReceiptStamp::class)?->leaseId, 'no lease without the store');
-            $driveDoctrineTransport->ack($envelope);
-            $this->assertSame(0, $this->countRowsOfQueue(self::QUEUE_NAME));
+            $this->getDriveControlStoreService()->forgetAvailability();
+            $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'fail closed: no job without its replay checks');
+            $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME));
+            $this->assertNull($this->getDatabaseConnection()->fetchOne('SELECT delivered_at FROM messenger_messages'), 'the row was never taken');
         } finally {
             ServerTestDatabaseSchema::recreateControlStore();
         }
+        $this->getDriveControlStoreService()->forgetAvailability();
+        $this->assertSame(18, $this->receiveOne($driveDoctrineTransport)->getMessage()->driveFileVersionId, 'consumed once the store is back');
     }
 
-    protected function createTransport(): DriveDoctrineTransport
+    public function testACopyCheckedWhileTheOriginalIsHandledCannotAttachAfterItsCompletion(): void
+    {
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        $messageUuid = DriveMessageIdentityStamp::generateUuid();
+        $originalLease = $driveControlStoreService->claimLease('consumer-a', self::QUEUE_NAME, 10);
+        $this->assertTrue($driveControlStoreService->attachMessageToLease($originalLease, '1', $messageUuid, $messageUuid, 60));
+        // consumer B fetched a copy and passed its ledger check while A was still handling the original ...
+        $copyLease = $driveControlStoreService->claimLease('consumer-b', self::QUEUE_NAME, 10);
+        $this->assertFalse($driveControlStoreService->isReplayed($messageUuid));
+        // ... then A completes ...
+        $driveControlStoreService->closeLease($originalLease->leaseId, DriveQueueLease::OUTCOME_ACKED, $messageUuid);
+        // ... and B's attach sees the completion: the copy is never handled
+        $this->assertFalse($driveControlStoreService->attachMessageToLease($copyLease, '2', $messageUuid, $messageUuid, 60));
+    }
+
+    protected function createTransport(string $queueName = self::QUEUE_NAME): DriveDoctrineTransport
     {
         /** @var DriveDoctrineTransport $driveDoctrineTransport */
         $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport(
-            'drive-doctrine://default?queue_name=' . self::QUEUE_NAME,
-            ['transport_name' => self::QUEUE_NAME],
+            'drive-doctrine://default?queue_name=' . $queueName,
+            ['transport_name' => $queueName],
             new DriveQueueSerializer()
         );
         return $driveDoctrineTransport;

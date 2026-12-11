@@ -56,6 +56,17 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
         DriveMessageIdentityStamp::class,
     ];
 
+    /**
+     * @var array<class-string<DriveQueueMessageInterface>, string[]> The work queues a message class may be fetched from:
+     * `queue_name` is not covered by the MAC, so a holder of the database credentials could otherwise move a signed job
+     * to the consumers of another queue (a rendition into an ingest pod, outside the render pods' NetworkPolicy)
+     */
+    public const array QUEUE_NAMES_BY_MESSAGE_CLASS = [
+        DriveIngestVersionMessage::class => ['drive_ingest', 'drive_ingest_bulk'],
+        DriveOfficeRenditionMessage::class => ['drive_render'],
+        DriveSpaceTransferMessage::class => ['drive_transfer'],
+    ];
+
     public const string STAMP_HEADER_PREFIX = 'X-Message-Stamp-';
 
     public const string TYPE_HEADER = 'type';
@@ -133,6 +144,19 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
     public static function isQueueMessageClass(string $messageClass): bool
     {
         return in_array($messageClass, self::MESSAGE_CLASSES, true);
+    }
+
+    /**
+     * Whether a message class may be fetched from a queue ({@see QUEUE_NAMES_BY_MESSAGE_CLASS}); a queue that is none of
+     * the drive's work queues (a host's own transport, the failed queue) and a class that is no drive message (which the
+     * drive serializer never decodes) are not restricted here.
+     */
+    public static function isMessageClassOfQueue(string $messageClass, string $queueName): bool
+    {
+        if (!isset(self::QUEUE_NAMES_BY_MESSAGE_CLASS[$messageClass]) || !in_array($queueName, array_merge(...array_values(self::QUEUE_NAMES_BY_MESSAGE_CLASS)), true)) {
+            return true;
+        }
+        return in_array($queueName, self::QUEUE_NAMES_BY_MESSAGE_CLASS[$messageClass], true);
     }
 
     /**

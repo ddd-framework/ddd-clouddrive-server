@@ -60,7 +60,7 @@ class ServerTestDatabaseSchema
         $driveControlStoreService->applySchema();
     }
 
-    /** Drops the control store: the queue runs as 1.0.3 did (code before schema) */
+    /** Drops the control store: the consumers fetch nothing (code before schema, fail closed) */
     public static function dropControlStore(): void
     {
         $driveControlStoreService = static::getDriveControlStoreService();
