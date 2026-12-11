@@ -62,6 +62,32 @@ class DriveConverterIsolationTest extends TestCase
         $this->assertNull($strictSettings->converterRunnerBinary);
     }
 
+    public function testTheRunnerGetsTheLimitsOfTheSettings(): void
+    {
+        $defaultSettings = DriveOfficeRenditionSettings::fromArray([]);
+        $this->assertSame(512 * 1024 * 1024, $defaultSettings->maxFileBytes);
+        $this->assertSame(1024, $defaultSettings->maxOpenFiles);
+        $this->assertSame(256, $defaultSettings->maxProcesses);
+        $driveOfficeRenditionSettings = DriveOfficeRenditionSettings::fromArray([
+            'converterRunnerBinary' => '/bin/sh',
+            'maxFileBytes' => 1048576,
+            'maxOpenFiles' => 64,
+            'maxProcesses' => 32,
+        ]);
+        $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+        $this->assertSame(
+            ['/bin/sh', 'run', '--max-file-bytes', '1048576', '--max-open-files', '64', '--max-processes', '32', '--', '/bin/echo', '--headless'],
+            $driveConverterIsolationService->buildConverterCommand($driveOfficeRenditionSettings, DriveConverterRun::ISOLATION_LEVEL_CONVERTER_UID, '/bin/echo', ['--headless'])
+        );
+        $this->assertSame(
+            ['/bin/sh', 'run', '--same-uid', '--max-file-bytes', '1048576', '--max-open-files', '64', '--max-processes', '32', '--', '/bin/echo'],
+            $driveConverterIsolationService->buildConverterCommand($driveOfficeRenditionSettings, DriveConverterRun::ISOLATION_LEVEL_SAME_UID_RUNNER, '/bin/echo', [])
+        );
+        $invalidLimitSettings = DriveOfficeRenditionSettings::fromArray(['maxOpenFiles' => 0, 'maxProcesses' => 'x']);
+        $this->assertSame(1024, $invalidLimitSettings->maxOpenFiles, 'a non-positive limit keeps the default');
+        $this->assertSame(256, $invalidLimitSettings->maxProcesses, 'a non-numeric limit keeps the default');
+    }
+
     public function testTheProbeLineNamesTheIdentity(): void
     {
         $driveConverterIdentity = DriveConverterIdentity::fromProbeOutput("uid=10001 gid=10002\n");

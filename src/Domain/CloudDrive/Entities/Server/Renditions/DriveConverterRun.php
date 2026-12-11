@@ -29,6 +29,9 @@ class DriveConverterRun extends ValueObject
     /** @var string Standard output and error, cut (never shown to a reader) */
     public string $output = '';
 
+    /** @var string The full standard output (a text merge reads its result there; never shown to a reader) */
+    public string $standardOutput = '';
+
     /** @var string One of {@see ISOLATION_LEVELS} */
     public string $isolationLevel = self::ISOLATION_LEVEL_SAME_UID;
 

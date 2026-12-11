@@ -179,6 +179,11 @@ return [
         // the converter's address space cap in bytes (prlimit --as, when installed); LibreOffice reserves far more
         // than it uses, so not below 4 GiB; null = no cap
         'addressSpaceBytes' => 4 * 1024 * 1024 * 1024,
+        // limits the runner sets on the converter (and on text merges, which run through the runner too): the largest
+        // file it may write (RLIMIT_FSIZE), open descriptors (RLIMIT_NOFILE), processes of its uid (RLIMIT_NPROC)
+        'maxFileBytes' => 512 * 1024 * 1024,
+        'maxOpenFiles' => 1024,
+        'maxProcesses' => 256,
     ],
     // system folders of an agent workspace (root folders of a space): hidden from people's lists; `scan` whether their
     // files go through the malware scan (missing: not scanned, except `.agent`); their files expire after `expiryDays`

@@ -33,6 +33,15 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
     /** @var string|null The runner's absolute path; null = no runner (the converter is started directly) */
     public ?string $converterRunnerBinary = self::DEFAULT_CONVERTER_RUNNER_BINARY;
 
+    /** @var int The largest file the converter may write (RLIMIT_FSIZE through the runner; `maxFileBytes`) */
+    public int $maxFileBytes = 512 * 1024 * 1024;
+
+    /** @var int Descriptors the converter may hold open (RLIMIT_NOFILE through the runner; `maxOpenFiles`) */
+    public int $maxOpenFiles = 1024;
+
+    /** @var int Processes of the converter's uid (RLIMIT_NPROC through the runner; `maxProcesses`) */
+    public int $maxProcesses = 256;
+
     public static function fromConfig(): static
     {
         $renditionsConfig = Config::get('CloudDrive.Server.settings.officeRenditions');
@@ -52,6 +61,21 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
             $converterRunnerBinary = trim((string)$renditionsConfig['converterRunnerBinary']);
             $driveOfficeRenditionSettings->converterRunnerBinary = $converterRunnerBinary !== '' ? $converterRunnerBinary : null;
         }
+        foreach (['maxFileBytes', 'maxOpenFiles', 'maxProcesses'] as $limitName) {
+            if (is_numeric($renditionsConfig[$limitName] ?? null) && (int)$renditionsConfig[$limitName] > 0) {
+                $driveOfficeRenditionSettings->{$limitName} = (int)$renditionsConfig[$limitName];
+            }
+        }
         return $driveOfficeRenditionSettings;
+    }
+
+    /**
+     * The runner's limit options (`--max-file-bytes`, `--max-open-files`, `--max-processes`)
+     *
+     * @return string[]
+     */
+    public function buildRunnerLimitArguments(): array
+    {
+        return ['--max-file-bytes', (string)$this->maxFileBytes, '--max-open-files', (string)$this->maxOpenFiles, '--max-processes', (string)$this->maxProcesses];
     }
 }

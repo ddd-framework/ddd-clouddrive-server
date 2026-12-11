@@ -7,6 +7,8 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Domain\CloudDrive\Entities\Merges\DriveCommandOutput;
 use DDD\Domain\CloudDrive\Entities\Merges\DriveTextMergeResult;
 use DDD\Infrastructure\Services\Service;
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
 use Throwable;
 
@@ -63,24 +65,30 @@ class DriveTextMergeService extends Service
     }
 
     /**
-     * `git merge-file -p` on the three files of the working directory, as an isolated process (argument array, no
-     * shell, stripped environment: no git configuration or credential of the server is read, timeout). The raw
-     * standard output and the exit code (124 and above: timeout or signal).
+     * `git merge-file -p` on the three files of the working directory, through the converter runner like an Office
+     * conversion (docs/operations.md › Converter isolation): as the converter uid where the image allows it, in a
+     * session of its own, with the runner's file, descriptor and process limits; argument array, no shell, stripped
+     * environment (no git configuration or credential of the server is read), timeout. Without a runner (development)
+     * git runs as an isolated process of the worker's uid. The raw standard output and the exit code (124 and above:
+     * timeout, signal or a runner that could not start it).
      */
     protected function runMergeCommand(string $workingDirectory): DriveCommandOutput
     {
         $driveCommandOutput = new DriveCommandOutput();
         try {
-            $process = IsolatedProcess::create(
+            /** @var DriveConverterIsolationService $driveConverterIsolationService */
+            $driveConverterIsolationService = DDDService::instance()->getService(DriveConverterIsolationService::class);
+            $driveConverterRun = $driveConverterIsolationService->runConverter(
+                DriveOfficeRenditionSettings::fromConfig(),
+                $workingDirectory,
                 self::GIT_BINARY,
                 ['merge-file', '-p', '-L', 'mine', '-L', 'base', '-L', 'theirs', $workingDirectory . '/mine', $workingDirectory . '/base', $workingDirectory . '/theirs'],
-                $workingDirectory,
                 static::MERGE_TIMEOUT_SECONDS,
-                null
+                false,
+                false
             );
-            $process->run();
-            $driveCommandOutput->standardOutput = $process->getOutput();
-            $driveCommandOutput->exitCode = (int)$process->getExitCode();
+            $driveCommandOutput->standardOutput = $driveConverterRun->standardOutput;
+            $driveCommandOutput->exitCode = $driveConverterRun->exitCode ?? 255;
         } catch (Throwable) {
             $driveCommandOutput->exitCode = 255;
         }

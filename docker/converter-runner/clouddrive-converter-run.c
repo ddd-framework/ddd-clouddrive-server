@@ -3,9 +3,12 @@
  *
  *   clouddrive-converter-run probe
  *       exit 0 and "uid=<uid> gid=<gid>" when this process can switch to the converter identity, else exit 3
- *   clouddrive-converter-run run [--same-uid] -- <absolute binary> [arguments ...]
+ *   clouddrive-converter-run run [--same-uid] [--max-file-bytes N] [--max-open-files N] [--max-processes N]
+ *                                -- <absolute binary> [arguments ...]
  *       runs the binary in a session of its own as the converter identity (without --same-uid; exit 125 when the
- *       switch is not possible) and kills every process it left behind before it exits
+ *       switch is not possible) and kills every process it left behind before it exits; the limits become the
+ *       converter's RLIMIT_FSIZE (largest file it may write), RLIMIT_NOFILE (open descriptors) and RLIMIT_NPROC
+ *       (processes of its uid), soft and hard, set in the converter process before it starts
  *   clouddrive-converter-run sweep <job directory>
  *       as the converter identity: kills every process of that identity, checks that none is left (exit 4 otherwise)
  *       and opens the directories (2770) and regular files (0660) the converter made below the job directory to the
@@ -44,6 +47,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -313,7 +317,41 @@ static char **build_environment(void)
     return environment;
 }
 
-static int run_converter(int is_same_uid, char **converter_arguments)
+/* The converter's resource limits (0 = keep the inherited one), from the options of `run` */
+struct converter_limits {
+    unsigned long long max_file_bytes;
+    unsigned long long max_open_files;
+    unsigned long long max_processes;
+};
+
+static int apply_limit(int resource, unsigned long long value)
+{
+    if (value == 0) {
+        return 0;
+    }
+    struct rlimit limit;
+    limit.rlim_cur = (rlim_t)value;
+    limit.rlim_max = (rlim_t)value;
+    return setrlimit(resource, &limit);
+}
+
+/* a positive decimal number below 2^62, else 0 */
+static unsigned long long parse_limit(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return 0;
+    }
+    unsigned long long value = 0;
+    for (const char *digit = text; *digit != '\0'; digit++) {
+        if (*digit < '0' || *digit > '9' || value > (1ULL << 58)) {
+            return 0;
+        }
+        value = value * 10 + (unsigned long long)(*digit - '0');
+    }
+    return value;
+}
+
+static int run_converter(int is_same_uid, const struct converter_limits *limits, char **converter_arguments)
 {
     if (converter_arguments[0] == NULL || converter_arguments[0][0] != '/') {
         fprintf(stderr, "clouddrive-converter-run: the converter is named by its absolute path\n");
@@ -367,6 +405,11 @@ static int run_converter(int is_same_uid, char **converter_arguments)
             _exit(EXIT_RUNNER_FAILED);
         }
         umask(007);
+        if (apply_limit(RLIMIT_FSIZE, limits->max_file_bytes) != 0 || apply_limit(RLIMIT_NOFILE, limits->max_open_files) != 0
+            || apply_limit(RLIMIT_NPROC, limits->max_processes) != 0) {
+            fail("cannot set the converter's limits");
+            _exit(EXIT_RUNNER_FAILED);
+        }
         execve(converter_arguments[0], converter_arguments, environment);
         fail("cannot start the converter");
         _exit(EXIT_RUNNER_FAILED);
@@ -499,19 +542,36 @@ int main(int argument_count, char **arguments)
     if (argument_count >= 2 && strcmp(arguments[1], "run") == 0) {
         int argument_index = 2;
         int is_same_uid = 0;
-        if (argument_index < argument_count && strcmp(arguments[argument_index], "--same-uid") == 0) {
-            is_same_uid = 1;
-            argument_index++;
+        struct converter_limits limits = {0, 0, 0};
+        while (argument_index < argument_count && strcmp(arguments[argument_index], "--") != 0) {
+            if (strcmp(arguments[argument_index], "--same-uid") == 0) {
+                is_same_uid = 1;
+                argument_index++;
+                continue;
+            }
+            unsigned long long *limit_value = NULL;
+            if (strcmp(arguments[argument_index], "--max-file-bytes") == 0) {
+                limit_value = &limits.max_file_bytes;
+            } else if (strcmp(arguments[argument_index], "--max-open-files") == 0) {
+                limit_value = &limits.max_open_files;
+            } else if (strcmp(arguments[argument_index], "--max-processes") == 0) {
+                limit_value = &limits.max_processes;
+            }
+            if (limit_value == NULL || argument_index + 1 >= argument_count || (*limit_value = parse_limit(arguments[argument_index + 1])) == 0) {
+                fprintf(stderr, "usage: clouddrive-converter-run run [--same-uid] [--max-file-bytes N] [--max-open-files N] [--max-processes N] -- <absolute binary> [arguments ...]\n");
+                return EXIT_USAGE;
+            }
+            argument_index += 2;
         }
         if (argument_index >= argument_count || strcmp(arguments[argument_index], "--") != 0 || argument_index + 1 >= argument_count) {
-            fprintf(stderr, "usage: clouddrive-converter-run run [--same-uid] -- <absolute binary> [arguments ...]\n");
+            fprintf(stderr, "usage: clouddrive-converter-run run [--same-uid] [--max-file-bytes N] [--max-open-files N] [--max-processes N] -- <absolute binary> [arguments ...]\n");
             return EXIT_USAGE;
         }
-        return run_converter(is_same_uid, &arguments[argument_index + 1]);
+        return run_converter(is_same_uid, &limits, &arguments[argument_index + 1]);
     }
     if (argument_count == 3 && strcmp(arguments[1], "sweep") == 0) {
         return sweep_converter_processes(arguments[2]);
     }
-    fprintf(stderr, "usage: clouddrive-converter-run probe | run [--same-uid] -- <binary> [arguments ...] | sweep <job directory>\n");
+    fprintf(stderr, "usage: clouddrive-converter-run probe | run [--same-uid] [limits] -- <binary> [arguments ...] | sweep <job directory>\n");
     return EXIT_USAGE;
 }

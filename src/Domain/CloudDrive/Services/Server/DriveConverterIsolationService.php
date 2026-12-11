@@ -161,8 +161,12 @@ class DriveConverterIsolationService extends Service
      * @throws InternalErrorException a binary that is not installed
      * @throws ProcessTimedOutException the backstop timeout of the process (the leftovers are killed first)
      */
-    public function runConverter(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $workingDirectory, string $binary, array $arguments): DriveConverterRun
+    public function runConverter(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $workingDirectory, string $binary, array $arguments, ?int $timeoutSeconds = null, bool $isAddressSpaceCapped = true, bool $appliesCommandPrefix = true): DriveConverterRun
     {
+        if (!$appliesCommandPrefix) {
+            $driveOfficeRenditionSettings = clone $driveOfficeRenditionSettings;
+            $driveOfficeRenditionSettings->commandPrefix = [];
+        }
         $isolationLevel = $this->findIsolationLevel($driveOfficeRenditionSettings);
         if ($isolationLevel !== DriveConverterRun::ISOLATION_LEVEL_CONVERTER_UID && $driveOfficeRenditionSettings->isolation === DriveOfficeRenditionSettings::ISOLATION_AUTO) {
             $this->logWeakIsolationOnce($isolationLevel);
@@ -184,8 +188,8 @@ class DriveConverterIsolationService extends Service
                 $converterCommand[0],
                 array_slice($converterCommand, 1),
                 $workingDirectory,
-                $driveOfficeRenditionSettings->timeoutSeconds,
-                $driveOfficeRenditionSettings->addressSpaceBytes
+                $timeoutSeconds ?? $driveOfficeRenditionSettings->timeoutSeconds,
+                $isAddressSpaceCapped ? $driveOfficeRenditionSettings->addressSpaceBytes : null
             );
             try {
                 $converterProcess->run();
@@ -209,16 +213,19 @@ class DriveConverterIsolationService extends Service
                 'the converter runner failed: ' . mb_substr(trim($converterProcess->getErrorOutput()), 0, static::MAX_OUTPUT_CHARACTERS)
             );
         }
-        return DriveConverterRun::create(
+        $driveConverterRun = DriveConverterRun::create(
             $exitCode,
             mb_substr(trim($converterProcess->getOutput() . ' ' . $converterProcess->getErrorOutput()), 0, static::MAX_OUTPUT_CHARACTERS),
             $isolationLevel,
             $killedLeftoverProcessCount
         );
+        $driveConverterRun->standardOutput = $converterProcess->getOutput();
+        return $driveConverterRun;
     }
 
     /**
-     * The command line of the converter for an isolation level: the runner (`run [--same-uid] --`) before the host's
+     * The command line of the converter for an isolation level: the runner (`run [--same-uid] <limits> --`, the limits
+     * of {@see DriveOfficeRenditionSettings::buildRunnerLimitArguments()}) before the host's
      * `commandPrefix` and the resolved binary, or the prefix and the binary alone without a runner.
      *
      * @param string[] $arguments
@@ -232,8 +239,8 @@ class DriveConverterIsolationService extends Service
             : [IsolatedProcess::resolveBinary($binary)];
         $converterWords = [...$converterWords, ...array_map('strval', array_values($arguments))];
         return match ($isolationLevel) {
-            DriveConverterRun::ISOLATION_LEVEL_CONVERTER_UID => [(string)$this->findRunnerBinary($driveOfficeRenditionSettings), 'run', '--', ...$converterWords],
-            DriveConverterRun::ISOLATION_LEVEL_SAME_UID_RUNNER => [(string)$this->findRunnerBinary($driveOfficeRenditionSettings), 'run', '--same-uid', '--', ...$converterWords],
+            DriveConverterRun::ISOLATION_LEVEL_CONVERTER_UID => [(string)$this->findRunnerBinary($driveOfficeRenditionSettings), 'run', ...$driveOfficeRenditionSettings->buildRunnerLimitArguments(), '--', ...$converterWords],
+            DriveConverterRun::ISOLATION_LEVEL_SAME_UID_RUNNER => [(string)$this->findRunnerBinary($driveOfficeRenditionSettings), 'run', '--same-uid', ...$driveOfficeRenditionSettings->buildRunnerLimitArguments(), '--', ...$converterWords],
             default => $converterWords,
         };
     }
