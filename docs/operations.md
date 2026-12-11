@@ -30,7 +30,8 @@ them; 0.4.0 the nullable picture facts `imageWidth`, `imageHeight`, `aiImageKind
 image runs before the apply and on a database of 0.4.0 without errors; 0.5.1 adds the index
 `DriveBlobs (state, scanLimitBytes, id)` (`DriveBlobs_idx_sta_sca_id`) for the maintenance's pass over released blobs
 without a scan record: the code runs before the index exists, the pass is only slower on a large table;
-`php app/bin/console app:entity:show-sql DriveBlob` prints its DDL).
+`php app/bin/console app:entity:show-sql DriveBlob` prints its DDL); 2.0.1 changes no table (its maintenance deletes the
+per-poll leases 2.0.0 wrote: Job queue › Control store sizing).
 A development database of an unreleased 0.5.0 build has the column `DriveBlobs.isScanSkipped`, which no release maps:
 the apply drops it before the diff (`DriveSchemaApply::WITHDRAWN_DEVELOPMENT_COLUMNS`, no `--allowDestructive`). It
 reads `information_schema.columns` first and issues the `ALTER TABLE … DROP COLUMN` only where the column exists, so on
@@ -75,6 +76,13 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**2.0.1** (no schema change; `app:drive:schema:apply` is a no-op): empty polls stop writing to the control store; the
+next `app:drive:maintain` runs delete the 2.0.0 backlog of closed leases without a message (up to 1,000,000 rows per
+run; Job queue › Control store sizing). Host steps: restart the worker pods when the control store Secret
+(`PLATFORM_DB_DRIVE_CONTROL_PASSWORD`) changes (Job queue › Rotating the control store password); optionally, add
+`php app/bin/console app:drive:queue:check-control-store --no-debug` as the consumers' readiness probe (Job queue ›
+Control store alerts).
+
 **2.0.0** (single-tenant hardening; one additive schema step, no data move; **a new database role and secret** for
 the queue's control store; host steps for the web pod and the workers). The job queue is signed JSON with a control store, every consumer runs under a supervisor, the web pod admits
 a call before it reads its body, and the converter gets file, descriptor and process limits (sections Job queue, Web
@@ -94,7 +102,7 @@ gateway, Timeouts and Converter isolation below). Order:
    application first**, else its consumers fetch nothing. Only a stage named in `controlStore.sharedCredentialsStages`
    (default dev, test, local; never `prod…`) may run without this role, with a warning.
 3. **`app:drive:schema:apply`** with the new image (direct database host, owner role for the drive's tables): it
-   creates the schema `drive_control` (tables `leases`, `deaths`, `replay_ledger`, `kills`, `heartbeats`) **with the
+   creates the schema `drive_control` (tables `leases`, `deaths`, `replay_ledger`, `kills`, `heartbeats`, `failures`) **with the
    control role**, revokes PUBLIC, and checks the trust boundary: exit 1 (and the reason) when the application role
    could write the store. `--dryRun` prints the DDL. The tables of the drive are not touched.
 4. **Roll out** web, workers and the loop on the new image, with the host steps:
@@ -271,7 +279,8 @@ nginx (`fastcgi_pass 127.0.0.1:9000`) as `application/json` `{"status":"ok","ser
 `"unavailable"`), so a pod whose FPM is gone fails both and a file served by nginx never passes. `docker/probe-check.sh`
 proves it in the image build (and against a mounted checkout: `docker run … -v <checkout>:/srv/clouddrive:ro …
 docker/probe-check.sh`). The image resolves the dependencies on its own PHP 8.3; `composer.json` pins no platform. Only a ClusterIP service, **no ingress** (bytes always
-pass the host's backend); every route but the probes takes a host's credential.
+pass the host's backend); every route but the probes takes a host's credential. The consumer pods have no HTTP probe;
+their readiness probe is `app:drive:queue:check-control-store` (Job queue › Control store alerts).
 
 **Rollout without cut transfers.** The image's `STOPSIGNAL` is `SIGQUIT`, the graceful stop of both FPM and nginx:
 neither takes new requests, both let running ones finish (a download streams through PHP, `fastcgi_buffering off`),
@@ -534,8 +543,9 @@ delivery); the one exception is `REPEATED_WORKER_DEATH`, named with `app:drive:q
 **Control store** (schema `drive_control`, created by `app:drive:schema:apply`): `leases` (a consumer's claim on a
 fetched row, with its deadline; closed as ACKED, REJECTED, RELEASED, ACK_KILLED, DIED or ABANDONED), `deaths` (per
 `originUuid`), `replay_ledger` (every message uuid that completed, kept `replayLedgerRetentionSeconds`), `kills` and
-`heartbeats` of the supervisors, `failures` (the failed jobs of `drive_failed` by uuid, Failed jobs). About 335 bytes per message, some 48 MB a day at the measured rate; the maintenance
-loop reaps leases of dead consumers and prunes old rows. Its own connection with its own role (Control store role; 3 s
+`heartbeats` of the supervisors, `failures` (the failed jobs of `drive_failed` by uuid, Failed jobs). Rows grow with
+messages only, never with polls (Control store sizing); the maintenance loop reaps leases of dead consumers and prunes
+old rows. Its own connection with its own role (Control store role; 3 s
 connect timeout, statements end after 10 s; Timeouts), to the drive's database through the direct host unless
 `PLATFORM_DB_DRIVE_CONTROL_HOST` names another. Every control statement runs in a transaction that first sets
 `search_path` to `pg_catalog, pg_temp` and the statement timeout for that transaction only (`set_config(…, true)`,
@@ -544,11 +554,98 @@ built-in as `pg_catalog.*` and every table with its schema: a function, operator
 overload in `public` that matches better than a built-in) never runs as the control role. Nothing is set for the
 session, so the connection may run through a transaction pooler (Pooler).
 
-**Without the control store** (unreachable, the schema step not run, or its trust boundary not kept) the queue fails
-closed: the consumers fetch
-nothing (no job runs without its replay, age and death checks), and a row fetched just before the store failed goes
-back unhandled (`delivered_at` cleared). The issues log gets one error per 10 minutes; the store is tried again every
-30 s. The 1.0.3 delivery counter (`jobs.maxDeliveries`, Poison messages) stays on as a second line.
+**Without the control store** (unreachable, the schema step not run, its login refused or its trust boundary not
+kept) the queue fails closed: the consumers fetch nothing (no job runs without its replay, age and death checks), and a
+row fetched while the store had just gone away goes back unhandled at its attach (`delivered_at` cleared). The issues
+log gets the reason with its code (Control store alerts); the store is tried again every 30 s. The 1.0.3 delivery
+counter (`jobs.maxDeliveries`, Poison messages) stays on as a second line.
+
+**A lease exists only with its message** (from 2.0.1). Before a fetch the consumer needs a reachable, trusted store
+(`DriveControlStoreService::isAvailable()`, memoised: checked again after 30 s while it was not, after 5 minutes while
+it was) and its predecessor's pending events and deaths applied (once per child); the lease itself is claimed in
+memory (`claimLease()`). Only a fetched, decoded and checked row writes it: `attachMessageToLease()` inserts the lease
+with the row's id, uuid, origin and the handler's deadline in the transaction that holds the uuid's lock and checks the
+ledger. An empty poll writes nothing to the store. Why this keeps every guarantee of 2.0.0, which inserted a lease
+before every fetch and closed it RELEASED when no row came (one row per poll: ~13 rows/s with five consumers, two at
+`--sleep=0.2`, ~1.1 million a day on an idle drive):
+
+- the lease before the fetch fenced nothing. A consumer killed between the fetch and the attach left an open lease
+  **without** a message, which was never a death (closed ABANDONED); its row came back after `redeliver_timeout`.
+  Now it leaves no lease, and the row comes back the same way. Neither a death nor the ledger ever depended on an
+  empty lease;
+- a kill in FETCH before the attach is no death, one after the attach (the HANDLE report not yet sent) is a death of
+  that job, as before: the lease then exists with its message;
+- the unique index on live leases (one live lease per uuid), the reaping of an expired lease of the same row, the
+  ledger check under the uuid's lock, deaths per `originUuid`, ACK kills through the event file and the reaper are
+  unchanged;
+- the one difference: an empty poll no longer proves the store is reachable. A store that went away unnoticed is met
+  at the attach and the row goes back unhandled; then the consumer fetches nothing until the store is back (the 2.0.0
+  path of a store failing between claim and attach).
+
+A long-lived lease row per consumer, updated per fetch, was the other way: it would turn one empty-poll INSERT into an
+UPDATE per poll (no growth, but still a write and a dead tuple per poll), and it would have to carry the message of
+the fetch it covers anyway. The heartbeat is that one row per consumer already, updated every `heartbeatSeconds` by
+the control agent.
+
+**Control store sizing** (PostgreSQL 18, measured over 100,000 rows each, indexes included; per tenant):
+
+| Table | Rows in steady state | Bytes per row |
+|---|---|---|
+| `leases` | messages of the last `replayLedgerRetentionSeconds` (8 d) + one open lease per job in hand | ~255 |
+| `replay_ledger` | messages completed in the last 8 d | ~125 |
+| `heartbeats` | one per consumer id (`<host>:<transport>`), a pod name gone for 8 d is pruned | ~340, rewritten every 5 s (a few pages; ~17,000 small updates per consumer and day, in WAL) |
+| `deaths`, `kills`, `failures` | per death, kill and failed job, 8 d | ~100–200, a handful normally |
+
+So about **380 bytes per message for 8 days**, nothing per poll:
+
+| Drive | Consumers | Messages a day | `leases` + `replay_ledger` | `heartbeats` |
+|---|---|---|---|---|
+| idle | 5 | 0 | 0 (after the 2.0.0 backlog is pruned) | 5 rows, < 50 kB |
+| light | 5 | 10,000 | 80,000 + 80,000 rows, ~30 MB | 5 rows |
+| busy | 4–6 | 100,000 | 800,000 + 800,000 rows, ~300 MB | 4–6 rows |
+| very busy | 6 | 1,000,000 | 8 + 8 million rows, ~3 GB | 6 rows |
+
+Each message writes two transactions to the store (the attach, then the ack with its ledger entry). Under 2.0.0 an idle
+drive with five consumers grew by ~1.1 million leases (~234 bytes each, ~260 MB) a day, ~2 GB kept over the 8 days.
+The maintenance (`app:drive:maintain`, every 900 s) deletes closed leases without a message at once and closed leases
+past the retention in batches of 10,000, at most 1,000,000 per kind and run (`DriveControlStoreService::pruneOldRecords()`).
+
+**Control store alerts.** When the store is not available, every process that needs it (consumer child, control agent,
+maintenance run) writes an ERROR to Core's issues log (channel `issues`, ECS JSON line on stderr with the reference
+kernel), at once for a new reason and then at most every 10 minutes per process for the same one; no other log line:
+
+- `error.type` `DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException`, `log.level` `ERROR`,
+  `section` `MESSENGER`, context `schema` (`drive_control`) and `reasonCode`; one issue group (`error.group_hash`) per
+  reason code;
+- `message`: `DriveControlStoreUnavailableException: The control store of the job queue is not available: the
+  consumers fetch nothing until it is back (<reasonCode>: <detail>)`;
+- `reasonCode` `CONTROL_STORE_AUTH_FAILED`: the login was refused (wrong or rotated password, unknown role, no
+  `pg_hba.conf` entry; detail e.g. `Doctrine\DBAL\Exception\ConnectionException: An exception occurred in the driver:
+  SQLSTATE[08006] [7] connection to server at "<host>", port 5432 failed: FATAL:  password authentication failed for
+  user "drive_control"`); `CONTROL_STORE_UNREACHABLE` (no connection, timeout, a failing statement);
+  `CONTROL_STORE_SCHEMA_MISSING` (`app:drive:schema:apply` not run); `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (Control
+  store role).
+
+Alert on `reasonCode = CONTROL_STORE_AUTH_FAILED` (or on `error.type` above for any reason). A failure while a fetched
+row is checked or an outcome recorded is logged as `DriveQueueControlException` `The control store failed while …`;
+the next availability check then logs the reason. **Readiness:** the consumer pods take
+`php app/bin/console app:drive:queue:check-control-store --no-debug` as an exec readiness probe (a fresh login with the
+pod's credentials, the schema and trust checks; prints `CONTROL_STORE_AVAILABLE`, exit 0, or `<reasonCode>: <detail>`,
+exit 1; writes nothing to the issues log), e.g. `periodSeconds: 30`, `timeoutSeconds: 15`, `failureThreshold: 2`: a
+pod with a rotated-away password turns not ready (`kube_pod_status_ready`), which an alert can watch; the consumers
+have no Service, so readiness takes no traffic away. `/readyz` of the web pods checks the drive database only and
+stays up: the web side never uses the control store. `app:drive:maintain` exits 0 with the line `job queue control
+store: not available (<reasonCode>); the consumers fetch nothing, leases are neither reaped nor pruned`.
+
+**Rotating the control store password** (`PLATFORM_DB_DRIVE_CONTROL_PASSWORD`). The service reads the credentials from
+the process environment each time it opens the control connection (first use, and after every failure); a container's
+environment never changes while it runs, so a pod keeps the old password until it restarts. **Restart the worker pods
+(consumers and the maintenance loop) on a change of the Secret**, e.g. with a reloader annotation; there is no hot
+reload. PostgreSQL keeps sessions open across `ALTER ROLE … PASSWORD`, so the order is: change the role's password,
+update the Secret, let the restart follow. Until a pod restarts it keeps working on its open connection; once it has to
+reconnect (a failed statement, a database restart) its login is refused, it fetches nothing (fail closed) and logs
+`CONTROL_STORE_AUTH_FAILED` until the restart. A role holds one password: there is no window with both valid, so
+keep the time between the `ALTER ROLE` and the restart short. The web pods do not hold this secret.
 
 **Admission of one message.** Attaching a fetched row to its lease and closing a lease with its ledger entry take the
 same transaction lock per message uuid: a copy of a row checked while the original is being handled sees the
@@ -762,7 +859,9 @@ proxy and monitoring to port 8080; nothing else.
 
 ## Monitoring
 
-- `/readyz` and `/healthz` without a credential.
+- `/readyz` and `/healthz` without a credential (the web pods; `/readyz` = the drive database). The consumer pods:
+  `app:drive:queue:check-control-store` as exec readiness probe, and the issue `reasonCode` of an unavailable control
+  store (Job queue › Control store alerts).
 - `GET /metrics` (L4, Prometheus text format 0.0.4) with a host's credential and no call context; a READ_ONLY credential
   is the monitoring's. Gauges: `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` for
   `drive_ingest`, `drive_ingest_bulk`, `drive_render`, `drive_transfer`, `drive_failed` (waiting, 0 when empty),
@@ -783,7 +882,7 @@ proxy and monitoring to port 8080; nothing else.
 | Command | Purpose |
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
-| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans, released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`) |
+| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans, released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0) |
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |
 | `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s; the summary counts blobs and objects apart (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |
@@ -791,6 +890,7 @@ proxy and monitoring to port 8080; nothing else.
 | `app:drive:queue:supervise <transport> [--limit] [--timeLimit] [--memoryLimit] [--sleep] [--consumerId] [--scratchRoot] [--maxRestarts]` | the consumer of a `drive_*` transport from 2.0.0: runs `messenger:consume` as its child with phase deadlines, kills, heartbeats and restarts (Job queue › Supervisor) |
 | `app:drive:queue:resign [--dryRun] [--convertLegacyRows \| --returnLegacyRows]` | re-signs rows of an old queue key with the current one, in place, keeping their identity; rows a consumer holds are skipped (Job queue). After every key rotation. `--convertLegacyRows`: once at the 2.0.0 upgrade, converts 1.0.x rows to signed rows; `--returnLegacyRows`: a rollback to 1.0.3 (Rollout / Upgrade) |
 | `app:drive:queue:retry-failed --id <id>… \| --all [--dryRun]` | puts failed drive jobs back into their queue with their identity, only those the control store authorizes (Job queue › Failed jobs; replaces `messenger:failed:retry`) |
+| `app:drive:queue:check-control-store` | the consumers' readiness probe: the control store with the pod's credentials (login, schema, trust boundary); `CONTROL_STORE_AVAILABLE` exit 0, else `<reasonCode>: <detail>` exit 1; no issues log (Job queue › Control store alerts) |
 | `app:drive:queue:discard-failed --id <id>… \| --all [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |

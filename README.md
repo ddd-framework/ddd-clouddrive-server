@@ -69,12 +69,15 @@ person's root folder named `work` or `.agent` renamed (the maintenance makes it 
 a new role and secret for the queue's control store (`PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD`; the application
 role must not be able to write it, else the consumers fetch nothing), the apply (it creates the schema `drive_control`
 with that role), rollout with the host steps (supervised consumers, a spool volume
-for the web pod, a NetworkPolicy for the render pods), `app:drive:queue:resign --convertLegacyRows`, consumers back up. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
+for the web pod, a NetworkPolicy for the render pods), `app:drive:queue:resign --convertLegacyRows`, consumers back up. 2.0.1 changes no table: an empty poll no longer writes
+a control store row (the maintenance deletes the 2.0.0 backlog); restart the worker pods when the control store
+Secret changes. [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and
 credentials; the settings (scanner, async ingest, store driver and prefix, ZIP limits) are config files, never env.
-Probes: `GET /healthz`, `GET /readyz`; metrics: `GET /metrics` with a credential.
+Probes: `GET /healthz`, `GET /readyz` (web pods), `app:drive:queue:check-control-store` (consumer pods); metrics:
+`GET /metrics` with a credential.
 
 ## As a module
 
