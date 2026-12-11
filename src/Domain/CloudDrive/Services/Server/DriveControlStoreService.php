@@ -353,27 +353,31 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * Closes a live lease; an ack or reject also writes its uuid into the replay ledger (a copy of the row is refused
-     * as REPLAYED from then on).
+     * Closes a live lease. `$messageUuid` names the handled message of an ack or reject: then the outcome must be
+     * recorded (an unavailable store throws, the row stays). Only an ack writes the uuid into the replay ledger (a
+     * copy is refused as REPLAYED from then on) and uses up its failure's age exemption; a reject writes no ledger
+     * entry: a failed job keeps its uuid in `drive_failed` and may run once more (docs/operations.md › Failed jobs).
      */
-    public function closeLease(string $leaseId, string $outcome, ?string $messageUuidForLedger = null): void
+    public function closeLease(string $leaseId, string $outcome, ?string $messageUuid = null): void
     {
         if (!$this->isAvailable()) {
-            if ($messageUuidForLedger !== null) {
-                // an ack or reject must never delete its row without the ledger entry
-                throw DriveQueueControlException::withMessage('The control store is not available: the ' . $outcome . ' outcome of ' . $messageUuidForLedger . ' cannot be recorded');
+            if ($messageUuid !== null) {
+                // an ack or reject must never delete its row without its outcome
+                throw DriveQueueControlException::withMessage('The control store is not available: the ' . $outcome . ' outcome of ' . $messageUuid . ' cannot be recorded');
             }
             return;
         }
+        $isWritingLedger = $messageUuid !== null && $outcome === DriveQueueLease::OUTCOME_ACKED;
         $connection = $this->getConnection();
         $connection->beginTransaction();
         try {
-            if ($messageUuidForLedger !== null) {
-                $this->lockMessageUuid($messageUuidForLedger);
+            if ($isWritingLedger) {
+                $this->lockMessageUuid($messageUuid);
             }
             $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ? AND closed_at IS NULL', [$outcome, $leaseId]);
-            if ($messageUuidForLedger !== null) {
-                $this->recordInReplayLedger($messageUuidForLedger, $outcome);
+            if ($isWritingLedger) {
+                $this->recordInReplayLedger($messageUuid, $outcome);
+                $this->executeControlStatement('UPDATE %s.failures SET completed_at = pg_catalog.now() WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL', [DriveQueueLease::DEFAULT_TENANT_ID, $messageUuid]);
             }
             $connection->commit();
         } catch (Throwable $throwable) {
@@ -390,7 +394,7 @@ class DriveControlStoreService extends Service
         $this->getConnection()->fetchOne('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(?, 0))', ['clouddrive-queue-message:' . $tenantId . ':' . $messageUuid]);
     }
 
-    /** Writes a uuid into the replay ledger (a row moved to `drive_failed` too) */
+    /** Writes a uuid into the replay ledger: it completed and any copy of it is refused as REPLAYED */
     public function recordInReplayLedger(string $messageUuid, string $outcome, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
         $this->executeControlStatement(
@@ -415,8 +419,8 @@ class DriveControlStoreService extends Service
     {
         return $this->isAvailable() && (bool)$this->getConnection()->fetchOne(
             $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.leases lease JOIN %s.replay_ledger ledger ON ledger.tenant_id = lease.tenant_id AND ledger.message_uuid = lease.message_uuid
-                WHERE lease.tenant_id = ? AND lease.message_id = ? AND lease.message_uuid = ? AND ledger.outcome IN (?, ?))'),
-            [$tenantId, $messageId, $messageUuid, DriveQueueLease::OUTCOME_ACKED, DriveQueueLease::OUTCOME_REJECTED]
+                WHERE lease.tenant_id = ? AND lease.message_id = ? AND lease.message_uuid = ? AND ledger.outcome = ?)'),
+            [$tenantId, $messageId, $messageUuid, DriveQueueLease::OUTCOME_ACKED]
         );
     }
 
@@ -519,9 +523,12 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * Records that the consumer moved a job to `drive_failed` and whether it may be retried (idempotent). This entry,
-     * keyed by the failed row's uuid, is the only proof `app:drive:queue:retry-failed` accepts: a row in `drive_failed`
-     * without one (inserted by a database writer, a saved copy, a row refused as a replay) is never retried.
+     * Records that the consumer moved a job to `drive_failed` with its identity (idempotent; a job that fails again
+     * after a retry gets its entry renewed). Written from the bytes the consumer itself moves, never from a re-read of
+     * the queue table. What the entry grants, until the uuid completes ({@see closeLease()}): an exemption from
+     * `queue.maxMessageAgeSeconds` for exactly this uuid, and `app:drive:queue:retry-failed` moving the row back
+     * ({@see useRetryAuthorization()}; a REPEATED_WORKER_DEATH entry only to a retry naming it, which also forgets the
+     * job's deaths). Running is still once only: the replay ledger refuses every copy of a uuid that completed.
      */
     public function recordFailure(DriveQueueFailure $driveQueueFailure, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
@@ -529,14 +536,17 @@ class DriveControlStoreService extends Service
             throw DriveQueueControlException::withMessage('The control store is not available: the failure of ' . $driveQueueFailure->failedUuid . ' cannot be recorded (the row is never retried)');
         }
         $this->executeControlStatement(
-            'INSERT INTO %s.failures (tenant_id, failed_uuid, origin_uuid, queue, reason, retry_scope, recorded_at) VALUES (?, ?, ?, ?, ?, ?, pg_catalog.now()) ON CONFLICT DO NOTHING',
+            'INSERT INTO %s.failures (tenant_id, failed_uuid, origin_uuid, queue, reason, retry_scope, recorded_at) VALUES (?, ?, ?, ?, ?, ?, pg_catalog.now())
+                ON CONFLICT (tenant_id, failed_uuid) DO UPDATE SET queue = EXCLUDED.queue, reason = EXCLUDED.reason, retry_scope = EXCLUDED.retry_scope,
+                    recorded_at = EXCLUDED.recorded_at, retried_at = NULL
+                WHERE failures.completed_at IS NULL',
             [$tenantId, $driveQueueFailure->failedUuid, $driveQueueFailure->originUuid, $driveQueueFailure->queueName, $driveQueueFailure->reason, $driveQueueFailure->retryScope]
         );
     }
 
     /**
-     * The recorded failure of a failed row's uuid that may still be retried (`$isNamed`: the retry names the row);
-     * null when there is none, it was retried, or its scope needs a named retry.
+     * The recorded failure of a uuid that a retry may move back (`$isNamed`: the retry names the row); null when there
+     * is none, the uuid completed since, or its scope needs a named retry.
      */
     public function findRetryableFailure(string $failedUuid, bool $isNamed, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): ?DriveQueueFailure
     {
@@ -545,36 +555,38 @@ class DriveControlStoreService extends Service
         }
         $row = $this->getConnection()->fetchAssociative(
             $this->qualify('SELECT failed_uuid, origin_uuid, queue, reason, retry_scope FROM %s.failures
-                WHERE tenant_id = ? AND failed_uuid = ? AND retried_at IS NULL AND (retry_scope = ? OR ?)'),
+                WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL AND (retry_scope = ? OR ?)'),
             [$tenantId, $failedUuid, self::RETRY_SCOPE_ANY, $isNamed ? 'true' : 'false']
         );
         return $row === false ? null : DriveQueueFailure::create((string)$row['failed_uuid'], (string)$row['origin_uuid'], (string)$row['queue'], (string)$row['reason'], (string)$row['retry_scope']);
     }
 
     /**
-     * Consumes the one-time retry authorization of a failed row's uuid, atomically (one UPDATE … RETURNING): the
-     * failure it authorizes, or null when there is none, it was consumed already, or its scope needs a named retry.
+     * Uses the retry authorization of a uuid (idempotent: the first retry's time is kept, nothing is given back): the
+     * failure it authorizes, or null as {@see findRetryableFailure()}. A move that was interrupted or whose commit
+     * answer was lost leaves the row retryable or already in its queue; a second copy of the uuid is refused as
+     * REPLAYED once the first completes.
      */
-    public function consumeRetryAuthorization(string $failedUuid, bool $isNamed, string $retriedAsUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): ?DriveQueueFailure
+    public function useRetryAuthorization(string $failedUuid, bool $isNamed, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): ?DriveQueueFailure
     {
         if (!$this->isAvailable()) {
             throw DriveQueueControlException::withMessage('The control store is not available: no failed job can be retried');
         }
         $row = $this->getConnection()->fetchAssociative(
-            $this->qualify('UPDATE %s.failures SET retried_at = pg_catalog.now(), retried_as = ?
-                WHERE tenant_id = ? AND failed_uuid = ? AND retried_at IS NULL AND (retry_scope = ? OR ?)
+            $this->qualify('UPDATE %s.failures SET retried_at = COALESCE(retried_at, pg_catalog.now())
+                WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL AND (retry_scope = ? OR ?)
                 RETURNING failed_uuid, origin_uuid, queue, reason, retry_scope'),
-            [$retriedAsUuid, $tenantId, $failedUuid, self::RETRY_SCOPE_ANY, $isNamed ? 'true' : 'false']
+            [$tenantId, $failedUuid, self::RETRY_SCOPE_ANY, $isNamed ? 'true' : 'false']
         );
         return $row === false ? null : DriveQueueFailure::create((string)$row['failed_uuid'], (string)$row['origin_uuid'], (string)$row['queue'], (string)$row['reason'], (string)$row['retry_scope']);
     }
 
-    /** Gives back an authorization consumed for `$retriedAsUuid` whose move did not happen (the move rolled back) */
-    public function restoreRetryAuthorization(string $failedUuid, string $retriedAsUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
+    /** Whether a uuid is exempt from `queue.maxMessageAgeSeconds`: a recorded failure it has not completed since */
+    public function hasAgeExemption(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): bool
     {
-        $this->executeControlStatement(
-            'UPDATE %s.failures SET retried_at = NULL, retried_as = NULL WHERE tenant_id = ? AND failed_uuid = ? AND retried_as = ?',
-            [$tenantId, $failedUuid, $retriedAsUuid]
+        return $this->isAvailable() && (bool)$this->getConnection()->fetchOne(
+            $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.failures WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL)'),
+            [$tenantId, $messageUuid]
         );
     }
 
@@ -697,7 +709,7 @@ class DriveControlStoreService extends Service
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.replay_ledger WHERE recorded_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.deaths WHERE last_death_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.leases WHERE closed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
-        $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE retried_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE completed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.kills WHERE killed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         return $deletedRows;
     }
@@ -777,7 +789,7 @@ class DriveControlStoreService extends Service
                 retry_scope text NOT NULL,
                 recorded_at timestamptz NOT NULL,
                 retried_at timestamptz NULL,
-                retried_as uuid NULL,
+                completed_at timestamptz NULL,
                 PRIMARY KEY (tenant_id, failed_uuid)
             )',
             'CREATE TABLE IF NOT EXISTS %s.kills (
