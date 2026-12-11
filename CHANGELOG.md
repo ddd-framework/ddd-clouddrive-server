@@ -28,8 +28,9 @@ host steps below.
   fetch nothing. The control connection runs with `search_path` `pg_catalog, pg_temp` and names built-ins as
   `pg_catalog.*` (no overload another role planted runs as the control role). Shared credentials
   only in a stage of `controlStore.sharedCredentialsStages` (default dev, test, local; never `prod…`), with a warning.
-  Attach and completion of one message uuid are serialised (a copy never runs after its original); an ack or reject
-  records its outcome in the ledger **before** it deletes the row (a control store that fails there keeps the row:
+  Attach and completion of one message uuid are serialised (a copy never runs after its original; the replay ledger
+  is the only once-only guard); an ack records its uuid in the ledger **before** it deletes the row, a reject (a
+  failed job) writes no ledger entry and keeps its uuid in `drive_failed` (a control store that fails there keeps the row:
   at least once), and a row whose outcome was recorded but whose delete did not run is deleted when it comes back.
   **Fails closed:** without a reachable, trusted control store the consumers fetch nothing (logged every 10 minutes);
   the 1.0.3 delivery counter stays on as a second line. `app:drive:schema:apply` creates it with the control role,
@@ -51,10 +52,12 @@ host steps below.
   converts 1.0.x rows in place, `--returnLegacyRows` returns them to their queue for a rollback; rows a consumer holds
   are skipped. Without `--convertLegacyRows` an unsigned row is never signed.
 - feat(queue): `app:drive:queue:retry-failed --id <id>… | --all [--dryRun]` (`DriveQueueRetryFailed`) sends failed
-  drive jobs back to their queue as a new delivery (new uuid, same origin), only with a one-time authorization the
-  consumer recorded in the control store when it moved the row (`failures`, keyed by the failed uuid; the row's
-  header is never trusted), never a row a consumer refused (except `REPEATED_WORKER_DEATH` by `--id`, its deaths
-  forgotten). **Behaviour change:** `messenger:failed:retry` cannot run a
+  drive jobs back into their queue with exactly their signed bytes (same uuid, same MAC), only when the consumer that
+  moved the row recorded its failure in the control store (`failures`, keyed by the uuid, written from the bytes in
+  memory; the row's header is never trusted). The entry also exempts that uuid from `maxMessageAgeSeconds` until it
+  completes; the replay ledger still runs every uuid once, so a saved failed row put back, two retries or a lost
+  commit answer run the job once. Never a row a consumer refused (except `REPEATED_WORKER_DEATH` by `--id`, its
+  deaths forgotten). **Behaviour change:** `messenger:failed:retry` cannot run a
   drive job (no lease: the consumer refuses it and ends with exit 70, naming the new command).
 - feat(gateway): the web pod admits a call before it reads its body. nginx: limits per source and raw `Authorization`,
   411 for chunked bodies, 415 for form and multipart bodies, 413 above 1 MiB (64 MiB on the four PUT byte routes),

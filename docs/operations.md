@@ -525,8 +525,8 @@ delivery); the one exception is `REPEATED_WORKER_DEATH`, named with `app:drive:q
 
 **Control store** (schema `drive_control`, created by `app:drive:schema:apply`): `leases` (a consumer's claim on a
 fetched row, with its deadline; closed as ACKED, REJECTED, RELEASED, ACK_KILLED, DIED or ABANDONED), `deaths` (per
-`originUuid`), `replay_ledger` (every handled message uuid, kept `replayLedgerRetentionSeconds`), `kills` and
-`heartbeats` of the supervisors, `failures` (the retry authorizations of `drive_failed`, Failed jobs). About 335 bytes per message, some 48 MB a day at the measured rate; the maintenance
+`originUuid`), `replay_ledger` (every message uuid that completed, kept `replayLedgerRetentionSeconds`), `kills` and
+`heartbeats` of the supervisors, `failures` (the failed jobs of `drive_failed` by uuid, Failed jobs). About 335 bytes per message, some 48 MB a day at the measured rate; the maintenance
 loop reaps leases of dead consumers and prunes old rows. Its own connection with its own role (Control store role; 3 s
 connect timeout, statements end after 10 s; Timeouts), to the drive's database through the direct host unless
 `PLATFORM_DB_DRIVE_CONTROL_HOST` names another. The connection sets `search_path` to `pg_catalog, pg_temp` before any
@@ -547,12 +547,15 @@ original's ledger entry at its attach and is refused (`REPLAYED`). A signed job 
 class's (`DriveQueueJsonCodec::QUEUE_NAMES_BY_MESSAGE_CLASS`: `queue_name` is not under the MAC; a rendition moved into
 the ingest consumers would run outside the render pods' NetworkPolicy) is refused `DECODE_REFUSED`.
 
-**Outcome before delete.** An ack or reject first closes the lease and writes the uuid into the replay ledger (one
-transaction of the control store), then deletes the row. A control store that fails there throws: the row stays and
-comes back after `redeliver_timeout` (at least once: the open lease counts once as a death); a deleted row always has
-its ledger entry, so a saved copy of it is refused `REPLAYED`. A consumer that dies between the two leaves a row whose
-outcome is recorded: when it comes back it is deleted, not run again and not moved to `drive_failed`
-(`DriveControlStoreService::isRowOfCompletedLease()`).
+**Outcome before delete.** An ack first closes the lease and writes the uuid into the replay ledger (one transaction
+of the control store), then deletes the row; a reject closes the lease, writes **no** ledger entry (a failed job keeps
+its uuid in `drive_failed` and may run once more: Failed jobs), then deletes the row. A control store that fails there
+throws: the row stays and comes back after `redeliver_timeout` (at least once: the open lease counts once as a death);
+an acknowledged row always has its ledger entry, so a saved copy of it is refused `REPLAYED`. A consumer that dies
+between the two leaves a row whose ack is recorded: when it comes back it is deleted, not run again and not moved to
+`drive_failed` (`DriveControlStoreService::isRowOfCompletedLease()`). **The replay ledger is the only once-only guard**:
+a uuid enters it when it completes (an ack), and admission and completion of one uuid are serialised by a lock per
+uuid, so of any number of copies of one uuid exactly one completes and every later one is refused `REPLAYED`.
 
 **Control store role** (`DriveControlStoreService::findTrustBoundaryViolation()`). A holder of the application's
 database credentials must not be able to delete a ledger entry and insert a signed row again. So the store is reached
@@ -574,18 +577,33 @@ log once per process.
 
 **Failed jobs** (`app:drive:queue:retry-failed --id <id>… | --all [--dryRun]`, `DriveQueueRetryFailed`). Symfony's
 `messenger:failed:retry` cannot run a drive job: it hands the worker an envelope without a lease, so no replay, age or
-death check could run; the consumer refuses it and ends (exit 70, naming this command). The drive's command verifies
-the row's MAC and retries it only with an **authorization of the control store**: the consumer that moved a job to
-`drive_failed` records its failure there, keyed by the failed row's uuid (`failures`: a handler that failed its
-retries, the delivery limit; `REPEATED_WORKER_DEATH` for a retry naming it only), and the command consumes that
-authorization atomically, once (`DriveControlStoreService::consumeRetryAuthorization()`). The row's `X-Drive-Refusal`
-header is not under the MAC and is never read for this: a refused replay whose header was removed, a saved completed
-job inserted into `drive_failed`, a saved copy of a row retried before have no authorization and stay. A retried job
-goes to the queue the control store recorded as a new delivery (new uuid; same `originUuid`, whose deaths still
-count), move and delete in one transaction (a move that fails gives the authorization back); a consumer then runs it
-under a lease. A `REPEATED_WORKER_DEATH` job (`--id`, never `--all`) has its deaths forgotten (the operator's decision
-after a fix). A failure the control store could not record (it was away) leaves the row without an authorization:
-logged, never retried, exported by hand.
+death check could run; the consumer refuses it and ends (exit 70, naming this command).
+
+- **A failed job keeps its identity.** A job whose handler failed its retries, one past the delivery limit and one
+  quarantined as `REPEATED_WORKER_DEATH` go to `drive_failed` with the uuid that failed
+  (`DriveQueueSerializer::encodeKeepingIdentity()`, or the row moved as it is) and without a ledger entry: that uuid
+  may run once more. The consumer records the failure in the control store (`failures`, keyed by the uuid;
+  `DriveControlStoreService::recordFailure()`) from the bytes it encodes or the identity it decoded, in memory, never
+  from a re-read of the queue table.
+- **The retry puts back exactly the signed bytes**: same uuid, same MAC, no re-encode (only the unsigned
+  `X-Drive-Refusal` and delivery count headers go), to the queue the control store recorded, move and delete in one
+  transaction. The worker gets the job without its failure stamps (`DriveDoctrineTransport::FAILURE_STAMP_CLASSES`),
+  so a second failure goes to `drive_failed` again.
+- **What a `failures` entry grants**, until its uuid completes (the ack uses it up): the command moving the row (a row
+  without one is left: a refused replay, a saved completed job, a row a writer of the table put there; its
+  `X-Drive-Refusal` header is never read); an exemption from `queue.maxMessageAgeSeconds` for exactly that uuid
+  (`DriveControlStoreService::hasAgeExemption()`; a failed job keeps its send time); for `REPEATED_WORKER_DEATH`, only
+  to a retry naming it (`--id`, never `--all`), its deaths forgotten (the operator's decision after a fix). Using it
+  is idempotent (`DriveControlStoreService::useRetryAuthorization()`), nothing is given back.
+- **Why a writer of the queue table gains nothing.** Running stays once per uuid through the ledger, whoever moved the
+  row: a saved failed row put straight into the work queue runs once (before the retry: one of the two copies runs,
+  the other is `REPLAYED`; after it: `REPLAYED`); two retries, or a move whose commit answer was lost followed by a
+  second retry, leave two copies of one uuid, of which one runs; a retry interrupted before its move leaves the row in
+  `drive_failed`, still retryable. Substituting another signed row while a failure is recorded changes nothing: the
+  entry names the uuid the consumer moved, so the worst a substitution gains is an age exemption for a uuid that is
+  either in the ledger (refused `REPLAYED`) or has never run (it may run once).
+- A failure the control store could not record (it was away) leaves the row without an entry: logged, never retried,
+  exported by hand. Entries are pruned once their uuid completed (`replayLedgerRetentionSeconds`).
 
 **Supervisor** (`app:drive:queue:supervise <transport>`, `DriveQueueSupervise`): the container's main process. It
 starts `messenger:consume <transport>` as its child with a consumer id (`<host>:<transport>`, `--consumerId`), a scratch
