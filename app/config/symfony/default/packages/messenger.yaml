@@ -2,24 +2,34 @@
 # Valkey, no RabbitMQ. `drive-doctrine://` (DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory)
 # uses the connection of the domain code, so a job is enqueued in the same transaction as the change that dispatches
 # it, and never LISTEN/NOTIFY (`use_notify: false`: session state must not pass the transaction pooler).
+# Every drive transport uses the queue serializer (JSON of a flat schema, signed; never PHP serialization:
+# docs/operations.md › Job queue); DriveQueueCodecScanTest checks that each one names it.
 framework:
   messenger:
     failure_transport: drive_failed
+    serializer:
+      default_serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
     transports:
       sync: 'sync://'
       drive_ingest:
         dsn: 'drive-doctrine://default?queue_name=drive_ingest'
+        serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
         retry_strategy: { max_retries: 3, delay: 10000, multiplier: 3 }
       drive_ingest_bulk:
         dsn: 'drive-doctrine://default?queue_name=drive_ingest_bulk'
+        serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
         retry_strategy: { max_retries: 3, delay: 30000, multiplier: 3 }
       drive_render:
         dsn: 'drive-doctrine://default?queue_name=drive_render'
+        serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
         retry_strategy: { max_retries: 2, delay: 30000, multiplier: 3 }
       drive_transfer:
         dsn: 'drive-doctrine://default?queue_name=drive_transfer'
+        serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
         retry_strategy: { max_retries: 3, delay: 10000, multiplier: 3 }
-      drive_failed: 'drive-doctrine://default?queue_name=drive_failed'
+      drive_failed:
+        dsn: 'drive-doctrine://default?queue_name=drive_failed'
+        serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
     routing:
       DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage: drive_ingest
       DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage: drive_render

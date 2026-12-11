@@ -4,13 +4,23 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveMessageDeliveryLimitExceededException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
+use Doctrine\DBAL\Exception as DBALException;
+use Doctrine\DBAL\Exception\RetryableException;
 use Psr\Log\LogLevel;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
+use Symfony\Component\Messenger\Bridge\Doctrine\Transport\DoctrineReceivedStamp;
 use Symfony\Component\Messenger\Bridge\Doctrine\Transport\DoctrineTransport;
 use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Exception\TransportException;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
 use Symfony\Component\Messenger\Stamp\ErrorDetailsStamp;
 use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
@@ -20,16 +30,29 @@ use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
 use Throwable;
 
 /**
- * Symfony's Doctrine transport on a {@see DriveDoctrineConnection}: a received job carries its delivery count
- * ({@see DriveDeliveryCountStamp}), and a job delivered more often than `maxDeliveries` (its handler took the worker
- * down every time: out of memory, a segfault, a kill, none of which Messenger counts as a failed attempt) is never
- * handed out again: it goes to the failed queue as Messenger's failure transport would send it (`SentToFailureTransportStamp`
- * of its transport, the error in an `ErrorDetailsStamp`, so `messenger:failed:show` / `retry` work) and the issues log
- * gets an error. The failed queue itself is never checked (a retry from it starts a fresh row).
+ * Symfony's Doctrine transport on a {@see DriveDoctrineConnection}, with the queue control of 1.1.0
+ * (docs/operations.md › Job queue):
+ *
+ * - **Lease first.** Before a fetch the consumer claims a lease in the control store ({@see DriveControlStoreService});
+ *   the fetched row's uuid and origin are attached to it and the deadline moves to the handler's. Ack and reject close
+ *   it and write the uuid into the replay ledger.
+ * - **Size first, then MAC, then schema.** The connection refuses an oversized row in SQL; the serializer refuses a
+ *   row whose MAC does not verify or that leaves its flat schema. A refused row is moved RAW (body and MAC untouched)
+ *   to `drive_failed` with its reason in {@see DriveDoctrineConnection::REFUSAL_HEADER} — never deleted, never handed
+ *   to a worker — and the issues log gets an error.
+ * - **Replay and deaths.** A row whose uuid is in the ledger, or older than `queue.maxMessageAgeSeconds`, is REPLAYED;
+ *   a job (`originUuid`) that took a consumer down `queue.maxDeathsPerJob` times is REPEATED_WORKER_DEATH.
+ * - **Without the control store** (code before schema, store unreachable) the transport runs as 1.0.3: the delivery
+ *   counter of the row headers and `jobs.maxDeliveries` ({@see DriveDeliveryCountStamp}).
+ *
+ * Every received envelope carries a {@see DriveQueueReceiptStamp}. The failed queue is never checked: its rows are
+ * listed and retried by `messenger:failed:*`, and a refused row in it is listed as such, never deleted.
  */
 #[Exclude]
 class DriveDoctrineTransport extends DoctrineTransport
 {
+    protected ?DriveQueueSettings $driveQueueSettings = null;
+
     public function __construct(
         protected DriveDoctrineConnection $driveDoctrineConnection,
         protected SerializerInterface $driveSerializer,
@@ -46,17 +69,122 @@ class DriveDoctrineTransport extends DoctrineTransport
      */
     public function get(): iterable
     {
-        $envelopes = [];
-        foreach (parent::get() as $envelope) {
-            $messageId = (string)$envelope->last(TransportMessageIdStamp::class)?->getId();
-            $deliveryCount = $this->driveDoctrineConnection->takeDeliveryCountOfFetchedMessage($messageId);
-            if ($this->isDeliveryLimitExceeded($deliveryCount)) {
-                $this->moveToFailedQueue($envelope, $messageId, $deliveryCount);
-                continue;
-            }
-            $envelopes[] = $envelope->with(new DriveDeliveryCountStamp($deliveryCount));
+        $queueName = $this->driveDoctrineConnection->getQueueName();
+        $isFailedQueue = $queueName === $this->failedQueueName;
+        $driveQueueSettings = $this->getDriveQueueSettings();
+        $driveQueueConsumerService = $this->getDriveQueueConsumerService();
+        $driveQueueLease = $isFailedQueue ? null : $this->claimLease($driveQueueConsumerService, $queueName, $driveQueueSettings);
+        $driveQueueConsumerService->setCurrentLeaseId($driveQueueLease?->leaseId);
+        try {
+            $doctrineEnvelope = $this->driveDoctrineConnection->get($driveQueueSettings->maxRowBytes);
+        } catch (RetryableException) {
+            $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+            return [];
+        } catch (DBALException $dbalException) {
+            $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+            throw new TransportException($dbalException->getMessage(), 0, $dbalException);
         }
-        return $envelopes;
+        if ($doctrineEnvelope === null) {
+            $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+            return [];
+        }
+        $messageId = (string)$doctrineEnvelope['id'];
+        if (isset($doctrineEnvelope[DriveDoctrineConnection::OVERSIZED_ROW_KEY])) {
+            $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+            $this->logRefusedRow(
+                DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_OVERSIZED, $doctrineEnvelope[DriveDoctrineConnection::OVERSIZED_ROW_KEY] . ' bytes, never read'),
+                $messageId
+            );
+            return [];
+        }
+        $headers = is_array($doctrineEnvelope['headers'] ?? null) ? $doctrineEnvelope['headers'] : [];
+        try {
+            $envelope = $this->driveSerializer->decode(['body' => (string)($doctrineEnvelope['body'] ?? ''), 'headers' => $headers]);
+        } catch (DriveQueueRowRefusedException $driveQueueRowRefusedException) {
+            if (!$isFailedQueue) {
+                $this->refuseRow($messageId, $headers, $driveQueueRowRefusedException, $driveQueueLease);
+            }
+            return [];
+        }
+        $identity = $envelope->last(DriveMessageIdentityStamp::class);
+        $deliveryCount = $this->driveDoctrineConnection->takeDeliveryCountOfFetchedMessage($messageId);
+        if (!$isFailedQueue && $driveQueueLease !== null && $identity instanceof DriveMessageIdentityStamp) {
+            $refusal = $this->findControlRefusal($identity, $queueName, $driveQueueSettings);
+            if ($refusal === null) {
+                $isAttached = $this->getDriveControlStoreService()->attachMessageToLease(
+                    $driveQueueLease,
+                    $messageId,
+                    $identity->uuid,
+                    $identity->originUuid,
+                    $driveQueueSettings->getHandleDeadlineSeconds($queueName)
+                );
+                $refusal = $isAttached ? null : DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, 'another live lease holds ' . $identity->uuid);
+            }
+            if ($refusal !== null) {
+                if ($refusal->reasonCode === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH) {
+                    $this->getDriveControlStoreService()->recordInReplayLedger($identity->uuid, $refusal->reasonCode);
+                }
+                $this->refuseRow($messageId, $headers, $refusal, $driveQueueLease);
+                return [];
+            }
+        }
+        if (!$isFailedQueue && $this->isDeliveryLimitExceeded($deliveryCount)) {
+            // the 1.0.3 counter stays as a second line (it alone guards the queue without the control store)
+            $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+            $this->moveToFailedQueue($envelope, $messageId, $deliveryCount);
+            return [];
+        }
+        return [$envelope
+            ->withoutAll(TransportMessageIdStamp::class)
+            ->with(
+                new DoctrineReceivedStamp($messageId),
+                new TransportMessageIdStamp($messageId),
+                new DriveDeliveryCountStamp($deliveryCount),
+                new DriveQueueReceiptStamp(
+                    $queueName,
+                    $messageId,
+                    $driveQueueLease?->leaseId,
+                    $identity?->uuid ?? '',
+                    $identity?->originUuid ?? ''
+                )
+            )];
+    }
+
+    public function ack(Envelope $envelope): void
+    {
+        parent::ack($envelope);
+        $this->closeLeaseOfEnvelope($envelope, DriveQueueLease::OUTCOME_ACKED);
+    }
+
+    public function reject(Envelope $envelope): void
+    {
+        parent::reject($envelope);
+        $this->closeLeaseOfEnvelope($envelope, DriveQueueLease::OUTCOME_REJECTED);
+    }
+
+    /**
+     * The rows of this queue for `messenger:failed:show` / `retry`: a row that does not decode (a refused one, a 1.0.x
+     * one) is skipped and kept, never deleted (Symfony's receiver deletes an undecodable row).
+     *
+     * @return iterable<Envelope>
+     */
+    public function all(?int $limit = null): iterable
+    {
+        foreach ($this->driveDoctrineConnection->findRawRows($limit) as $row) {
+            $envelope = $this->decodeListedRow($row);
+            if ($envelope !== null) {
+                yield $envelope;
+            }
+        }
+    }
+
+    public function find(mixed $id): ?Envelope
+    {
+        if (!is_int($id) && !(is_string($id) && ctype_digit($id))) {
+            return null;
+        }
+        $rows = $this->driveDoctrineConnection->findRawRows(1, (string)$id);
+        return $rows !== [] ? $this->decodeListedRow($rows[0]) : null;
     }
 
     public function isDeliveryLimitExceeded(int $deliveryCount): bool
@@ -69,6 +197,104 @@ class DriveDoctrineTransport extends DoctrineTransport
     public function getMaxDeliveries(): int
     {
         return $this->maxDeliveries;
+    }
+
+    /**
+     * Why a decoded row must not be handled, by the control store: its uuid handled before or the row too old
+     * (REPLAYED), its job dead too often (REPEATED_WORKER_DEATH); null = handle it.
+     */
+    protected function findControlRefusal(DriveMessageIdentityStamp $identity, string $queueName, DriveQueueSettings $driveQueueSettings): ?DriveQueueRowRefusedException
+    {
+        if ($identity->sentAt < time() - $driveQueueSettings->maxMessageAgeSeconds) {
+            return DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, 'sent ' . (time() - $identity->sentAt) . ' s ago, older than queue.maxMessageAgeSeconds');
+        }
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        if ($driveControlStoreService->isReplayed($identity->uuid)) {
+            return DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, $identity->uuid . ' was handled before');
+        }
+        $deathCount = $driveControlStoreService->countDeaths($queueName, $identity->originUuid);
+        if ($deathCount >= $driveQueueSettings->maxDeathsPerJob) {
+            return DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH, "the job {$identity->originUuid} took a consumer down {$deathCount} times");
+        }
+        return null;
+    }
+
+    /**
+     * @param array<string, mixed> $headers
+     */
+    protected function refuseRow(string $messageId, array $headers, DriveQueueRowRefusedException $driveQueueRowRefusedException, ?DriveQueueLease $driveQueueLease): void
+    {
+        $this->driveDoctrineConnection->moveRawToFailedQueue($messageId, $headers, $driveQueueRowRefusedException->reasonCode);
+        $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+        $this->logRefusedRow($driveQueueRowRefusedException, $messageId);
+    }
+
+    protected function claimLease(DriveQueueConsumerService $driveQueueConsumerService, string $queueName, DriveQueueSettings $driveQueueSettings): ?DriveQueueLease
+    {
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        try {
+            if (!$driveControlStoreService->isAvailable()) {
+                return null;
+            }
+            $driveQueueConsumerService->recordPredecessorDeathsOnce($driveControlStoreService);
+            return $driveControlStoreService->claimLease($driveQueueConsumerService->getConsumerId(), $queueName, $driveQueueSettings->fetchDeadlineSeconds);
+        } catch (Throwable $throwable) {
+            // the store went away between the check and the claim: this fetch runs as 1.0.3 did
+            $driveControlStoreService->resetConnection();
+            $driveControlStoreService->forgetAvailability();
+            $this->logControlFailure('claiming a lease', $throwable);
+            return null;
+        }
+    }
+
+    protected function closeLeaseOfEnvelope(Envelope $envelope, string $outcome): void
+    {
+        $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
+        $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
+        if (!$driveQueueReceiptStamp instanceof DriveQueueReceiptStamp || $driveQueueReceiptStamp->leaseId === null) {
+            return;
+        }
+        try {
+            $this->getDriveControlStoreService()->closeLease(
+                $driveQueueReceiptStamp->leaseId,
+                $outcome,
+                $driveQueueReceiptStamp->messageUuid !== '' ? $driveQueueReceiptStamp->messageUuid : null
+            );
+        } catch (Throwable $throwable) {
+            // the row is acknowledged already; the open lease is closed by the next child (a death of a handled job,
+            // counted once) or reaped
+            $this->getDriveControlStoreService()->resetConnection();
+            $this->logControlFailure('closing a lease', $throwable);
+        }
+    }
+
+    protected function closeLeaseQuietly(?DriveQueueLease $driveQueueLease, string $outcome): void
+    {
+        $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
+        if ($driveQueueLease === null) {
+            return;
+        }
+        try {
+            $this->getDriveControlStoreService()->closeLease($driveQueueLease->leaseId, $outcome);
+        } catch (Throwable $throwable) {
+            $this->getDriveControlStoreService()->resetConnection();
+            $this->logControlFailure('closing a lease', $throwable);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $row a raw row with decoded headers
+     */
+    protected function decodeListedRow(array $row): ?Envelope
+    {
+        try {
+            $envelope = $this->driveSerializer->decode(['body' => (string)($row['body'] ?? ''), 'headers' => $row['headers']]);
+        } catch (DriveQueueRowRefusedException) {
+            return null;
+        }
+        return $envelope
+            ->withoutAll(TransportMessageIdStamp::class)
+            ->with(new DoctrineReceivedStamp((string)$row['id']), new TransportMessageIdStamp((string)$row['id']));
     }
 
     /**
@@ -93,25 +319,64 @@ class DriveDoctrineTransport extends DoctrineTransport
                 ErrorDetailsStamp::create($driveMessageDeliveryLimitExceededException)
             );
         $this->driveDoctrineConnection->moveToQueue($messageId, $this->driveSerializer->encode($failedEnvelope), $this->failedQueueName);
-        $this->logDeliveryLimitExceeded($driveMessageDeliveryLimitExceededException, $messageId);
+        $this->logIssue($driveMessageDeliveryLimitExceededException, [
+            'messageClass' => $driveMessageDeliveryLimitExceededException->messageClass,
+            'queue' => $driveMessageDeliveryLimitExceededException->queueName,
+            'messageId' => $messageId,
+            'deliveryCount' => $driveMessageDeliveryLimitExceededException->deliveryCount,
+            'maxDeliveries' => $this->maxDeliveries,
+        ]);
     }
 
-    protected function logDeliveryLimitExceeded(DriveMessageDeliveryLimitExceededException $driveMessageDeliveryLimitExceededException, string $messageId): void
+    protected function logRefusedRow(DriveQueueRowRefusedException $driveQueueRowRefusedException, string $messageId): void
+    {
+        $this->logIssue($driveQueueRowRefusedException, [
+            'reasonCode' => $driveQueueRowRefusedException->reasonCode,
+            'queue' => $this->driveDoctrineConnection->getQueueName(),
+            'messageId' => $messageId,
+        ]);
+    }
+
+    protected function logControlFailure(string $operation, Throwable $throwable): void
+    {
+        $this->logIssue(DriveQueueControlException::withMessage(sprintf('The control store failed while %s (%s: %s); the job continues', $operation, $throwable::class, $throwable->getMessage())), [
+            'queue' => $this->driveDoctrineConnection->getQueueName(),
+        ]);
+    }
+
+    /**
+     * @param array<string, int|string|null> $context
+     */
+    protected function logIssue(Throwable $throwable, array $context): void
     {
         try {
             /** @var IssuesLogService $issuesLogService */
             $issuesLogService = DDDService::instance()->getService(IssuesLogService::class);
-            $issuesLogService->logThrowable($driveMessageDeliveryLimitExceededException, LogLevel::ERROR, [
-                'messageClass' => $driveMessageDeliveryLimitExceededException->messageClass,
-                'queue' => $driveMessageDeliveryLimitExceededException->queueName,
+            $issuesLogService->logThrowable($throwable, LogLevel::ERROR, $context + [
                 'transport' => $this->transportName,
-                'messageId' => $messageId,
-                'deliveryCount' => $driveMessageDeliveryLimitExceededException->deliveryCount,
-                'maxDeliveries' => $this->maxDeliveries,
                 'failedQueue' => $this->failedQueueName,
-            ]);
+            ], false, IssuesLogService::LOG_MESSAGE_SECTION_MESSENGER);
         } catch (Throwable) {
-            // the job is already in the failed queue; a log that cannot be written never takes the worker down
+            // the row is where it belongs already; a log that cannot be written never takes the worker down
         }
+    }
+
+    protected function getDriveQueueSettings(): DriveQueueSettings
+    {
+        return $this->driveQueueSettings ??= DriveQueueSettings::fromConfig();
+    }
+
+    protected function getDriveControlStoreService(): DriveControlStoreService
+    {
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        return $driveControlStoreService;
+    }
+
+    protected function getDriveQueueConsumerService(): DriveQueueConsumerService
+    {
+        /** @var DriveQueueConsumerService $driveQueueConsumerService */
+        $driveQueueConsumerService = DDDService::instance()->getService(DriveQueueConsumerService::class);
+        return $driveQueueConsumerService;
     }
 }

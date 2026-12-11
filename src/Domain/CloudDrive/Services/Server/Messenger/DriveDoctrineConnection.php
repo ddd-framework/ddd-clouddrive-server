@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DateTimeImmutable;
+use Doctrine\DBAL\Types\Types;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 use Symfony\Component\Messenger\Bridge\Doctrine\Transport\Connection;
 use Throwable;
 
 /**
- * Symfony's Doctrine connection of the drive's queue, with a delivery counter per queue row: every fetch writes the
+ * Symfony's Doctrine connection of the drive's queue: a size-first fetch under `FOR UPDATE SKIP LOCKED` ({@see get()})
+ * and a delivery counter per queue row: every fetch writes the
  * row's count + 1 into its headers (`X-Drive-Delivery-Count`) in the same transaction that marks it delivered, so a
  * delivery is counted before its handler runs, also when the handler then takes the worker down (out of memory, a
  * segfault) and the row comes back after `redeliver_timeout`. No schema change: the headers column holds JSON, and a
@@ -23,30 +26,64 @@ class DriveDoctrineConnection extends Connection
     /** @var array<string, int> The delivery count of the rows this connection fetched, by row id */
     protected array $deliveryCountsByMessageId = [];
 
+    /** The header a refused row carries in `drive_failed` (its reason code); not covered by the queue MAC */
+    public const string REFUSAL_HEADER = 'X-Drive-Refusal';
+
+    /** The key of a fetched row that was refused for its size before it was read (the transport logs it) */
+    public const string OVERSIZED_ROW_KEY = 'driveOversizedRowBytes';
+
     /**
-     * The next available row, counted: its headers carry the new delivery count.
+     * The next available row, size first (docs/operations.md › Job queue): the row is locked with
+     * `FOR UPDATE SKIP LOCKED` (two consumers never wait on one row) and its size is read in SQL; a row above
+     * `$maxRowBytes` is moved raw to `drive_failed` without its body or headers reaching PHP and comes back as
+     * `['id' => …, OVERSIZED_ROW_KEY => bytes]`. Any other row is marked delivered and counted (its headers carry the
+     * new delivery count, the 1.0.3 counter that guards the queue while the control store is missing) in the same
+     * transaction.
      *
      * @return array<string, mixed>|null
      * @throws Throwable
      */
-    public function get(): ?array
+    public function get(int $maxRowBytes = DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES): ?array
     {
-        // the parent's own transaction nests into this one: fetch, delivered_at and the count commit together
+        $tableName = $this->configuration['table_name'];
+        $now = new DateTimeImmutable('UTC');
         $this->driverConnection->beginTransaction();
         try {
-            $doctrineEnvelope = parent::get();
-            if ($doctrineEnvelope !== null) {
-                $headers = is_array($doctrineEnvelope['headers'] ?? null) ? $doctrineEnvelope['headers'] : [];
-                $deliveryCount = static::findDeliveryCountInHeaders($headers) + 1;
-                $headers[self::DELIVERY_COUNT_HEADER] = (string)$deliveryCount;
-                $this->driverConnection->executeStatement(
-                    sprintf('UPDATE %s SET headers = ? WHERE id = ?', $this->configuration['table_name']),
-                    [json_encode($headers, JSON_THROW_ON_ERROR), $doctrineEnvelope['id']]
-                );
-                $doctrineEnvelope['headers'] = $headers;
-                $this->deliveryCountsByMessageId[(string)$doctrineEnvelope['id']] = $deliveryCount;
+            $candidateRow = $this->driverConnection->fetchAssociative(
+                sprintf('SELECT m.id, octet_length(m.body) + octet_length(m.headers) AS row_bytes FROM %s m
+                    WHERE m.queue_name = ? AND (m.delivered_at IS NULL OR m.delivered_at < ?) AND m.available_at <= ?
+                    ORDER BY m.available_at ASC, m.id ASC LIMIT 1 FOR UPDATE SKIP LOCKED', $tableName),
+                [$this->configuration['queue_name'], $now->modify(sprintf('-%d seconds', $this->configuration['redeliver_timeout'])), $now],
+                [Types::STRING, Types::DATETIME_IMMUTABLE, Types::DATETIME_IMMUTABLE]
+            );
+            if ($candidateRow === false) {
+                $this->driverConnection->commit();
+                return null;
             }
+            $messageId = (string)$candidateRow['id'];
+            $rowBytes = (int)$candidateRow['row_bytes'];
+            if ($rowBytes > $maxRowBytes && $this->getQueueName() !== DriveDoctrineTransportFactory::FAILED_QUEUE_NAME) {
+                $this->driverConnection->executeStatement(
+                    sprintf('UPDATE %s SET queue_name = ?, delivered_at = NULL, available_at = ? WHERE id = ?', $tableName),
+                    [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME, $now, $messageId],
+                    [Types::STRING, Types::DATETIME_IMMUTABLE, Types::STRING]
+                );
+                $this->driverConnection->commit();
+                return ['id' => $messageId, self::OVERSIZED_ROW_KEY => $rowBytes];
+            }
+            $doctrineEnvelope = $this->driverConnection->fetchAssociative(sprintf('SELECT * FROM %s WHERE id = ?', $tableName), [$messageId]);
+            $headers = is_string($doctrineEnvelope['headers'] ?? null) ? json_decode($doctrineEnvelope['headers'], true, 4) : null;
+            $headers = is_array($headers) ? $headers : [];
+            $deliveryCount = static::findDeliveryCountInHeaders($headers) + 1;
+            $headers[self::DELIVERY_COUNT_HEADER] = (string)$deliveryCount;
+            $this->driverConnection->executeStatement(
+                sprintf('UPDATE %s SET delivered_at = ?, headers = ? WHERE id = ?', $tableName),
+                [$now, json_encode($headers, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), $messageId],
+                [Types::DATETIME_IMMUTABLE, Types::STRING, Types::STRING]
+            );
             $this->driverConnection->commit();
+            $doctrineEnvelope['headers'] = $headers;
+            $this->deliveryCountsByMessageId[$messageId] = $deliveryCount;
             return $doctrineEnvelope;
         } catch (Throwable $throwable) {
             if ($this->driverConnection->isTransactionActive()) {
@@ -54,6 +91,47 @@ class DriveDoctrineConnection extends Connection
             }
             throw $throwable;
         }
+    }
+
+    /**
+     * Moves a received row raw (its body and MAC untouched) to `drive_failed` with its refusal reason in
+     * {@see REFUSAL_HEADER}; it is never handed to a worker again (docs/operations.md › Job queue).
+     *
+     * @param array<string, mixed> $headers the row's headers as read
+     */
+    public function moveRawToFailedQueue(string $messageId, array $headers, string $reasonCode): void
+    {
+        $headers[self::REFUSAL_HEADER] = $reasonCode;
+        unset($headers[self::DELIVERY_COUNT_HEADER]);
+        $this->driverConnection->executeStatement(
+            sprintf('UPDATE %s SET queue_name = ?, delivered_at = NULL, available_at = ?, headers = ? WHERE id = ?', $this->configuration['table_name']),
+            [DriveDoctrineTransportFactory::FAILED_QUEUE_NAME, new DateTimeImmutable('UTC'), json_encode($headers, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), $messageId],
+            [Types::STRING, Types::DATETIME_IMMUTABLE, Types::STRING, Types::STRING]
+        );
+    }
+
+    /**
+     * Rows of this queue with their headers decoded, never their bodies decoded (the listing of `messenger:failed:*`;
+     * a refused row is listed by the transport, not deleted).
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function findRawRows(?int $limit = null, ?string $messageId = null): array
+    {
+        $sql = sprintf('SELECT * FROM %s WHERE queue_name = ?', $this->configuration['table_name']);
+        $parameters = [$this->configuration['queue_name']];
+        if ($messageId !== null) {
+            $sql .= ' AND id = ?';
+            $parameters[] = $messageId;
+        }
+        $sql .= ' ORDER BY available_at ASC, id ASC' . ($limit !== null ? ' LIMIT ' . max(1, $limit) : '');
+        $rows = [];
+        foreach ($this->driverConnection->fetchAllAssociative($sql, $parameters) as $row) {
+            $headers = is_string($row['headers'] ?? null) ? json_decode($row['headers'], true, 4) : null;
+            $row['headers'] = is_array($headers) ? $headers : [];
+            $rows[] = $row;
+        }
+        return $rows;
     }
 
     /**

@@ -68,6 +68,42 @@ return [
     'jobs' => [
         'maxDeliveries' => 5,
     ],
+    // the job queue's codec and control (docs/operations.md › Job queue). Rows are JSON of a flat schema, signed with a
+    // key derived from CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS; a row above maxRowBytes (body + headers) is never read
+    // into PHP (OVERSIZED), a row older than maxMessageAgeSeconds is refused (REPLAYED), the replay ledger keeps
+    // uuids replayLedgerRetentionSeconds (longer than maxMessageAgeSeconds). Deadlines of a supervised consumer
+    // (app:drive:queue:supervise): fetch and ack fetchDeadlineSeconds / ackDeadlineSeconds, a handler
+    // handleDeadlineSeconds of its queue (other queues: defaultHandleDeadlineSeconds); a lease past its deadline +
+    // leaseGraceSeconds whose consumer has no heartbeat younger than heartbeatStaleSeconds is reaped by
+    // app:drive:maintain. maxDeathsPerJob deaths of one job (originUuid) move it to drive_failed (REPEATED_WORKER_DEATH).
+    'queue' => [
+        'maxRowBytes' => 65536,
+        'maxMessageAgeSeconds' => 7 * 86400,
+        'replayLedgerRetentionSeconds' => 8 * 86400,
+        'fetchDeadlineSeconds' => 10,
+        'ackDeadlineSeconds' => 10,
+        'handleDeadlineSeconds' => [
+            'drive_ingest' => 900,
+            'drive_ingest_bulk' => 1800,
+            'drive_render' => 300,
+            'drive_transfer' => 1800,
+        ],
+        'defaultHandleDeadlineSeconds' => 900,
+        'leaseGraceSeconds' => 60,
+        'heartbeatSeconds' => 5,
+        'heartbeatStaleSeconds' => 30,
+        'maxDeathsPerJob' => 3,
+        // a supervisor restarts its consumer after 1 s, doubling per quick death up to restartBackoffMaxSeconds; a
+        // child that ran restartBackoffResetSeconds resets it
+        'restartBackoffMaxSeconds' => 60,
+        'restartBackoffResetSeconds' => 600,
+    ],
+    // the control store of the job queue (leases, deaths, replay ledger, kills, heartbeats): a schema of the service's
+    // database (reached through PLATFORM_DB_DEFAULT_DIRECT_*), or its own database when PLATFORM_DB_DRIVE_CONTROL_HOST
+    // is set (recommended: a role the application role is not). Created by app:drive:schema:apply.
+    'controlStore' => [
+        'schema' => 'drive_control',
+    ],
     // the malware scanner of the ingest, by name (DriveMalwareScanner::getScannerName(), or its class): 'clamscan'
     // (the module's, a process per file, settings below), 'clamd' (the module's, a running clamd, streamed; block
     // `clamd`) or a host's own scanner. Fails closed: an unknown or empty name, a scanner that

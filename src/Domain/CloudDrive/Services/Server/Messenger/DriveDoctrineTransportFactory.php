@@ -18,6 +18,7 @@ use Symfony\Component\Messenger\Transport\TransportInterface;
  * transaction pooling does not carry); the table `messenger_messages` is created by `app:drive:schema:apply`
  * (`auto_setup` off: the application role creates no table at run time).
  *
+ * Rows are written and read by {@see DriveQueueSerializer} only, whatever serializer the configuration passes.
  * Every fetch counts the row's deliveries ({@see DriveDoctrineConnection}); a job delivered more than
  * `CloudDrive.Server.settings.jobs.maxDeliveries` times goes to the failed queue ({@see DriveDoctrineTransport};
  * docs/operations.md › Poison messages).
@@ -42,9 +43,12 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
     public function createTransport(#[\SensitiveParameter] string $dsn, array $options, SerializerInterface $serializer): TransportInterface
     {
         $driveDoctrineConnection = static::createConnection($dsn, $options);
+        // always the queue serializer: Symfony decorates every transport serializer of the container with its own
+        // SigningSerializer as soon as one handler of the application signs (kernel.secret); the drive's queue is
+        // signed with its own key and never travels in another format (docs/operations.md › Job queue)
         return new DriveDoctrineTransport(
             $driveDoctrineConnection,
-            $serializer,
+            $serializer instanceof DriveQueueSerializer ? $serializer : new DriveQueueSerializer(),
             static::findMaxDeliveries(),
             static::FAILED_QUEUE_NAME,
             (string)($options['transport_name'] ?? $driveDoctrineConnection->getQueueName())

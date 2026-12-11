@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\MessageHandlers;
 
 use DDD\Domain\Base\Entities\MessageHandlers\AppMessage;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueField;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSchema;
 
 /**
  * The conversion of one version's Office content to its PDF rendition in a worker
@@ -14,7 +16,7 @@ use DDD\Domain\Base\Entities\MessageHandlers\AppMessage;
  * ({@see \DDD\Domain\CloudDrive\Services\DriveOfficeRenditionsService::isRenditionMessageRoutedToWorker()}); routed
  * nowhere, only a console command handles it in-process.
  */
-class DriveOfficeRenditionMessage extends AppMessage
+class DriveOfficeRenditionMessage extends AppMessage implements DriveQueueMessageInterface
 {
     use DriveJobContextTrait;
 
@@ -43,5 +45,15 @@ class DriveOfficeRenditionMessage extends AppMessage
         $message->driveBlobId = $driveBlobId;
         $message->fileName = $fileName;
         return $message;
+    }
+
+    public static function getQueueSchema(): DriveQueueSchema
+    {
+        return DriveQueueSchema::forDriveJob(
+            static::class,
+            DriveQueueField::int('driveFileVersionId', true),
+            DriveQueueField::int('driveBlobId', true),
+            DriveQueueField::string('fileName', DriveQueueSchema::PATH_MAX_LENGTH, true)
+        );
     }
 }

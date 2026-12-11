@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Support;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Common\Services\EntityModelGeneratorService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
@@ -46,7 +48,31 @@ class ServerTestDatabaseSchema
             $connection->executeStatement($sql);
         }
         DriveDoctrineTransportFactory::createConnection('drive-doctrine://default?queue_name=default')->setup();
+        static::recreateControlStore();
         static::$isCreated = true;
+    }
+
+    /** Drops and creates the job queue's control store (its own schema; app:drive:schema:apply creates it) */
+    public static function recreateControlStore(): void
+    {
+        $driveControlStoreService = static::getDriveControlStoreService();
+        $driveControlStoreService->getConnection()->executeStatement('DROP SCHEMA IF EXISTS "' . $driveControlStoreService->getSchemaName() . '" CASCADE');
+        $driveControlStoreService->applySchema();
+    }
+
+    /** Drops the control store: the queue runs as 1.0.3 did (code before schema) */
+    public static function dropControlStore(): void
+    {
+        $driveControlStoreService = static::getDriveControlStoreService();
+        $driveControlStoreService->getConnection()->executeStatement('DROP SCHEMA IF EXISTS "' . $driveControlStoreService->getSchemaName() . '" CASCADE');
+        $driveControlStoreService->forgetAvailability();
+    }
+
+    public static function getDriveControlStoreService(): DriveControlStoreService
+    {
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        return $driveControlStoreService;
     }
 
     /** @return string[] */
@@ -65,6 +91,15 @@ class ServerTestDatabaseSchema
         $quotedTableNames = array_map(static fn(string $tableName): string => $sqlDialect->quote($tableName), static::$tableNames);
         if ($quotedTableNames !== []) {
             $connection->executeStatement('TRUNCATE TABLE ' . implode(', ', $quotedTableNames) . ' RESTART IDENTITY CASCADE');
+        }
+        $driveControlStoreService = static::getDriveControlStoreService();
+        $driveControlStoreService->forgetAvailability();
+        if ($driveControlStoreService->isAvailable()) {
+            $controlSchema = '"' . $driveControlStoreService->getSchemaName() . '"';
+            $driveControlStoreService->getConnection()->executeStatement('TRUNCATE TABLE ' . implode(', ', array_map(
+                static fn(string $controlTableName): string => $controlSchema . '.' . $controlTableName,
+                DriveControlStoreService::TABLE_NAMES
+            )));
         }
     }
 }

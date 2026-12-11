@@ -26,7 +26,7 @@ use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
-use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
 use Symfony\Component\Process\Process;
 
 /**
@@ -457,7 +457,7 @@ class SystemFoldersTest extends ServerApiTestCase
             [DriveIngestVersionHandler::TRANSPORT, DriveIngestVersionHandler::BULK_TRANSPORT]
         );
         foreach ($rows as $row) {
-            $envelope = (new PhpSerializer())->decode(['body' => $row['body'], 'headers' => json_decode((string)$row['headers'], true) ?? []]);
+            $envelope = (new DriveQueueSerializer())->decode(['body' => $row['body'], 'headers' => json_decode((string)$row['headers'], true) ?? []]);
             $message = $envelope->getMessage();
             if ($message instanceof DriveIngestVersionMessage && $message->driveFileVersionId === $driveFileVersionId) {
                 return $message;

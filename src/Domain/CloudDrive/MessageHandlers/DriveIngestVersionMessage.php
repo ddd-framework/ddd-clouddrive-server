@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\MessageHandlers;
 
 use DDD\Domain\Base\Entities\MessageHandlers\AppMessage;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueField;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSchema;
 use DDD\Infrastructure\Libs\Config;
 use Symfony\Component\Messenger\Stamp\StampInterface;
 use Symfony\Component\Messenger\Stamp\TransportNamesStamp;
@@ -18,7 +20,7 @@ use Symfony\Component\Messenger\Stamp\TransportNamesStamp;
  * `CloudDrive.Server.settings.bulkIngestTransport` is true: the host defines that transport and gives it its own consumer, so
  * a person's upload never waits behind them. Off (the default), every ingest takes the routing of the message class.
  */
-class DriveIngestVersionMessage extends AppMessage
+class DriveIngestVersionMessage extends AppMessage implements DriveQueueMessageInterface
 {
     use DriveJobContextTrait;
 
@@ -69,5 +71,16 @@ class DriveIngestVersionMessage extends AppMessage
     public static function findBulkTransportName(): ?string
     {
         return Config::get('CloudDrive.Server.settings.bulkIngestTransport') === true ? DriveIngestVersionHandler::BULK_TRANSPORT : null;
+    }
+
+    public static function getQueueSchema(): DriveQueueSchema
+    {
+        return DriveQueueSchema::forDriveJob(
+            static::class,
+            DriveQueueField::int('driveFileVersionId', true),
+            DriveQueueField::bool('isScanned'),
+            DriveQueueField::string('workingCopyKey', DriveQueueSchema::NAME_MAX_LENGTH, true),
+            DriveQueueField::bool('isBulk')
+        );
     }
 }

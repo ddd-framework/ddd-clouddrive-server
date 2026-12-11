@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEventPayload;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlobs;
@@ -109,10 +110,42 @@ class DriveMaintenanceService extends Service
                 ...$this->purgeAccessEventsBeyondRetention($isDryRun),
                 ...$this->deleteExpiredOperationsAndContexts($isDryRun),
                 ...$this->reportStalePreparedTransfers(),
+                ...$this->reapQueueLeasesAndPruneControlStore($isDryRun),
             ];
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }
+    }
+
+    /**
+     * The job queue's control store (docs/operations.md › Job queue): leases past their deadline + `queue.leaseGraceSeconds`
+     * whose consumer has no fresh heartbeat (its pod is gone) are recorded as deaths of their job (or abandoned, without
+     * a job); ledger entries, death counters, closed leases and kill records older than
+     * `queue.replayLedgerRetentionSeconds` are deleted. Nothing while the control store is not available.
+     *
+     * @return string[]
+     */
+    public function reapQueueLeasesAndPruneControlStore(bool $isDryRun): array
+    {
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        if (!$driveControlStoreService->isAvailable()) {
+            return ['job queue control store: not available (run app:drive:schema:apply); the queue runs with the delivery counter of 1.0.3'];
+        }
+        if ($isDryRun) {
+            return ['job queue control store: abandoned leases reaped and old records pruned on a real run'];
+        }
+        $driveQueueSettings = DriveQueueSettings::fromConfig();
+        $resultLines = [];
+        $reapedLeaseCount = $driveControlStoreService->reapAbandonedLeases($driveQueueSettings->leaseGraceSeconds, $driveQueueSettings->heartbeatStaleSeconds);
+        if ($reapedLeaseCount > 0) {
+            $resultLines[] = sprintf('job queue: %d leases of gone consumers reaped', $reapedLeaseCount);
+        }
+        $prunedRecordCount = $driveControlStoreService->pruneOldRecords($driveQueueSettings->replayLedgerRetentionSeconds);
+        if ($prunedRecordCount > 0) {
+            $resultLines[] = sprintf('job queue: %d control records past their retention deleted', $prunedRecordCount);
+        }
+        return $resultLines;
     }
 
     /**

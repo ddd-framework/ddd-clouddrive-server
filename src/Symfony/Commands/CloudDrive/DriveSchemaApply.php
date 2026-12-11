@@ -12,6 +12,7 @@ use DDD\Domain\Base\Repo\DB\Dialect\SqlDialect;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Repo\DB\Database\Diff\DBTableDiff;
 use DDD\Domain\Common\Services\DatabaseSchemaDiffService;
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
 use Doctrine\DBAL\ArrayParameterType;
@@ -31,7 +32,8 @@ use Throwable;
  * statements, idempotent); the diff of the entity-derived schema against the live one (Core's schema diff; the three
  * `DriveExternal*` tables are left out by `Base.Repo.database.excludedTables`), applied when it only adds or changes —
  * a diff that drops a table or a column stops the job unless `--allowDestructive` (columns only unreleased builds
- * created are dropped before the diff: {@see WITHDRAWN_DEVELOPMENT_COLUMNS}); the Messenger table of the jobs.
+ * created are dropped before the diff: {@see WITHDRAWN_DEVELOPMENT_COLUMNS}); the Messenger table of the jobs; the
+ * control store of the job queue ({@see DriveControlStoreService::buildSchemaStatements()}, additive, idempotent).
  * `--dryRun` prints the statements only: it runs the ensure statements and the diff inside one transaction that it
  * rolls back (PostgreSQL DDL is transactional), so on an empty database the diff sees the collation and functions it
  * would get, and nothing stays behind.
@@ -249,6 +251,18 @@ class DriveSchemaApply extends Command
             } else {
                 $messengerConnection->setup();
                 $symfonyStyle->text('Messenger table ' . DriveDoctrineTransportFactory::TABLE_NAME . ' ready.');
+            }
+
+            /** @var DriveControlStoreService $driveControlStoreService */
+            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+            if ($isDryRun) {
+                $output->writeln('-- the control store of the job queue (schema ' . $driveControlStoreService->getSchemaName() . ($driveControlStoreService->hasOwnDatabase() ? ', its own database' : '') . ')');
+                foreach ($driveControlStoreService->buildSchemaStatements() as $controlStoreStatement) {
+                    $output->writeln(preg_replace('/\s+/', ' ', $controlStoreStatement) . ';');
+                }
+            } else {
+                $driveControlStoreService->applySchema();
+                $symfonyStyle->text('Control store ' . $driveControlStoreService->getSchemaName() . ' ready.');
             }
         } catch (Throwable $throwable) {
             $symfonyStyle->error($throwable::class . ': ' . $throwable->getMessage());

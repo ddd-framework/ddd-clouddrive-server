@@ -43,6 +43,12 @@ class DriveContentTokensService extends Service
     /** @var string A prepared ZIP archive (E6/E7): names only the archive row, never a list of files */
     public const string KIND_ARCHIVE = 'archive';
 
+    /**
+     * @var string The job queue's MAC key (docs/operations.md › Job queue): derived from the same secrets, so a
+     * rotation of `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` rotates it too (`app:drive:queue:resign` re-signs the rows)
+     */
+    public const string KIND_QUEUE = 'queue';
+
     /** Context of the key derivation: `<prefix>:<kind>` */
     public const string KEY_CONTEXT_PREFIX = 'ddd-clouddrive-server-token-v1';
 
@@ -264,6 +270,17 @@ class DriveContentTokensService extends Service
     public static function getCallerHostId(): ?string
     {
         return DriveCallContextService::instance()->getClaims()->hostId;
+    }
+
+    /**
+     * The MAC keys of the job queue ({@see KIND_QUEUE}), one per listed secret, the signing one first.
+     *
+     * @return string[]
+     * @throws InternalErrorException without a secret, or with one shorter than {@see MIN_SECRET_BYTES}
+     */
+    public function getQueueSigningKeys(): array
+    {
+        return $this->getSigningKeys(self::KIND_QUEUE);
     }
 
     /**
