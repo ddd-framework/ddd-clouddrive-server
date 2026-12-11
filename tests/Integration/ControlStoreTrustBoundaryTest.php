@@ -14,6 +14,12 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use DDD\Tests\CloudDriveServer\Support\RecordingIssuesDriveControlStoreService;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueCheckControlStore;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
+use RuntimeException;
 
 /**
  * The control store's trust boundary (docs/operations.md › Job queue › Control store role) on the test PostgreSQL: the
@@ -55,6 +61,9 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
     protected function tearDown(): void
     {
         $this->restoreEnvironment();
+        // a readiness check reconnects the shared service with the test's credentials: back to the suite's
+        ServerTestDatabaseSchema::getDriveControlStoreService()->resetConnection();
+        ServerTestDatabaseSchema::getDriveControlStoreService()->forgetAvailability();
         Config::resetSettingOverridesForTest();
         ServerTestEnvironment::overrideSettings();
         Config::setStage(ServerTestEnvironment::STAGE);
@@ -93,6 +102,61 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         if (!(bool)$superuserConnection->fetchOne('SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?)', [$roleName])) {
             $superuserConnection->executeStatement("CREATE ROLE {$roleName} {$roleOptions}");
         }
+    }
+
+    /**
+     * A rotated password (the pod still holds the old one) is its own reason: CONTROL_STORE_AUTH_FAILED in the issues
+     * log (logged once per reason and interval), the readiness check exits 1 with it; an unreachable server is
+     * CONTROL_STORE_UNREACHABLE. Directly and through the pooler.
+     */
+    public function testARefusedLoginIsReportedAsAuthFailedAndAnUnreachableServerAsUnreachable(): void
+    {
+        ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection()->executeStatement("ALTER ROLE {$this->applicationRoleName} NOSUPERUSER");
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
+            DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
+        ]);
+        (new DriveControlStoreService())->applySchema();
+        $this->setEnvironment([DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'the-password-before-the-rotation']);
+        $recordingIssuesDriveControlStoreService = new RecordingIssuesDriveControlStoreService();
+        $this->assertFalse($recordingIssuesDriveControlStoreService->isAvailable(), 'fail closed');
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_AUTH_FAILED, $recordingIssuesDriveControlStoreService->getUnavailableReasonCode());
+        $recordingIssuesDriveControlStoreService->forgetAvailability();
+        $this->assertFalse($recordingIssuesDriveControlStoreService->isAvailable());
+        $this->assertCount(1, $recordingIssuesDriveControlStoreService->writtenUnavailableIssues, 'the same reason again within the interval is not logged again');
+        $writtenIssue = $recordingIssuesDriveControlStoreService->writtenUnavailableIssues[0];
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_AUTH_FAILED, $writtenIssue->getIssuesGroupDiscriminator());
+        $this->assertStringStartsWith('The control store of the job queue is not available: the consumers fetch nothing until it is back (CONTROL_STORE_AUTH_FAILED: ', $writtenIssue->getMessage());
+
+        $commandTester = new CommandTester(new DriveQueueCheckControlStore());
+        $this->assertSame(Command::FAILURE, $commandTester->execute([]));
+        $this->assertStringStartsWith('CONTROL_STORE_AUTH_FAILED: ', $commandTester->getDisplay());
+
+        // another reason is logged at once
+        $this->setEnvironment([DriveControlStoreService::ENV_PREFIX . 'HOST' => '127.0.0.1', DriveControlStoreService::ENV_PREFIX . 'PORT' => '1']);
+        $recordingIssuesDriveControlStoreService->resetConnection();
+        $recordingIssuesDriveControlStoreService->forgetAvailability();
+        $this->assertFalse($recordingIssuesDriveControlStoreService->isAvailable());
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_UNREACHABLE, $recordingIssuesDriveControlStoreService->getUnavailableReasonCode());
+        $this->assertCount(2, $recordingIssuesDriveControlStoreService->writtenUnavailableIssues);
+
+        // the secret of the pod is right again (a restart after the rotation): available, the check exits 0
+        unset($_ENV[DriveControlStoreService::ENV_PREFIX . 'HOST'], $_SERVER[DriveControlStoreService::ENV_PREFIX . 'HOST'], $_ENV[DriveControlStoreService::ENV_PREFIX . 'PORT'], $_SERVER[DriveControlStoreService::ENV_PREFIX . 'PORT']);
+        $this->setEnvironment([DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test']);
+        $this->setEnvironment(['PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName, 'PLATFORM_DB_DEFAULT_DIRECT_USER' => $this->applicationRoleName]);
+        $commandTester = new CommandTester(new DriveQueueCheckControlStore());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute([]), $commandTester->getDisplay());
+        $this->assertSame(DriveQueueCheckControlStore::AVAILABLE_LINE, trim($commandTester->getDisplay()));
+    }
+
+    public function testTheReasonCodeOfAThrowable(): void
+    {
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_AUTH_FAILED, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(
+            new RuntimeException('wrapped', 0, new RuntimeException('SQLSTATE[08006] [7] connection to server at "db", port 5432 failed: FATAL:  password authentication failed for user "drive_control"'))
+        ));
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_AUTH_FAILED, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('FATAL:  no pg_hba.conf entry for host "10.0.0.1"')));
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_UNREACHABLE, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('SQLSTATE[08006] [7] connection to server at "db", port 5432 failed: Connection refused')));
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_UNREACHABLE, DriveControlStoreUnavailableException::findReasonCodeOfThrowable(new RuntimeException('canceling statement due to statement timeout')));
     }
 
     public function testTheStoreOfItsOwnRoleIsConsumedOnlyWhileTheApplicationRoleCannotWriteIt(): void

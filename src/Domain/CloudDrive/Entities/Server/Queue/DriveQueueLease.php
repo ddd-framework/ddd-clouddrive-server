@@ -7,10 +7,11 @@ namespace DDD\Domain\CloudDrive\Entities\Server\Queue;
 use DDD\Domain\Base\Entities\ValueObject;
 
 /**
- * One admission of a consumer to a queue, held in the control store (docs/operations.md › Job queue): claimed before
- * the fetch, carries the fetched row's uuid and origin once a row is decoded, closed by ack, reject, release (no row)
- * or a death. A live lease with a message whose consumer died is a death of that message's job; a lease without a
- * message never is.
+ * One admission of a consumer to a queue (docs/operations.md › Job queue): claimed in memory before the fetch, written
+ * to the control store only when a fetched row is attached (with its uuid and origin), closed by ack, reject, release
+ * (the row went elsewhere) or a death. A live lease with a message whose consumer died is a death of that message's
+ * job. A lease without a message is never written from 2.0.1 (2.0.0 wrote one per poll, closed RELEASED or
+ * ABANDONED; the maintenance deletes those).
  */
 class DriveQueueLease extends ValueObject
 {
@@ -21,7 +22,7 @@ class DriveQueueLease extends ValueObject
 
     public const string OUTCOME_REJECTED = 'REJECTED';
 
-    /** No row, or the row went elsewhere (refused, already admitted under another lease) */
+    /** The attached row went elsewhere (past the delivery limit); 2.0.0 also closed every empty poll's lease so */
     public const string OUTCOME_RELEASED = 'RELEASED';
 
     /** The supervisor killed the child in its ack phase: no death, the row comes back after redeliver_timeout */
@@ -30,7 +31,7 @@ class DriveQueueLease extends ValueObject
     /** The consumer died while it held the message: a death of the job */
     public const string OUTCOME_DIED = 'DIED';
 
-    /** The consumer died before a message was attached: no death of any job */
+    /** The consumer ended before the ack on a leave check, or (2.0.0 leases) died before a message was attached: no death of any job */
     public const string OUTCOME_ABANDONED = 'ABANDONED';
 
     public string $leaseId;

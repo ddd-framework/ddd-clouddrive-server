@@ -15,6 +15,7 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Infrastructure\Services\Service;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use Doctrine\DBAL\Connection;
@@ -43,8 +44,9 @@ use Throwable;
  *   issues-log warning per process ({@see isSharedCredentialsStage()}).
  * - **Schema.** Created by `app:drive:schema:apply` ({@see buildSchemaStatements()}).
  * - **Before the schema (or unreachable, or untrusted).** {@see isAvailable()} is false: the consumers fetch nothing
- *   (fail closed: no job runs without its replay, age and death checks), an issues-log error at most every
- *   {@see UNAVAILABLE_LOG_INTERVAL_SECONDS}. Checked again after {@see AVAILABILITY_RECHECK_SECONDS}; a verified
+ *   (fail closed: no job runs without its replay, age and death checks), an issues-log error with the reason's code
+ *   ({@see DriveControlStoreUnavailableException}: auth failed, unreachable, schema missing, trust boundary) at once
+ *   for a new reason and at most every {@see UNAVAILABLE_LOG_INTERVAL_SECONDS} for the same one. Checked again after {@see AVAILABILITY_RECHECK_SECONDS}; a verified
  *   store again after {@see TRUST_RECHECK_SECONDS}.
  * - **Bounded.** Connect timeout {@see CONNECT_TIMEOUT_SECONDS}, statements end after {@see STATEMENT_TIMEOUT_MILLISECONDS}.
  */
@@ -80,6 +82,12 @@ class DriveControlStoreService extends Service
     /** The tables of the control store, in creation order */
     public const array TABLE_NAMES = ['leases', 'deaths', 'replay_ledger', 'kills', 'heartbeats', 'failures'];
 
+    /** Leases one prune statement deletes at most */
+    public const int LEASE_PRUNE_BATCH_SIZE = 10000;
+
+    /** Prune statements of one kind of lease per maintenance run at most (1,000,000 rows per run) */
+    public const int MAX_LEASE_PRUNE_BATCHES = 100;
+
     /** A failed job any retry may send back (`--all` or `--id`) */
     public const string RETRY_SCOPE_ANY = 'ANY';
 
@@ -110,6 +118,18 @@ class DriveControlStoreService extends Service
 
     protected int $unavailableLoggedAt = 0;
 
+    /** The reason code of the last unavailable check (null: available or not checked) */
+    protected ?string $unavailableReasonCode = null;
+
+    /** The detail of {@see $unavailableReasonCode} */
+    protected string $unavailableReasonDetail = '';
+
+    /** {@see findUnavailableReasonWithoutLogging()}: nothing goes to the issues log */
+    protected bool $isUnavailableLogSuppressed = false;
+
+    /** The reason code last written to the issues log: a new reason is logged at once, the same one every 10 minutes */
+    protected ?string $unavailableLoggedReasonCode = null;
+
     protected bool $isSharedCredentialsWarningLogged = false;
 
     /**
@@ -131,17 +151,44 @@ class DriveControlStoreService extends Service
             );
             $trustBoundaryViolation = $missingTableCount === 0 ? $this->findTrustBoundaryViolation() : null;
             $this->isAvailableMemo = $missingTableCount === 0 && $trustBoundaryViolation === null;
+            $this->unavailableReasonCode = null;
             if ($missingTableCount > 0) {
-                $this->logUnavailable('the tables of schema ' . $this->getSchemaName() . ' are missing (run app:drive:schema:apply)');
+                $this->logUnavailable(DriveControlStoreUnavailableException::REASON_SCHEMA_MISSING, 'the tables of schema ' . $this->getSchemaName() . ' are missing (run app:drive:schema:apply)');
             } elseif ($trustBoundaryViolation !== null) {
-                $this->logUnavailable('its trust boundary is not kept: ' . $trustBoundaryViolation);
+                $this->logUnavailable(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_VIOLATED, 'its trust boundary is not kept: ' . $trustBoundaryViolation);
             }
         } catch (Throwable $throwable) {
             $this->isAvailableMemo = false;
             $this->resetConnection();
-            $this->logUnavailable($throwable::class . ': ' . $throwable->getMessage());
+            $this->logUnavailable(DriveControlStoreUnavailableException::findReasonCodeOfThrowable($throwable), $throwable::class . ': ' . $throwable->getMessage());
         }
         return $this->isAvailableMemo;
+    }
+
+    /**
+     * Checks the store now on a new connection (a real login with the credentials of the process), without the issues
+     * log (a readiness probe, `app:drive:queue:check-control-store`): null when it is available, else
+     * `<REASON_CODE>: <detail>` ({@see DriveControlStoreUnavailableException::REASON_CODES}).
+     */
+    public function findUnavailableReasonWithoutLogging(): ?string
+    {
+        $this->resetConnection();
+        $this->forgetAvailability();
+        $this->isUnavailableLogSuppressed = true;
+        try {
+            return $this->isAvailable() ? null : $this->unavailableReasonCode . ': ' . $this->unavailableReasonDetail;
+        } finally {
+            $this->isUnavailableLogSuppressed = false;
+        }
+    }
+
+    /**
+     * Why the store was not available at its last check: one of the {@see DriveControlStoreUnavailableException}
+     * REASON_* codes; null when it was available or not checked yet.
+     */
+    public function getUnavailableReasonCode(): ?string
+    {
+        return $this->unavailableReasonCode;
     }
 
     /**
@@ -311,7 +358,10 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * Claims a lease of a consumer for one fetch; null while the control store is not available.
+     * Claims a lease of a consumer for one fetch, **in memory only**: nothing is written until a fetched row is attached
+     * ({@see attachMessageToLease()} inserts the lease with its message in the transaction that checks the ledger), so
+     * an empty poll writes nothing to the store. Null while the control store is not available (fail closed: the caller
+     * fetches nothing).
      */
     public function claimLease(string $consumerId, string $queueName, int $deadlineSeconds): ?DriveQueueLease
     {
@@ -319,17 +369,14 @@ class DriveControlStoreService extends Service
             return null;
         }
         $now = time();
-        $driveQueueLease = DriveQueueLease::create(DriveMessageIdentityStamp::generateUuid(), $consumerId, $queueName, $now, $now + $deadlineSeconds);
-        $this->executeControlStatement(
-            'INSERT INTO %s.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline) VALUES (?, ?, ?, ?, pg_catalog.to_timestamp(?), pg_catalog.to_timestamp(?))',
-            [$driveQueueLease->leaseId, $consumerId, $driveQueueLease->tenantId, $queueName, $driveQueueLease->admittedAt, $driveQueueLease->deadline]
-        );
-        return $driveQueueLease;
+        return DriveQueueLease::create(DriveMessageIdentityStamp::generateUuid(), $consumerId, $queueName, $now, $now + $deadlineSeconds);
     }
 
     /**
-     * Attaches the fetched row to the lease and moves its deadline to the handler's: one of the ATTACH_RESULT_*
-     * constants. A uuid in the ledger is REPLAYED. When another open lease holds the same uuid (the unique index on
+     * Attaches the fetched row to the lease: the lease row is inserted here, with the row's id, uuid and origin and the
+     * handler's deadline, in the transaction that holds the uuid's lock and checks the ledger (a lease exists in the
+     * store only for a fetched message). One of the ATTACH_RESULT_* constants. A uuid in the ledger is REPLAYED (no lease
+     * is written). When another open lease holds the same uuid (the unique index on
      * live leases): a lease of **this very row** (`message_id`) whose deadline has passed belonged to a consumer that
      * died with it (the row came back after `redeliver_timeout`; a new pod has another consumer id, so only the reaper
      * would close it): it is reaped here as DIED (a death of the job) and the row attached. A lease still within its
@@ -347,9 +394,12 @@ class DriveControlStoreService extends Service
                 $connection->commit();
                 return self::ATTACH_RESULT_REPLAYED;
             }
+            $admittedAt = time();
             $this->executeControlStatement(
-                'UPDATE %s.leases SET message_id = ?, message_uuid = ?, origin_uuid = ?, deadline = pg_catalog.to_timestamp(?) WHERE lease_id = ? AND closed_at IS NULL',
-                [$messageId, $messageUuid, $originUuid, time() + $handleDeadlineSeconds, $driveQueueLease->leaseId]
+                'INSERT INTO %s.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, pg_catalog.to_timestamp(?), pg_catalog.to_timestamp(?))',
+                [$driveQueueLease->leaseId, $driveQueueLease->consumerId, $driveQueueLease->tenantId, $driveQueueLease->queueName,
+                    $messageId, $messageUuid, $originUuid, $admittedAt, $admittedAt + $handleDeadlineSeconds]
             );
             $connection->commit();
         } catch (UniqueConstraintViolationException) {
@@ -371,6 +421,8 @@ class DriveControlStoreService extends Service
         $driveQueueLease->messageId = $messageId;
         $driveQueueLease->messageUuid = $messageUuid;
         $driveQueueLease->originUuid = $originUuid;
+        $driveQueueLease->admittedAt = $admittedAt;
+        $driveQueueLease->deadline = $admittedAt + $handleDeadlineSeconds;
         return self::ATTACH_RESULT_ATTACHED;
     }
 
@@ -764,8 +816,10 @@ class DriveControlStoreService extends Service
 
     /**
      * Deletes ledger entries, death counters (not those of a quarantined job whose failure is open), closed leases,
-     * completed failures and kill records older than `$maxAgeSeconds`, and failures a retry put back more than
-     * `$retryWindowSeconds` ago that never completed (their age exemption is over)
+     * completed failures, kill records and heartbeats older than `$maxAgeSeconds`, failures a retry put back more than
+     * `$retryWindowSeconds` ago that never completed (their age exemption is over), and closed leases without a message
+     * at once ({@see pruneClosedLeasesWithoutMessage()}). Leases go in batches of {@see LEASE_PRUNE_BATCH_SIZE}, at most
+     * {@see MAX_LEASE_PRUNE_BATCHES} per kind and run (each batch one statement under the statement timeout).
      */
     public function pruneOldRecords(int $maxAgeSeconds, int $retryWindowSeconds): int
     {
@@ -782,11 +836,53 @@ class DriveControlStoreService extends Service
                     AND failure.queue = death.queue AND failure.reason = ? AND failure.completed_at IS NULL)',
             [$maxAgeSeconds, DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH]
         );
-        $deletedRows += $this->executeControlStatement('DELETE FROM %s.leases WHERE closed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        $deletedRows += $this->pruneClosedLeasesWithoutMessage();
+        $deletedRows += $this->deleteLeasesInBatches(
+            'DELETE FROM %s.leases WHERE lease_id IN (SELECT lease_id FROM %s.leases WHERE closed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?) ORDER BY closed_at LIMIT ?)',
+            [$maxAgeSeconds]
+        );
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE completed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         // a retry whose job did not complete within its exemption window: the entry goes (a copy is too old from then on)
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE completed_at IS NULL AND retried_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$retryWindowSeconds]);
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.kills WHERE killed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        // a consumer id of a pod gone long ago (the reaper reads a missing heartbeat as a stale one)
+        $deletedRows += $this->executeControlStatement('DELETE FROM %s.heartbeats WHERE beat_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        return $deletedRows;
+    }
+
+    /**
+     * Deletes closed leases that never carried a message, whatever their age: they record nothing a check reads (no
+     * death, no ledger, no completed row). From 2.0.1 none is written (a lease is inserted with its message); these
+     * are the RELEASED and ABANDONED rows 2.0.0 wrote per poll, so the first maintenance runs after the upgrade empty
+     * the backlog in batches ({@see MAX_LEASE_PRUNE_BATCHES} × {@see LEASE_PRUNE_BATCH_SIZE} rows per run).
+     */
+    public function pruneClosedLeasesWithoutMessage(): int
+    {
+        if (!$this->isAvailable()) {
+            return 0;
+        }
+        return $this->deleteLeasesInBatches(
+            'DELETE FROM %s.leases WHERE lease_id IN (SELECT lease_id FROM %s.leases WHERE closed_at IS NOT NULL AND message_uuid IS NULL LIMIT ?)',
+            []
+        );
+    }
+
+    /**
+     * Runs a batch delete of leases (its last parameter the batch size) until a batch deletes less than a full batch or
+     * {@see MAX_LEASE_PRUNE_BATCHES} ran; the rows deleted
+     *
+     * @param list<mixed> $parameters the parameters before the batch size
+     */
+    protected function deleteLeasesInBatches(string $sqlWithSchemaPlaceholder, array $parameters): int
+    {
+        $deletedRows = 0;
+        for ($batchIndex = 0; $batchIndex < static::MAX_LEASE_PRUNE_BATCHES; $batchIndex++) {
+            $deletedBatchRows = $this->executeControlStatement($sqlWithSchemaPlaceholder, [...$parameters, static::LEASE_PRUNE_BATCH_SIZE]);
+            $deletedRows += $deletedBatchRows;
+            if ($deletedBatchRows < static::LEASE_PRUNE_BATCH_SIZE) {
+                break;
+            }
+        }
         return $deletedRows;
     }
 
@@ -1001,19 +1097,36 @@ class DriveControlStoreService extends Service
         return str_replace('%s', '"' . $this->getSchemaName() . '"', $sqlWithSchemaPlaceholder);
     }
 
-    protected function logUnavailable(string $reason): void
+    /**
+     * Logs that the store is not available: an ERROR in the issues log ({@see DriveControlStoreUnavailableException},
+     * section MESSENGER, context `schema` and `reasonCode`), at most every {@see UNAVAILABLE_LOG_INTERVAL_SECONDS} per
+     * process for one reason; a reason other than the last one logged is logged at once.
+     */
+    protected function logUnavailable(string $reasonCode, string $detail): void
     {
-        if (time() - $this->unavailableLoggedAt < self::UNAVAILABLE_LOG_INTERVAL_SECONDS) {
+        $this->unavailableReasonCode = $reasonCode;
+        $this->unavailableReasonDetail = $detail;
+        if ($this->isUnavailableLogSuppressed) {
+            return;
+        }
+        if ($reasonCode === $this->unavailableLoggedReasonCode && time() - $this->unavailableLoggedAt < self::UNAVAILABLE_LOG_INTERVAL_SECONDS) {
             return;
         }
         $this->unavailableLoggedAt = time();
+        $this->unavailableLoggedReasonCode = $reasonCode;
+        $this->writeUnavailableIssue(DriveControlStoreUnavailableException::withReason($reasonCode, $detail));
+    }
+
+    /** Writes the unavailable store's issue (ERROR, section MESSENGER, context `schema`, `reasonCode`); never throws */
+    protected function writeUnavailableIssue(DriveControlStoreUnavailableException $driveControlStoreUnavailableException): void
+    {
         try {
             /** @var IssuesLogService $issuesLogService */
             $issuesLogService = DDDService::instance()->getService(IssuesLogService::class);
             $issuesLogService->logThrowable(
-                DriveQueueControlException::withMessage('The control store of the job queue is not available: the consumers fetch nothing until it is back (' . $reason . ')'),
+                $driveControlStoreUnavailableException,
                 LogLevel::ERROR,
-                ['schema' => $this->getSchemaName()],
+                ['schema' => $this->getSchemaName(), 'reasonCode' => $driveControlStoreUnavailableException->reasonCode],
                 false,
                 IssuesLogService::LOG_MESSAGE_SECTION_MESSENGER
             );

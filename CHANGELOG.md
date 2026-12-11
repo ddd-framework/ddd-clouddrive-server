@@ -1,5 +1,59 @@
 # Changelog
 
+## Unreleased
+
+Production sizing of the job queue's control store. No schema change, no new secret; one host step below (none for
+the backlog: the maintenance deletes it).
+
+- fix(queue): an empty poll writes nothing to the control store. 2.0.0 inserted a lease before every fetch and closed
+  it `RELEASED` when no row came: one row per poll (measured on a test deployment: ~13 rows/s with five consumers, two
+  of them at `--sleep=0.2`, ~1.1 million rows a day on an idle drive). The lease is now claimed in memory and
+  **inserted with its message** in the transaction that takes the uuid's lock and checks the replay ledger
+  (`DriveControlStoreService::claimLease()` writes nothing, `attachMessageToLease()` inserts): a lease row exists only
+  for a fetched message, one per message. Every 2.0.0 guarantee is kept: the lease before the fetch fenced nothing (a
+  consumer killed between the fetch and the attach left a lease without a message, which was never a death; now it
+  leaves none, and its row comes back after `redeliver_timeout` either way); deaths stay per `originUuid`, the ledger
+  check stays under the uuid's lock, a kill in FETCH before the attach is no death and one after it is, ACK kills and
+  the event file are unchanged. Before a fetch the consumer still requires a reachable, trusted store (the memoised
+  check; it fetches nothing otherwise); a store that went away unnoticed is met at the attach and the row goes back
+  unhandled, as in 2.0.0 for a store failing between claim and attach. The only regular writes of an idle consumer
+  are its heartbeat, one row per consumer updated every `heartbeatSeconds` (5 s).
+- fix(queue): `app:drive:maintain` deletes closed leases without a message at once
+  (`DriveControlStoreService::pruneClosedLeasesWithoutMessage()`, the RELEASED and ABANDONED rows of 2.0.0) and closed
+  leases past `replayLedgerRetentionSeconds` in batches of 10,000 (at most 1,000,000 per kind and run, each batch its
+  own statement under the 10 s statement timeout; 2.0.0 deleted them in one statement, which a backlog of millions
+  could run past), and heartbeats of consumers gone longer than the retention (one row per pod name was never
+  pruned).
+- feat(queue): an unavailable control store is logged with a stable reason code: `CONTROL_STORE_AUTH_FAILED` (a
+  refused login: wrong or rotated password, unknown role, no `pg_hba` entry), `CONTROL_STORE_UNREACHABLE`,
+  `CONTROL_STORE_SCHEMA_MISSING`, `CONTROL_STORE_TRUST_BOUNDARY_VIOLATED` (`DriveControlStoreUnavailableException`, issues-log
+  context `reasonCode`, one issue group per reason; a new reason is logged at once, the same one every 10 minutes per
+  process). `app:drive:queue:check-control-store` checks the store with the pod's credentials (exit 0
+  `CONTROL_STORE_AVAILABLE`, exit 1 `<REASON_CODE>: <detail>`, nothing logged): the readiness probe of the consumer
+  pods. `/readyz` of the web pods stays on the drive database only (the web side never uses the control store). The
+  maintenance line of an unavailable store names the reason (it still exits 0).
+- fix(maintenance): the ingest dispatch lock key carries the active database scope
+  (`DriveMaintenanceService::buildIngestDispatchLockKey()`: `clouddrive.maintain.ingest-dispatched.<16 hex of the scope>_<versionId>`;
+  without a scope the key is unchanged): a version id of one tenant never holds back the same id of another. Tenants
+  are separated by the key, never by clearing the cache. The service's other locks are PostgreSQL transaction locks
+  of the scope's own database (per database by nature) or of the control store (keyed by tenant).
+- docs: `docs/operations.md` › Job queue › Control store sizing (steady-state rows and bytes per consumer and per
+  message, idle and busy), › Control store alerts (the exact issue, the readiness probe), › Rotating the control store
+  password (the credentials are read from the process environment at each connect; a pod keeps the old secret until
+  it restarts: restart on a Secret change).
+
+**Host steps:**
+
+1. Roll out 2.0.1 (no schema step, `app:drive:schema:apply` is a no-op). Empty polls stop writing at once.
+2. Nothing to clean up by hand: the next `app:drive:maintain` runs delete the RELEASED backlog, up to 1,000,000 rows
+   per run (the loop's 900 s: ~1.1 million rows go in about two runs). To drop it at once instead, as the control role:
+   `DELETE FROM drive_control.leases WHERE closed_at IS NOT NULL AND message_uuid IS NULL;` (a large backlog: in
+   batches, or `SET statement_timeout = 0` for that session), then `VACUUM drive_control.leases;`.
+3. Restart the worker pods on a change of the control store Secret (`PLATFORM_DB_DRIVE_CONTROL_PASSWORD`), e.g. with a
+   reloader annotation: a running pod keeps the old password. Optional: the consumers' readiness probe
+   `php app/bin/console app:drive:queue:check-control-store --no-debug` and an alert on the issue's
+   `reasonCode` (operations sheet › Job queue › Control store alerts).
+
 ## 2.0.0
 
 Single-tenant hardening, released as **2.0.0** (breaking: the new control store role is a required deploy step, and

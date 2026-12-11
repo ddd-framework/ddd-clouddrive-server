@@ -247,8 +247,16 @@ class QueueControlTest extends ServerApiTestCase
     {
         $driveControlStoreService = $this->getDriveControlStoreService();
         $emptyLease = $driveControlStoreService->claimLease('gone-consumer', self::QUEUE_NAME, 10);
+        $this->assertNull($this->fetchLeaseOutcome($emptyLease->leaseId), 'a lease without a message is never written');
         $this->assertNull($driveControlStoreService->recordDeathOfLease($emptyLease->leaseId), 'no job, no death');
-        $this->assertSame(DriveQueueLease::OUTCOME_ABANDONED, $this->fetchLeaseOutcome($emptyLease->leaseId));
+        // an open empty lease 2.0.0 wrote (its consumer died in FETCH) is closed ABANDONED, no death of any job
+        $legacyLeaseId = DriveMessageIdentityStamp::generateUuid();
+        $this->getControlConnection()->executeStatement(
+            "INSERT INTO drive_control.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline) VALUES (?, 'gone-consumer', 'default', ?, now(), now() + interval '10 seconds')",
+            [$legacyLeaseId, self::QUEUE_NAME]
+        );
+        $this->assertNull($driveControlStoreService->recordDeathOfLease($legacyLeaseId), 'no job, no death');
+        $this->assertSame(DriveQueueLease::OUTCOME_ABANDONED, $this->fetchLeaseOutcome($legacyLeaseId));
 
         $driveDoctrineTransport = $this->createTransport();
         $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(16)));
@@ -258,6 +266,79 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertSame(1, $driveControlStoreService->reapAbandonedLeases(60, 30));
         $this->assertSame(DriveQueueLease::OUTCOME_DIED, $this->fetchLeaseOutcome($leaseId));
         $this->assertSame(1, $driveControlStoreService->countDeaths(self::QUEUE_NAME, $envelope->last(DriveMessageIdentityStamp::class)->originUuid));
+    }
+
+    /**
+     * An idle consumer writes nothing to the control store: no lease per empty poll, no row, no write transaction
+     * (2.0.0 wrote a lease per poll and closed it RELEASED); a lease row exists only for a fetched message.
+     */
+    public function testAnIdleConsumerPollingWritesNothingToTheControlStore(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'the first poll checks the store (reads only)');
+        $rowCountsBefore = $this->countControlStoreRows();
+        $writeTransactionHorizonBefore = $this->fetchWriteTransactionHorizon();
+        for ($pollIndex = 0; $pollIndex < 50; $pollIndex++) {
+            $this->assertSame([], $this->receiveAll($driveDoctrineTransport));
+        }
+        $this->assertSame($rowCountsBefore, $this->countControlStoreRows(), 'no row per empty poll');
+        $this->assertSame(0, $rowCountsBefore['leases'], 'no lease without a message');
+        $this->assertSame($writeTransactionHorizonBefore, $this->fetchWriteTransactionHorizon(), 'no write transaction anywhere in the database');
+
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(19)));
+        $envelope = $this->receiveOne($driveDoctrineTransport);
+        $leaseRow = $this->getControlConnection()->fetchAssociative('SELECT message_uuid, outcome FROM drive_control.leases');
+        $this->assertSame($envelope->last(DriveQueueReceiptStamp::class)->messageUuid, $leaseRow['message_uuid'], 'the lease was written with its message');
+        $this->assertNull($leaseRow['outcome']);
+        $driveDoctrineTransport->ack($envelope);
+        $this->assertSame(1, (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.leases'), 'one lease per message');
+    }
+
+    /** A refused row and a replayed copy are moved without a lease row; only the handled message leaves one */
+    public function testARefusedOrReplayedRowLeavesNoLease(): void
+    {
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(20)));
+        $this->copyOnlyRowOfQueue(self::QUEUE_NAME);
+        $driveDoctrineTransport->ack($this->receiveOne($driveDoctrineTransport));
+        $this->assertSame([], $this->receiveAll($driveDoctrineTransport), 'the copy is refused');
+        $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME));
+        $this->assertSame([DriveQueueLease::OUTCOME_ACKED], $this->getControlConnection()->fetchFirstColumn('SELECT outcome FROM drive_control.leases'));
+    }
+
+    /**
+     * The maintenance deletes closed leases without a message at once (the 2.0.0 backlog of RELEASED rows), in batches,
+     * and keeps every lease with a message until its retention; stale heartbeats go after the retention
+     */
+    public function testThePruneDeletesClosedLeasesWithoutAMessageAtOnceAndKeepsTheOthers(): void
+    {
+        $controlConnection = $this->getControlConnection();
+        $controlConnection->executeStatement(
+            "INSERT INTO drive_control.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline, closed_at, outcome)
+             SELECT gen_random_uuid(), 'idle-consumer', 'default', ?, now(), now(), now(), 'RELEASED' FROM generate_series(1, 25)",
+            [self::QUEUE_NAME]
+        );
+        $openLegacyLeaseId = DriveMessageIdentityStamp::generateUuid();
+        $controlConnection->executeStatement(
+            "INSERT INTO drive_control.leases (lease_id, consumer_id, tenant_id, queue, admitted_at, deadline) VALUES (?, 'idle-consumer', 'default', ?, now(), now() + interval '1 minute')",
+            [$openLegacyLeaseId, self::QUEUE_NAME]
+        );
+        $driveDoctrineTransport = $this->createTransport();
+        $driveDoctrineTransport->send(new Envelope(new DriveOfficeRenditionMessage(21)));
+        $driveDoctrineTransport->ack($this->receiveOne($driveDoctrineTransport));
+        $controlConnection->executeStatement(
+            "INSERT INTO drive_control.heartbeats (consumer_id, queue, phase, beat_at) VALUES ('pod-gone-long-ago', ?, 'IDLE', now() - interval '30 days'), ('pod-alive', ?, 'IDLE', now())",
+            [self::QUEUE_NAME, self::QUEUE_NAME]
+        );
+
+        $prunedRowCount = $this->getDriveControlStoreService()->pruneOldRecords(8 * 86400, 7 * 86400);
+        $this->assertSame(26, $prunedRowCount, '25 empty leases and one stale heartbeat');
+        $this->assertSame(
+            [DriveQueueLease::OUTCOME_ACKED, null],
+            $controlConnection->fetchFirstColumn('SELECT outcome FROM drive_control.leases ORDER BY outcome NULLS LAST'),
+            'the handled message\'s lease stays for its retention, an open lease stays for the reaper'
+        );
+        $this->assertSame(['pod-alive'], $controlConnection->fetchFirstColumn('SELECT consumer_id FROM drive_control.heartbeats'));
     }
 
     public function testARowOlderThanTheMaximumAgeIsReplayed(): void
@@ -929,6 +1010,22 @@ class QueueControlTest extends ServerApiTestCase
     protected function getDriveControlStoreService(): DriveControlStoreService
     {
         return ServerTestDatabaseSchema::getDriveControlStoreService();
+    }
+
+    /** @return array<string, int> the rows of every table of the control store */
+    protected function countControlStoreRows(): array
+    {
+        $rowCounts = [];
+        foreach (DriveControlStoreService::TABLE_NAMES as $tableName) {
+            $rowCounts[$tableName] = (int)$this->getControlConnection()->fetchOne('SELECT count(*) FROM drive_control.' . $tableName);
+        }
+        return $rowCounts;
+    }
+
+    /** The next transaction id the server would assign: it moves with every transaction that writes, on any connection */
+    protected function fetchWriteTransactionHorizon(): string
+    {
+        return (string)$this->getControlConnection()->fetchOne('SELECT pg_catalog.pg_snapshot_xmax(pg_catalog.pg_current_snapshot())');
     }
 
     protected function getControlConnection(): DatabaseConnection

@@ -1,0 +1,71 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Modules\CloudDriveServer\Exceptions;
+
+use DDD\Infrastructure\Logging\IssuesGroupDiscriminatorInterface;
+use Doctrine\DBAL\Exception\DriverException;
+use Throwable;
+
+/**
+ * The control store of the job queue is not available, with the reason as a stable code ({@see $reasonCode}, the
+ * issues-log context key `reasonCode` and the group discriminator, so each reason is its own issue group and an alert
+ * can tell a rotated password from an unreachable server; docs/operations.md › Job queue › Control store alerts).
+ * Logged, never thrown to a caller.
+ */
+class DriveControlStoreUnavailableException extends DriveQueueControlException implements IssuesGroupDiscriminatorInterface
+{
+    /** The login was refused: wrong or rotated password, unknown role, no pg_hba entry (SQLSTATE 28P01 / 28000) */
+    public const string REASON_AUTH_FAILED = 'CONTROL_STORE_AUTH_FAILED';
+
+    /** No connection or no answer: server down, DNS, timeout, a statement that failed */
+    public const string REASON_UNREACHABLE = 'CONTROL_STORE_UNREACHABLE';
+
+    /** Connected, but the tables of the store are missing (`app:drive:schema:apply` not run) */
+    public const string REASON_SCHEMA_MISSING = 'CONTROL_STORE_SCHEMA_MISSING';
+
+    /** Connected, but an application role could write the store (Control store role) */
+    public const string REASON_TRUST_BOUNDARY_VIOLATED = 'CONTROL_STORE_TRUST_BOUNDARY_VIOLATED';
+
+    public const array REASON_CODES = [
+        self::REASON_AUTH_FAILED,
+        self::REASON_UNREACHABLE,
+        self::REASON_SCHEMA_MISSING,
+        self::REASON_TRUST_BOUNDARY_VIOLATED,
+    ];
+
+    /** SQLSTATE class 28 (invalid authorization specification); pdo_pgsql reports a refused login as 08006 */
+    public const array AUTH_FAILED_SQLSTATES = ['28P01', '28000'];
+
+    /** What PostgreSQL and PgBouncer say when they refuse a login (pdo_pgsql gives them SQLSTATE 08006) */
+    public const string AUTH_FAILED_MESSAGE_PATTERN = '/password authentication failed|authentication failed for user|no pg_hba\.conf entry|role "[^"]*" does not exist/i';
+
+    public string $reasonCode = self::REASON_UNREACHABLE;
+
+    public static function withReason(string $reasonCode, string $detail): static
+    {
+        $driveControlStoreUnavailableException = new static('The control store of the job queue is not available: the consumers fetch nothing until it is back (' . $reasonCode . ': ' . $detail . ')');
+        $driveControlStoreUnavailableException->reasonCode = $reasonCode;
+        return $driveControlStoreUnavailableException;
+    }
+
+    /** {@see REASON_AUTH_FAILED} when the throwable (or one it wraps) is a refused login, else {@see REASON_UNREACHABLE} */
+    public static function findReasonCodeOfThrowable(Throwable $throwable): string
+    {
+        for ($cause = $throwable; $cause !== null; $cause = $cause->getPrevious()) {
+            if ($cause instanceof DriverException && in_array($cause->getSQLState(), self::AUTH_FAILED_SQLSTATES, true)) {
+                return self::REASON_AUTH_FAILED;
+            }
+            if (preg_match(self::AUTH_FAILED_MESSAGE_PATTERN, $cause->getMessage()) === 1) {
+                return self::REASON_AUTH_FAILED;
+            }
+        }
+        return self::REASON_UNREACHABLE;
+    }
+
+    public function getIssuesGroupDiscriminator(): string
+    {
+        return $this->reasonCode;
+    }
+}

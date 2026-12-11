@@ -65,7 +65,10 @@ class DriveMaintenanceService extends Service
 {
     public const int BATCH_SIZE = 500;
 
-    /** @var string Cache lock of a version whose ingest the maintenance dispatched (+ the version id) */
+    /**
+     * @var string Cache lock of a version whose ingest the maintenance dispatched (+ the active scope's key part + the
+     * version id; {@see buildIngestDispatchLockKey()})
+     */
     public const string INGEST_DISPATCH_LOCK_PREFIX = 'clouddrive.maintain.ingest-dispatched.';
 
     /** @var int Batches of BATCH_SIZE access events one maintenance run deletes at most, per table */
@@ -120,8 +123,10 @@ class DriveMaintenanceService extends Service
     /**
      * The job queue's control store (docs/operations.md › Job queue): leases past their deadline + `queue.leaseGraceSeconds`
      * whose consumer has no fresh heartbeat (its pod is gone) are recorded as deaths of their job (or abandoned, without
-     * a job); ledger entries, death counters, closed leases and kill records older than
-     * `queue.replayLedgerRetentionSeconds` are deleted. Nothing while the control store is not available.
+     * a job); ledger entries, death counters, closed leases, kill records and heartbeats older than
+     * `queue.replayLedgerRetentionSeconds` are deleted, closed leases without a message at once
+     * ({@see DriveControlStoreService::pruneOldRecords()}). Nothing while the control store is not available (a line
+     * with its reason code; the run still exits 0).
      *
      * @return string[]
      */
@@ -130,7 +135,8 @@ class DriveMaintenanceService extends Service
         /** @var DriveControlStoreService $driveControlStoreService */
         $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
         if (!$driveControlStoreService->isAvailable()) {
-            return ['job queue control store: not available (run app:drive:schema:apply); the queue runs with the delivery counter of 1.0.3'];
+            // the consumers fetch nothing meanwhile (fail closed); the reason went to the issues log with its code
+            return ['job queue control store: not available (' . ($driveControlStoreService->getUnavailableReasonCode() ?? 'unknown') . '); the consumers fetch nothing, leases are neither reaped nor pruned'];
         }
         if ($isDryRun) {
             return ['job queue control store: abandoned leases reaped and old records pruned on a real run'];
@@ -785,7 +791,7 @@ class DriveMaintenanceService extends Service
     protected function acquireIngestDispatchLock(int $driveFileVersionId, int $lockSeconds): string|false|null
     {
         try {
-            $lockToken = $this->getIngestDispatchLockCache()->acquireLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockSeconds);
+            $lockToken = $this->getIngestDispatchLockCache()->acquireLock(static::buildIngestDispatchLockKey($driveFileVersionId), $lockSeconds);
         } catch (Throwable) {
             return null;
         }
@@ -815,6 +821,27 @@ class DriveMaintenanceService extends Service
         }
     }
 
+    /**
+     * The dispatch lock key of one version: {@see INGEST_DISPATCH_LOCK_PREFIX}, the active database scope's key part
+     * ({@see buildScopeKeyPart()}) and the version id. Without an active scope the key is unchanged; a version id of one
+     * tenant never blocks the same id of another (tenants are separated by the key, never by clearing the cache).
+     */
+    public static function buildIngestDispatchLockKey(int $driveFileVersionId): string
+    {
+        return self::INGEST_DISPATCH_LOCK_PREFIX . static::buildScopeKeyPart() . $driveFileVersionId;
+    }
+
+    /**
+     * The active database scope in a cache key: `''` without a scope (keys unchanged), else 16 hex characters of the
+     * scope ({@see EntityManagerFactory::getActiveScopeCacheKeyPrefix()}, hashed: it holds `@` and `|`, which PSR-6
+     * reserves) and `_`.
+     */
+    public static function buildScopeKeyPart(): string
+    {
+        $activeScopeCacheKeyPrefix = EntityManagerFactory::getActiveScopeCacheKeyPrefix();
+        return $activeScopeCacheKeyPrefix === '' ? '' : substr(sha1($activeScopeCacheKeyPrefix), 0, 16) . '_';
+    }
+
     /** The cache that holds the dispatch locks: the default cache group */
     protected function getIngestDispatchLockCache(): Cache
     {
@@ -827,7 +854,7 @@ class DriveMaintenanceService extends Service
             return;
         }
         try {
-            $this->getIngestDispatchLockCache()->releaseLock(self::INGEST_DISPATCH_LOCK_PREFIX . $driveFileVersionId, $lockToken);
+            $this->getIngestDispatchLockCache()->releaseLock(static::buildIngestDispatchLockKey($driveFileVersionId), $lockToken);
         } catch (Throwable) {
         }
     }

@@ -36,9 +36,11 @@ use Throwable;
  * Symfony's Doctrine transport on a {@see DriveDoctrineConnection}, with the queue control of 2.0.0
  * (docs/operations.md › Job queue):
  *
- * - **Lease first.** Before a fetch the consumer claims a lease in the control store ({@see DriveControlStoreService});
- *   the fetched row's uuid and origin are attached to it and the deadline moves to the handler's. Ack and reject close
- *   it **before** they delete the row (an ack also writes the uuid into the replay ledger, the only once-only guard;
+ * - **Lease with the message.** Before a fetch the consumer checks that the control store is available (memoised, no
+ *   statement per poll) and claims a lease in memory; the lease row is written only when a fetched row is attached to
+ *   it (its uuid, origin and the handler's deadline, inserted in the transaction that checks the ledger under the
+ *   uuid's lock, {@see DriveControlStoreService::attachMessageToLease()}): an empty poll writes nothing to the store.
+ *   Ack and reject close it **before** they delete the row (an ack also writes the uuid into the replay ledger, the only once-only guard;
  *   a reject does not: a failed job keeps its uuid); a control store that fails there keeps the row.
  * - **Size first, then MAC, then schema.** The connection refuses an oversized row in SQL; the serializer refuses a
  *   row whose MAC does not verify or that leaves its flat schema. A refused row is moved RAW (body and MAC untouched)
@@ -101,7 +103,7 @@ class DriveDoctrineTransport extends DoctrineTransport
             // store is tried again after DriveControlStoreService::AVAILABILITY_RECHECK_SECONDS; logged there)
             return [];
         }
-        $driveQueueConsumerService->setCurrentLeaseId($driveQueueLease?->leaseId);
+        $driveQueueConsumerService->setCurrentLeaseId(null);
         try {
             $doctrineEnvelope = $this->driveDoctrineConnection->get($driveQueueSettings->maxRowBytes);
         } catch (RetryableException) {
@@ -173,6 +175,9 @@ class DriveDoctrineTransport extends DoctrineTransport
                         return [];
                     }
                     $refusal = $attachResult === DriveControlStoreService::ATTACH_RESULT_ATTACHED ? null : DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, $identity->uuid . ' was handled before');
+                    if ($refusal === null) {
+                        $driveQueueConsumerService->setCurrentLeaseId($driveQueueLease->leaseId);
+                    }
                 }
                 if ($refusal?->reasonCode === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH) {
                     // quarantined with its uuid and no ledger entry: after a fix, a retry naming it runs it once more
@@ -186,7 +191,8 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $this->getDriveControlStoreService()->resetConnection();
                 $this->getDriveControlStoreService()->forgetAvailability();
                 $this->driveDoctrineConnection->releaseFetchedRow($messageId);
-                $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+                // an attach whose commit answer was lost may have written the lease: close it (a no-op when it was not)
+                $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED, true);
                 $this->logControlFailure('checking a fetched row; the row was released unhandled', $throwable);
                 return [];
             }
@@ -416,10 +422,10 @@ class DriveDoctrineTransport extends DoctrineTransport
             $driveQueueConsumerService->recordPredecessorDeathsOnce($driveControlStoreService);
             return $driveControlStoreService->claimLease($driveQueueConsumerService->getConsumerId(), $queueName, $driveQueueSettings->fetchDeadlineSeconds);
         } catch (Throwable $throwable) {
-            // the store went away between the check and the claim: nothing is fetched (fail closed)
+            // the store went away before the fetch (predecessor deaths, pending control events): nothing is fetched (fail closed)
             $driveControlStoreService->resetConnection();
             $driveControlStoreService->forgetAvailability();
-            $this->logControlFailure('claiming a lease', $throwable);
+            $this->logControlFailure('preparing a fetch (pending control events, predecessor deaths)', $throwable);
             return null;
         }
     }
@@ -463,10 +469,15 @@ class DriveDoctrineTransport extends DoctrineTransport
         }
     }
 
-    protected function closeLeaseQuietly(?DriveQueueLease $driveQueueLease, string $outcome): void
+    /**
+     * Closes a lease that will not be acked or rejected. A lease without a message was never written (it exists in
+     * memory only until a row is attached): nothing goes to the store, unless `$mayBeWritten` (an attach that failed
+     * after it may have committed).
+     */
+    protected function closeLeaseQuietly(?DriveQueueLease $driveQueueLease, string $outcome, bool $mayBeWritten = false): void
     {
         $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
-        if ($driveQueueLease === null) {
+        if ($driveQueueLease === null || (!$driveQueueLease->hasMessage() && !$mayBeWritten)) {
             return;
         }
         try {

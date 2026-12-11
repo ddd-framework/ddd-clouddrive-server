@@ -9,6 +9,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueuePhaseReport;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage;
 use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueReceiptStamp;
 use DDD\Infrastructure\Services\DDDService;
@@ -104,6 +105,37 @@ class QueueSupervisorTest extends ServerApiTestCase
         $elapsedSeconds = microtime(true) - $startedAt;
         $this->assertLessThan(10 + AppConsoleDriveQueueSupervise::CONTROL_AGENT_DRAIN_SECONDS, $elapsedSeconds, 'the child was killed at its deadline, not after its 30 s');
         $this->assertSame(0, (int)$driveControlStoreService->getConnection()->fetchOne('SELECT count(*) FROM drive_control.kills'), 'the kill record was the agent\'s, which never wrote');
+    }
+
+    /**
+     * A kill in FETCH before a row was attached is no death and leaves no lease (none was written: the lease exists in
+     * the store only with its message); the kill itself is recorded
+     */
+    public function testAKillInTheFetchPhaseWithoutAMessageIsNoDeathAndLeavesNoLease(): void
+    {
+        $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();
+        $this->runSupervisor([DriveQueuePhaseReport::create('FETCH', null, null, time() + 1)->toLine()]);
+        $this->assertSame(['FETCH'], $driveControlStoreService->getConnection()->fetchFirstColumn('SELECT phase FROM drive_control.kills'));
+        $this->assertNull($driveControlStoreService->getConnection()->fetchOne('SELECT lease_id FROM drive_control.kills'));
+        $this->runPredecessorDeathCount($this->scratchRoot . '/test-host_drive_render');
+        $this->assertSame(0, (int)$driveControlStoreService->getConnection()->fetchOne('SELECT count(*) FROM drive_control.leases'), 'no lease, open or closed');
+        $this->assertSame(0, (int)$driveControlStoreService->getConnection()->fetchOne('SELECT count(*) FROM drive_control.deaths'), 'no death of any job');
+    }
+
+    /**
+     * A kill still in FETCH after the row was attached (between the attach and the HANDLE report) is a death of that
+     * job, as in 2.0.0: the lease was written with its message
+     */
+    public function testAKillInTheFetchPhaseAfterTheAttachIsADeathOfTheJob(): void
+    {
+        $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();
+        $jobUuid = '88888888-8888-4888-8888-888888888888';
+        $driveQueueLease = $driveControlStoreService->claimLease('test-host:drive_render', self::QUEUE_NAME, 10);
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ATTACHED, $driveControlStoreService->attachMessageToLease($driveQueueLease, '8', $jobUuid, $jobUuid, 60));
+        $this->runSupervisor([DriveQueuePhaseReport::create('FETCH', null, null, time() + 1)->toLine()]);
+        $this->runPredecessorDeathCount($this->scratchRoot . '/test-host_drive_render');
+        $this->assertSame(DriveQueueLease::OUTCOME_DIED, $this->fetchLeaseOutcome($driveQueueLease->leaseId));
+        $this->assertSame(1, $driveControlStoreService->countDeaths(self::QUEUE_NAME, $jobUuid));
     }
 
     public function testAKillInTheAckPhaseIsNoDeath(): void
