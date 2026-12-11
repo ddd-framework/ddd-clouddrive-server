@@ -3,14 +3,16 @@
 # image (dev: the synced checkout on the workspace image), labels `app: clouddrive-server, role: worker`, with the
 # service's environment (drive-env), never the application's.
 #
-# consumers — `php app/bin/console messenger:consume <transport> --no-debug --limit=<limit> --time-limit=3600
-#   --memory-limit=<memoryLimit>` in a loop. The transports are Doctrine transports in the service's database
+# consumers — from 1.1.0 `php app/bin/console app:drive:queue:supervise <transport> --limit=<limit> --timeLimit=3600
+#   --memoryLimit=<memoryLimit>` (drive_render also `--scratchRoot=<scratchDir>`): the supervisor runs
+#   `messenger:consume <transport> --no-debug` as its child with phase deadlines and restarts it (docs/operations.md ›
+#   Job queue). The transports are Doctrine transports in the service's database
 #   (app/config/symfony/default/packages/messenger.yaml, polling, no NOTIFY): there is no queue-length scaler, so the
 #   replicas are fixed (at least 1 per transport, no scale to zero); `min`/`max` are not given.
 #   drive_ingest_bulk has no routing line in messenger.yaml: a bulk ingest is stamped at dispatch
 #   (DriveIngestVersionMessage::buildDispatchStamps(), TransportNamesStamp, setting `bulkIngestTransport`, on by default).
 #   drive_render needs LibreOffice (in the image) and is used only with `officeRenditions.enabled`; its scratchDir is
-#   TMPDIR of the converter (profile and files).
+#   the supervisor's --scratchRoot (TMPDIR of the consumer and the converter, emptied after every job).
 # loops — console commands in a loop, one replica, never two at once.
 consumers:
   # ingest of uploads and writes: scan (clamd), type detection; a person waits for the release

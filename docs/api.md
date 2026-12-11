@@ -589,6 +589,22 @@ folder's recursive subtree (no counter is kept for it).
 | Upload parts | part 16 MiB (≥ 5 MiB), single PUT ≤ 16 MiB, ≤ 10 000 parts |
 | Path depth, name | ≤ 64, ≤ 255 chars; no control, text-direction or invisible character in a new or changed name (4.14) |
 | Quota, largest file, versions, trash | per space kind (`CloudDrive.Server.spaceKinds`), per-space override |
+| Request body (from 1.1.0) | ≤ 1 MiB; ≤ 64 MiB on the four PUT byte routes (upload content and parts, working-copy blob content and parts); a `Content-Length` is required (no chunked body), JSON or bytes only |
+
+**Refusals of the web gateway (from 1.1.0).** They come before any body byte is read and before the route runs, so a
+caller sees them on every route; each closes the connection.
+
+| Status | When | Caller does |
+|---|---|---|
+| 401 | the service credential is missing or unknown (already from the admission, before the body) | fix the credential |
+| 411 | `Transfer-Encoding: chunked` | send a `Content-Length` |
+| 413 | `Content-Length` above the route's maximum | split (parts) |
+| 415 | a form or multipart body | send JSON or the raw bytes |
+| 429 | over the caller's request or connection limit, or no free slot in the pod (`reasonCode` `TOO_MANY_REQUESTS`) | retry with backoff |
+| 408 | the body arrived slower than 64 KiB/s over 30 s, or ended before its length (`BODY_TOO_SLOW`) | retry on a better link |
+| 503 | the admission of the pod is unusable (`GATEWAY_UNAVAILABLE`) | retry (another pod) |
+
+None of them changed anything on the server: 408, 429 and 503 are transient and safe to send again (a caller that gives up on every 4xx treats 408 and 429 as retryable).
 
 ### 4.7 Asynchronous jobs (transfer, ingest, rendition)
 

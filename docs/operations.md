@@ -75,6 +75,39 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**1.1.0** (single-tenant hardening; one additive schema step, no data move; host steps for the web pod and the
+workers). The job queue is signed JSON with a control store, every consumer runs under a supervisor, the web pod admits
+a call before it reads its body, and the converter gets file, descriptor and process limits (sections Job queue, Web
+gateway, Timeouts and Converter isolation below). Order:
+
+1. **Scale every `drive_*` consumer to 0** (the maintenance loop may keep running). A 1.0.x consumer cannot read a
+   1.1.0 row, and a 1.1.0 consumer refuses a 1.0.x row (it moves it to `drive_failed` as `LEGACY_FORMAT`, from where
+   step 4 takes it back). Rows waiting in the queue stay where they are.
+2. **`app:drive:schema:apply`** with the new image (direct database host, owner role): it creates the schema
+   `drive_control` (tables `leases`, `deaths`, `replay_ledger`, `kills`, `heartbeats`). `--dryRun` prints the DDL.
+   The tables of the drive are not touched.
+3. **Roll out** web, workers and the loop on the new image, with the host steps:
+   - **Consumers:** each `drive_*` consumer runs `php app/bin/console app:drive:queue:supervise <transport> --limit=<limit>
+     --timeLimit=3600 --memoryLimit=<memoryLimit>` instead of `messenger:consume` (`drive_render`:
+     `--scratchRoot=/tmp/drive-render`). The supervisor starts `messenger:consume` as its child and keeps the
+     container's main process; `terminationGracePeriodSeconds` stays.
+   - **Web pod:** a volume of its own for PHP's body spool at `/var/lib/clouddrive/spool` in the PHP container
+     (an `emptyDir` with `sizeLimit: 1152Mi`: 16 FPM children × 64 MiB + 10 %), writable by `www-data`. The shipped
+     nginx and FPM configuration (a second FPM pool `admit` on 127.0.0.1:9001) and `php.ini` come with the image; a
+     host that ships its own nginx or FPM files takes over the changes of `docker/` (Web gateway).
+   - **Render pods:** a NetworkPolicy that allows the `drive_render` pods egress to the database and the bucket only
+     (no clamd, no host, nothing else; Converter isolation).
+4. **`app:drive:queue:resign`** once, with the new image (`--dryRun` first): it converts every 1.0.x row in place to a
+   signed 1.1.0 row (same id, queue and time) and takes rows that a 1.1.0 consumer had already moved to `drive_failed`
+   as `LEGACY_FORMAT` back to their queue.
+5. **Scale the consumers back up.**
+
+Optional: `PLATFORM_DB_DRIVE_CONTROL_HOST`, `…_PORT`, `…_DATABASE`, `…_USER`, `…_PASSWORD` put the control store into a
+database of its own (default: the drive's database through its direct host, never the pooler). Without a reachable
+control store the queue keeps working on the 1.0.3 delivery counter (Job queue › Without the control store).
+Rollback to 1.0.3: scale the consumers to 0, switch the images back; rows written by 1.1.0 are refused by 1.0.3 as
+undecodable and kept, so drain the queues before going back or run 1.1.0 again. The schema `drive_control` can stay.
+
 **1.0.3** (no schema change; security fix, a host step for the workers): the Office converter runs as its own uid
 and a job that crashes its worker goes to `drive_failed` after `jobs.maxDeliveries` deliveries (sections Converter
 isolation and Poison messages below). **Host step:** the container of the `drive_render` worker (the only process that
@@ -119,6 +152,8 @@ file shows is touched: a file's blob always has a version.
 | `PLATFORM_DB_DEFAULT_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_PASSWORD` | yes | the service's own database, through the transaction pooler where one exists |
 | `PLATFORM_DB_DEFAULT_DIRECT_HOST`, `PLATFORM_DB_DEFAULT_DIRECT_PORT` | yes (Core checks it at boot on PostgreSQL) | the direct (non-pooled) host; the schema job runs there in production. Without a pooler: the same host as above |
 | `PLATFORM_DB_DEFAULT_SERVER_VERSION` | no (`18.0`) | the PostgreSQL server version |
+| `PLATFORM_DB_DRIVE_CONTROL_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_PASSWORD` | no | a database of its own for the queue's control store (1.1.0, Job queue); without them the drive's database through `PLATFORM_DB_DEFAULT_DIRECT_HOST` |
+| `APP_DRIVE_QUEUE_CONSUMER_ID`, `APP_DRIVE_QUEUE_PHASE_FD`, `APP_DRIVE_QUEUE_SCRATCH_DIR` | never set by hand | set by `app:drive:queue:supervise` for its child (consumer id, phase pipe, scratch directory) |
 | `PLATFORM_STORAGE_CLOUDDRIVE_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}` | yes | the drive bucket; only this service holds its keys |
 | `CLOUDDRIVE_SERVER_API_KEYS` | yes | comma list `<hostId>:<NORMAL\|READ_ONLY>:<sha256 hex>` of the hosts' API keys (below; a host sends its key as `CLOUDDRIVE_SERVER_API_KEY`) |
 | `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` | yes | comma list `<hostId>:<kid>:<public key>` (below; a host signs with `CLOUDDRIVE_CONTEXT_PRIVATE_KEY`) |
@@ -149,7 +184,8 @@ The service reads the process environment whatever php.ini's `variables_order` s
 copies it into `$_ENV`). Never print a pod's environment; check one variable with `[ -n "$VAR" ] && echo set`.
 
 **Rotating the token signing key.** 1. Set `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=<new>,<old>` and roll out (web and workers): new
-tokens are signed with the new secret, tokens in flight still verify with the old one. 2. After the longest token
+tokens are signed with the new secret, tokens in flight still verify with the old one. 2. Run `app:drive:queue:resign` (the queue key
+is derived from the same list: rows of the old key are signed with the new one; Job queue). 3. After the longest token
 lifetime (`uploadUrlLifetimeSeconds`, default 1 h; `transfer.tokenLifetimeSeconds` for restore grants) set
 `<new>` alone and roll out. Each entry is raw or base64 with at least 32 bytes; a raw secret holds no comma. A token
 carries no key id: verifying tries each listed secret (all of them, in constant time per entry).
@@ -326,9 +362,10 @@ locks take a non-pooled connection); the service takes no named lock.
 The list is `config/system/workers.yaml` (Core's schema; the kernel points Core at it with
 `app/config/app/Common/Workers.php` `definitionFile`, absolute, so `app:workers:check` finds it in the image under
 `/srv/clouddrive/config/system/workers.yaml`; the setting `Common.Workers.definitionFile` names another): `drive_ingest` (2), `drive_ingest_bulk` (1),
-`drive_render` (1), `drive_transfer` (1), loop `drive-maintain` (900 s). Consumer command:
-`php app/bin/console messenger:consume <transport> --no-debug --limit=<limit> --time-limit=3600
---memory-limit=<memoryLimit>`. Fixed replicas (no queue-length scaler for a Doctrine transport). `drive_ingest_bulk`
+`drive_render` (1), `drive_transfer` (1), loop `drive-maintain` (900 s). Consumer command (from 1.1.0, Job queue › Supervisor):
+`php app/bin/console app:drive:queue:supervise <transport> --limit=<limit> --timeLimit=3600
+--memoryLimit=<memoryLimit>` (`drive_render` also `--scratchRoot=<scratchDir>`); it runs `messenger:consume
+<transport> --no-debug` as its child. Fixed replicas (no queue-length scaler for a Doctrine transport). `drive_ingest_bulk`
 has no routing line: a bulk ingest is stamped to it at dispatch. Failed messages land in `drive_failed`, and so does a
 job that took its worker down more than `jobs.maxDeliveries` times (Poison messages). The `drive_render` container
 needs `SETUID` / `SETGID` for the converter uid (Converter isolation).
@@ -375,6 +412,33 @@ Settings (`officeRenditions` of `CloudDrive.Server.settings`):
 | `isolation` | `auto` | `auto`: the converter uid when the runner can switch (its `probe`, once per process), else the worker's uid inside the runner and a warning in the issues log once per process; `converterUid`: the converter uid or no conversion (UNAVAILABLE); `sameUid`: never switch |
 | `converterRunnerBinary` | the image's path | `null`: no runner, the converter starts directly (a kernel of your own without the image) |
 | `commandPrefix` | `[]` | the host's own wrapper; with one the runner never switches (it runs around the wrapper with the worker's uid) |
+| `maxFileBytes` | 512 MiB | the largest file the converter may write (`RLIMIT_FSIZE`; a larger write ends it with SIGXFSZ) |
+| `maxOpenFiles` | 1024 | descriptors the converter may hold (`RLIMIT_NOFILE`) |
+| `maxProcesses` | 256 | processes of the converter uid (`RLIMIT_NPROC`; the kernel counts every process of uid 10001 on the node, also in other containers, so a node with many render pods raises it) |
+
+The three limits are set by the runner (`run --max-file-bytes N --max-open-files N --max-processes N --`, soft and
+hard, in the child before `execve`); the address space stays `addressSpaceBytes` (`prlimit`). **Text merges** of
+working copies (`git merge-file`, `DriveTextMergeService`) run through the same runner and limits, as the converter uid
+where the image allows it, with their own 30 s timeout and without the address-space cap; a merge the runner cannot run
+answers as not mergeable. **Network:** the render pods need the database and the bucket only. The deployment gives
+them a NetworkPolicy without any other egress, clamd included (the ingest workers scan; a converter exploit must not
+reach the scanner or anything else in the cluster):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: clouddrive-render-egress }
+spec:
+  podSelector: { matchLabels: { <labels of the drive_render Deployment> } }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ ipBlock: { cidr: <database CIDR> } }]                       # or a selector of the database pods
+      ports: [{ port: 5432 }]
+    - to: [{ ipBlock: { cidr: <bucket endpoint CIDR> } }]
+      ports: [{ port: 443 }]
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+```
 
 What a container needs for the converter uid: `SETUID` and `SETGID` in the bounding set (Docker's default set has
 them; a Kubernetes manifest with `drop: ["ALL"]` adds them back, Rollout / Upgrade › 1.0.3) and no no_new_privs
@@ -402,6 +466,114 @@ again: it moves to `drive_failed` like a failed message (`SentToFailureTransport
 message class, queue, row id and count. `messenger:failed:show` / `messenger:failed:retry` work as for any failed
 message; a retry is a new row with its own count. No schema change: the count lives in the JSON headers, and a row
 without it counts from 0. A job's normal retries (an exception) are new rows too; the count only catches crashes.
+
+## Job queue
+
+From 1.1.0 the rows of the `drive-doctrine://` transports are signed flat JSON, and a control store keeps the state a
+crash must not lose (`DriveQueueSerializer`, `DriveDoctrineTransport`, `DriveControlStoreService`).
+
+**Row format.** One schema per message class (`DriveQueueMessageInterface::getQueueSchema()`, flat fields of fixed
+types, `DriveQueueSchema`); the codec (`DriveQueueJsonCodec`) builds the message without its constructor from exactly
+those fields and knows a fixed list of stamps (delay, redelivery, failure transport, error details without a stack
+trace, the identity stamp). No PHP unserialization anywhere in the consumer; the only one left reads 1.0.x rows in
+`app:drive:queue:resign` with an allow-list of classes. Every send gets a new identity stamp (`DriveMessageIdentityStamp`:
+`uuid`, `originUuid` — the first send of a job, kept by its retries —, `sentAt`, `keyId`). The row carries an HMAC-SHA256
+over body and headers under a queue key derived from `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` (no new secret; the first
+key signs, every key verifies). The fetch reads the size first: a row above `queue.maxRowBytes` (64 KiB) moves to
+`drive_failed` by SQL without being read into PHP.
+
+**Refusals** (`DriveQueueRowRefusedException`, reason in the header `X-Drive-Refusal` of the row, moved to
+`drive_failed`, never deleted): `DECODE_REFUSED` (no valid MAC, an unknown class or field, a wrong type),
+`LEGACY_FORMAT` (a 1.0.x row), `OVERSIZED`, `REPLAYED` (a message uuid the replay ledger has seen, or older than
+`maxMessageAgeSeconds`), `REPEATED_WORKER_DEATH` (the job took its consumer down `maxDeathsPerJob` times, counted per
+`originUuid`). `messenger:failed:show` lists them; `messenger:failed:retry` sends a refused row again only once its
+cause is gone (a retry is a new send: new uuid, same origin).
+
+**Control store** (schema `drive_control`, created by `app:drive:schema:apply`): `leases` (a consumer's claim on a
+fetched row, with its deadline; closed as ACKED, REJECTED, RELEASED, ACK_KILLED, DIED or ABANDONED), `deaths` (per
+`originUuid`), `replay_ledger` (every handled message uuid, kept `replayLedgerRetentionSeconds`), `kills` and
+`heartbeats` of the supervisors. About 335 bytes per message, some 48 MB a day at the measured rate; the maintenance
+loop reaps leases of dead consumers and prunes old rows. Its own connection (3 s connect timeout, Timeouts), by
+default to the drive's database through the direct host, or to `PLATFORM_DB_DRIVE_CONTROL_*`.
+
+**Without the control store** (unreachable, or the schema step not run): the consumers keep fetching and handling with
+the 1.0.3 delivery counter (`jobs.maxDeliveries`, Poison messages) as the only crash guard; no replay check, no deaths
+per origin. The issues log gets one error per 10 minutes; the store is tried again every 30 s. The delivery counter
+stays on as a second line with the store too.
+
+**Supervisor** (`app:drive:queue:supervise <transport>`, `DriveQueueSupervise`): the container's main process. It
+starts `messenger:consume <transport>` as its child with a consumer id (`<host>:<transport>`, `--consumerId`), a scratch
+directory of its own as `TMPDIR` (`<scratchRoot>/<consumer id>`, emptied after every job and before every restart) and a
+phase pipe. The child reports its phase (FETCH, HANDLE, ACK) with a deadline (`fetchDeadlineSeconds`,
+`handleDeadlineSeconds` per queue, `ackDeadlineSeconds`); the supervisor kills it at the deadline (TERM, KILL after
+5 s), records the kill and the death of its lease (a kill in ACK closes the lease ACK_KILLED: the work was done, no
+death), writes a heartbeat every `heartbeatSeconds` and restarts the child with a backoff (1 s doubling up to
+`restartBackoffMaxSeconds`, reset after `restartBackoffResetSeconds`). TERM / QUIT / INT reach the child and end both.
+A consumer started without the supervisor runs as before, without deadlines.
+
+**Leave checks before the ack** (`DriveQueueWorkerSubscriber`): a handler that left a database transaction open, left
+work for after a commit that never came, or whose fail-closed worker reset failed ends its consumer before the ack
+(exit 70, lease ABANDONED, error in the issues log): the row is fetched again by a clean process. A drive message that
+reaches a worker without the drive transport's receipt ends the consumer too.
+
+**Rotating the key** (`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=<new>,<old>`, Keys and credentials): rows of the old key
+still verify; `app:drive:queue:resign` signs them with the new key in place (rows held by a consumer are skipped; run
+it again later). Only then drop the old secret.
+
+Settings (`queue` of `CloudDrive.Server.settings`): `maxRowBytes` 65536, `maxMessageAgeSeconds` 7 d,
+`replayLedgerRetentionSeconds` 8 d, `fetchDeadlineSeconds` 10, `ackDeadlineSeconds` 10, `handleDeadlineSeconds`
+(`drive_ingest` 900, `drive_ingest_bulk` 1800, `drive_render` 300, `drive_transfer` 1800; `defaultHandleDeadlineSeconds`
+900), `leaseGraceSeconds` 60, `heartbeatSeconds` 5, `heartbeatStaleSeconds` 30, `maxDeathsPerJob` 3,
+`restartBackoffMaxSeconds` 60, `restartBackoffResetSeconds` 600; `controlStore.schema` `drive_control`. A handle
+deadline below the longest job of its queue kills healthy jobs: raise it with the converter's `timeoutSeconds`.
+
+## Web gateway
+
+From 1.1.0 the web pod reads no body byte of a call it has not admitted (`docker/nginx.conf`, `docker/php-fpm.conf`,
+`docker/php.ini`, `app/gateway/admit.php`, `DriveAdmissionSlotFile`, `DriveGatewaySubscriber`). Per request, in order:
+
+1. **Limits per caller** (nginx `limit_req` / `limit_conn`, key: source address and the raw `Authorization` header;
+   a coarse one per source address): 429 above them.
+2. **Refusals before any body byte:** `Transfer-Encoding: chunked` 411 (nginx would buffer it), a form or multipart
+   body 415, a `Content-Length` above the route's maximum 413: 1 MiB, 64 MiB on the four PUT byte routes
+   (`/drive-content/uploads/content`, `/uploads/parts/{n}`, `/workingCopies/blobs/{id}/content`,
+   `/workingCopies/blobs/{id}/parts/{n}`).
+3. **Admission** (`auth_request` to the FPM pool `admit`, 4 children, no kernel, no database, 5 s): the credential is
+   checked against `CLOUDDRIVE_SERVER_API_KEYS` (401) and a slot of the pod's slot file is reserved. No free slot: 429;
+   the slot file unusable: 503 (`admit` answers 403 with `X-Drive-Refusal`, nginx maps it). The slots are
+   `pm.max_children` − 2 of the main pool (14): two children always stay free for `/healthz` and `/readyz`, which
+   bypass the admission.
+4. **Bind and body** (`DriveGatewaySubscriber`, first listener of the request): the admission is bound to the FPM
+   child's pid (one expired after 10 s is taken again if a slot is free, else 429), then the body is read at
+   64 KiB/s or faster, judged after 30 s (408 below it, or when it ends short; nginx's `client_body_timeout 10s` ends a
+   read that gets nothing). `enable_post_data_reading = Off`: PHP reads no body before this step.
+5. **Release:** the child's last shutdown function frees the slot once PHP has handed the last byte of the answer to
+   nginx (a download larger than nginx's buffers, about 8 MiB, holds its slot while the reader is slow).
+
+**Slot file** (`/tmp/clouddrive-gateway/slots`, written fresh by the entrypoint before FPM starts; records under
+`flock`): a missing, short or corrupt record counts as occupied until reconciled. Before every admission, records of
+admissions never bound within 10 s are freed, and a record whose pid is no live main-pool child is freed **after** every
+spool file no live process holds open was deleted. A corrupt record is freed when no live child could hold it, or
+after 900 s.
+
+**Spool:** PHP keeps a read body in memory below 16 KiB and in a 0600 file `php<random>` in `upload_tmp_dir`
+(`/var/lib/clouddrive/spool`) above. A killed child leaves its file behind; the reconcile above deletes it. The volume
+is sized `pm.max_children` × 64 MiB + 10 % (1152 MiB for 16 children); a host that raises `pm.max_children` raises the
+volume, `DRIVE_SLOT_COUNT` (nginx) and the entrypoint's slot count with it.
+
+Outside the shipped nginx (tests, a kernel of your own) the FastCGI parameter `DRIVE_GATEWAY` is missing and nothing of
+this applies.
+
+## Timeouts
+
+- **Database connect:** 3 s for the drive's scopes (`Base.Database.scopes.DEFAULT.connectTimeoutSeconds` of the
+  shipped `app/config/app/Base/Database.php`, through Core's `PdoPgSqlDriver`, which also sets `PDO::ATTR_TIMEOUT`;
+  libpq's `connect_timeout` alone is not applied by PDO) and for the control store. It covers the handshake: a pooler in
+  PAUSE or a server that accepts and never answers fails the connect after 3 s instead of hanging. A server that answers
+  and then stalls mid-query is bounded only from outside: FPM's `request_terminate_timeout` (900 s), the supervisor's
+  phase deadlines, and TCP keepalives (about 30 s idle, then probes) for a dead peer.
+- **Admission:** `admit` 5 s; a bound request without its full body within the rate window: 408.
+- **Queue phases:** Job queue › Supervisor.
 
 ## Who calls the service (all inside the cluster)
 
@@ -449,6 +621,8 @@ proxy and monitoring to port 8080; nothing else.
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |
 | `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s; the summary counts blobs and objects apart (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |
 | `app:drive:feed:new-epoch [--reason=…]` | after a restore of the drive database in place: starts a new restore generation, so every host's feed cursor from before answers 409 `CURSOR_FROM_OTHER_EPOCH` and the host starts its feed over (docs/api.md 3.4); without `--reason` prints the current epoch. A restore into another cluster (system identifier) and a failover or point-in-time recovery (timeline) change the epoch by themselves; a cursor beyond the database's newest transaction is refused in any case |
+| `app:drive:queue:supervise <transport> [--limit] [--timeLimit] [--memoryLimit] [--sleep] [--consumerId] [--scratchRoot] [--maxRestarts]` | the consumer of a `drive_*` transport from 1.1.0: runs `messenger:consume` as its child with phase deadlines, kills, heartbeats and restarts (Job queue › Supervisor) |
+| `app:drive:queue:resign [--dryRun]` | converts 1.0.x rows to signed 1.1.0 rows and re-signs rows of an old queue key, in place; rows a consumer holds are skipped (Job queue). Once after the 1.1.0 rollout and after every key rotation |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
 | `app:drive:backfill-content-types` | one-off type detection of older blobs |
@@ -634,7 +808,7 @@ does not mount keeps the package default.
 
 | Role | CPU request | Memory request / limit |
 |---|---|---|
-| web (nginx + 16 fpm children) | 250m | 512Mi / 1Gi |
+| web (nginx + 16 fpm children + 4 `admit` children) | 250m | 512Mi / 1Gi; spool volume 1152Mi |
 | drive_ingest, drive_ingest_bulk | 100m | 256Mi / 768Mi |
 | drive_render | 500m | 768Mi / 1536Mi, 2Gi ephemeral |
 | drive_transfer | 100m | 256Mi / 768Mi |

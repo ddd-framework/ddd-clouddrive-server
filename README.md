@@ -13,6 +13,10 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
   link and no CORS.
 - **Operations:** environment, keys, roles of the image, probes, workers, schema, pooler, monitoring, commands, store
   probe, limits: [docs/operations.md](docs/operations.md).
+- **Hardening (1.1.0):** signed JSON job rows with a control store (replays, crash loops per job, leases) and a
+  supervisor per consumer with phase deadlines; a web gateway that admits a call before reading its body (per-caller
+  limits, 411 / 413 / 415 / 429, a minimum body rate); file, descriptor and process limits on the converter, text merges
+  through it: [docs/operations.md](docs/operations.md) › Job queue, Web gateway, Timeouts, Converter isolation.
 - **Moving a 0.9 drive in:** a host that ran the embedded drive (client 0.9) exports it, `app:drive:import-0.9` writes
   it into the empty database in one transaction and `app:drive:import-objects` copies the bucket, sha256-checked:
   [docs/operations.md](docs/operations.md) › Import of a 0.9 drive.
@@ -45,9 +49,9 @@ docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<ver
 docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<version> \
     php app/bin/console app:drive:schema:apply
 
-# workers (config/system/workers.yaml) and the maintenance loop
+# workers (config/system/workers.yaml; from 1.1.0 through the supervisor) and the maintenance loop
 docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<version> \
-    php app/bin/console messenger:consume drive_ingest --no-debug --time-limit=3600
+    php app/bin/console app:drive:queue:supervise drive_ingest --timeLimit=3600
 docker run --env-file drive.env ghcr.io/ddd-framework/ddd-clouddrive-server:<version> \
     php app/bin/console app:drive:maintain
 ```
@@ -61,7 +65,9 @@ sets the picture facts `imageWidth`, `imageHeight`, `aiImageKind` of `DriveBlobs
 table (its image runs before the apply; on a database of an unreleased 0.5.0 build the apply drops the withdrawn
 column `DriveBlobs.isScanSkipped`); 0.5.1 adds the index `DriveBlobs (state, scanLimitBytes, id)` (the code runs before
 it exists). Before 0.5.0 also every host on client 0.15.0 or later, and a
-person's root folder named `work` or `.agent` renamed (the maintenance makes it a hidden system folder). [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
+person's root folder named `work` or `.agent` renamed (the maintenance makes it a hidden system folder). 1.1.0: consumers to 0,
+the apply (it creates the schema `drive_control`), rollout with the host steps (supervised consumers, a spool volume
+for the web pod, a NetworkPolicy for the render pods), `app:drive:queue:resign`, consumers back up. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and

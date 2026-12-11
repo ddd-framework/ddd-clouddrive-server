@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased
+
+Single-tenant hardening. One additive schema step (schema `drive_control`), no data move; host steps below.
+
+- feat(queue): the rows of the `drive-doctrine://` transports are signed flat JSON. One schema per message class
+  (`DriveQueueMessageInterface::getQueueSchema()`), a codec that builds only the known messages and stamps without
+  their constructors (`DriveQueueJsonCodec`), an HMAC-SHA256 under a queue key derived from
+  `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` (no new secret), a new identity stamp per send with `originUuid`
+  (`DriveMessageIdentityStamp`), the row size read before the row (`queue.maxRowBytes`, 64 KiB). No PHP
+  unserialization in a consumer. A refused row goes to `drive_failed` with `X-Drive-Refusal` (`DECODE_REFUSED`,
+  `LEGACY_FORMAT`, `OVERSIZED`, `REPLAYED`, `REPEATED_WORKER_DEATH`) and is never deleted.
+  **Behaviour change:** a 1.0.x row is refused by a 1.1.0 consumer (`LEGACY_FORMAT`) until `app:drive:queue:resign`
+  converts it; a 1.0.x consumer cannot read a 1.1.0 row.
+- feat(queue): control store `drive_control` (`DriveControlStoreService`: leases, deaths per `originUuid`, replay
+  ledger, kills, heartbeats) on its own connection with a 3 s connect timeout; optional own database
+  `PLATFORM_DB_DRIVE_CONTROL_*`. Without it the queue keeps the 1.0.3 delivery counter alone (logged every 10 minutes).
+  `app:drive:schema:apply` creates it; `app:drive:maintain` reaps and prunes it. About 335 bytes per message.
+- feat(queue): `app:drive:queue:supervise <transport>` runs `messenger:consume` as its child with phase deadlines
+  (FETCH / HANDLE / ACK, `queue.*DeadlineSeconds`), kill records, heartbeats, restart backoff and a scratch `TMPDIR`
+  emptied after every job; a kill in ACK is no death. The consumer ends before the ack (exit 70) when a handler left a
+  transaction open, after-commit work pending or its fail-closed reset failed. **Behaviour change:** a job that runs
+  past its queue's handle deadline (`drive_render` 300 s, `drive_ingest` 900 s, bulk and transfer 1800 s) is killed;
+  raise `queue.handleDeadlineSeconds` above the longest job of a queue.
+- feat(queue): `app:drive:queue:resign [--dryRun]` converts 1.0.x rows in place and re-signs rows of an old queue key
+  after a key rotation; rows a consumer holds are skipped.
+- feat(gateway): the web pod admits a call before it reads its body. nginx: limits per source and raw `Authorization`,
+  411 for chunked bodies, 415 for form and multipart bodies, 413 above 1 MiB (64 MiB on the four PUT byte routes),
+  `auth_request` to a second FPM pool `admit` (`app/gateway/admit.php`, no kernel, 401 or a slot of the pod's slot file,
+  else 429 / 503). PHP: `enable_post_data_reading = Off`, `DriveGatewaySubscriber` binds the slot to the FPM child,
+  reads the body at 64 KiB/s or faster (408), frees the slot in the last shutdown function; a dead child's spool files
+  are deleted before its slot is freed. 14 slots (16 children − 2 for the probes, which bypass the admission).
+  **Behaviour change:** JSON bodies above 1 MiB, chunked, form and multipart bodies are refused; a missing or unknown
+  credential answers 401 before the body is read.
+- feat(converter): the runner sets `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_NPROC` on the converter
+  (`officeRenditions.maxFileBytes` 512 MiB, `maxOpenFiles` 1024, `maxProcesses` 256; `run --max-file-bytes …`);
+  text merges (`git merge-file`) run through the runner as the converter uid. **Behaviour change:** a conversion that
+  writes a file above 512 MiB fails.
+- feat(database): the drive's scopes connect with a 3 s timeout (`Base.Database.scopes.DEFAULT.connectTimeoutSeconds`
+  of the reference kernel; Core's driver): a silent server or a pooler in PAUSE fails the connect instead of hanging.
+
+**Deploy steps** (docs/operations.md › Rollout / Upgrade › 1.1.0):
+
+1. Scale every `drive_*` consumer to 0 (the maintenance loop may run on).
+2. `app:drive:schema:apply --dryRun`, then `app:drive:schema:apply`, with the new image (creates `drive_control`).
+3. Roll out web, workers and the loop on the new image, with:
+   - consumers started as `php app/bin/console app:drive:queue:supervise <transport> --limit=<limit> --timeLimit=3600
+     --memoryLimit=<memoryLimit>` (`drive_render` also `--scratchRoot=/tmp/drive-render`);
+   - the web pod's PHP container with a volume at `/var/lib/clouddrive/spool` (`emptyDir`, `sizeLimit: 1152Mi`,
+     writable by `www-data`); a host with its own nginx or FPM files takes over the changes of `docker/`;
+   - a NetworkPolicy for the `drive_render` pods: egress to the database and the bucket (and DNS) only, no clamd.
+4. `app:drive:queue:resign --dryRun`, then `app:drive:queue:resign`.
+5. Scale the consumers back up.
+
+Optional: `PLATFORM_DB_DRIVE_CONTROL_*` for a control store database of its own. After a later rotation of
+`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`, run `app:drive:queue:resign` before the old secret leaves the list.
+
 ## 1.0.3
 
 - fix(security): the Office converter (LibreOffice, `drive_render`) no longer runs as the worker's uid. Before, a

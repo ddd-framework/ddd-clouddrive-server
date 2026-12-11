@@ -44,6 +44,9 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveCallBinding` | the canonical call (method, decoded path) behind `cb` and the request hash of operation keys |
 | `DriveReleaseHeaderSubscriber` | `X-App-Release` on every answer PHP gives |
 | `DriveTokenLogRedactionProcessor` | redacts tokens, bearer values and `X-Drive-*` headers in every log channel |
+| `Gateway\DriveAdmissionSlotFile` | the pod's web admission (1.1.0): fixed-size records under `flock` (`admit()`, `bind()`, `release()`, `readRecords()`, `reconcile()`, `sweepUnheldSpoolFiles()`, `findMainPoolProcessIds()`, `initialize()`, `fromServerParameters()`); states `DriveAdmissionSlotFile::STATE_FREE`, `STATE_ADMITTED`, `STATE_BOUND`, `STATE_UNKNOWN`; plain PHP for the `admit` pool (`app/gateway/admit.php`, also `--init` for the entrypoint) |
+| `Gateway\DriveAdmissionSlotRecord`, `Gateway\DriveAdmissionSlotRecords`, `Gateway\DriveAdmissionUnavailableException` | a record, the records by slot, the slot file unusable (503) |
+| `Gateway\DriveGatewaySubscriber` | first REQUEST listener behind the gateway (`DRIVE_GATEWAY=1`): `bindAdmission()`, `readBodyAtMinimumRate()` (408 below `DriveGatewaySubscriber::MIN_BYTES_PER_SECOND` over `MIN_RATE_WINDOW_SECONDS`), `releaseAdmission()` as the last shutdown function |
 
 ## Services (`src/Domain/CloudDrive/Services/Server/`)
 
@@ -87,6 +90,14 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveStoreProbeService` | `app:drive:store-probe`: results as `DriveStoreProbeResults` of `DriveStoreProbeResult`, versioned buckets counted as `DriveStoreVersionCount` |
 | `DriveDoctrineTransportFactory` (`…\Server\Messenger\`) | `drive-doctrine://default?queue_name=<transport>`: Messenger's Doctrine transport on the domain connection, no NOTIFY; `DriveDoctrineTransportFactory::findMaxDeliveries()` (`jobs.maxDeliveries`, else `DriveDoctrineTransportFactory::DEFAULT_MAX_DELIVERIES`), the failed queue `DriveDoctrineTransportFactory::FAILED_QUEUE_NAME` |
 | `DriveDoctrineConnection`, `DriveDoctrineTransport`, `DriveDeliveryCountStamp` (`…\Server\Messenger\`) | the delivery count per queue row (`X-Drive-Delivery-Count` header, written at fetch) and the move of a row past `maxDeliveries` to `drive_failed` (`DriveMessageDeliveryLimitExceededException`) |
+| `DriveQueueSerializer`, `DriveQueueJsonCodec`, `DriveQueueLegacyRowDecoder` (`…\Server\Messenger\`) | the signed JSON rows (1.1.0): HMAC per queue key (`getCurrentKeyId()`, `getVerifyingKeyIds()`, `buildKeyId()`), `isLegacyRow()`, `findMaxRowBytes()`; the codec's `MESSAGE_CLASSES` / `STAMP_CLASSES`; the legacy decoder is the only unserialization (allow-list), used by `app:drive:queue:resign`. Built with `new` in the factory: Symfony decorates container serializers with its own signing |
+| `DriveMessageIdentityStamp`, `DriveQueueReceiptStamp` (`…\Server\Messenger\`) | `uuid` / `originUuid` / `sentAt` / `keyId` per send (`forSend()`); the fetch's receipt (queue, row id, lease id), not sendable |
+| `DriveQueueWorkerSubscriber` (`…\Server\Messenger\`) | phases to the supervisor, leave checks before the ack (open transaction, `DriveAfterCommitService::hasPending()`, `WorkerStateResetFailedException`; `endConsumer()` → exit 70), scratch emptied after each job |
+| `DriveControlStoreService` | the control store `drive_control`: `isAvailable()`, `claimLease()`, `attachMessageToLease()`, `closeLease()`, `recordInReplayLedger()`, `isReplayed()`, `countDeaths()`, `recordDeathOfLease()`, `recordDeathsOfLiveLeasesOfConsumer()`, `reapAbandonedLeases()`, `pruneOldRecords()`, `recordKill()`, `writeHeartbeat()`, `countLiveConsumers()`, `buildSchemaStatements()` / `applySchema()`, `getConnection()` (3 s, `DriveControlStoreService::ENV_PREFIX`) |
+| `DriveDoctrineConnection` (1.1.0 part) | size-first fetch under `FOR UPDATE SKIP LOCKED`: a row above `maxRowBytes` is moved by SQL and answered as `DriveDoctrineConnection::OVERSIZED_ROW_KEY`; `DriveDoctrineConnection::REFUSAL_HEADER` (`X-Drive-Refusal`), `DriveDoctrineConnection::moveRawToFailedQueue()`, `DriveDoctrineConnection::findRawRows()` (rows as stored, for `all()` / `find()` without decoding) |
+| `DriveContentTokensService` (queue key) | `DriveContentTokensService::getQueueSigningKeys()`: the queue's HMAC keys, derived (kind `DriveContentTokensService::KIND_QUEUE`) from `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` |
+| `DriveMaintenanceService` (queue part) | `DriveMaintenanceService::reapQueueLeasesAndPruneControlStore()` in every `app:drive:maintain`: leases of dead consumers closed as deaths, old ledger, kill and heartbeat rows pruned |
+| `DriveQueueConsumerService` | the child's side of the supervisor: `reportPhase()`, `recordPredecessorDeathsOnce()`, `emptyScratchDirectory()`, `DriveQueueConsumerService::emptyDirectory()` |
 
 **A scanner of your own:** implement `DriveMalwareScanner` (autoconfigured tag; `getScannerName()` is the value of
 `malwareScanner`). `DriveStreamingMalwareScanner` reads the store's chunks (no local copy), `DriveSizeLimitedMalwareScanner`
@@ -104,6 +115,10 @@ rescanned when the limit rises).
 `DriveJobContextTrait`: a job carries `principalKey`, `onBehalfOfPrincipalKey` and `audience` from the enqueueing call
 and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `drive_failed`.
 
+`DriveQueueMessageInterface`: the three messages (`DriveIngestVersionMessage`, `DriveOfficeRenditionMessage`,
+`DriveSpaceTransferMessage`) declare their row schema with `getQueueSchema()` (1.1.0); a new message of a
+`drive-doctrine://` transport implements it and joins `DriveQueueJsonCodec::MESSAGE_CLASSES`.
+
 ## Entities and value objects (`src/Domain/CloudDrive/Entities/Server/`)
 
 Every persisted entity of the client has a server class here (e.g. `DriveBlob` with its own `uploadAttemptsSweepAfter`, `DriveWorkingCopyEntry`, `DriveFileWrite`)
@@ -117,7 +132,8 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 | Operation keys | `DriveOperationClaim`, `DriveRunningOperation`, `DriveStoredOperation` |
 | Feed | `DriveFeedCursor`, `DriveRestoreGeneration`, `DriveRestoreGenerations` |
 | Uploads and versions | `DriveUploadObject`, `DriveFileVersionStates`, `DriveTransferSettings` |
-| Spaces and settings | `DriveSpaceListItem` (the client's item with `canEmptyTrash`), `DriveSpaceEnsureResult` (K1), `DriveSpaceKindSettingsList`, `DriveSystemFolderSettingsList` (`fromConfig()`, `fromSystemFoldersConfig()`; `DriveSystemFolderSettings::DEFAULT_SCANNED_FOLDER_NAMES`), `DriveOfficeRenditionSettings` (the server's `DriveOfficeRenditionSettings::fromArray()` adds `DriveOfficeRenditionSettings::$isolation`, one of `DriveOfficeRenditionSettings::ISOLATIONS`: `DriveOfficeRenditionSettings::ISOLATION_AUTO`, `DriveOfficeRenditionSettings::ISOLATION_CONVERTER_UID`, `DriveOfficeRenditionSettings::ISOLATION_SAME_UID`; and `DriveOfficeRenditionSettings::$converterRunnerBinary`, default `DriveOfficeRenditionSettings::DEFAULT_CONVERTER_RUNNER_BINARY`), `DriveConverterIdentity`, `DriveConverterRun` |
+| Spaces and settings | `DriveSpaceListItem` (the client's item with `canEmptyTrash`), `DriveSpaceEnsureResult` (K1), `DriveSpaceKindSettingsList`, `DriveSystemFolderSettingsList` (`fromConfig()`, `fromSystemFoldersConfig()`; `DriveSystemFolderSettings::DEFAULT_SCANNED_FOLDER_NAMES`), `DriveOfficeRenditionSettings` (the server's `DriveOfficeRenditionSettings::fromArray()` adds `DriveOfficeRenditionSettings::$isolation`, one of `DriveOfficeRenditionSettings::ISOLATIONS`: `DriveOfficeRenditionSettings::ISOLATION_AUTO`, `DriveOfficeRenditionSettings::ISOLATION_CONVERTER_UID`, `DriveOfficeRenditionSettings::ISOLATION_SAME_UID`; and `DriveOfficeRenditionSettings::$converterRunnerBinary`, default `DriveOfficeRenditionSettings::DEFAULT_CONVERTER_RUNNER_BINARY`), `DriveConverterIdentity`, `DriveConverterRun` (`DriveConverterRun::$standardOutput`, read by text merges); the runner limits `DriveOfficeRenditionSettings::$maxFileBytes`, `DriveOfficeRenditionSettings::$maxOpenFiles`, `DriveOfficeRenditionSettings::$maxProcesses` (`buildRunnerLimitArguments()`) |
+| Queue (`…\Server\Queue\`) | `DriveQueueField` / `DriveQueueFields`, `DriveQueueSchema` (`forDriveJob()`), `DriveQueueLease` / `DriveQueueLeases` (outcomes), `DriveQueueSettings` (`queue` of the settings), `DriveQueuePhaseReport` (`fromLine()` / `toLine()`) |
 | Transactions | `DriveAfterCommitWork` |
 | Content (`Content\`) | `DriveServerFileCard` (C16 `POST /cards`: the client's `DriveFileCard` with `parentNodeId` and `aiImageKind`, built by `DriveContentGrantsService`; a client that does not know a field ignores it) |
 | ZIP downloads (`Archives\`) | `DriveArchive`, `DriveArchives` (the prepared row), `DriveArchiveSettings`, `DriveArchiveEntry`, `DriveArchiveEntries` (stored JSON), `DriveArchiveBlobEntry`, `DriveArchiveBlobEntries` (K18), `DriveArchiveSkippedItem`, `DriveArchiveSkippedItems`, `DriveArchiveSummary`, `DriveArchiveNodeFile`, `DriveArchiveNodeFiles` (E5: a node and its path before its blob is resolved), `DriveArchiveStreamEntry`, `DriveArchiveStreamEntries` (E7: an entry and its blob); `DriveArchiveToken` (`Tokens\`) |
@@ -138,11 +154,16 @@ DQL functions of the list orders (`src/Domain/CloudDrive/Repo/DB/Server/Query/`)
 released blob's object, `CONTENT_TOO_LARGE` from D4; built by `DriveVersionsService::buildContentObjectMissingException()` /
 `buildContentTooLargeException()`),
 `DriveServiceConflictException` (409; `DriveCursorEpochConflictException` for `CURSOR_FROM_OTHER_EPOCH` with the current
-`epoch`), `DriveServiceUnavailableException` (503, database unreachable). The `reasonCode` of a bulk or transfer skip
+`epoch`), `DriveServiceUnavailableException` (503, database unreachable). Queue (1.1.0): `DriveQueueRowRefusedException` (a
+row refused at fetch, a `MessageDecodingFailedException`; `DriveQueueRowRefusedException::REASON_DECODE_REFUSED`,
+`REASON_LEGACY_FORMAT`, `REASON_OVERSIZED`, `REASON_REPLAYED`, `REASON_REPEATED_WORKER_DEATH`), `DriveQueueControlException`
+(issues-log errors of the queue control). The `reasonCode` of a bulk or transfer skip
 (`NOT_FOUND` … `INVALID`, `docs/api.md` › G) is no exception: `DriveNodeBulkSkipWithCode` carries it in `skipped[]`.
 
 ## Commands (`src/Symfony/Commands/CloudDrive/`)
 
 `DriveSchemaApply` (`app:drive:schema:apply`; drops `WITHDRAWN_DEVELOPMENT_COLUMNS` of unreleased builds where they exist, `buildWithdrawnColumnDropStatements()`, `executeWithdrawnColumnDrop()` under `WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT`; inside the dry run's transaction behind the savepoint `WITHDRAWN_COLUMN_DROP_SAVEPOINT`, so a lock timeout is reported as itself), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`
-(`app:drive:import-objects`), `DriveReconcile` (`app:drive:reconcile`, `--verifyContent`) and the other `app:drive:*`
+(`app:drive:import-objects`), `DriveReconcile` (`app:drive:reconcile`, `--verifyContent`), `DriveQueueSupervise`
+(`app:drive:queue:supervise`; protected `buildChildCommand()`, `findConsolePath()`, `runChild()`,
+`killChildAtDeadline()`), `DriveQueueResign` (`app:drive:queue:resign`; `DriveQueueResign::findQueueOfEnvelope()`) and the other `app:drive:*`
 commands of `docs/operations.md` › Commands.
