@@ -276,7 +276,8 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
      * The shape of a real host: the application role owns the drive's database and may create in it, is a member of
      * pg_read_all_data (read access is no write path), and has no right on the store; a schema it creates shadows
      * nothing of the control connection. Trusted. Each write path then fails it: INSERT, UPDATE, DELETE or TRUNCATE on
-     * a control table, USAGE and CREATE on the schema, membership of the control role, pg_write_all_data.
+     * a control table, USAGE and CREATE on the schema, membership of the control role, pg_write_all_data, UPDATE on the
+     * store's sequence, CREATEROLE. BYPASSRLS stays trusted (no row security on the store).
      */
     public function testADatabaseOwningApplicationRoleWithReadAccessIsTrustedAndEveryWritePathIsRefused(): void
     {
@@ -330,8 +331,17 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $superuserConnection->executeStatement("GRANT pg_write_all_data TO {$this->applicationRoleName}");
         $this->assertStringContainsString('may write ' . self::SCHEMA_NAME, (string)$driveControlStoreService->findTrustBoundaryViolation(), 'pg_write_all_data');
         $superuserConnection->executeStatement("REVOKE pg_write_all_data FROM {$this->applicationRoleName}");
+        // the store's sequence (kills.kill_id): UPDATE is setval, owning it too
+        $this->assertSame($this->controlRoleName, $superuserConnection->fetchOne("SELECT pg_catalog.pg_get_userbyid(relowner) FROM pg_catalog.pg_class WHERE oid = '" . self::SCHEMA_NAME . ".kills_kill_id_seq'::regclass"), 'the control role owns the sequence');
+        $superuserConnection->executeStatement('GRANT UPDATE ON SEQUENCE ' . self::SCHEMA_NAME . ".kills_kill_id_seq TO {$this->applicationRoleName}");
+        $this->assertStringContainsString('may set ' . self::SCHEMA_NAME . '.kills_kill_id_seq', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $superuserConnection->executeStatement('REVOKE UPDATE ON SEQUENCE ' . self::SCHEMA_NAME . ".kills_kill_id_seq FROM {$this->applicationRoleName}");
+        $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} CREATEROLE");
+        $this->assertStringContainsString('may create roles', (string)$driveControlStoreService->findTrustBoundaryViolation(), 'CREATEROLE');
+        $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} NOCREATEROLE");
+        // BYPASSRLS confers no right on the store (no row security there): managed platforms hand it to their roles
         $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} BYPASSRLS");
-        $this->assertStringContainsString('bypasses row security', (string)$driveControlStoreService->findTrustBoundaryViolation());
+        $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'BYPASSRLS is no write path');
         $superuserConnection->executeStatement("ALTER ROLE {$this->applicationRoleName} NOBYPASSRLS");
         $driveControlStoreService->forgetAvailability();
         $this->assertNull($driveControlStoreService->findTrustBoundaryViolation(), 'every write path taken back: trusted again');
@@ -395,6 +405,27 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $this->assertFalse($driveControlStoreService->isAvailable(), 'the application connection cannot be asked');
         $this->assertSame(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, $driveControlStoreService->getUnavailableReasonCode());
         $this->setEnvironment(['PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test']);
+        $driveControlStoreService->forgetAvailability();
+        $this->assertTrue($driveControlStoreService->isAvailable());
+
+        // no application connection in the environment: nothing to ask, not trusted
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'HOST' => (string)($_ENV['PLATFORM_DB_DEFAULT_DIRECT_HOST'] ?? '') ?: (string)$_ENV['PLATFORM_DB_DEFAULT_HOST'],
+            DriveControlStoreService::ENV_PREFIX . 'PORT' => (string)($_ENV['PLATFORM_DB_DEFAULT_DIRECT_PORT'] ?? '') ?: (string)$_ENV['PLATFORM_DB_DEFAULT_PORT'],
+        ]);
+        $this->setEnvironment(['PLATFORM_DB_DEFAULT_HOST' => '', 'PLATFORM_DB_DEFAULT_DIRECT_HOST' => '']);
+        $driveControlStoreService->resetConnection();
+        $driveControlStoreService->forgetAvailability();
+        $this->assertFalse($driveControlStoreService->isAvailable(), 'no application connection to ask');
+        $this->assertSame(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, $driveControlStoreService->getUnavailableReasonCode());
+        $this->restoreEnvironment();
+        $this->setEnvironment([
+            DriveControlStoreService::ENV_PREFIX . 'USER' => $this->controlRoleName,
+            DriveControlStoreService::ENV_PREFIX . 'PASSWORD' => 'control-role-test',
+            'PLATFORM_DB_DEFAULT_USER' => $this->applicationRoleName,
+            'PLATFORM_DB_DEFAULT_PASSWORD' => 'application-role-test',
+        ]);
+        $driveControlStoreService->resetConnection();
         $driveControlStoreService->forgetAvailability();
         $this->assertTrue($driveControlStoreService->isAvailable());
 

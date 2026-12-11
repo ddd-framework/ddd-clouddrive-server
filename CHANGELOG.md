@@ -17,8 +17,11 @@ control store on another server, the grants the trust check reads with).
   server** than the store (`pg_control_system()` system identifier, `DriveControlStoreService::findServerIdentity()`;
   unreadable counts as another server) unless the operator asserts
   `controlStore.applicationCredentialsCannotReachControlServer` (`DriveControlStoreService::SEPARATE_SERVER_ASSERTION_SETTING`);
-  with it, the effective roles that exist on the store's server are still checked. `pg_write_all_data` and BYPASSRLS
-  count as violations; owning the drive's database, CREATE on it and `pg_read_all_data` do not.
+  with it, the effective roles that exist on the store's server are still checked; no application connection in the
+  environment at all (`PLATFORM_DB_DEFAULT_HOST` and `_DIRECT_HOST` empty) fails closed the same way.
+  `pg_write_all_data`, owning the store's sequence or UPDATE on it (`setval`) count as violations, CREATEROLE stays
+  one; owning the drive's database, CREATE on it, `pg_read_all_data` and BYPASSRLS (no row security on the store) do
+  not.
   `DriveControlStoreService::getApplicationRoleNames()` is deprecated (unused by the check), `PLATFORM_DB_DEFAULT_DIRECT_USER`
   is no longer read by it.
 - fix(queue): lease fencing. A row is taken over on the spot only when the first lease is past its deadline **and** its
@@ -64,8 +67,11 @@ control store on another server, the grants the trust check reads with).
    Without it the consumers fetch nothing (`CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`).
 4. Behind a pooler that maps the application login to another backend role: that backend role must have no right on
    `drive_control` (it is checked now).
-5. Alert on the new reason code `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED` like on the other `CONTROL_STORE_*` codes.
-6. A script that relied on `app:drive:queue:discard-failed` deleting forged or 1.0.x rows adds `--deleteUnverified`
+5. Roll the consumers over together (or scale the 2.0.1 ones to 0 first): a 2.0.1 consumer is not fenced and takes
+   a row over at the deadline without the heartbeat check (a job may run twice, as under 2.0.1). Leases written by 2.0.1 and the rows in `drive_failed`
+   need nothing.
+6. Alert on the new reason code `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED` like on the other `CONTROL_STORE_*` codes.
+7. A script that relied on `app:drive:queue:discard-failed` deleting forged or 1.0.x rows adds `--deleteUnverified`
    (without it they are kept and the command exits 1).
 
 ## 2.0.1

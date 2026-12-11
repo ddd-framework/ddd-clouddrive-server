@@ -92,8 +92,12 @@ fixes of an external review. Host steps, all before the switch:
   `app:drive:queue:check-control-store` in a consumer pod) with the new image first: exit 1 names the reason.
   `PLATFORM_DB_DEFAULT_DIRECT_USER` is no longer read (Core never used it).
 - **Alert** on the new reason code `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED` like on the others (Control store alerts).
-- **Lease fencing** (Job queue › Lease fencing): no step. A stale worker's ack is refused with
-  `DriveQueueLeaseLostException` in the issues log; the consumer then ends (exit 70) and the supervisor restarts it.
+- **Lease fencing** (Job queue › Lease fencing): no schema step; leases written by 2.0.1 are read as they are. A stale
+  worker's ack is refused with `DriveQueueLeaseLostException` in the issues log; the consumer then ends (exit 70) and
+  the supervisor restarts it. During a rolling switch, 2.0.1 consumers are not fenced (their ack, sends and writes do
+  not check the lease) and take a row over at the deadline without looking at the heartbeat, so a job may run twice
+  as under 2.0.1 (at-least-once; the ledger keeps one entry per uuid). Fencing holds once every consumer runs 2.0.2: switch the consumer deployments together
+  or scale the 2.0.1 ones to 0 first.
 - **`app:drive:queue:discard-failed`** keeps rows whose identity cannot be authenticated and exits 1 (Failed jobs ›
   Discarding); a script that relied on it deleting forged or 1.0.x rows adds `--deleteUnverified`.
 - The web gateway's slot writes are checked (Web gateway › Slot file): no step.
@@ -743,8 +747,10 @@ pooled and the direct application connection (`DriveControlStoreService::APPLICA
 `current_user`; behind a pooler that maps the login to a backend role (PgBouncer's `user=`) these are the backend role.
 Each of them, and the login name too when a role of that name exists on the store's server (a direct login with the
 same credentials), is checked with **every role it can act as** (`pg_has_role(…, 'MEMBER')`: inherited roles and those
-it may only `SET ROLE` to, a membership without INHERIT included): not the control role, no superuser, no CREATEROLE
-(it could grant itself a membership), no BYPASSRLS (from 2.0.2), not the owner of the schema or of a table, no CREATE on the schema, no INSERT,
+it may only `SET ROLE` to, a membership without INHERIT included; from PostgreSQL 16 an ADMIN option counts as such a
+membership too): not the control role, no superuser, no CREATEROLE (on PostgreSQL 15 it can grant itself any
+non-superuser membership; refused on every version), not the owner of the schema, of a table or of the store's
+sequence (`kills_kill_id_seq`), no UPDATE on that sequence (`setval`, from 2.0.2), no CREATE on the schema, no INSERT,
 UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER right on a table (`has_table_privilege`; a member of
 `pg_write_all_data` has them) and no INSERT, UPDATE or REFERENCES right on any of its columns
 (`has_any_column_privilege`), rights through PUBLIC included. One that fails makes the store count as not available
@@ -752,10 +758,12 @@ UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER right on a table (`has_table_pri
 `app:drive:schema:apply` exits 1 with it. **Not a violation:** owning the drive's database or CREATE on it (a schema
 of the application's own is never on the control connection's path: every control transaction sets `search_path` to
 `pg_catalog, pg_temp`, and the control SQL names every table with its schema), read access (`pg_read_all_data`,
-SELECT grants).
+SELECT grants), BYPASSRLS (the store's tables have no row security, so it confers no right on them; managed
+PostgreSQL platforms give it to their default roles).
 
-**What cannot be proved fails closed** (`CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`): an application connection that
-cannot be opened or asked (wrong password, unreachable pooler); an effective role that is missing on the store's
+**What cannot be proved fails closed** (`CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`): no application connection in the
+environment (`PLATFORM_DB_DEFAULT_HOST` and `_DIRECT_HOST` both empty); an application connection that cannot be
+opened or asked (wrong password, unreachable pooler); an effective role that is missing on the store's
 server although the connection reaches it; and a connection that reaches **another server** than the store. Same
 server means the same `system_identifier` of `pg_control_system()` (a primary and its standbys share it), read on the
 control connection and on the application connection; a role that may not execute it (PostgreSQL grants it to PUBLIC;

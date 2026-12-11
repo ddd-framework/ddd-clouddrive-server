@@ -281,8 +281,9 @@ class DriveControlStoreService extends Service
      * and the configured login name when a role of that name exists on the store's server, is checked with every role
      * it can act as ({@see findApplicationRoleViolation()}).
      *
-     * **Fail closed** ({@see DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED}, thrown): an
-     * application connection that cannot be opened or asked; an effective role that is missing on the store's server
+     * **Fail closed** ({@see DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED}, thrown): no
+     * application connection configured at all (`PLATFORM_DB_DEFAULT_HOST` and `_DIRECT_HOST` empty); an application
+     * connection that cannot be opened or asked; an effective role that is missing on the store's server
      * while the connection reaches that server; a connection that reaches **another server** than the store (its
      * `pg_control_system()` identifier differs, or either side may not read it), unless the operator asserts
      * `controlStore.applicationCredentialsCannotReachControlServer` ({@see SEPARATE_SERVER_ASSERTION_SETTING}): there
@@ -303,6 +304,7 @@ class DriveControlStoreService extends Service
         $controlRoleName = (string)$connection->fetchOne('SELECT current_user');
         $controlServerIdentity = $this->findServerIdentity($connection);
         $isSeparateServerAsserted = Config::get(self::SEPARATE_SERVER_ASSERTION_SETTING) === true;
+        $checkedConnectionCount = 0;
         foreach (self::APPLICATION_CONNECTION_NAMES as $connectionName) {
             $loginRoleName = (string)(Config::getEnv('PLATFORM_DB_DEFAULT_USER') ?: '');
             $applicationConnection = $this->openApplicationConnection($connectionName);
@@ -310,6 +312,7 @@ class DriveControlStoreService extends Service
                 // not configured in this process: the application has no such connection to use
                 continue;
             }
+            $checkedConnectionCount++;
             try {
                 $sessionRoles = $applicationConnection->fetchAssociative('SELECT session_user AS session_role, current_user AS current_role');
                 $applicationServerIdentity = $this->findServerIdentity($applicationConnection);
@@ -366,6 +369,14 @@ class DriveControlStoreService extends Service
                 );
             }
         }
+        if ($checkedConnectionCount === 0) {
+            // no application connection is configured in the environment (PLATFORM_DB_DEFAULT_HOST and _DIRECT_HOST
+            // empty): the application reaches its database some other way, whose roles this check cannot see
+            throw DriveControlStoreUnavailableException::withReason(
+                DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
+                'no application connection to ask: PLATFORM_DB_DEFAULT_HOST and PLATFORM_DB_DEFAULT_DIRECT_HOST are empty'
+            );
+        }
         return null;
     }
 
@@ -377,13 +388,13 @@ class DriveControlStoreService extends Service
     protected function findApplicationRoleViolation(string $applicationRoleName, string $controlRoleName): ?string
     {
         $assumableRoles = $this->getConnection()->fetchAllAssociative(
-            'SELECT role.oid, role.rolname, role.rolsuper, role.rolcreaterole, role.rolbypassrls FROM pg_catalog.pg_roles role WHERE pg_catalog.pg_has_role(?, role.oid, \'MEMBER\') ORDER BY role.rolname = ? DESC, role.rolname',
+            'SELECT role.oid, role.rolname, role.rolsuper, role.rolcreaterole FROM pg_catalog.pg_roles role WHERE pg_catalog.pg_has_role(?, role.oid, \'MEMBER\') ORDER BY role.rolname = ? DESC, role.rolname',
             [$applicationRoleName, $applicationRoleName]
         );
         foreach ([true, false] as $isRoleWidePass) {
             foreach ($assumableRoles as $assumableRole) {
                 $roleViolation = $isRoleWidePass
-                    ? $this->findRoleWideViolation((string)$assumableRole['rolname'], (bool)$assumableRole['rolsuper'], (bool)$assumableRole['rolcreaterole'], $controlRoleName, (bool)$assumableRole['rolbypassrls'])
+                    ? $this->findRoleWideViolation((string)$assumableRole['rolname'], (bool)$assumableRole['rolsuper'], (bool)$assumableRole['rolcreaterole'], $controlRoleName)
                     : $this->findRoleViolation((string)$assumableRole['rolname']);
                 if ($roleViolation === null) {
                     continue;
@@ -442,10 +453,15 @@ class DriveControlStoreService extends Service
 
     /**
      * Why a role the application role can act as is out of bounds as a whole: a superuser, the control role itself,
-     * CREATEROLE (it can grant itself any membership), BYPASSRLS (no write right by itself, but an escalation attribute
-     * an application role has no business holding: refused like the others); null otherwise.
+     * CREATEROLE (on PostgreSQL 15 it can grant itself any non-superuser membership; from 16 only with the ADMIN option,
+     * which `pg_has_role … 'MEMBER'` already counts, but it is refused on every version: an application role has no
+     * business creating roles); null otherwise.
+     *
+     * BYPASSRLS is no violation: the store's tables have no row security, so it confers no right on them, and every
+     * write right is read with `has_table_privilege` / `has_any_column_privilege` ({@see findRoleViolation()}).
+     * Managed PostgreSQL platforms hand it to their default roles; refusing it would fail such hosts for no gain.
      */
-    protected function findRoleWideViolation(string $roleName, bool $isSuperuser, bool $canCreateRoles, string $controlRoleName, bool $canBypassRowSecurity = false): ?string
+    protected function findRoleWideViolation(string $roleName, bool $isSuperuser, bool $canCreateRoles, string $controlRoleName): ?string
     {
         if ($isSuperuser) {
             return 'is a superuser';
@@ -456,16 +472,13 @@ class DriveControlStoreService extends Service
         if ($canCreateRoles) {
             return 'may create roles (CREATEROLE: it can grant itself a membership)';
         }
-        if ($canBypassRowSecurity) {
-            return 'bypasses row security (BYPASSRLS)';
-        }
         return null;
     }
 
     /**
      * Why one role the application role can act as could change the store; null when it cannot: the schema's owner,
      * CREATE on the schema, a table it owns or may write ({@see FORBIDDEN_TABLE_PRIVILEGES}), a column it may write
-     * ({@see FORBIDDEN_COLUMN_PRIVILEGES}).
+     * ({@see FORBIDDEN_COLUMN_PRIVILEGES}), a sequence of the schema it owns or may set (UPDATE).
      */
     protected function findRoleViolation(string $roleName): ?string
     {
@@ -499,6 +512,23 @@ class DriveControlStoreService extends Service
             }
             if ((bool)$tableRights['may_write_table'] || (bool)$tableRights['may_write_column']) {
                 return "may write {$schemaName}.{$tableName}";
+            }
+        }
+        // the sequences of the store (kills.kill_id): their owner, or UPDATE (setval) moves a sequence onto ids in use,
+        // so the supervisors' kill records fail
+        $sequenceRights = $connection->fetchAllAssociative(
+            'SELECT class.relname AS sequence_name, pg_catalog.pg_has_role(?, class.relowner, \'MEMBER\') AS is_owner,
+                    pg_catalog.has_sequence_privilege(?, class.oid, \'UPDATE\') AS may_update
+             FROM pg_catalog.pg_class class JOIN pg_catalog.pg_namespace namespace ON namespace.oid = class.relnamespace
+             WHERE namespace.nspname = ? AND class.relkind = \'S\' ORDER BY class.relname',
+            [$roleName, $roleName, $schemaName]
+        );
+        foreach ($sequenceRights as $sequenceRight) {
+            if ((bool)$sequenceRight['is_owner']) {
+                return "owns {$schemaName}.{$sequenceRight['sequence_name']}";
+            }
+            if ((bool)$sequenceRight['may_update']) {
+                return "may set {$schemaName}.{$sequenceRight['sequence_name']}";
             }
         }
         return null;
