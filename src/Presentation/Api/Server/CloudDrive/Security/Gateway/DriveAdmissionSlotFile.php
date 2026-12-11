@@ -36,6 +36,9 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  * - **Start.** {@see initialize()} (the entrypoint, before FPM starts, so no request is in flight) deletes every file
  *   of the spool and checks the spool is empty before it writes the free records; else it throws and the container
  *   does not start: what a crashed container left there is never outside the accounting of the slots.
+ * - **Writes are checked** ({@see writeRecordsInPlace()}): every byte written (a short write continued), flushed and
+ *   the file cut to its records; any step that fails throws {@see DriveAdmissionUnavailableException}, so an admission
+ *   or bind whose record did not reach the file is never answered as done.
  * - **Size.** `slotCount` records = `pm.max_children` − 2 of the main pool: two children always stay for the probes.
  *
  * Plain PHP: no container, no settings (the admit pool runs no kernel). Path, slot count and spool directory come from
@@ -563,15 +566,66 @@ class DriveAdmissionSlotFile
                 }
                 // overwritten in place, never truncated first: a child killed mid-write leaves records that fail
                 // their checksum one by one, not an empty file (every slot UNKNOWN: the pod refusing for staleSeconds)
-                rewind($fileHandle);
-                fwrite($fileHandle, $packedRecords);
-                fflush($fileHandle);
-                ftruncate($fileHandle, strlen($packedRecords));
+                $this->writeRecordsInPlace($fileHandle, $packedRecords);
             }
             return $result;
         } finally {
             flock($fileHandle, LOCK_UN);
             fclose($fileHandle);
         }
+    }
+
+    /**
+     * Writes the packed records over the file from its start, every byte of them (a short write is continued, a write
+     * that makes no progress fails), flushes them and cuts the file to their length. Any step that fails throws: an
+     * admission, bind or release whose record did not reach the file is never answered as done (the caller answers 503
+     * or keeps the slot held). What a failed write left behind is either the old record or one that fails its checksum
+     * (UNKNOWN: occupied), never a free slot that was given out.
+     *
+     * @param resource $fileHandle
+     * @throws DriveAdmissionUnavailableException
+     */
+    protected function writeRecordsInPlace(mixed $fileHandle, string $packedRecords): void
+    {
+        if (!rewind($fileHandle)) {
+            throw new DriveAdmissionUnavailableException('The admission slot file cannot be rewound.');
+        }
+        $totalBytes = strlen($packedRecords);
+        $writtenBytes = 0;
+        while ($writtenBytes < $totalBytes) {
+            $chunkBytes = $this->writeBytes($fileHandle, substr($packedRecords, $writtenBytes));
+            if ($chunkBytes === false || $chunkBytes <= 0) {
+                throw new DriveAdmissionUnavailableException(sprintf('The admission slot file cannot be written (%d of %d bytes).', $writtenBytes, $totalBytes));
+            }
+            $writtenBytes += $chunkBytes;
+        }
+        if (!$this->flushBytes($fileHandle)) {
+            throw new DriveAdmissionUnavailableException('The admission slot file cannot be flushed.');
+        }
+        if (!$this->truncateFile($fileHandle, $totalBytes)) {
+            throw new DriveAdmissionUnavailableException('The admission slot file cannot be cut to its records.');
+        }
+    }
+
+    /**
+     * One `fwrite` of the records (a test subclass simulates a failing or short write)
+     *
+     * @param resource $fileHandle
+     */
+    protected function writeBytes(mixed $fileHandle, string $bytes): int|false
+    {
+        return @fwrite($fileHandle, $bytes);
+    }
+
+    /** @param resource $fileHandle */
+    protected function flushBytes(mixed $fileHandle): bool
+    {
+        return @fflush($fileHandle);
+    }
+
+    /** @param resource $fileHandle */
+    protected function truncateFile(mixed $fileHandle, int $length): bool
+    {
+        return @ftruncate($fileHandle, $length);
     }
 }

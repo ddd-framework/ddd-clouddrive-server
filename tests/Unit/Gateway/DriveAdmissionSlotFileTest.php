@@ -8,6 +8,7 @@ use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFi
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotRecord;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionUnavailableException;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveGatewaySubscriber;
+use DDD\Tests\CloudDriveServer\Support\FailingWriteDriveAdmissionSlotFile;
 use DDD\Tests\CloudDriveServer\Support\FakeKillDriveAdmissionSlotFile;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpFoundation\Request;
@@ -277,6 +278,48 @@ class DriveAdmissionSlotFileTest extends TestCase
         $this->addMainPoolChild(108);
         $this->addMainPoolChild(109);
         $this->assertNull($slotFile->admit());
+    }
+
+    /**
+     * A record that did not reach the file is never answered as an admission or a bind: a failed or short write, a
+     * failed flush or truncate throws DriveAdmissionUnavailableException (503), and one slot never admits twice
+     */
+    public function testAWriteThatFailsIsNeverAnsweredAsAnAdmissionOrABind(): void
+    {
+        foreach ([FailingWriteDriveAdmissionSlotFile::FAILURE_WRITE, FailingWriteDriveAdmissionSlotFile::FAILURE_SHORT_WRITE, FailingWriteDriveAdmissionSlotFile::FAILURE_FLUSH, FailingWriteDriveAdmissionSlotFile::FAILURE_TRUNCATE] as $failure) {
+            $slotFile = new FailingWriteDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
+            $slotFile->initialize();
+            $slotFile->failWith($failure);
+            $successfulAdmissions = 0;
+            try {
+                $slotFile->admit();
+                $successfulAdmissions++;
+            } catch (DriveAdmissionUnavailableException) {
+            }
+            $this->assertSame(0, $successfulAdmissions, $failure . ': the failed write is no admission');
+            $slotFile->failWith(FailingWriteDriveAdmissionSlotFile::FAILURE_NONE);
+            foreach ([1, 2] as $attempt) {
+                if ($slotFile->admit() !== null) {
+                    $successfulAdmissions++;
+                }
+            }
+            $this->assertLessThanOrEqual(1, $successfulAdmissions, $failure . ': one slot admits once at most');
+        }
+
+        // the bind: admitted, then the write of the bind fails; the slot stays held (ADMITTED), nothing else gets it
+        $slotFile = new FailingWriteDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
+        $slotFile->initialize();
+        $this->addMainPoolChild(131);
+        $admissionId = (string)$slotFile->admit();
+        $slotFile->failWith(FailingWriteDriveAdmissionSlotFile::FAILURE_SHORT_WRITE);
+        try {
+            $slotFile->bind($admissionId, 131);
+            $this->fail('a bind whose record was cut short must throw');
+        } catch (DriveAdmissionUnavailableException) {
+        }
+        $slotFile->failWith(FailingWriteDriveAdmissionSlotFile::FAILURE_NONE);
+        $this->assertNull($slotFile->admit(), 'the slot is not free: no second admission');
+        $this->assertSame(1, $slotFile->readRecords()->countOccupied());
     }
 
     public function testTheMinimumRate(): void
