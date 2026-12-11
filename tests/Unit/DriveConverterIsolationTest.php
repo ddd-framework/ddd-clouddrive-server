@@ -88,6 +88,29 @@ class DriveConverterIsolationTest extends TestCase
         $this->assertSame(256, $invalidLimitSettings->maxProcesses, 'a non-numeric limit keeps the default');
     }
 
+    public function testTheConverterGroupGetsSearchAccessToTheAncestorsOfTheJobDirectory(): void
+    {
+        // under /tmp (root's, sticky): the walk stops there, as at the scratch root of a supervised consumer
+        $scratchRoot = '/tmp/drive-traversal-test-' . bin2hex(random_bytes(4));
+        $consumerDirectory = $scratchRoot . '/host_drive_render';
+        $jobDirectory = $consumerDirectory . '/ddd-job';
+        mkdir($jobDirectory, 0700, true);
+        chmod($scratchRoot, 0700);
+        chmod($consumerDirectory, 0700);
+        try {
+            $converterGid = posix_getgid();
+            (new DriveConverterIsolationService())->grantConverterGroupTraversalOfAncestors($jobDirectory, $converterGid);
+            foreach ([$scratchRoot, $consumerDirectory] as $ancestorDirectory) {
+                clearstatcache();
+                $this->assertSame(0710, fileperms($ancestorDirectory) & 07777, 'search for the group, never read: ' . $ancestorDirectory);
+                $this->assertSame($converterGid, filegroup($ancestorDirectory));
+            }
+            $this->assertSame(0700, fileperms($jobDirectory) & 07777, 'the job directory itself is grantConverterGroupAccess()\'s');
+        } finally {
+            exec('rm -rf ' . escapeshellarg($scratchRoot));
+        }
+    }
+
     public function testTheProbeLineNamesTheIdentity(): void
     {
         $driveConverterIdentity = DriveConverterIdentity::fromProbeOutput("uid=10001 gid=10002\n");

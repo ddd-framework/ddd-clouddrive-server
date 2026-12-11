@@ -183,6 +183,7 @@ class DriveConverterIsolationService extends Service
                 $this->sweepConverterProcesses($driveOfficeRenditionSettings, $workingDirectory);
                 $this->closeStaleConverterJobDirectories($driveOfficeRenditionSettings, sys_get_temp_dir(), $workingDirectory, $converterGid);
                 $this->grantConverterGroupAccess($workingDirectory, $converterGid);
+                $this->grantConverterGroupTraversalOfAncestors($workingDirectory, $converterGid);
             }
             $converterProcess = IsolatedProcess::create(
                 $converterCommand[0],
@@ -258,6 +259,35 @@ class DriveConverterIsolationService extends Service
                 DriveOfficeRenditionsService::FAILURE_UNAVAILABLE,
                 sprintf('the job directory cannot be handed to the converter group %d (is the worker a member?)', $converterGid)
             );
+        }
+    }
+
+    /**
+     * Lets the converter's uid reach the job directory: every ancestor this worker owns that the converter could not
+     * traverse (a consumer's scratch directory of mode 0700, `app:drive:queue:supervise`) gets the converter group and
+     * group search (x) only, never read: the converter can open the paths of its job, never list another job's
+     * directory. Stops at the first ancestor this worker does not own.
+     *
+     * @throws DriveOfficeRenditionFailedException
+     */
+    public function grantConverterGroupTraversalOfAncestors(string $workingDirectory, int $converterGid): void
+    {
+        $ownUid = function_exists('posix_geteuid') ? posix_geteuid() : getmyuid();
+        $directory = dirname((string)(realpath($workingDirectory) ?: $workingDirectory));
+        while ($directory !== '/' && $directory !== '.' && $directory !== '') {
+            clearstatcache(true, $directory);
+            if (!is_dir($directory) || is_link($directory) || fileowner($directory) !== $ownUid) {
+                return;
+            }
+            $mode = fileperms($directory) & 07777;
+            $isTraversable = ($mode & 0001) !== 0 || (filegroup($directory) === $converterGid && ($mode & 0010) !== 0);
+            if (!$isTraversable && (!chgrp($directory, $converterGid) || !chmod($directory, ($mode & ~0060) | 0010))) {
+                throw DriveOfficeRenditionFailedException::forReason(
+                    DriveOfficeRenditionsService::FAILURE_UNAVAILABLE,
+                    sprintf('the converter group %d cannot be given search access to %s', $converterGid, $directory)
+                );
+            }
+            $directory = dirname($directory);
         }
     }
 

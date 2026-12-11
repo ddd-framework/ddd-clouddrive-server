@@ -73,6 +73,11 @@ check "PUT above 64 MiB" 413 "$(head -c $((70 * 1024 * 1024)) /dev/zero | curl -
 putStatus=$(head -c $((10 * 1024 * 1024)) /dev/zero | curl -s -o /dev/null -w '%{http_code}' -X PUT -H "$auth" -H 'Content-Type: application/octet-stream' --data-binary @- "$base/drive-content/uploads/content")
 if [[ "$putStatus" != 413 && "$putStatus" != 401 && "$putStatus" != 429 && "$putStatus" != 503 ]]; then echo "ok   10 MiB PUT admitted and read by the application ($putStatus)"; else echo "FAIL 10 MiB PUT refused by the gateway ($putStatus)"; failures=$((failures + 1)); fi
 check "every slot free after the calls" 14 "$(countSlots F)"
+longCredential=$(head -c 300 /dev/zero | tr '\0' 'a')
+check "an Authorization header above 200 bytes: 401 before any limit key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${longCredential}" "$base/api/drive/spaces")"
+if docker logs "$container" 2>&1 | grep -q "$longCredential"; then echo "FAIL the long credential reached a log"; failures=$((failures + 1)); else echo "ok   the long credential is in no log"; fi
+check "a probe takes no POST" 405 "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary '{}' "$base/healthz")"
+check "a probe takes no body" 413 "$(curl -s -o /dev/null -w '%{http_code}' -X GET -H 'Content-Type: application/json' --data-binary '{}' "$base/readyz")"
 
 echo "== H-D4 / H-D5: trickled bodies hold a slot only after the bind, end 408, release when the child is free"
 trickle() {
@@ -119,14 +124,56 @@ PYTHON
 trickle POST /api/drive/spaces application/json 200000 0 > /tmp/gateway-trickle-$$ &
 tricklePid=$!
 sleep 4
-check "a JSON trickle holds one bound slot" 1 "$(countSlots B)"
-boundPid=$(slots | tr ' ' '\n' | grep '^B:' | cut -d: -f2)
+check "a JSON trickle holds one slot while it reads its body" 1 "$(countSlots R)"
+boundPid=$(slots | tr ' ' '\n' | grep '^R:' | cut -d: -f2)
 if docker exec "$container" test -d "/proc/$boundPid"; then echo "ok   the bound pid $boundPid is a live FPM child"; else echo "FAIL bound pid $boundPid is not alive"; failures=$((failures + 1)); fi
 wait "$tricklePid" || true
 trickleResult=$(cat /tmp/gateway-trickle-$$)
 check "the trickle ends 408 at the minimum rate" 408 "${trickleResult%% *}"
 sleep 1
 check "its slot is free once the child is free" 14 "$(countSlots F)"
+
+echo "== H-D5: a byte-scale trickle (PHP's read blocks) is ended at its body deadline by the next admission"
+python3 - "$port" "$credential" > /tmp/gateway-byte-trickle-$$ <<'PYTHON' &
+import socket, sys, time
+port, credential = sys.argv[1], sys.argv[2]
+connection = socket.create_connection(("127.0.0.1", int(port)))
+connection.sendall(f"POST /api/drive/spaces HTTP/1.1\r\nHost: drive\r\nAuthorization: Bearer {credential}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n".encode())
+started = time.time()
+connection.settimeout(0.1)
+answer = b""
+while time.time() - started < 90:
+    try:
+        connection.sendall(b"x")
+    except OSError:
+        break
+    try:
+        data = connection.recv(4096)
+        if not data:
+            break
+        answer += data
+        break
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+    time.sleep(5)
+status = answer.split(b" ", 2)[1].decode() if answer.startswith(b"HTTP/") else "closed"
+print(f"{status} {round(time.time() - started)}")
+PYTHON
+byteTricklePid=$!
+sleep 4
+check "the byte trickle reads its body under a deadline" 1 "$(countSlots R)"
+# deadline: 30 s window + 1000 bytes at the minimum rate (1 s); a later admission reconciles
+sleep 30
+curl -s -o /dev/null -H "$auth" -H 'Content-Type: application/json' --data-binary '{}' "$base/api/drive/spaces" || true
+wait "$byteTricklePid" || true
+byteTrickleResult=$(cat /tmp/gateway-byte-trickle-$$)
+byteTrickleSeconds="${byteTrickleResult##* }"
+if [[ "$byteTrickleSeconds" -lt 60 ]]; then echo "ok   the byte trickle was ended after ${byteTrickleSeconds} s (${byteTrickleResult%% *})"; else echo "FAIL the byte trickle ran ${byteTrickleSeconds} s"; failures=$((failures + 1)); fi
+sleep 1
+curl -s -o /dev/null -H "$auth" -H 'Content-Type: application/json' --data-binary '{}' "$base/api/drive/spaces" || true
+check "its slot is free again" 14 "$(countSlots F)"
 
 echo "== H-D4 / H-D6 / S-D2: every slot taken, the 15th call 429, probes still answer, a killed child's slot and spool"
 for index in $(seq 1 14); do
@@ -136,9 +183,14 @@ sleep 5
 check "fourteen occupied slots (bound, or admitted while the child boots)" 0 "$(countSlots F)"
 check "the next call is refused before its body" 429 "$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -H 'Content-Type: application/json' --data-binary '{}' "$base/api/drive/spaces")"
 check "the probe answers with every slot taken" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$base/healthz")"
+# FPM spawns its children one by one: wait until every admission is bound and reading (no record still ADMITTED)
+for attempt in $(seq 1 20); do
+    [[ "$(countSlots A)" == 0 ]] && break
+    sleep 0.5
+done
 spoolBefore=$(docker exec "$container" sh -c 'ls /var/lib/clouddrive/spool | wc -l')
 check "each trickle above 16 KiB has its spool file" 14 "$(echo "$spoolBefore" | tr -d ' ')"
-victimPid=$(slots | tr ' ' '\n' | grep '^B:' | head -1 | cut -d: -f2)
+victimPid=$(slots | tr ' ' '\n' | grep -E '^(R|B):' | head -1 | cut -d: -f2)
 docker exec -u 0 "$container" kill -9 "$victimPid"
 sleep 1
 # the next admission reconciles: the killed child's spool file is deleted first, then its slot is free
@@ -166,6 +218,14 @@ check "RLIMIT_NOFILE set" 0 "$(runLimited '--max-open-files 16' 'grep -Eq "^Max 
 check "RLIMIT_NPROC set" 0 "$(docker exec -w "$jobDirectory" "$container" sh -c "$runner run --max-processes 10 -- /bin/grep -Eq '^Max processes +10 +10 ' /proc/self/limits; echo \$?")"
 # RLIMIT_NPROC: forks of the converter uid stop at the limit
 check "RLIMIT_NPROC stops a fork flood" yes "$(runLimited '--max-processes 10' 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 3 & done; wait' | grep -qv '^0$' && echo yes || echo no)"
+echo "== R-D3: a conversion under a supervised consumer's scratch directory (0700, the converter uid switched)"
+scratchJob=$(docker exec "$container" sh -c 'root=/tmp/drive-render-test; mkdir -p -m 0700 "$root/host_drive_render"; chmod 0700 "$root"; d=$(mktemp -d "$root/host_drive_render/ddd-XXXXXX"); printf "hello" > "$d/in.txt"; chgrp -R clouddrive-converter "$d"; chmod 2770 "$d"; chmod 0660 "$d/in.txt"; echo "$d"')
+check "without search access on the ancestors the converter cannot open its input" 1 "$(docker exec "$container" sh -c "$runner run -- /bin/cat $scratchJob/in.txt >/dev/null 2>&1; echo \$?")"
+docker exec "$container" php -r 'require "/srv/clouddrive/vendor/autoload.php"; (new DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService())->grantConverterGroupTraversalOfAncestors($argv[1], (int)posix_getgrnam("clouddrive-converter")["gid"]);' "$scratchJob"
+check "with search access it reads its input" hello "$(docker exec "$container" sh -c "$runner run -- /bin/cat $scratchJob/in.txt 2>/dev/null")"
+check "and cannot list the consumer's scratch directory" 2 "$(docker exec "$container" sh -c "$runner run -- /bin/ls /tmp/drive-render-test/host_drive_render >/dev/null 2>&1; echo \$?")"
+docker exec -w "$scratchJob" -e HOME="$scratchJob" -e TMPDIR="$scratchJob" "$container" sh -c "$runner run -- /usr/bin/soffice --headless --norestore -env:UserInstallation=file://$scratchJob/profile --convert-to pdf --outdir $scratchJob $scratchJob/in.txt >/dev/null 2>&1" || true
+check "LibreOffice converts there as the converter uid" yes "$(docker exec "$container" sh -c "test -s $scratchJob/in.pdf && echo yes || echo no")"
 check "the runner refuses a bad limit" 2 "$(docker exec "$container" sh -c "$runner run --max-file-bytes abc -- /bin/true >/dev/null 2>&1; echo \$?")"
 
 echo
