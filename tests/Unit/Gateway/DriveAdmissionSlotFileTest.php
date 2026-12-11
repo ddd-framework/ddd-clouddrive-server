@@ -133,6 +133,40 @@ class DriveAdmissionSlotFileTest extends TestCase
         $this->assertSame([113], $slotFile->killedProcessIds, 'a burst earlier buys no time in a later window');
     }
 
+    public function testAReusedPidIsNeverJudgedNorSignalledAndHoldsNoSlot(): void
+    {
+        $slotFile = new FakeKillDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
+        $slotFile->initialize();
+        $this->addMainPoolChild(120);
+        $this->setReadBytes(120, 900000);
+        $admissionId = (string)$slotFile->admit();
+        $this->assertTrue($slotFile->bind($admissionId, 120, DriveAdmissionSlotFile::DEFAULT_TENANT_ID, 64 * 1024 * 1024));
+        $this->assertSame(100120, $slotFile->readRecords()->getElements()[0]->processStartTime, 'the bind keeps the child\'s start time');
+
+        // the child ended without its shutdown; FPM started a new child that got the same pid, with a fresh counter
+        $record = $this->buildReadingRecord($admissionId, 120, 64 * 1024 * 1024, time() - 31, 900000);
+        $this->rewriteRecord(0, $record);
+        $this->setStartTime(120, 200000);
+        $this->setReadBytes(120, 4000);
+        $this->assertNotNull($slotFile->admit(), 'the stale record is freed: its child is gone');
+        $this->assertSame([], $slotFile->killedProcessIds, 'the new process with the reused pid is never signalled');
+    }
+
+    public function testARecordWithoutAStartTimeIsNeverSignalledAndTheStartTimeIsParsedAfterTheName(): void
+    {
+        $slotFile = new FakeKillDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
+        $slotFile->initialize();
+        $this->addMainPoolChild(121);
+        $admissionId = (string)$slotFile->admit();
+        $record = $this->buildReadingRecord($admissionId, 121, 1000, time() - 31, 1000);
+        $record->processStartTime = 0;
+        $this->rewriteRecord(0, $record);
+        $this->setReadBytes(121, 1000);
+        $this->assertNull($slotFile->admit(), 'a record without a start time is never signalled');
+        $this->assertSame([], $slotFile->killedProcessIds);
+        $this->assertSame(121, $slotFile->readProcessStartTime(121) - 100000, 'field 22 after a name with spaces and parentheses');
+    }
+
     public function testAChildWhoseProgressCannotBeReadIsEndedAfterTheWindow(): void
     {
         $slotFile = new FakeKillDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
@@ -272,6 +306,7 @@ class DriveAdmissionSlotFileTest extends TestCase
     {
         mkdir($this->directory . '/proc/' . $processId . '/fd', 0700, true);
         file_put_contents($this->directory . '/proc/' . $processId . '/cmdline', DriveAdmissionSlotFile::MAIN_POOL_PROCESS_NAME . "      \0");
+        $this->setStartTime($processId, 100000 + $processId);
         foreach ($openPaths as $descriptor => $openPath) {
             symlink((string)realpath($openPath), $this->directory . '/proc/' . $processId . '/fd/' . ($descriptor + 3));
         }
@@ -288,7 +323,17 @@ class DriveAdmissionSlotFileTest extends TestCase
         $record->declaredBodyLength = $declaredBodyLength;
         $record->progressCheckpointAt = $checkpointAt;
         $record->progressCheckpointBytes = $checkpointBytes;
+        $record->processStartTime = 100000 + $processId;
         return $record;
+    }
+
+    /** Field 22 (start time) of a fake `/proc/<pid>/stat`; the name holds a space and parentheses, as FPM's may */
+    protected function setStartTime(int $processId, int $startTime): void
+    {
+        $fieldsAfterName = array_fill(0, 30, '0');
+        $fieldsAfterName[0] = 'S';
+        $fieldsAfterName[19] = (string)$startTime;
+        file_put_contents($this->directory . '/proc/' . $processId . '/stat', $processId . ' (php-fpm: (www)) ' . implode(' ', $fieldsAfterName) . "\n");
     }
 
     /** The `rchar` of a fake `/proc/<pid>/io` */

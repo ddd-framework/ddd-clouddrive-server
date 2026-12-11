@@ -29,6 +29,10 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  *   `UNKNOWN` record is freed when no live main-pool child is unaccounted for, or after {@see $staleSeconds}
  *   (`request_terminate_timeout`), again after the spool sweep. A sweep that fails (the spool directory unreadable, a
  *   file that cannot be deleted) frees no record of a child: the capacity stays held until the spool is clean.
+ * - **Process identity.** A record holds its child's pid and the child's start time (field 22 of `/proc/<pid>/stat`,
+ *   clock ticks since boot). A pid whose start time differs is another process (the pid was reused): it holds no
+ *   record, is never judged, and is never signalled. PHP has no `pidfd`, so the start time is read again right before
+ *   every signal; a record without a start time is never signalled.
  * - **Start.** {@see initialize()} (the entrypoint, before FPM starts, so no request is in flight) deletes every file
  *   of the spool and checks the spool is empty before it writes the free records; else it throws and the container
  *   does not start: what a crashed container left there is never outside the accounting of the slots.
@@ -54,10 +58,10 @@ class DriveAdmissionSlotFile
     /** Seconds between the admit answer and the bind (the kernel boot runs in between) */
     public const int ADMISSION_TTL_SECONDS = 10;
 
-    /** state (1), pid (4), since (8), admission id (32), tenant (32), declared length (8), checkpoint at (8), checkpoint bytes (8), crc32 (4) */
-    public const int RECORD_BYTES = 105;
+    /** state (1), pid (4), since (8), admission id (32), tenant (32), declared length (8), checkpoint at (8), checkpoint bytes (8), process start time (8), crc32 (4) */
+    public const int RECORD_BYTES = 113;
 
-    public const string RECORD_FORMAT = 'a1Na8a32a32a8a8a8';
+    public const string RECORD_FORMAT = 'a1Na8a32a32a8a8a8a8';
 
     /** The minimum rate of a body: bytes the reading child must have read per second since its checkpoint */
     public const int MIN_BODY_BYTES_PER_SECOND = 64 * 1024;
@@ -206,7 +210,8 @@ class DriveAdmissionSlotFile
     public function bind(string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID, int $declaredBodyLength = 0): bool
     {
         $checkpointBytes = $declaredBodyLength > 0 ? ($this->readProcessReadBytes($processId) ?? 0) : 0;
-        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId, $tenantId, $declaredBodyLength, $checkpointBytes): bool {
+        $processStartTime = $this->readProcessStartTime($processId) ?? 0;
+        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId, $tenantId, $declaredBodyLength, $checkpointBytes, $processStartTime): bool {
             foreach ($records->getElements() as $record) {
                 if (static::isHeldByChild($record) && $record->processId === $processId && $record->admissionId !== $admissionId) {
                     $records->replace($record->slotIndex, DriveAdmissionSlotRecord::free($record->slotIndex));
@@ -221,6 +226,7 @@ class DriveAdmissionSlotFile
                 }
             }
             $boundRecord = DriveAdmissionSlotRecord::create($declaredBodyLength > 0 ? self::STATE_READING_BODY : self::STATE_BOUND, $processId, time(), $admissionId, $tenantId);
+            $boundRecord->processStartTime = $processStartTime;
             if ($declaredBodyLength > 0) {
                 $boundRecord->declaredBodyLength = $declaredBodyLength;
                 $boundRecord->progressCheckpointAt = time();
@@ -282,13 +288,13 @@ class DriveAdmissionSlotFile
         $liveMainPoolProcessIds = $this->findMainPoolProcessIds();
         $killedProcessIds = [];
         foreach ($records->getElements() as $record) {
-            if ($record->state !== self::STATE_READING_BODY || $record->processId <= 0 || !in_array($record->processId, $liveMainPoolProcessIds, true)) {
+            if ($record->state !== self::STATE_READING_BODY || !$this->isHeldByLiveChild($record, $liveMainPoolProcessIds)) {
                 continue;
             }
             $bodyProgressVerdict = $this->judgeBodyProgress($record, $now);
             if ($bodyProgressVerdict === self::BODY_PROGRESS_CHECKPOINT) {
                 $records->replace($record->slotIndex, $record);
-            } elseif ($bodyProgressVerdict === self::BODY_PROGRESS_TOO_SLOW && $this->killProcess($record->processId)) {
+            } elseif ($bodyProgressVerdict === self::BODY_PROGRESS_TOO_SLOW && $this->killProcessOfRecord($record)) {
                 $killedProcessIds[] = $record->processId;
             }
         }
@@ -301,7 +307,7 @@ class DriveAdmissionSlotFile
             if ($record->state === self::STATE_ADMITTED && $record->since < $now - self::ADMISSION_TTL_SECONDS) {
                 $recordsToFree[] = $record;
             } elseif (static::isHeldByChild($record) && $record->processId > 0) {
-                if (in_array($record->processId, $liveMainPoolProcessIds, true)) {
+                if ($this->isHeldByLiveChild($record, $liveMainPoolProcessIds)) {
                     $boundProcessIds[$record->processId] = true;
                 } else {
                     $recordsToFree[] = $record;
@@ -373,7 +379,50 @@ class DriveAdmissionSlotFile
         return (int)$matches[1];
     }
 
-    /** Ends a main-pool child whose body does not progress (SIGKILL); false when the signal could not be sent */
+    /**
+     * Whether a record's child is alive: its pid is a live main-pool child **and** the same process (its start time is
+     * the record's; a record without one counts by pid alone, never signalled). A reused pid holds no record.
+     *
+     * @param int[] $liveMainPoolProcessIds
+     */
+    public function isHeldByLiveChild(DriveAdmissionSlotRecord $record, array $liveMainPoolProcessIds): bool
+    {
+        if ($record->processId <= 0 || !in_array($record->processId, $liveMainPoolProcessIds, true)) {
+            return false;
+        }
+        return $record->processStartTime === 0 || $this->readProcessStartTime($record->processId) === $record->processStartTime;
+    }
+
+    /**
+     * The start time of a process (field 22 of `/proc/<pid>/stat`, clock ticks since boot); null when unreadable. The
+     * fields are counted after the last `)`: the process name may hold spaces and parentheses.
+     */
+    public function readProcessStartTime(int $processId): ?int
+    {
+        $statistics = @file_get_contents($this->procRoot . '/' . $processId . '/stat');
+        $nameEnd = is_string($statistics) ? strrpos($statistics, ')') : false;
+        if ($nameEnd === false) {
+            return null;
+        }
+        $fieldsAfterName = preg_split('/\s+/', trim(substr((string)$statistics, $nameEnd + 1)));
+        // field 3 (state) is the first after the name, so field 22 is at index 19
+        $startTime = $fieldsAfterName[19] ?? null;
+        return is_string($startTime) && ctype_digit($startTime) ? (int)$startTime : null;
+    }
+
+    /**
+     * Ends the child of a record (SIGKILL) only when it is still the same process: its start time is read again right
+     * before the signal (PHP has no `pidfd`); a record without a start time is never signalled.
+     */
+    protected function killProcessOfRecord(DriveAdmissionSlotRecord $record): bool
+    {
+        if ($record->processStartTime === 0 || $this->readProcessStartTime($record->processId) !== $record->processStartTime) {
+            return false;
+        }
+        return $this->killProcess($record->processId);
+    }
+
+    /** Sends SIGKILL to a pid; false when the signal could not be sent */
     protected function killProcess(int $processId): bool
     {
         return function_exists('posix_kill') && posix_kill($processId, 9);
@@ -449,7 +498,7 @@ class DriveAdmissionSlotFile
 
     public static function packRecord(DriveAdmissionSlotRecord $record): string
     {
-        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId, pack('J', $record->declaredBodyLength), pack('J', $record->progressCheckpointAt), pack('J', $record->progressCheckpointBytes));
+        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId, pack('J', $record->declaredBodyLength), pack('J', $record->progressCheckpointAt), pack('J', $record->progressCheckpointBytes), pack('J', $record->processStartTime));
         return $body . pack('N', crc32($body));
     }
 
@@ -461,7 +510,7 @@ class DriveAdmissionSlotFile
         }
         $body = substr($bytes, 0, self::RECORD_BYTES - 4);
         $checksum = unpack('N', substr($bytes, -4))[1];
-        $fields = unpack('a1state/NprocessId/a8since/a32admissionId/a32tenantId/a8declaredBodyLength/a8progressCheckpointAt/a8progressCheckpointBytes', $body);
+        $fields = unpack('a1state/NprocessId/a8since/a32admissionId/a32tenantId/a8declaredBodyLength/a8progressCheckpointAt/a8progressCheckpointBytes/a8processStartTime', $body);
         if ($checksum !== crc32($body) || !is_array($fields) || !in_array($fields['state'], [self::STATE_FREE, self::STATE_ADMITTED, self::STATE_READING_BODY, self::STATE_BOUND], true)) {
             return DriveAdmissionSlotRecord::unknown($slotIndex, $readAt);
         }
@@ -471,6 +520,7 @@ class DriveAdmissionSlotFile
         $record->declaredBodyLength = (int)unpack('J', str_pad($fields['declaredBodyLength'], 8, "\0"))[1];
         $record->progressCheckpointAt = (int)unpack('J', str_pad($fields['progressCheckpointAt'], 8, "\0"))[1];
         $record->progressCheckpointBytes = (int)unpack('J', str_pad($fields['progressCheckpointBytes'], 8, "\0"))[1];
+        $record->processStartTime = (int)unpack('J', str_pad($fields['processStartTime'], 8, "\0"))[1];
         return $record;
     }
 

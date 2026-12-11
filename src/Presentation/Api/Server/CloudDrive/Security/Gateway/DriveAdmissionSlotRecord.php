@@ -37,6 +37,9 @@ class DriveAdmissionSlotRecord
     /** READING_BODY: the child's read bytes (`rchar`) at the checkpoint; 0 = not read yet (the next judgement sets it) */
     public int $progressCheckpointBytes = 0;
 
+    /** The holding child's start time (field 22 of `/proc/<pid>/stat`): tells it from a later process with its pid; 0 = unknown */
+    public int $processStartTime = 0;
+
     public static function create(string $state, int $processId, int $since, string $admissionId, string $tenantId): static
     {
         $record = new static();
