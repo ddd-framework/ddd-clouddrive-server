@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
 
 Single-tenant hardening, released as **2.0.0** (breaking: the new control store role is a required deploy step, and
 `messenger:failed:retry` no longer runs drive jobs). One additive schema step (schema `drive_control`), no data move; **a new database role and
