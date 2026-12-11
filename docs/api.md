@@ -596,12 +596,13 @@ caller sees them on every route; each closes the connection.
 
 | Status | When | Caller does |
 |---|---|---|
-| 401 | the service credential is missing or unknown (already from the admission, before the body) | fix the credential |
+| 401 | the service credential is missing or unknown (already from the admission, before the body), or the `Authorization` header is longer than 200 bytes | fix the credential |
 | 411 | `Transfer-Encoding: chunked` | send a `Content-Length` |
 | 413 | `Content-Length` above the route's maximum | split (parts) |
 | 415 | a form or multipart body | send JSON or the raw bytes |
 | 429 | over the caller's request or connection limit, or no free slot in the pod (`reasonCode` `TOO_MANY_REQUESTS`) | retry with backoff |
 | 408 | the body arrived slower than 64 KiB/s over 30 s, or ended before its length (`BODY_TOO_SLOW`) | retry on a better link |
+| 502 | the body was still not read whole 30 s + its length at 64 KiB/s after the call was admitted (a trickle; the call was ended) | retry on a better link |
 | 503 | the admission of the pod is unusable (`GATEWAY_UNAVAILABLE`) | retry (another pod) |
 
 None of them changed anything on the server: 408, 429 and 503 are transient and safe to send again (a caller that gives up on every 4xx treats 408 and 429 as retryable).

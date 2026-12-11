@@ -67,7 +67,7 @@ column `DriveBlobs.isScanSkipped`); 0.5.1 adds the index `DriveBlobs (state, sca
 it exists). Before 0.5.0 also every host on client 0.15.0 or later, and a
 person's root folder named `work` or `.agent` renamed (the maintenance makes it a hidden system folder). 1.1.0: consumers to 0,
 the apply (it creates the schema `drive_control`), rollout with the host steps (supervised consumers, a spool volume
-for the web pod, a NetworkPolicy for the render pods), `app:drive:queue:resign`, consumers back up. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
+for the web pod, a NetworkPolicy for the render pods), `app:drive:queue:resign --convertLegacyRows`, consumers back up. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and
