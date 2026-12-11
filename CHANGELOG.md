@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.2
 
 Four findings of an external review of 2.0.1. No schema change; host steps below (a new reason code, a setting for a
 control store on another server, the grants the trust check reads with).
