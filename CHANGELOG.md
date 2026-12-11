@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 
 - feat(metrics): `/metrics` adds the gauge `drive_queue_oldest_age_seconds{queue_name}`, one series per queue of
   `drive_messenger_messages`: the seconds since the oldest message ready for a consumer became available
