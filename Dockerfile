@@ -83,7 +83,8 @@ RUN groupadd --system --gid ${CONVERTER_GID} clouddrive-converter \
     && usermod --append --groups clouddrive-converter www-data \
     && chown root:www-data /usr/local/libexec/clouddrive/clouddrive-converter-run \
     && chmod 0750 /usr/local/libexec/clouddrive/clouddrive-converter-run \
-    && setcap cap_setuid,cap_setgid=p /usr/local/libexec/clouddrive/clouddrive-converter-run
+    && setcap cap_setuid,cap_setgid=p /usr/local/libexec/clouddrive/clouddrive-converter-run \
+    && install -d -o www-data -g www-data -m 0700 /var/lib/clouddrive/spool
 
 # dependencies first (layer cache): exactly the committed lock; the released client and Core come from Packagist (no
 # path repositories here)
@@ -99,6 +100,7 @@ RUN composer dump-autoload --no-dev --classmap-authoritative \
     && php app/bin/console cache:warmup --no-interaction \
     && chmod +x /usr/local/bin/clouddrive-entrypoint \
     && CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=build-probe-only-not-a-secret-0123456789 docker/probe-check.sh \
+    && rm -rf /tmp/clouddrive-gateway /tmp/nginx-* /var/lib/clouddrive/spool/* \
     && rm -rf app/var/cache/* \
     && chown -R www-data:www-data app/var
 

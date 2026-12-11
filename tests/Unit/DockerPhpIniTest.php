@@ -25,6 +25,14 @@ class DockerPhpIniTest extends TestCase
         $this->assertSame('/proc/self/fd/2', $settings['error_log'] ?? null);
     }
 
+    public function testNoBodyIsReadBeforeTheApplicationAndTheSpoolHasItsOwnDirectory(): void
+    {
+        $settings = parse_ini_file(dirname(__DIR__, 2) . '/docker/php.ini', false, INI_SCANNER_RAW);
+        $this->assertIsArray($settings);
+        $this->assertSame('Off', $settings['enable_post_data_reading'] ?? null);
+        $this->assertSame('/var/lib/clouddrive/spool', $settings['upload_tmp_dir'] ?? null);
+    }
+
     public function testFatalErrorAnswers500WithoutPathOrHtml(): void
     {
         $documentRoot = sys_get_temp_dir() . '/drive-php-ini-' . bin2hex(random_bytes(4));

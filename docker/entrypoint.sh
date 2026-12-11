@@ -6,8 +6,14 @@
 # Anything else runs as a command of the image, e.g. `php app/bin/console messenger:consume drive_ingest`.
 # /healthz is answered by PHP (DriveProbesController) through nginx: a pod whose FPM is gone fails its liveness probe.
 set -euo pipefail
+# the web gateway's slot file (docs/operations.md › Web gateway): a fresh file of free slots before FPM starts;
+# pm.max_children 16 of the main pool − 2 kept for the probes (docker/nginx.conf passes the same values)
+init_gateway_slots() {
+    php /srv/clouddrive/app/gateway/admit.php --init /tmp/clouddrive-gateway/slots 14
+}
 case "${1:-web}" in
     php-fpm)
+        init_gateway_slots
         exec php-fpm --nodaemonize
         ;;
     nginx)
@@ -16,6 +22,7 @@ case "${1:-web}" in
     web)
         # a stop (TERM from a runtime, QUIT as the image's STOPSIGNAL) reaches both as the graceful QUIT
         trap 'kill -QUIT $(jobs -p) 2>/dev/null' TERM QUIT
+        init_gateway_slots
         php-fpm --nodaemonize &
         nginx -g 'daemon off;' &
         # the first process to exit ends the container (its status), the other is stopped
