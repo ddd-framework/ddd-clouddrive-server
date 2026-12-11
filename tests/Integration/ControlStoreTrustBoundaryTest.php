@@ -70,6 +70,11 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
 
     protected function tearDown(): void
     {
+        // PHPUnit runs tearDown() after a skip in setUp() as well: nothing was set up without the test database
+        if (!ServerTestEnvironment::hasDatabase()) {
+            parent::tearDown();
+            return;
+        }
         $this->restoreEnvironment();
         // a readiness check reconnects the shared service with the test's credentials: back to the suite's
         ServerTestDatabaseSchema::getDriveControlStoreService()->resetConnection();

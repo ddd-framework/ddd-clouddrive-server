@@ -21,6 +21,7 @@ use DDD\Tests\CloudDriveServer\Support\RecordingDriveQueueWorkerSubscriber;
 use DDD\Tests\CloudDriveServer\Support\ScriptedChildDriveQueueSupervise;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestDatabaseSchema;
+use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
@@ -59,6 +60,11 @@ class QueueSupervisorTest extends ServerApiTestCase
 
     protected function tearDown(): void
     {
+        // PHPUnit runs tearDown() after a skip in setUp() as well: nothing was set up without the test database
+        if (!ServerTestEnvironment::hasDatabase()) {
+            parent::tearDown();
+            return;
+        }
         DriveQueueConsumerService::emptyDirectory($this->scratchRoot);
         @rmdir($this->scratchRoot);
         $connection = EntityManagerFactory::getInstance()->getConnection();
