@@ -75,18 +75,29 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
-**1.1.0** (single-tenant hardening; one additive schema step, no data move; host steps for the web pod and the
-workers). The job queue is signed JSON with a control store, every consumer runs under a supervisor, the web pod admits
+**1.1.0** (single-tenant hardening; one additive schema step, no data move; **a new database role and secret** for
+the queue's control store; host steps for the web pod and the workers). The job queue is signed JSON with a control store, every consumer runs under a supervisor, the web pod admits
 a call before it reads its body, and the converter gets file, descriptor and process limits (sections Job queue, Web
 gateway, Timeouts and Converter isolation below). Order:
 
 1. **Scale every `drive_*` consumer to 0** (the maintenance loop may keep running). A 1.0.x consumer cannot read a
    1.1.0 row, and a 1.1.0 consumer refuses a 1.0.x row (it moves it to `drive_failed` as `LEGACY_FORMAT`, from where
-   step 4 takes it back). Rows waiting in the queue stay where they are.
-2. **`app:drive:schema:apply`** with the new image (direct database host, owner role): it creates the schema
-   `drive_control` (tables `leases`, `deaths`, `replay_ledger`, `kills`, `heartbeats`). `--dryRun` prints the DDL.
-   The tables of the drive are not touched.
-3. **Roll out** web, workers and the loop on the new image, with the host steps:
+   step 5 takes it back). Rows waiting in the queue stay where they are.
+2. **New deploy step: the control store's role and secret** (Job queue › Control store role). In the drive's
+   PostgreSQL, as its owner: `CREATE ROLE drive_control LOGIN PASSWORD '<new secret>'` and
+   `GRANT CONNECT, CREATE ON DATABASE <drive database> TO drive_control`. Put `PLATFORM_DB_DRIVE_CONTROL_USER=drive_control`
+   and `PLATFORM_DB_DRIVE_CONTROL_PASSWORD` into the secret manager and the environment of the schema job, every
+   consumer and the maintenance loop (host, port and database default to the direct ones; `PLATFORM_DB_DRIVE_CONTROL_HOST`
+   / `_PORT` / `_DATABASE` only for another server). The application role (`PLATFORM_DB_DEFAULT_USER`,
+   `PLATFORM_DB_DEFAULT_DIRECT_USER`) must be no superuser and no member of `drive_control`: **a deployment whose
+   application role is a superuser or the database owner with superuser rights gets a role of its own for the
+   application first**, else its consumers fetch nothing. Only a stage named in `controlStore.sharedCredentialsStages`
+   (default dev, test, local; never `prod…`) may run without this role, with a warning.
+3. **`app:drive:schema:apply`** with the new image (direct database host, owner role for the drive's tables): it
+   creates the schema `drive_control` (tables `leases`, `deaths`, `replay_ledger`, `kills`, `heartbeats`) **with the
+   control role**, revokes PUBLIC, and checks the trust boundary: exit 1 (and the reason) when the application role
+   could write the store. `--dryRun` prints the DDL. The tables of the drive are not touched.
+4. **Roll out** web, workers and the loop on the new image, with the host steps:
    - **Consumers:** each `drive_*` consumer runs `php app/bin/console app:drive:queue:supervise <transport> --limit=<limit>
      --timeLimit=3600 --memoryLimit=<memoryLimit>` instead of `messenger:consume` (`drive_render`:
      `--scratchRoot=/tmp/drive-render`). The supervisor starts `messenger:consume` as its child and keeps the
@@ -97,20 +108,18 @@ gateway, Timeouts and Converter isolation below). Order:
      host that ships its own nginx or FPM files takes over the changes of `docker/` (Web gateway).
    - **Render pods:** a NetworkPolicy that allows the `drive_render` pods egress to the database and the bucket only
      (no clamd, no host, nothing else; Converter isolation).
-4. **`app:drive:queue:resign --convertLegacyRows`** once, with the new image (`--dryRun` first), while the consumers
+5. **`app:drive:queue:resign --convertLegacyRows`** once, with the new image (`--dryRun` first), while the consumers
    are at 0: it converts every 1.0.x row in place to a signed 1.1.0 row (same id, queue and time) and takes rows that a
    1.1.0 consumer had already moved to `drive_failed` as `LEGACY_FORMAT` back to their queue. This is the only run
    that signs unsigned rows: an unsigned row proves nothing about its writer, so the option belongs to this step alone;
    a later run without it (a key rotation) leaves 1.0.x rows unsigned and counts them.
-5. **Scale the consumers back up.**
+6. **Scale the consumers back up.**
 
-Recommended: `PLATFORM_DB_DRIVE_CONTROL_HOST`, `…_PORT`, `…_DATABASE`, `…_USER`, `…_PASSWORD` put the control store
-into a database of its own, with a role the application role is not (default: the drive's database through its direct
-host, never the pooler, with the application's role: a holder of those credentials can then also write the replay
-ledger, so the replay check binds only writers without them). Without a reachable control store the consumers fetch
-nothing until it is back (Job queue › Without the control store): step 2 comes before step 3.
+Without a reachable, trusted control store the consumers fetch nothing until it is back (Job queue › Without the
+control store): steps 2 and 3 come before step 4. The web container's start empties its spool before it frees a slot
+(Web gateway › Spool), so a restarted web container starts clean.
 
-**Rollback to 1.0.3** (after step 2 or 4). A 1.0.3 consumer cannot decode a 1.1.0 row and **deletes** it (Symfony's
+**Rollback to 1.0.3** (after step 3 or 5). A 1.0.3 consumer cannot decode a 1.1.0 row and **deletes** it (Symfony's
 Doctrine receiver rejects an undecodable row, which is a `DELETE`); its `messenger:failed:show` / `retry` delete such a
 row in `drive_failed` the same way. So no 1.1.0 row may be left where 1.0.3 reads:
 
@@ -119,9 +128,12 @@ row in `drive_failed` the same way. So no 1.1.0 row may be left where 1.0.3 read
 2. Wait until no signed row is left outside `drive_failed`, delayed retries included:
    `SELECT queue_name, count(*) FROM messenger_messages WHERE queue_name <> 'drive_failed' AND headers::jsonb ? 'Body-Sign' GROUP BY 1`
    returns no row.
-3. Deal with the signed rows in `drive_failed` (refused or failed jobs) with the 1.1.0 image: retry them
-   (`messenger:failed:retry`) or export them (`SELECT * FROM messenger_messages WHERE queue_name = 'drive_failed' AND
-   headers::jsonb ? 'Body-Sign'`) and delete them; a 1.0.3 `messenger:failed:*` would delete them unread.
+3. Deal with the signed rows in `drive_failed` (refused or failed jobs) with the 1.1.0 image: retry failed jobs with
+   `app:drive:queue:retry-failed --all` (`messenger:failed:retry` cannot run a drive job: the consumer refuses it and
+   ends with exit 70; Job queue › Failed jobs), let the 1.1.0 consumers drain them and wait for step 2 again; export
+   the rest — refused rows, which are never retried — (`SELECT * FROM messenger_messages WHERE queue_name =
+   'drive_failed' AND headers::jsonb ? 'Body-Sign'`) and delete them; a 1.0.3 `messenger:failed:*` would delete them
+   unread.
 4. Scale the consumers to 0 and run `app:drive:queue:resign --returnLegacyRows` with the 1.1.0 image: the 1.0.x rows
    of step 1 go back to their queue unchanged.
 5. Start the consumers on 1.0.3 (`messenger:consume`, without the supervisor). The schema `drive_control` can stay.
@@ -170,7 +182,8 @@ file shows is touched: a file's blob always has a version.
 | `PLATFORM_DB_DEFAULT_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_PASSWORD` | yes | the service's own database, through the transaction pooler where one exists |
 | `PLATFORM_DB_DEFAULT_DIRECT_HOST`, `PLATFORM_DB_DEFAULT_DIRECT_PORT` | yes (Core checks it at boot on PostgreSQL) | the direct (non-pooled) host; the schema job runs there in production. Without a pooler: the same host as above |
 | `PLATFORM_DB_DEFAULT_SERVER_VERSION` | no (`18.0`) | the PostgreSQL server version |
-| `PLATFORM_DB_DRIVE_CONTROL_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_PASSWORD` | no | a database of its own for the queue's control store (1.1.0, Job queue); without them the drive's database through `PLATFORM_DB_DEFAULT_DIRECT_HOST` |
+| `PLATFORM_DB_DRIVE_CONTROL_USER`, `_PASSWORD` | yes (workers, maintenance loop, schema job; from 1.1.0) | the role of the queue's control store (Job queue › Control store role): a secret of its own, a role the application role is not; only a stage of `controlStore.sharedCredentialsStages` runs without it |
+| `PLATFORM_DB_DRIVE_CONTROL_HOST`, `_PORT`, `_DATABASE` | no | another server or database for the control store; default the direct host and database of `PLATFORM_DB_DEFAULT_*` |
 | `APP_DRIVE_QUEUE_CONSUMER_ID`, `APP_DRIVE_QUEUE_PHASE_FD`, `APP_DRIVE_QUEUE_SCRATCH_DIR` | never set by hand | set by `app:drive:queue:supervise` for its child (consumer id, phase pipe, scratch directory) |
 | `PLATFORM_STORAGE_CLOUDDRIVE_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}` | yes | the drive bucket; only this service holds its keys |
 | `CLOUDDRIVE_SERVER_API_KEYS` | yes | comma list `<hostId>:<NORMAL\|READ_ONLY>:<sha256 hex>` of the hosts' API keys (below; a host sends its key as `CLOUDDRIVE_SERVER_API_KEY`) |
@@ -481,8 +494,9 @@ row stays delivered and comes back after `redeliver_timeout` (3600 s), forever. 
 fetched more often than `jobs.maxDeliveries` (default 5; 0 = never) of `CloudDrive.Server.settings` is not handed out
 again: it moves to `drive_failed` like a failed message (`SentToFailureTransportStamp` of its transport, the error
 `DriveMessageDeliveryLimitExceededException` in an `ErrorDetailsStamp`), and the issues log gets an error naming the
-message class, queue, row id and count. `messenger:failed:show` / `messenger:failed:retry` work as for any failed
-message; a retry is a new row with its own count. No schema change: the count lives in the JSON headers, and a row
+message class, queue, row id and count. `messenger:failed:show` lists them; from 1.1.0 `app:drive:queue:retry-failed`
+retries them (Job queue › Failed jobs; `messenger:failed:retry` cannot run a drive job); a retry is a new row with its
+own count. No schema change: the count lives in the JSON headers, and a row
 without it counts from 0. A job's normal retries (an exception) are new rows too; the count only catches crashes.
 
 ## Job queue
@@ -504,17 +518,19 @@ key signs, every key verifies). The fetch reads the size first: a row above `que
 `drive_failed`, never deleted): `DECODE_REFUSED` (no valid MAC, an unknown class or field, a wrong type),
 `LEGACY_FORMAT` (a 1.0.x row), `OVERSIZED`, `REPLAYED` (a message uuid the replay ledger has seen, or older than
 `maxMessageAgeSeconds`), `REPEATED_WORKER_DEATH` (the job took its consumer down `maxDeathsPerJob` times, counted per
-`originUuid`). `messenger:failed:show` lists them; `messenger:failed:retry` sends a refused row again only once its
-cause is gone (a retry is a new send: new uuid, same origin).
+`originUuid`). `messenger:failed:show` lists them. A refused row is never retried (a replayed copy would run as a new
+delivery); the one exception is `REPEATED_WORKER_DEATH`, named with `app:drive:queue:retry-failed --id` (Failed jobs).
 
 **Control store** (schema `drive_control`, created by `app:drive:schema:apply`): `leases` (a consumer's claim on a
 fetched row, with its deadline; closed as ACKED, REJECTED, RELEASED, ACK_KILLED, DIED or ABANDONED), `deaths` (per
 `originUuid`), `replay_ledger` (every handled message uuid, kept `replayLedgerRetentionSeconds`), `kills` and
 `heartbeats` of the supervisors. About 335 bytes per message, some 48 MB a day at the measured rate; the maintenance
-loop reaps leases of dead consumers and prunes old rows. Its own connection (3 s connect timeout, Timeouts), by
-default to the drive's database through the direct host, or to `PLATFORM_DB_DRIVE_CONTROL_*`.
+loop reaps leases of dead consumers and prunes old rows. Its own connection with its own role (Control store role; 3 s
+connect timeout, statements end after 10 s; Timeouts), to the drive's database through the direct host unless
+`PLATFORM_DB_DRIVE_CONTROL_HOST` names another.
 
-**Without the control store** (unreachable, or the schema step not run) the queue fails closed: the consumers fetch
+**Without the control store** (unreachable, the schema step not run, or its trust boundary not kept) the queue fails
+closed: the consumers fetch
 nothing (no job runs without its replay, age and death checks), and a row fetched just before the store failed goes
 back unhandled (`delivered_at` cleared). The issues log gets one error per 10 minutes; the store is tried again every
 30 s. The 1.0.3 delivery counter (`jobs.maxDeliveries`, Poison messages) stays on as a second line.
@@ -525,10 +541,35 @@ original's ledger entry at its attach and is refused (`REPLAYED`). A signed job 
 class's (`DriveQueueJsonCodec::QUEUE_NAMES_BY_MESSAGE_CLASS`: `queue_name` is not under the MAC; a rendition moved into
 the ingest consumers would run outside the render pods' NetworkPolicy) is refused `DECODE_REFUSED`.
 
-**Control store credentials.** By default the store lives in the drive's database under the application's role; the
-replay ledger then protects against writers of the queue table who do not hold that role. With
-`PLATFORM_DB_DRIVE_CONTROL_*` and a role of its own (no rights of the application role on it, none of its role on the
-drive's tables) it protects against a holder of the application's database credentials too.
+**Outcome before delete.** An ack or reject first closes the lease and writes the uuid into the replay ledger (one
+transaction of the control store), then deletes the row. A control store that fails there throws: the row stays and
+comes back after `redeliver_timeout` (at least once: the open lease counts once as a death); a deleted row always has
+its ledger entry, so a saved copy of it is refused `REPLAYED`. A consumer that dies between the two leaves a row whose
+outcome is recorded: when it comes back it is deleted, not run again and not moved to `drive_failed`
+(`DriveControlStoreService::isRowOfCompletedLease()`).
+
+**Control store role** (`DriveControlStoreService::findTrustBoundaryViolation()`). A holder of the application's
+database credentials must not be able to delete a ledger entry and insert a signed row again. So the store is reached
+with a role of its own (`PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD`), `app:drive:schema:apply` creates it with that
+role and revokes PUBLIC, and before a consumer fetches anything (and every 5 minutes after) the store checks, for each
+application role (`PLATFORM_DB_DEFAULT_USER`, `PLATFORM_DB_DEFAULT_DIRECT_USER`): not the control role, no superuser,
+no member of the control role, not the owner of the schema, and no INSERT, UPDATE, DELETE, TRUNCATE or TRIGGER right on
+a table of the store (`has_table_privilege`, rights through PUBLIC included). One that fails makes the store count as
+not available: nothing is consumed, the issues log names the reason, and `app:drive:schema:apply` exits 1 with it. A
+role that is not on the store's server passes (its credentials cannot reach it). A schema created earlier by another
+role is handed over by the owner: `ALTER SCHEMA drive_control OWNER TO drive_control` and `ALTER TABLE drive_control.<table>
+OWNER TO drive_control` for the five tables. **Shared credentials** (no control role set) only in a stage of
+`controlStore.sharedCredentialsStages` (default `dev`, `test`, `local`, exactly or as `<stage>-…`; never without a stage
+or with one starting with `prod`): the application's credentials, no check, a warning in the error log and the issues
+log once per process.
+
+**Failed jobs** (`app:drive:queue:retry-failed --id <id>… | --all [--dryRun]`, `DriveQueueRetryFailed`). Symfony's
+`messenger:failed:retry` cannot run a drive job: it hands the worker an envelope without a lease, so no replay, age or
+death check could run; the consumer refuses it and ends (exit 70, naming this command). The drive's command verifies
+the row's MAC, strips its failure stamps and sends it back to the queue it failed on as a new delivery (new uuid, the
+failed one stays in the ledger; same `originUuid`, whose deaths still count), move and delete in one transaction; a
+consumer then runs it under a lease. A row a consumer refused is never retried, except `REPEATED_WORKER_DEATH` named
+with `--id` (never `--all`), whose deaths are forgotten (the operator's decision after a fix).
 
 **Supervisor** (`app:drive:queue:supervise <transport>`, `DriveQueueSupervise`): the container's main process. It
 starts `messenger:consume <transport>` as its child with a consumer id (`<host>:<transport>`, `--consumerId`), a scratch
@@ -539,10 +580,17 @@ phase pipe. The child reports its phase (FETCH, HANDLE, ACK) with a deadline (`f
 the lease open, and the next child records the death), sends a heartbeat every `heartbeatSeconds` and restarts the
 child with a backoff (1 s doubling up to `restartBackoffMaxSeconds`, reset after `restartBackoffResetSeconds`). TERM /
 QUIT / INT reach the child and end both. A consumer started without the supervisor runs as before, without deadlines.
-The supervisor's deadline loop does no database I/O: heartbeats and kill records go as JSON lines through a
-non-blocking pipe to its control agent (the same command with `--controlAgent`, a second child), which writes them. A
-control store that stalls holds the agent, never a deadline; its records are dropped once the pipe is full, so its
-heartbeats go stale. The render scratch directory stays 0700; a conversion gives the converter group search access
+The supervisor's deadline loop does no database I/O. A kill is first appended to the consumer's control event file
+(`<scratchRoot>/<consumer id>.control-events`, beside the scratch directory and never emptied with it;
+`DriveQueueControlEventFile`), then the control agent (the same command with `--controlAgent`, a second child) is
+nudged; heartbeats go to the agent as JSON lines through a non-blocking pipe (dropped when it is full: they go stale).
+The agent applies the event file at every nudge and every 2 s (kill record and ACK_KILLED in one transaction,
+idempotent by the event's uuid) and removes what it applied. **The next child applies what is still pending before it
+counts its predecessor's deaths**, and fetches nothing while it cannot: a kill in ACK is never counted as a death,
+however late the agent is. The agent is bounded: its statements end after 10 s, and one that leaves an event pending
+for 30 s is killed and started again (the events stay in the file). The scratch root belongs on a volume that outlives
+a container restart (the pod's `emptyDir`); a pod that disappears with an unapplied ACK kill counts it once as a death
+(the reaper cannot read the pod's file). The render scratch directory stays 0700; a conversion gives the converter group search access
 (never read) to the ancestors of its job directory (`DriveConverterIsolationService::grantConverterGroupTraversalOfAncestors()`).
 `queue.handleDeadlineSeconds` stays below the transport's `redeliver_timeout` (3600 s): a row still in hand past it is
 fetched again and refused as `REPLAYED`.
@@ -550,7 +598,7 @@ fetched again and refused as `REPLAYED`.
 **Leave checks before the ack** (`DriveQueueWorkerSubscriber`): a handler that left a database transaction open, left
 work for after a commit that never came, or whose fail-closed worker reset failed ends its consumer before the ack
 (exit 70, lease ABANDONED, error in the issues log): the row is fetched again by a clean process. A drive message that
-reaches a worker without the drive transport's receipt ends the consumer too.
+reaches a worker without the drive transport's receipt ends the consumer too (`messenger:failed:retry` among them).
 
 **Rotating the key** (`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=<new>,<old>`, Keys and credentials): rows of the old key
 still verify; `app:drive:queue:resign` signs them with the new key in place, keeping their identity (`uuid`,
@@ -588,22 +636,28 @@ From 1.1.0 the web pod reads no body byte of a call it has not admitted (`docker
    child's pid (one expired after 10 s is taken again if a slot is free, else 429), then the body is read at
    64 KiB/s or faster, judged after 30 s (408 below it, or when it ends short; nginx's `client_body_timeout 10s` ends a
    read that gets nothing). `enable_post_data_reading = Off`: PHP reads no body before this step. A trickle of a few
-   bytes every few seconds keeps nginx's read alive while PHP's read blocks, so that check never runs: the slot carries
-   a body deadline (30 s + the length at 64 KiB/s, `DriveGatewaySubscriber::computeBodyDeadline()`), and the reconcile
-   of the next admission ends a child still reading past it (SIGKILL; nginx answers 502, the slot is freed after the
-   spool sweep).
+   bytes every few seconds keeps nginx's read alive while PHP's read blocks, so that check never runs. So the slot is
+   READING_BODY under a **progress rule** judged from outside by the reconcile of every admission
+   (`DriveAdmissionSlotFile::judgeBodyProgress()`): the bytes the child read from its socket (`rchar` of
+   `/proc/<pid>/io`) since the record's checkpoint must reach 64 KiB per elapsed second (at most the declared length)
+   once 30 s have passed; then the checkpoint moves to now, else the child is ended (SIGKILL; nginx answers 502, the
+   slot is freed after the spool sweep). The declared length buys no time: a 64 MiB body trickled byte by byte ends
+   after one window, like a 1 KiB one. A child whose progress cannot be read is ended too (fail closed).
 5. **Release:** the child's last shutdown function frees the slot once PHP has handed the last byte of the answer to
    nginx (a download larger than nginx's buffers, about 8 MiB, holds its slot while the reader is slow).
 
-**Slot file** (`/tmp/clouddrive-gateway/slots`, written fresh by the entrypoint before FPM starts; records under
-`flock`): a missing, short or corrupt record counts as occupied until reconciled. Before every admission, records of
+**Slot file** (`/tmp/clouddrive-gateway/slots`, written fresh by the entrypoint before FPM starts, **after** the spool
+is emptied and checked: `admit.php --init <slot file> <slots> <spool>`; a spool that cannot be emptied stops the
+container's start, exit 1; records under `flock`): a missing, short or corrupt record counts as occupied until reconciled. Before every admission, records of
 admissions never bound within 10 s are freed, and a record whose pid is no live main-pool child is freed **after** every
 spool file no live process holds open was deleted. A corrupt record is freed when no live child could hold it, or
 after 900 s. A sweep that fails (the spool directory unreadable, a file that cannot be deleted) frees no record of a
 child: the capacity stays held until the spool is clean. Records are overwritten in place (never truncated first).
 
 **Spool:** PHP keeps a read body in memory below 16 KiB and in a 0600 file `php<random>` in `upload_tmp_dir`
-(`/var/lib/clouddrive/spool`) above. A killed child leaves its file behind; the reconcile above deletes it. The volume
+(`/var/lib/clouddrive/spool`) above. A killed child leaves its file behind; the reconcile above deletes it. A crashed
+container leaves files of every child, and its volume survives the restart: the entrypoint deletes them all before it
+writes a free slot (no request is in flight then). The volume
 is sized `pm.max_children` × 64 MiB + 10 % (1152 MiB for 16 children); a host that raises `pm.max_children` raises the
 volume, `DRIVE_SLOT_COUNT` (nginx) and the entrypoint's slot count with it.
 

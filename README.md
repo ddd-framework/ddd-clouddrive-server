@@ -66,7 +66,9 @@ table (its image runs before the apply; on a database of an unreleased 0.5.0 bui
 column `DriveBlobs.isScanSkipped`); 0.5.1 adds the index `DriveBlobs (state, scanLimitBytes, id)` (the code runs before
 it exists). Before 0.5.0 also every host on client 0.15.0 or later, and a
 person's root folder named `work` or `.agent` renamed (the maintenance makes it a hidden system folder). 1.1.0: consumers to 0,
-the apply (it creates the schema `drive_control`), rollout with the host steps (supervised consumers, a spool volume
+a new role and secret for the queue's control store (`PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD`; the application
+role must not be able to write it, else the consumers fetch nothing), the apply (it creates the schema `drive_control`
+with that role), rollout with the host steps (supervised consumers, a spool volume
 for the web pod, a NetworkPolicy for the render pods), `app:drive:queue:resign --convertLegacyRows`, consumers back up. [docs/operations.md](docs/operations.md) › Rollout / Upgrade.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
