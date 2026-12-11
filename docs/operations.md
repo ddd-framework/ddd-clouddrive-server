@@ -345,9 +345,20 @@ worker. The image runs it through the runner `/usr/local/libexec/clouddrive/clou
   converter starts. The converter cannot read the worker's `/proc/<pid>/environ` (database and storage credentials),
   trace or signal the worker, or read its files that are not world-readable. The job directory (below the temp
   directory) belongs to `www-data` and the group `clouddrive-converter` (mode 2770; `www-data` is a member, the
-  converter is a member of no other group); a crashed job's directory is unreadable to the next job only because it is
-  removed, so conversions of one container run one after another (lock file `clouddrive-converter.lock` in the temp
-  directory).
+  converter is a member of no other group). Conversions of one container run one after another (lock file
+  `clouddrive-converter.lock` in the temp directory, mode 0600, opened close-on-exec: the converter can neither open
+  nor release it), and a job directory is opened to the group only while its job holds the lock. Under the lock, before
+  that, a `sweep` ends whatever a worker that died mid-conversion left running, and the job directories such a worker
+  left (`ddd-*` of the worker's uid with the converter's group) are removed or, where that fails, closed to 0700
+  (`DriveConverterIsolationService::closeStaleConverterJobDirectories()`): the next converter never reads another job's
+  document. A stuck conversion holds the lock until its timeout (`timeoutSeconds`, then `timeout -k 5`); with the
+  shipped one consumer per `drive_render` container nothing waits on it. A host that runs several render consumers in
+  one container converts one at a time: scale with containers.
+- **No descriptor of the worker:** the runner first closes every descriptor above stderr it inherited (PHP opens files
+  and sockets without close-on-exec, so a child would otherwise hold the worker's database, cache or storage
+  connections and the lock). The worker never follows a link the converter left: the rendition is refused when `out/`
+  or the PDF is a symbolic link or the PDF has a second hard link (`DriveOfficeRenditionsService::requirePdfOutput()`).
+  Without the runner (`SAME_UID`) this protection is missing.
 - **Every process of the job ends with it:** the converter starts in a session of its own (setsid) with
   no_new_privs and the parent-death signal; the runner is its child subreaper, so a child that left the session or
   double-forked still becomes the runner's child and is killed when the converter ends or the timeout hits. After

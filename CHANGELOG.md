@@ -25,6 +25,16 @@
   A kernel of your own without the image: build the runner from `docker/converter-runner` the same way, or set
   `isolation` knowingly (docs/operations.md › Converter isolation). A host `commandPrefix` keeps working; with one the
   runner never switches the uid itself.
+- fix(security): review of the converter isolation before release. The runner closes every descriptor it inherited
+  from the worker before anything else (PHP opens files and sockets without close-on-exec: the converter held the
+  worker's open database, cache and storage connections and the converter lock); the lock file is mode 0600, opened
+  close-on-exec and refused when it is a link or belongs to another uid; the lock is taken BEFORE the job directory is
+  opened to the converter group (before, a second conversion of the same container opened its directory while the
+  first converter still ran), and under it a `sweep` ends what a dead worker's conversion left running and
+  `DriveConverterIsolationService::closeStaleConverterJobDirectories()` removes or closes (0700) the job directories
+  such a worker left, so the next converter never reads another job's document
+  (`DriveConverterIsolationService::acquireConverterLockInDirectory()`); a rendition whose `out/` directory is a link or
+  whose PDF has a second hard link is refused (`DriveOfficeRenditionsService::requirePdfOutput()`).
 - fix(security): a job whose handler takes its worker down (out of memory, a segfault, a kill) no longer comes back
   every `redeliver_timeout` forever. The `drive-doctrine://` transports count every delivery of a queue row in its
   JSON headers (`X-Drive-Delivery-Count`, written in the fetch's transaction, before the handler runs;

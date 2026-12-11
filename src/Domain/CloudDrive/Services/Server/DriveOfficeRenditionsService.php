@@ -798,8 +798,14 @@ class DriveOfficeRenditionsService extends Service
      */
     public function requirePdfOutput(string $renditionFilePath): void
     {
-        if (is_link($renditionFilePath) || !is_file($renditionFilePath)) {
+        // the converter (a member of the job directory's group) could have put a link in place of `out` or the PDF:
+        // the worker never follows one to a file of its own
+        if (is_link($renditionFilePath) || is_link(dirname($renditionFilePath)) || !is_file($renditionFilePath)) {
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_CONVERSION, 'the converter wrote no PDF');
+        }
+        // a hard link (one file, two names) could name a file of the worker's: the converter's PDF has one name only
+        if (((int)(@stat($renditionFilePath)['nlink'] ?? 0)) !== 1) {
+            throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_CONVERSION, 'the converter\'s output is linked elsewhere');
         }
         $renditionBytes = (int)filesize($renditionFilePath);
         if ($renditionBytes > self::MAX_RENDITION_BYTES) {

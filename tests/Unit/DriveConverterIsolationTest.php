@@ -168,6 +168,122 @@ class DriveConverterIsolationTest extends TestCase
         }
     }
 
+    public function testTheConverterInheritsNoDescriptorOfTheWorker(): void
+    {
+        $this->requireLinuxProcesses();
+        $openFileDirectory = IsolatedProcess::createWorkingDirectory('converter-isolation-open-file');
+        $openFilePath = $openFileDirectory . '/worker-secret-file';
+        // PHP opens files (and sockets) without close-on-exec: a child would inherit them
+        $openFileHandle = fopen($openFilePath, 'w');
+        try {
+            foreach ([DriveOfficeRenditionSettings::ISOLATION_AUTO, DriveOfficeRenditionSettings::ISOLATION_SAME_UID] as $isolation) {
+                $driveOfficeRenditionSettings = $this->buildSettings($isolation);
+                if ($this->getDriveConverterIsolationService()->findRunnerBinary($driveOfficeRenditionSettings) === null) {
+                    $this->markTestSkipped('No converter runner at ' . DriveOfficeRenditionSettings::DEFAULT_CONVERTER_RUNNER_BINARY . ': the runner closes inherited descriptors. Run the suite inside the image.');
+                }
+                $driveConverterRun = $this->runFakeConverter($driveOfficeRenditionSettings, false);
+                $this->assertSame(0, $driveConverterRun->exitCode, $driveConverterRun->output);
+                $converterDescriptors = (string)file_get_contents($this->workingDirectory . '/out/fds');
+                $this->assertNotSame('', trim($converterDescriptors), $isolation . ': the fake converter listed its descriptors');
+                $this->assertStringNotContainsString('worker-secret-file', $converterDescriptors, $isolation . ': a file the worker holds open never reaches the converter');
+                $this->assertStringNotContainsString(DriveConverterIsolationService::LOCK_FILE_NAME, $converterDescriptors, $isolation . ': the converter lock never reaches the converter');
+                IsolatedProcess::removeWorkingDirectory((string)$this->workingDirectory);
+            }
+        } finally {
+            fclose($openFileHandle);
+            IsolatedProcess::removeWorkingDirectory($openFileDirectory);
+        }
+    }
+
+    public function testTheConverterLockIsAPrivateFileOfTheWorker(): void
+    {
+        $lockDirectory = IsolatedProcess::createWorkingDirectory('converter-isolation-lock');
+        try {
+            $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+            $lockHandle = $driveConverterIsolationService->acquireConverterLockInDirectory($lockDirectory);
+            $lockFilePath = $lockDirectory . '/' . DriveConverterIsolationService::LOCK_FILE_NAME;
+            $this->assertSame(0600, fileperms($lockFilePath) & 0777, 'the converter uid can neither open nor hold the lock');
+            flock($lockHandle, LOCK_UN);
+            fclose($lockHandle);
+
+            // a lock file that is a link (planted in a shared temp directory) is refused, never followed
+            unlink($lockFilePath);
+            touch($lockDirectory . '/elsewhere');
+            symlink($lockDirectory . '/elsewhere', $lockFilePath);
+            $this->expectException(DriveOfficeRenditionFailedException::class);
+            $driveConverterIsolationService->acquireConverterLockInDirectory($lockDirectory);
+        } finally {
+            IsolatedProcess::removeWorkingDirectory($lockDirectory);
+        }
+    }
+
+    public function testJobDirectoriesADeadWorkerLeftAreClosed(): void
+    {
+        if (!function_exists('posix_getegid')) {
+            $this->markTestSkipped('Needs posix.');
+        }
+        $temporaryDirectory = IsolatedProcess::createWorkingDirectory('converter-isolation-temp');
+        try {
+            $converterGid = (int)filegroup($temporaryDirectory);
+            foreach (['ddd-office-render-stale', 'ddd-office-render-current', 'other-directory'] as $directoryName) {
+                mkdir($temporaryDirectory . '/' . $directoryName . '/in', 0700, true);
+                file_put_contents($temporaryDirectory . '/' . $directoryName . '/in/source.docx', 'someone else\'s document');
+                chmod($temporaryDirectory . '/' . $directoryName, 02770);
+            }
+            $driveOfficeRenditionSettings = DriveOfficeRenditionSettings::fromArray(['converterRunnerBinary' => null]);
+            $staleDirectoryCount = $this->getDriveConverterIsolationService()->closeStaleConverterJobDirectories(
+                $driveOfficeRenditionSettings,
+                $temporaryDirectory,
+                $temporaryDirectory . '/ddd-office-render-current',
+                $converterGid
+            );
+            $this->assertSame(1, $staleDirectoryCount);
+            $this->assertDirectoryDoesNotExist($temporaryDirectory . '/ddd-office-render-stale', 'the next converter never reads a dead job\'s document');
+            $this->assertDirectoryExists($temporaryDirectory . '/ddd-office-render-current', 'the current job keeps its directory');
+            $this->assertDirectoryExists($temporaryDirectory . '/other-directory', 'only the job directories of conversions');
+        } finally {
+            IsolatedProcess::removeWorkingDirectory($temporaryDirectory);
+        }
+    }
+
+    public function testTheWorkerNeverFollowsALinkTheConverterLeftInPlaceOfItsOutput(): void
+    {
+        $jobDirectory = IsolatedProcess::createWorkingDirectory('converter-isolation-output');
+        try {
+            mkdir($jobDirectory . '/elsewhere');
+            file_put_contents($jobDirectory . '/elsewhere/source.pdf', '%PDF-1.4 a file of the worker');
+            symlink($jobDirectory . '/elsewhere', $jobDirectory . '/out');
+            $driveOfficeRenditionsService = $this->getDriveOfficeRenditionsService();
+            try {
+                $driveOfficeRenditionsService->requirePdfOutput($jobDirectory . '/out/source.pdf');
+                $this->fail('a linked output directory must be refused');
+            } catch (DriveOfficeRenditionFailedException $driveOfficeRenditionFailedException) {
+                $this->assertSame(DriveOfficeRenditionsService::FAILURE_CONVERSION, $driveOfficeRenditionFailedException->reasonCode);
+            }
+            unlink($jobDirectory . '/out');
+            mkdir($jobDirectory . '/out');
+            link($jobDirectory . '/elsewhere/source.pdf', $jobDirectory . '/out/source.pdf');
+            try {
+                $driveOfficeRenditionsService->requirePdfOutput($jobDirectory . '/out/source.pdf');
+                $this->fail('a hard-linked output must be refused');
+            } catch (DriveOfficeRenditionFailedException $driveOfficeRenditionFailedException) {
+                $this->assertSame(DriveOfficeRenditionsService::FAILURE_CONVERSION, $driveOfficeRenditionFailedException->reasonCode);
+            }
+            unlink($jobDirectory . '/out/source.pdf');
+            file_put_contents($jobDirectory . '/out/source.pdf', '%PDF-1.4 the converter\'s output');
+            $driveOfficeRenditionsService->requirePdfOutput($jobDirectory . '/out/source.pdf');
+        } finally {
+            IsolatedProcess::removeWorkingDirectory($jobDirectory);
+        }
+    }
+
+    protected function getDriveOfficeRenditionsService(): DriveOfficeRenditionsService
+    {
+        /** @var DriveOfficeRenditionsService $driveOfficeRenditionsService */
+        $driveOfficeRenditionsService = DDDService::instance()->getService(DriveOfficeRenditionsService::class);
+        return $driveOfficeRenditionsService;
+    }
+
     protected function requireLinuxProcesses(): void
     {
         if (!is_dir('/proc/self') || !function_exists('posix_getuid')) {
@@ -226,6 +342,7 @@ class DriveConverterIsolationTest extends TestCase
                 id -u > "$out/uid"
                 env > "$out/env"
                 cat "/proc/$1/environ" > "$out/worker-environ" 2>/dev/null || true
+                for descriptor in /proc/$$/fd/*; do readlink "$descriptor"; done > "$out/fds" 2>/dev/null || true
                 sh -c "$3" sh </dev/null >/dev/null 2>&1 &
                 waited=0
                 while [ ! -s "$out/escaped.pid" ] && [ "$waited" -lt 100 ]; do sleep 0.05; waited=$((waited + 1)); done

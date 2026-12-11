@@ -26,7 +26,9 @@ use Symfony\Component\Process\Exception\ProcessTimedOutException;
  *   `sweep` kills every process of the converter uid in the container and checks that none is left. The converter
  *   cannot read `/proc/<worker>/environ`, trace or signal the worker, nor read another job's directory. The job
  *   directory belongs to the worker and the converter's group (mode 2770); conversions of one container run one after
- *   another (a lock file), because the sweep ends every process of that uid.
+ *   another (a lock file, 0600, close-on-exec), because the sweep ends every process of that uid. Under the lock, before
+ *   the job directory is opened to the group, a sweep ends what a dead worker's conversion left running and the job
+ *   directories it left are closed ({@see closeStaleConverterJobDirectories()}).
  * - SAME_UID_RUNNER: the runner cannot switch (the container drops SETUID / SETGID, or no_new_privs): same session,
  *   subreaper, clean-environment rules with the worker's uid. The converter's environment holds no secret, but a
  *   converter exploit can still read the worker's `/proc/<pid>/environ`.
@@ -167,12 +169,17 @@ class DriveConverterIsolationService extends Service
         }
         $converterCommand = $this->buildConverterCommand($driveOfficeRenditionSettings, $isolationLevel, $binary, $arguments);
         $lockHandle = null;
-        if ($isolationLevel === DriveConverterRun::ISOLATION_LEVEL_CONVERTER_UID) {
-            $this->grantConverterGroupAccess($workingDirectory, (int)$this->findConverterIdentity($driveOfficeRenditionSettings)?->gid);
-            $lockHandle = $this->acquireConverterLock();
-        }
         $killedLeftoverProcessCount = 0;
         try {
+            if ($isolationLevel === DriveConverterRun::ISOLATION_LEVEL_CONVERTER_UID) {
+                // the lock first: no converter of another job runs while this job's directory is open to the group
+                $lockHandle = $this->acquireConverterLock();
+                $converterGid = (int)$this->findConverterIdentity($driveOfficeRenditionSettings)?->gid;
+                // a worker that died mid-conversion left its converter and its job directory behind: end and close both
+                $this->sweepConverterProcesses($driveOfficeRenditionSettings, $workingDirectory);
+                $this->closeStaleConverterJobDirectories($driveOfficeRenditionSettings, sys_get_temp_dir(), $workingDirectory, $converterGid);
+                $this->grantConverterGroupAccess($workingDirectory, $converterGid);
+            }
             $converterProcess = IsolatedProcess::create(
                 $converterCommand[0],
                 array_slice($converterCommand, 1),
@@ -281,12 +288,72 @@ class DriveConverterIsolationService extends Service
      */
     protected function acquireConverterLock()
     {
-        $lockFilePath = rtrim(sys_get_temp_dir(), '/') . '/' . static::LOCK_FILE_NAME;
-        $lockHandle = fopen($lockFilePath, 'c');
-        if ($lockHandle === false || !flock($lockHandle, LOCK_EX)) {
-            throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, 'the converter lock cannot be taken');
+        return $this->acquireConverterLockInDirectory(sys_get_temp_dir());
+    }
+
+    /**
+     * The lock file in a directory: opened close-on-exec (no child inherits it, so no converter can unlock it), mode
+     * 0600 and owned by this uid (the converter uid can neither open nor hold it). Waits while another conversion runs.
+     *
+     * @return resource
+     * @throws DriveOfficeRenditionFailedException
+     */
+    public function acquireConverterLockInDirectory(string $lockDirectory)
+    {
+        $lockFilePath = rtrim($lockDirectory, '/') . '/' . static::LOCK_FILE_NAME;
+        $previousUmask = umask(0077);
+        try {
+            $lockHandle = @fopen($lockFilePath, 'ce');
+        } finally {
+            umask($previousUmask);
+        }
+        $lockFileStat = $lockHandle !== false ? fstat($lockHandle) : false;
+        $ownUid = function_exists('posix_geteuid') ? posix_geteuid() : getmyuid();
+        if ($lockHandle === false || $lockFileStat === false || $lockFileStat['uid'] !== $ownUid || !is_file($lockFilePath) || is_link($lockFilePath)
+            || (($lockFileStat['mode'] & 0077) !== 0 && !chmod($lockFilePath, 0600)) || !flock($lockHandle, LOCK_EX)) {
+            if ($lockHandle !== false) {
+                fclose($lockHandle);
+            }
+            throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, sprintf('the converter lock %s cannot be taken (it must be a file of this uid)', $lockFilePath));
         }
         return $lockHandle;
+    }
+
+    /**
+     * Closes the job directories a conversion left in the temp directory when its worker died before its cleanup (out
+     * of memory, a kill): every directory `ddd-*` of this uid that is open to the converter group, other than the
+     * current job's, is swept (runner), removed, and what cannot be removed is closed to the group (0700). Runs under
+     * the converter lock, so no other conversion's directory is open meanwhile.
+     *
+     * @return int the stale directories found
+     */
+    public function closeStaleConverterJobDirectories(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $temporaryDirectory, string $currentWorkingDirectory, int $converterGid): int
+    {
+        $temporaryDirectory = rtrim($temporaryDirectory, '/');
+        $currentDirectoryName = basename(rtrim($currentWorkingDirectory, '/'));
+        $ownUid = function_exists('posix_geteuid') ? posix_geteuid() : getmyuid();
+        $staleDirectoryCount = 0;
+        foreach (scandir($temporaryDirectory) ?: [] as $entryName) {
+            $entryPath = $temporaryDirectory . '/' . $entryName;
+            if (!str_starts_with($entryName, 'ddd-') || $entryName === $currentDirectoryName || is_link($entryPath) || !is_dir($entryPath)
+                || fileowner($entryPath) !== $ownUid || filegroup($entryPath) !== $converterGid) {
+                continue;
+            }
+            $staleDirectoryCount++;
+            if ($this->findRunnerBinary($driveOfficeRenditionSettings) !== null) {
+                try {
+                    // opens what the converter closed to itself, so the worker can remove it
+                    $this->sweepConverterProcesses($driveOfficeRenditionSettings, $entryPath);
+                } catch (DriveOfficeRenditionFailedException) {
+                    // closed below in any case
+                }
+            }
+            IsolatedProcess::removeWorkingDirectory($entryPath);
+            if (is_dir($entryPath)) {
+                chmod($entryPath, 0700);
+            }
+        }
+        return $staleDirectoryCount;
     }
 
     /**

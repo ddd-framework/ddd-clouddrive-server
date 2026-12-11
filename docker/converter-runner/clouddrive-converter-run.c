@@ -17,6 +17,8 @@
  * else runs. Without them (a container without SETUID / SETGID in its bounding set, no_new_privs) `probe` answers 3
  * and the worker runs the converter with `--same-uid`.
  *
+ * Every mode first closes each descriptor above stderr it inherited from the worker (open files and sockets).
+ *
  * `run`, in both modes:
  * - the environment is rebuilt from PATH, HOME, TMPDIR and LANG only;
  * - this process is a child subreaper: every descendant, also one that left with setsid() or a double fork, becomes
@@ -147,6 +149,45 @@ static void drop_capabilities_or_exit(void)
         fail("cannot drop the capabilities");
         _exit(EXIT_RUNNER_FAILED);
     }
+}
+
+/*
+ * Closes every descriptor above stderr that the worker left open (PHP opens files and sockets without close-on-exec:
+ * the converter lock, database, cache or storage connections), so neither this process nor the converter holds one.
+ */
+static int close_inherited_descriptors(void)
+{
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+        return 0;
+    }
+#endif
+    DIR *descriptor_directory = opendir("/proc/self/fd");
+    if (descriptor_directory == NULL) {
+        return -1;
+    }
+    int directory_descriptor = dirfd(descriptor_directory);
+    int descriptors[1024];
+    int descriptor_count = 0;
+    int is_complete = 0;
+    while (!is_complete) {
+        struct dirent *descriptor_entry;
+        descriptor_count = 0;
+        rewinddir(descriptor_directory);
+        while ((descriptor_entry = readdir(descriptor_directory)) != NULL && descriptor_count < 1024) {
+            char *number_end;
+            long descriptor = strtol(descriptor_entry->d_name, &number_end, 10);
+            if (*number_end == '\0' && descriptor > 2 && descriptor != directory_descriptor) {
+                descriptors[descriptor_count++] = (int)descriptor;
+            }
+        }
+        is_complete = descriptor_count < 1024;
+        for (int index = 0; index < descriptor_count; index++) {
+            close(descriptors[index]);
+        }
+    }
+    closedir(descriptor_directory);
+    return 0;
 }
 
 static int read_parent_pid(pid_t process_id, pid_t *parent_pid)
@@ -443,6 +484,10 @@ static int sweep_converter_processes(const char *job_directory)
 
 int main(int argument_count, char **arguments)
 {
+    if (close_inherited_descriptors() != 0) {
+        fail("cannot close the inherited descriptors");
+        return EXIT_RUNNER_FAILED;
+    }
     if (argument_count >= 2 && strcmp(arguments[1], "probe") == 0) {
         if (switch_to_converter_identity() != 0) {
             fail("cannot switch to the converter identity");

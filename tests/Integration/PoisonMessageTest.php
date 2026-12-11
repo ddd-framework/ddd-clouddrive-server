@@ -15,6 +15,7 @@ use Doctrine\DBAL\Connection as DatabaseConnection;
 use stdClass;
 use Symfony\Component\Messenger\Envelope;
 use Symfony\Component\Messenger\Stamp\ErrorDetailsStamp;
+use Symfony\Component\Messenger\Stamp\RedeliveryStamp;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
 
@@ -75,6 +76,22 @@ class PoisonMessageTest extends ServerApiTestCase
         $this->assertSame(0, DriveDoctrineConnection::findDeliveryCountInHeaders([]));
         $this->assertSame(0, DriveDoctrineConnection::findDeliveryCountInHeaders([DriveDoctrineConnection::DELIVERY_COUNT_HEADER => 'x']));
         $this->assertSame(4, DriveDoctrineConnection::findDeliveryCountInHeaders([DriveDoctrineConnection::DELIVERY_COUNT_HEADER => 4]));
+    }
+
+    public function testARetryAfterAnExceptionStartsItsOwnCount(): void
+    {
+        // Messenger's retry: the received envelope (stamps included) is sent again as a new row, the old row rejected
+        $driveDoctrineTransport = $this->createTransport(2);
+        $driveDoctrineTransport->send(new Envelope($this->createProbeMessage()));
+        $receivedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $this->simulateWorkerCrash();
+        $receivedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $this->assertSame(2, $receivedEnvelope->last(DriveDeliveryCountStamp::class)?->deliveryCount);
+        $driveDoctrineTransport->send($receivedEnvelope->with(new RedeliveryStamp(1)));
+        $driveDoctrineTransport->reject($receivedEnvelope);
+        $retriedEnvelope = $this->receiveOne($driveDoctrineTransport);
+        $this->assertSame(1, $retriedEnvelope->last(DriveDeliveryCountStamp::class)?->deliveryCount, 'the count is no stamp: a retry never inherits it');
+        $this->assertSame(1, $this->countRowsOfQueue(self::QUEUE_NAME));
     }
 
     public function testTheFailedQueueIsNeverMovedOnItsOwn(): void
