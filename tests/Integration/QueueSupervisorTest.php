@@ -85,6 +85,20 @@ class QueueSupervisorTest extends ServerApiTestCase
         $this->assertSame(1, $driveControlStoreService->countDeaths(self::QUEUE_NAME, '11111111-1111-4111-8111-111111111111'));
     }
 
+    public function testAStalledControlStoreNeverHoldsTheDeadline(): void
+    {
+        $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();
+        $driveQueueLease = $driveControlStoreService->claimLease('test-host:drive_render', self::QUEUE_NAME, 10);
+        $scriptedChildDriveQueueSupervise = $this->createSupervisor([DriveQueuePhaseReport::create('HANDLE', self::QUEUE_NAME, $driveQueueLease->leaseId, time() + 1)->toLine()]);
+        // the control agent never reads a record: as a control store connection whose backend stopped answering
+        $scriptedChildDriveQueueSupervise->isControlAgentStalled = true;
+        $startedAt = microtime(true);
+        (new CommandTester($scriptedChildDriveQueueSupervise))->execute($this->buildSupervisorArguments());
+        $elapsedSeconds = microtime(true) - $startedAt;
+        $this->assertLessThan(10 + AppConsoleDriveQueueSupervise::CONTROL_AGENT_DRAIN_SECONDS, $elapsedSeconds, 'the child was killed at its deadline, not after its 30 s');
+        $this->assertSame(0, (int)$driveControlStoreService->getConnection()->fetchOne('SELECT count(*) FROM drive_control.kills'), 'the kill record was the agent\'s, which never wrote');
+    }
+
     public function testAKillInTheAckPhaseIsNoDeath(): void
     {
         $driveControlStoreService = ServerTestDatabaseSchema::getDriveControlStoreService();

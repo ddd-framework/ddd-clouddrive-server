@@ -30,8 +30,13 @@ use Throwable;
  * The child gets a scratch directory of its own as TMPDIR, emptied after every job and before every restart. A child
  * that ends is restarted after a backoff (1 s, doubling per quick end up to `queue.restartBackoffMaxSeconds`, reset
  * after a child ran `queue.restartBackoffResetSeconds`); a child that ended cleanly (time or message limit) restarts at
- * once. The supervisor writes a heartbeat to the control store every `queue.heartbeatSeconds`. TERM, INT and QUIT are
- * passed to the child; the supervisor ends when the child has ended.
+ * once. TERM, INT and QUIT are passed to the child; the supervisor ends when the child has ended.
+ *
+ * **No database I/O in the deadline loop.** Heartbeats (every `queue.heartbeatSeconds`) and kill records go to a
+ * control agent: this command started again with `--controlAgent` as a second child, fed one JSON line per record
+ * through a non-blocking pipe. A control store that stalls blocks the agent, never the deadlines: the pipe fills and
+ * further records are dropped (the heartbeats go stale, which the reaper reads as a gone consumer). An agent that ended
+ * is started again at the next record.
  */
 #[AsCommand(name: self::COMMAND_NAME, description: 'Runs one drive queue consumer under a supervisor that enforces phase deadlines and restarts it')]
 class DriveQueueSupervise extends Command
@@ -47,6 +52,21 @@ class DriveQueueSupervise extends Command
 
     public const string DEFAULT_SCRATCH_ROOT = '/tmp/drive-consumers';
 
+    /** Seconds the supervisor waits at its end for the control agent to write what it was sent */
+    public const int CONTROL_AGENT_DRAIN_SECONDS = 10;
+
+    public const string CONTROL_OPERATION_HEARTBEAT = 'heartbeat';
+
+    public const string CONTROL_OPERATION_KILL = 'kill';
+
+    /** @var resource|null the control agent's process */
+    protected mixed $controlAgentProcess = null;
+
+    /** @var resource|null the write end of the control agent's input */
+    protected mixed $controlAgentInput = null;
+
+    protected ?InputInterface $supervisorInput = null;
+
     protected bool $isStopRequested = false;
 
     protected int $forwardedSignal = 0;
@@ -61,7 +81,8 @@ class DriveQueueSupervise extends Command
             ->addOption('sleep', null, InputOption::VALUE_REQUIRED, 'Seconds between polls (messenger:consume --sleep)', '1')
             ->addOption('consumerId', null, InputOption::VALUE_REQUIRED, 'The consumer id (default <host>:<transport>)')
             ->addOption('scratchRoot', null, InputOption::VALUE_REQUIRED, 'The directory of the consumers\' scratch directories', self::DEFAULT_SCRATCH_ROOT)
-            ->addOption('maxRestarts', null, InputOption::VALUE_REQUIRED, 'End after this many child starts (0 = never; tests)', '0');
+            ->addOption('maxRestarts', null, InputOption::VALUE_REQUIRED, 'End after this many child starts (0 = never; tests)', '0')
+            ->addOption('controlAgent', null, InputOption::VALUE_NONE, 'Internal: run as the supervisor\'s control agent (reads control records from standard input)');
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
@@ -77,6 +98,10 @@ class DriveQueueSupervise extends Command
             $output->writeln('<error>The consumer id holds letters, digits and _ . : - only.</error>');
             return Command::INVALID;
         }
+        if ((bool)$input->getOption('controlAgent')) {
+            return $this->runControlAgent($consumerId);
+        }
+        $this->supervisorInput = $input;
         $scratchDirectory = rtrim((string)$input->getOption('scratchRoot'), '/') . '/' . preg_replace('/[^A-Za-z0-9_.\-]/', '_', $consumerId);
         if (!is_dir($scratchDirectory) && !@mkdir($scratchDirectory, 0700, true) && !is_dir($scratchDirectory)) {
             $output->writeln('<error>Cannot create the scratch directory ' . $scratchDirectory . '</error>');
@@ -107,6 +132,7 @@ class DriveQueueSupervise extends Command
             $backoffSeconds = min($driveQueueSettings->restartBackoffMaxSeconds, $backoffSeconds * 2);
         }
         DriveQueueConsumerService::emptyDirectory($scratchDirectory);
+        $this->stopControlAgent();
         return Command::SUCCESS;
     }
 
@@ -118,13 +144,7 @@ class DriveQueueSupervise extends Command
     protected function runChild(InputInterface $input, OutputInterface $output, string $transportName, string $consumerId, string $scratchDirectory, DriveQueueSettings $driveQueueSettings): int
     {
         $command = $this->buildChildCommand($input, $transportName);
-        $environment = getenv();
-        // values a dotenv loader put into $_ENV only (development); the process environment wins
-        foreach ($_ENV as $variableName => $value) {
-            if (is_string($variableName) && is_string($value)) {
-                $environment[$variableName] ??= $value;
-            }
-        }
+        $environment = $this->buildProcessEnvironment();
         $environment[DriveQueueConsumerService::CONSUMER_ID_ENV] = $consumerId;
         $environment[DriveQueueConsumerService::PHASE_DESCRIPTOR_ENV] = (string)self::PHASE_DESCRIPTOR;
         $environment[DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV] = $scratchDirectory;
@@ -173,7 +193,7 @@ class DriveQueueSupervise extends Command
             }
             if (time() - $lastHeartbeatAt >= $driveQueueSettings->heartbeatSeconds) {
                 $lastHeartbeatAt = time();
-                $this->writeHeartbeat($consumerId, $transportName, $childProcessId, $phase);
+                $this->sendToControlAgent(['operation' => self::CONTROL_OPERATION_HEARTBEAT, 'queue' => $transportName, 'childProcessId' => $childProcessId, 'phase' => $phase]);
             }
             if (!$this->isStopRequested && time() > $phaseDeadline) {
                 $this->killChildAtDeadline($output, $childProcess, $childProcessId, $consumerId, $transportName, $phase, $leaseId);
@@ -185,6 +205,23 @@ class DriveQueueSupervise extends Command
         @fclose($phaseStream);
         proc_close($childProcess);
         return $exitCode;
+    }
+
+    /**
+     * The environment of the child and the control agent: the process environment, plus values a dotenv loader put into
+     * `$_ENV` only (development); the process environment wins.
+     *
+     * @return array<string, string>
+     */
+    protected function buildProcessEnvironment(): array
+    {
+        $environment = getenv();
+        foreach ($_ENV as $variableName => $value) {
+            if (is_string($variableName) && is_string($value)) {
+                $environment[$variableName] ??= $value;
+            }
+        }
+        return $environment;
     }
 
     /**
@@ -224,28 +261,118 @@ class DriveQueueSupervise extends Command
                 usleep(50000);
             }
         }
-        try {
-            /** @var DriveControlStoreService $driveControlStoreService */
-            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
-            $driveControlStoreService->recordKill($consumerId, $transportName, $phase, $leaseId, $phase . ' deadline passed');
-            if ($leaseId !== null && $phase === DriveQueueConsumerService::PHASE_ACK) {
-                // the handler finished: no death of the job, the row comes back after redeliver_timeout
-                $driveControlStoreService->closeLease($leaseId, DriveQueueLease::OUTCOME_ACK_KILLED);
-            }
-        } catch (Throwable $throwable) {
-            $output->writeln('<error>The kill could not be recorded: ' . $throwable->getMessage() . '</error>');
-        }
+        $this->sendToControlAgent(['operation' => self::CONTROL_OPERATION_KILL, 'queue' => $transportName, 'phase' => $phase, 'leaseId' => $leaseId]);
     }
 
-    protected function writeHeartbeat(string $consumerId, string $transportName, int $childProcessId, string $phase): void
+    /**
+     * Hands one control record to the control agent without ever blocking: a line below PIPE_BUF is written whole or
+     * not at all; a full pipe (an agent stuck on the database) drops the record.
+     *
+     * @param array<string, int|string|null> $controlRecord
+     */
+    protected function sendToControlAgent(array $controlRecord): bool
     {
-        try {
-            /** @var DriveControlStoreService $driveControlStoreService */
-            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
-            $driveControlStoreService->writeHeartbeat($consumerId, $transportName, $childProcessId, $phase);
-        } catch (Throwable) {
-            // the control store is down: the next heartbeat tries again, the child is not affected
+        if (!$this->isControlAgentRunning() && !$this->startControlAgent()) {
+            return false;
         }
+        $line = json_encode($controlRecord, JSON_UNESCAPED_SLASHES) . "\n";
+        return @fwrite($this->controlAgentInput, $line) === strlen($line);
+    }
+
+    protected function isControlAgentRunning(): bool
+    {
+        return is_resource($this->controlAgentProcess) && (bool)(proc_get_status($this->controlAgentProcess)['running'] ?? false);
+    }
+
+    protected function startControlAgent(): bool
+    {
+        $this->stopControlAgent(0);
+        if ($this->supervisorInput === null) {
+            return false;
+        }
+        $pipes = [];
+        $controlAgentProcess = proc_open($this->buildControlAgentCommand($this->supervisorInput), [0 => ['pipe', 'r'], 1 => STDOUT, 2 => STDERR], $pipes, null, $this->buildProcessEnvironment());
+        if (!is_resource($controlAgentProcess)) {
+            return false;
+        }
+        stream_set_blocking($pipes[0], false);
+        $this->controlAgentProcess = $controlAgentProcess;
+        $this->controlAgentInput = $pipes[0];
+        return true;
+    }
+
+    /**
+     * Closes the agent's input and waits up to `$drainSeconds` for it to write what it holds; then ends it.
+     */
+    protected function stopControlAgent(int $drainSeconds = self::CONTROL_AGENT_DRAIN_SECONDS): void
+    {
+        if (is_resource($this->controlAgentInput)) {
+            @fclose($this->controlAgentInput);
+        }
+        $this->controlAgentInput = null;
+        if (!is_resource($this->controlAgentProcess)) {
+            $this->controlAgentProcess = null;
+            return;
+        }
+        $drainDeadline = microtime(true) + $drainSeconds;
+        while ($this->isControlAgentRunning() && microtime(true) < $drainDeadline) {
+            usleep(50000);
+        }
+        if ($this->isControlAgentRunning()) {
+            proc_terminate($this->controlAgentProcess, SIGKILL);
+        }
+        proc_close($this->controlAgentProcess);
+        $this->controlAgentProcess = null;
+    }
+
+    /**
+     * The control agent: this console's supervise command with `--controlAgent`, same transport and consumer id.
+     *
+     * @return string[]
+     */
+    protected function buildControlAgentCommand(InputInterface $input): array
+    {
+        return [
+            PHP_BINARY,
+            $this->findConsolePath(),
+            self::COMMAND_NAME,
+            (string)$input->getArgument('transport'),
+            '--controlAgent',
+            '--consumerId=' . (string)($input->getOption('consumerId') ?: ((gethostname() ?: 'host') . ':' . $input->getArgument('transport'))),
+            '--no-debug',
+        ];
+    }
+
+    /**
+     * The agent's loop: one JSON control record per line of standard input, written to the control store; a record
+     * that fails is dropped (the connection is opened again for the next). Ends at the end of its input.
+     */
+    protected function runControlAgent(string $consumerId): int
+    {
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        while (($line = fgets(STDIN)) !== false) {
+            $controlRecord = json_decode($line, true);
+            if (!is_array($controlRecord) || !is_string($controlRecord['queue'] ?? null) || !is_string($controlRecord['phase'] ?? null)) {
+                continue;
+            }
+            try {
+                if (($controlRecord['operation'] ?? null) === self::CONTROL_OPERATION_HEARTBEAT) {
+                    $driveControlStoreService->writeHeartbeat($consumerId, $controlRecord['queue'], is_int($controlRecord['childProcessId'] ?? null) ? $controlRecord['childProcessId'] : null, $controlRecord['phase']);
+                } elseif (($controlRecord['operation'] ?? null) === self::CONTROL_OPERATION_KILL) {
+                    $leaseId = is_string($controlRecord['leaseId'] ?? null) ? $controlRecord['leaseId'] : null;
+                    $driveControlStoreService->recordKill($consumerId, $controlRecord['queue'], $controlRecord['phase'], $leaseId, $controlRecord['phase'] . ' deadline passed');
+                    if ($leaseId !== null && $controlRecord['phase'] === DriveQueueConsumerService::PHASE_ACK) {
+                        // the handler finished: no death of the job, the row comes back after redeliver_timeout
+                        $driveControlStoreService->closeLease($leaseId, DriveQueueLease::OUTCOME_ACK_KILLED);
+                    }
+                }
+            } catch (Throwable) {
+                $driveControlStoreService->resetConnection();
+                $driveControlStoreService->forgetAvailability();
+            }
+        }
+        return Command::SUCCESS;
     }
 
     protected function installSignalHandlers(): void
