@@ -6,10 +6,12 @@
 # Anything else runs as a command of the image, e.g. `php app/bin/console messenger:consume drive_ingest`.
 # /healthz is answered by PHP (DriveProbesController) through nginx: a pod whose FPM is gone fails its liveness probe.
 set -euo pipefail
-# the web gateway's slot file (docs/operations.md › Web gateway): a fresh file of free slots before FPM starts;
-# pm.max_children 16 of the main pool − 2 kept for the probes (docker/nginx.conf passes the same values)
+# the web gateway's slot file (docs/operations.md › Web gateway): before FPM starts, the spool (upload_tmp_dir, a
+# volume that outlives a crashed container) is emptied and checked, then a fresh file of free slots is written; a
+# spool that cannot be emptied stops the start (set -e). pm.max_children 16 of the main pool − 2 kept for the probes
+# (docker/nginx.conf passes the same values)
 init_gateway_slots() {
-    php /srv/clouddrive/app/gateway/admit.php --init /tmp/clouddrive-gateway/slots 14
+    php /srv/clouddrive/app/gateway/admit.php --init /tmp/clouddrive-gateway/slots 14 /var/lib/clouddrive/spool
 }
 case "${1:-web}" in
     php-fpm)

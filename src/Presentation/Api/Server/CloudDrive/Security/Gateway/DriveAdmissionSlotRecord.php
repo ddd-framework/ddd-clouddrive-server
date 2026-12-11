@@ -28,8 +28,14 @@ class DriveAdmissionSlotRecord
 
     public string $tenantId = DriveAdmissionSlotFile::DEFAULT_TENANT_ID;
 
-    /** READING_BODY: Unix seconds by which the body must be read whole (else the reconcile ends the child); else 0 */
-    public int $bodyDeadline = 0;
+    /** READING_BODY: the declared length of the body (caps the bytes one window requires); else 0 */
+    public int $declaredBodyLength = 0;
+
+    /** READING_BODY: Unix seconds of the last progress checkpoint; else 0 */
+    public int $progressCheckpointAt = 0;
+
+    /** READING_BODY: the child's read bytes (`rchar`) at the checkpoint; 0 = not read yet (the next judgement sets it) */
+    public int $progressCheckpointBytes = 0;
 
     public static function create(string $state, int $processId, int $since, string $admissionId, string $tenantId): static
     {

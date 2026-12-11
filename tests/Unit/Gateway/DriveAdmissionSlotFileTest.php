@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Unit\Gateway;
 
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotRecord;
+use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionUnavailableException;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveGatewaySubscriber;
 use DDD\Tests\CloudDriveServer\Support\FakeKillDriveAdmissionSlotFile;
 use PHPUnit\Framework\TestCase;
@@ -14,7 +15,8 @@ use Symfony\Component\HttpFoundation\Request;
 /**
  * The web gateway's slot file (D3; docs/operations.md › Web gateway) against a fake `/proc`: admissions up to the slot
  * count, bind and release, expiry, a dead child's record freed only after its spool file, broken records and a short
- * file counted as occupied until reconciled; the minimum body rate.
+ * file counted as occupied until reconciled; the body progress rule; the start that empties the spool first; the
+ * minimum body rate.
  */
 class DriveAdmissionSlotFileTest extends TestCase
 {
@@ -88,36 +90,112 @@ class DriveAdmissionSlotFileTest extends TestCase
         $this->assertFileExists($this->directory . '/spool/phpHELD', 'a spool file a live child holds is kept');
     }
 
-    public function testAChildStillReadingItsBodyPastTheDeadlineIsEndedAndItsSlotFreed(): void
+    public function testAByteTrickleOfALargeDeclaredBodyIsEndedAfterOneWindow(): void
     {
         $slotFile = new FakeKillDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
         $slotFile->initialize();
         $this->addMainPoolChild(110);
+        $this->setReadBytes(110, 50000);
         $admissionId = (string)$slotFile->admit();
-        // a trickle: PHP's read blocks, the child's own rate check never runs
-        $this->assertTrue($slotFile->bind($admissionId, 110, DriveAdmissionSlotFile::DEFAULT_TENANT_ID, time() + 60));
-        $this->assertNull($slotFile->admit(), 'within its deadline the slot is held');
+        // 64 MiB declared, then one byte every 5 s: PHP's read blocks, the child's own rate check never runs
+        $this->assertTrue($slotFile->bind($admissionId, 110, DriveAdmissionSlotFile::DEFAULT_TENANT_ID, 64 * 1024 * 1024));
+        $boundRecord = $slotFile->readRecords()->getElements()[0];
+        $this->assertSame(DriveAdmissionSlotFile::STATE_READING_BODY, $boundRecord->state);
+        $this->assertSame(50000, $boundRecord->progressCheckpointBytes, 'the checkpoint is the child\'s read bytes at the bind');
+        $this->setReadBytes(110, 50003);
+        $this->assertNull($slotFile->admit(), 'within the first window the slot is held');
         $this->assertSame([], $slotFile->killedProcessIds);
 
-        $this->rewriteRecord(0, $this->buildReadingRecord($admissionId, 110, time() - 1));
-        $this->assertNotNull($slotFile->admit(), 'past the deadline: the child is ended and its slot taken');
+        // one window later: six bytes (and their FastCGI record headers) instead of 30 × 64 KiB
+        $this->rewriteRecord(0, $this->buildReadingRecord($admissionId, 110, 64 * 1024 * 1024, time() - 31, 50000));
+        $this->setReadBytes(110, 50000 + 6 * 9);
+        $this->assertNotNull($slotFile->admit(), 'not the declared length but the progress decides: ended after one window');
         $this->assertSame([110], $slotFile->killedProcessIds);
     }
 
-    public function testABodyReadWholeLosesItsDeadline(): void
+    public function testABodyThatKeepsTheMinimumRateMovesItsCheckpointAndKeepsItsSlot(): void
+    {
+        $slotFile = new FakeKillDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
+        $slotFile->initialize();
+        $this->addMainPoolChild(113);
+        $admissionId = (string)$slotFile->admit();
+        $this->rewriteRecord(0, $this->buildReadingRecord($admissionId, 113, 64 * 1024 * 1024, time() - 31, 1000));
+        $this->setReadBytes(113, 1000 + 31 * 70 * 1024);
+        $this->assertNull($slotFile->admit(), '70 KiB/s: the slot is held');
+        $this->assertSame([], $slotFile->killedProcessIds);
+        $record = $slotFile->readRecords()->getElements()[0];
+        $this->assertSame(1000 + 31 * 70 * 1024, $record->progressCheckpointBytes, 'the checkpoint moved to the progress made');
+        $this->assertGreaterThanOrEqual(time() - 1, $record->progressCheckpointAt);
+
+        // the next window: the client stops
+        $this->rewriteRecord(0, $this->buildReadingRecord($admissionId, 113, 64 * 1024 * 1024, time() - 30, $record->progressCheckpointBytes));
+        $this->assertNotNull($slotFile->admit());
+        $this->assertSame([113], $slotFile->killedProcessIds, 'a burst earlier buys no time in a later window');
+    }
+
+    public function testAChildWhoseProgressCannotBeReadIsEndedAfterTheWindow(): void
+    {
+        $slotFile = new FakeKillDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
+        $slotFile->initialize();
+        $this->addMainPoolChild(114);
+        $admissionId = (string)$slotFile->admit();
+        $this->rewriteRecord(0, $this->buildReadingRecord($admissionId, 114, 1000, time() - 31, 1000));
+        $this->assertNotNull($slotFile->admit(), 'no /proc/<pid>/io: fail closed');
+        $this->assertSame([114], $slotFile->killedProcessIds);
+    }
+
+    public function testABodyReadWholeLeavesTheProgressRule(): void
     {
         $slotFile = new FakeKillDriveAdmissionSlotFile($this->directory . '/slots', 1, $this->directory . '/spool', 900, $this->directory . '/proc');
         $slotFile->initialize();
         $this->addMainPoolChild(111);
         $admissionId = (string)$slotFile->admit();
-        $slotFile->bind($admissionId, 111, DriveAdmissionSlotFile::DEFAULT_TENANT_ID, time() + 1);
+        $slotFile->bind($admissionId, 111, DriveAdmissionSlotFile::DEFAULT_TENANT_ID, 100);
         $slotFile->markBodyRead($admissionId, 111);
         $this->rewriteRecord(0, DriveAdmissionSlotRecord::create(DriveAdmissionSlotFile::STATE_BOUND, 111, time() - 100, $admissionId, DriveAdmissionSlotFile::DEFAULT_TENANT_ID));
         $this->assertSame(DriveAdmissionSlotFile::STATE_BOUND, $slotFile->readRecords()->getElements()[0]->state);
-        $this->assertNull($slotFile->admit(), 'a slow answer (a download) is never ended by the body deadline');
+        $this->assertNull($slotFile->admit(), 'a slow answer (a download) is never ended by the progress rule');
         $this->assertSame([], $slotFile->killedProcessIds);
-        $this->assertSame(time() + 30 + 1024, DriveGatewaySubscriber::computeBodyDeadline(64 * 1024 * 1024, time()));
-        $this->assertSame(0, DriveGatewaySubscriber::computeBodyDeadline(0, time()));
+    }
+
+    public function testTheStartEmptiesTheSpoolBeforeItFreesTheSlots(): void
+    {
+        // a crashed container: its spool volume survived with orphans, its slot file with occupied records
+        $slotFile = $this->createSlotFile(2);
+        $slotFile->initialize();
+        $this->addMainPoolChild(115);
+        $slotFile->bind((string)$slotFile->admit(), 115);
+        file_put_contents($this->directory . '/spool/phpORPHAN1', str_repeat('x', 1000));
+        file_put_contents($this->directory . '/spool/phpORPHAN2', str_repeat('x', 1000));
+        symlink('/etc/hosts', $this->directory . '/spool/phpLINK');
+        $this->removeProcess(115);
+
+        $restartedSlotFile = $this->createSlotFile(2);
+        $restartedSlotFile->initialize();
+        $this->assertSame(['.', '..'], scandir($this->directory . '/spool'), 'every orphan is gone before a slot is free');
+        $this->assertFileExists('/etc/hosts', 'a link is removed, never followed');
+        $this->assertSame(0, $restartedSlotFile->readRecords()->countOccupied());
+    }
+
+    public function testAStartWhoseSpoolCannotBeEmptiedRefusesAndLeavesTheSlotFile(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped('root deletes from a directory of mode 0500');
+        }
+        $slotFile = $this->createSlotFile(1);
+        $slotFile->initialize();
+        $this->addMainPoolChild(116);
+        $slotFile->bind((string)$slotFile->admit(), 116);
+        file_put_contents($this->directory . '/spool/phpORPHAN', str_repeat('x', 1000));
+        chmod($this->directory . '/spool', 0500);
+        try {
+            $this->expectException(DriveAdmissionUnavailableException::class);
+            $this->createSlotFile(1)->initialize();
+        } finally {
+            chmod($this->directory . '/spool', 0700);
+            $this->assertSame(DriveAdmissionSlotFile::STATE_BOUND, $slotFile->readRecords()->getElements()[0]->state, 'no free slot was written');
+            $this->assertFileExists($this->directory . '/spool/phpORPHAN');
+        }
     }
 
     public function testAFailedSpoolSweepKeepsTheDeadChildsSlot(): void
@@ -204,11 +282,19 @@ class DriveAdmissionSlotFileTest extends TestCase
         exec('rm -rf ' . escapeshellarg($this->directory . '/proc/' . $processId));
     }
 
-    protected function buildReadingRecord(string $admissionId, int $processId, int $bodyDeadline): DriveAdmissionSlotRecord
+    protected function buildReadingRecord(string $admissionId, int $processId, int $declaredBodyLength, int $checkpointAt, int $checkpointBytes): DriveAdmissionSlotRecord
     {
         $record = DriveAdmissionSlotRecord::create(DriveAdmissionSlotFile::STATE_READING_BODY, $processId, time() - 100, $admissionId, DriveAdmissionSlotFile::DEFAULT_TENANT_ID);
-        $record->bodyDeadline = $bodyDeadline;
+        $record->declaredBodyLength = $declaredBodyLength;
+        $record->progressCheckpointAt = $checkpointAt;
+        $record->progressCheckpointBytes = $checkpointBytes;
         return $record;
+    }
+
+    /** The `rchar` of a fake `/proc/<pid>/io` */
+    protected function setReadBytes(int $processId, int $readBytes): void
+    {
+        file_put_contents($this->directory . '/proc/' . $processId . '/io', "rchar: {$readBytes}\nwchar: 0\nsyscr: 1\n");
     }
 
     protected function rewriteRecord(int $slotIndex, DriveAdmissionSlotRecord $record): void

@@ -9,7 +9,8 @@ declare(strict_types=1);
  *
  * 200 + `X-Drive-Admission: <id>` admitted; 401 credential missing or unknown; 403 + `X-Drive-Refusal: 429` (no free
  * slot) or `503` (slot file unusable), which nginx turns into those statuses (only 2xx, 401 and 403 pass
- * `auth_request`). CLI: `php app/gateway/admit.php --init [<path> <slot count>]` writes a fresh slot file (entrypoint).
+ * `auth_request`). CLI: `php app/gateway/admit.php --init [<path> <slot count> <spool directory>]` empties the spool and writes a fresh
+ * slot file (entrypoint; exit 1 when either fails: the container does not start).
  */
 
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveServiceCredentials;
@@ -20,13 +21,14 @@ require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 if (PHP_SAPI === 'cli') {
     if (($argv[1] ?? '') !== '--init') {
-        fwrite(STDERR, "usage: php app/gateway/admit.php --init [<slot file> <slot count>]\n");
+        fwrite(STDERR, "usage: php app/gateway/admit.php --init [<slot file> <slot count> <spool directory>]\n");
         exit(2);
     }
     try {
         (new DriveAdmissionSlotFile(
             (string)($argv[2] ?? DriveAdmissionSlotFile::DEFAULT_PATH),
-            max(1, (int)($argv[3] ?? DriveAdmissionSlotFile::DEFAULT_SLOT_COUNT))
+            max(1, (int)($argv[3] ?? DriveAdmissionSlotFile::DEFAULT_SLOT_COUNT)),
+            (string)($argv[4] ?? ini_get('upload_tmp_dir')) !== '' ? (string)($argv[4] ?? ini_get('upload_tmp_dir')) : null
         ))->initialize();
     } catch (DriveAdmissionUnavailableException $driveAdmissionUnavailableException) {
         fwrite(STDERR, $driveAdmissionUnavailableException->getMessage() . "\n");

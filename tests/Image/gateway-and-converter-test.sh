@@ -133,12 +133,12 @@ check "the trickle ends 408 at the minimum rate" 408 "${trickleResult%% *}"
 sleep 1
 check "its slot is free once the child is free" 14 "$(countSlots F)"
 
-echo "== H-D5: a byte-scale trickle (PHP's read blocks) is ended at its body deadline by the next admission"
+echo "== H-D5: a byte-scale trickle of a 64 MiB body (PHP's read blocks) is ended after one progress window"
 python3 - "$port" "$credential" > /tmp/gateway-byte-trickle-$$ <<'PYTHON' &
 import socket, sys, time
 port, credential = sys.argv[1], sys.argv[2]
 connection = socket.create_connection(("127.0.0.1", int(port)))
-connection.sendall(f"POST /api/drive/spaces HTTP/1.1\r\nHost: drive\r\nAuthorization: Bearer {credential}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n".encode())
+connection.sendall(f"PUT /drive-content/uploads/content HTTP/1.1\r\nHost: drive\r\nAuthorization: Bearer {credential}\r\nContent-Type: application/octet-stream\r\nContent-Length: {64 * 1024 * 1024}\r\nConnection: close\r\n\r\n".encode())
 started = time.time()
 connection.settimeout(0.1)
 answer = b""
@@ -163,8 +163,9 @@ print(f"{status} {round(time.time() - started)}")
 PYTHON
 byteTricklePid=$!
 sleep 4
-check "the byte trickle reads its body under a deadline" 1 "$(countSlots R)"
-# deadline: 30 s window + 1000 bytes at the minimum rate (1 s); a later admission reconciles
+check "the byte trickle reads its body under the progress rule" 1 "$(countSlots R)"
+# one byte every 5 s instead of 64 KiB/s: the first judgement after the 30 s window ends it, not the declared length
+# (a deadline from 64 MiB at the minimum rate would have been 1054 s); a later admission reconciles
 sleep 30
 curl -s -o /dev/null -H "$auth" -H 'Content-Type: application/json' --data-binary '{}' "$base/api/drive/spaces" || true
 wait "$byteTricklePid" || true
@@ -227,6 +228,26 @@ check "and cannot list the consumer's scratch directory" 2 "$(docker exec "$cont
 docker exec -w "$scratchJob" -e HOME="$scratchJob" -e TMPDIR="$scratchJob" "$container" sh -c "$runner run -- /usr/bin/soffice --headless --norestore -env:UserInstallation=file://$scratchJob/profile --convert-to pdf --outdir $scratchJob $scratchJob/in.txt >/dev/null 2>&1" || true
 check "LibreOffice converts there as the converter uid" yes "$(docker exec "$container" sh -c "test -s $scratchJob/in.pdf && echo yes || echo no")"
 check "the runner refuses a bad limit" 2 "$(docker exec "$container" sh -c "$runner run --max-file-bytes abc -- /bin/true >/dev/null 2>&1; echo \$?")"
+
+echo "== H-D6 / S-D2: a restart after a crash empties the spool before it frees a slot; a spool it cannot empty stops the start"
+# a crashed container: its spool (a volume that outlives the container) keeps orphans, its slot file occupied records
+docker exec "$container" sh -c 'for name in phpORPHAN1 phpORPHAN2 phpORPHAN3; do head -c 100000 /dev/zero > /var/lib/clouddrive/spool/$name; done'
+docker kill -s KILL "$container" >/dev/null
+docker start "$container" >/dev/null
+for attempt in $(seq 1 50); do
+    curl -sf -o /dev/null "$base/healthz" && break
+    sleep 0.2
+done
+check "the restarted container has no orphan in its spool" 0 "$(docker exec "$container" sh -c 'ls /var/lib/clouddrive/spool | wc -l' | tr -d ' ')"
+check "and every slot free" 14 "$(countSlots F)"
+docker exec "$container" sh -c 'head -c 100000 /dev/zero > /var/lib/clouddrive/spool/phpORPHAN4'
+docker exec -u 0 "$container" chmod 0500 /var/lib/clouddrive/spool
+docker kill -s KILL "$container" >/dev/null
+docker start "$container" >/dev/null
+sleep 3
+check "a spool that cannot be emptied refuses the start" false "$(docker inspect -f '{{.State.Running}}' "$container")"
+check "with a failed exit" 1 "$(docker inspect -f '{{.State.ExitCode}}' "$container")"
+if docker logs "$container" 2>&1 | grep -q 'The spool directory cannot be emptied'; then echo "ok   the refusal names the spool"; else echo "FAIL the refusal is not in the log"; failures=$((failures + 1)); fi
 
 echo
 if [[ "$failures" -gt 0 ]]; then
