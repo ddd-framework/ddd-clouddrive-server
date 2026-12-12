@@ -33,6 +33,9 @@ use Throwable;
 #[Exclude]
 class DriveTenantRegistryLoader
 {
+    /** The fingerprints an entry's `resourceFingerprints` holds (sorted): the pooled and the direct database, the bucket */
+    public const array RESOURCE_FINGERPRINT_NAMES = ['bucket', 'database', 'directDatabase'];
+
     public const string TENANTS_FILE_ENV_NAME = 'CLOUDDRIVE_SERVER_TENANTS_FILE';
 
     public const string API_VERSION = 'clouddrive.tenants/v1';
@@ -396,9 +399,12 @@ class DriveTenantRegistryLoader
             return $refuse(self::REASON_SETTING_NOT_ALLOWED, $settingsRefusalReason);
         }
         $resourceFingerprints = $entry['resourceFingerprints'] ?? null;
-        if (!is_array($resourceFingerprints) || array_keys($resourceFingerprints) != ['database', 'bucket'] && array_keys($resourceFingerprints) != ['bucket', 'database']
-            || !static::isFingerprint($resourceFingerprints['database'] ?? null) || !static::isFingerprint($resourceFingerprints['bucket'] ?? null)) {
-            return $refuse(self::REASON_INVALID_ENTRY, 'resourceFingerprints {database, bucket}');
+        $resourceFingerprintNames = is_array($resourceFingerprints) ? array_keys($resourceFingerprints) : [];
+        sort($resourceFingerprintNames);
+        if ($resourceFingerprintNames !== self::RESOURCE_FINGERPRINT_NAMES
+            || !static::isFingerprint($resourceFingerprints['database'] ?? null) || !static::isFingerprint($resourceFingerprints['bucket'] ?? null)
+            || !static::isFingerprint($resourceFingerprints['directDatabase'] ?? null)) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'resourceFingerprints {database, directDatabase, bucket}');
         }
         $retiredCredentialFingerprints = $entry['retiredCredentialFingerprints'] ?? [];
         if (!is_array($retiredCredentialFingerprints) || array_filter($retiredCredentialFingerprints, static fn (mixed $fingerprint): bool => !static::isFingerprint($fingerprint)) !== []) {
@@ -435,6 +441,7 @@ class DriveTenantRegistryLoader
         }
         if ($fingerprintKey === null
             || !hash_equals((string)$resourceFingerprints['database'], (string)DriveTenantFingerprints::buildDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))
+            || !hash_equals((string)$resourceFingerprints['directDatabase'], (string)DriveTenantFingerprints::buildDirectDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))
             || !hash_equals((string)$resourceFingerprints['bucket'], (string)DriveTenantFingerprints::buildBucketFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))) {
             return $refuseBinding('resource fingerprints');
         }

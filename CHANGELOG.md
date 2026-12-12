@@ -21,8 +21,8 @@ docs/api.md › 1.8.
 ### Added
 
 - feat(tenants): tenant registry with per-entry checks (skipped entries with a reason, the others served), secrets
-  per tenant in `<secretsRoot>/<id>/` bound to the entry by HMAC fingerprints, server-side identity of each tenant
-  database, reload by digest keeping the last good registry and, during a secret rotation, the previous generation.
+  per tenant in `<secretsRoot>/<id>/` bound to the entry by HMAC fingerprints (`resourceFingerprints`: `database`,
+  `directDatabase`, `bucket`), server-side identity of each tenant database (pooled and direct host), reload by digest keeping the last good registry and, during a secret rotation, the previous generation.
 - feat(tenants): a credential resolves to exactly one tenant, entered before any route, command (`--tenant`,
   `--all-tenants`) or job; Core's database scope, cache and lock keys, the store client, scratch, the settings overlay
   (allowlisted keys only) and tokens (claim `tn`, key per tenant) follow the active tenant. No active tenant in
@@ -30,7 +30,7 @@ docs/api.md › 1.8.
   in the environment are refused there.
 - feat(tenants): `TRANSFER` credentials (environment `<hostId>:TRANSFER:<sha256>` or the tenant file) reach only the
   working-copy byte routes; elsewhere 403 `TRANSFER_CREDENTIAL`.
-- feat(tenants): job queue across tenant databases: each tenant's jobs in its own `drive_messenger_messages`, signed
+- feat(tenants): job queue across tenant databases: each tenant's jobs in its own `messenger_messages` table, signed
   with its own key; shared consumers admitted per tenant atomically by the control store (`tenant_admissions`;
   reserved shares first, then least recently served within burst; live consumers by heartbeat); quarantine of a
   tenant on a queue after 3 job deaths in 30 minutes; a breaker per tenant in the control store (3 failures in 60 s,

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantFingerprints;
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
@@ -66,5 +68,42 @@ class TenantControlStoreBoundaryTest extends MultiTenantApiTestCase
             $superuserConnection->executeStatement('REVOKE USAGE ON SCHEMA ' . static::$controlSchemaName . ' FROM ' . $roleName);
             $superuserConnection->close();
         }
+    }
+
+    public function testATenantWhoseDirectHostReachesAnotherDatabaseIsNotServed(): void
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $driveTenantContextService->enterTenant($driveTenantContextService->getRegistry()->findServedTenant('tenant-a'));
+        $pooledIdentity = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+            'SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS system_identifier,
+                    (SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AS database_oid'
+        );
+        $directHostCheck = new \ReflectionMethod(DriveTenantContextService::class, 'assertDirectHostReachesTheSameDatabase');
+        // the direct host answers the pooled connection's database: served
+        $directHostCheck->invoke($driveTenantContextService, (string)$pooledIdentity['system_identifier'], (int)$pooledIdentity['database_oid']);
+        try {
+            // as if the pooled connection had reached another database than the direct host
+            $directHostCheck->invoke($driveTenantContextService, (string)$pooledIdentity['system_identifier'], (int)$pooledIdentity['database_oid'] + 1);
+            $this->fail('a direct host that reaches another database was accepted');
+        } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
+            $this->assertInstanceOf(DriveTenantUnavailableException::class, $driveTenantUnavailableException);
+        } finally {
+            $driveTenantContextService->leaveTenant();
+        }
+    }
+
+    public function testATenantWhoseDirectHostCannotBeAskedIsNotServed(): void
+    {
+        $this->tenantFileFixture->writeSecretFile($this->tenantFileFixture->secretsRoot . '/tenant-b', 'db/directPort', '1');
+        $this->tenantFileFixture->entriesById['tenant-b']['resourceFingerprints']['directDatabase'] = DriveTenantFingerprints::buildDirectDatabaseFingerprint(
+            $this->tenantFileFixture->fingerprintKey,
+            '127.0.0.1',
+            '1',
+            static::getTenantDatabaseName('tenant-b')
+        );
+        $this->tenantFileFixture->install();
+        $this->assertNotNull(DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-b'), 'the entry names its direct host: served by the registry');
+        $this->assertSame(503, $this->callAs('tenant-b', 'GET', '/api/drive/spaces', null, static::systemClaims())->getStatusCode(), 'its direct host does not answer: fail closed');
+        $this->createSpaceAs('tenant-a', 'still-served-direct');
     }
 }

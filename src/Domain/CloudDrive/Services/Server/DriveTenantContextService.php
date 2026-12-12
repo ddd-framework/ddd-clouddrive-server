@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
+use Doctrine\DBAL\DriverManager;
 use DDD\Infrastructure\Cache\Cache;
 use Psr\Log\LogLevel;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
@@ -44,6 +46,9 @@ use DDD\Symfony\Messenger\WorkerStateReset;
  */
 class DriveTenantContextService extends Service
 {
+    /** Seconds to connect to a tenant's direct host for its identity check */
+    public const int DIRECT_HOST_CONNECT_TIMEOUT_SECONDS = 5;
+
     public const string DATABASE_IDENTITY_MEMO_KEY_PREFIX = 'clouddrive.platform.dbidentity.';
 
     public const int DATABASE_IDENTITY_MEMO_SECONDS = 300;
@@ -326,6 +331,64 @@ class DriveTenantContextService extends Service
         throw DriveTenantUnavailableException::forCaller();
     }
 
+    /**
+     * The direct host (`db/directHost`, `db/directPort`: schema applies and named locks connect there, past the pooler)
+     * must reach the database the pooled connection reached: the same server identity, asked on a short connection of
+     * its own. Another database, or one that cannot be asked: the tenant is not served (503, the reason in the
+     * platform log), so a lock or a schema change never lands in another tenant's database.
+     *
+     * @throws DriveTenantUnavailableException
+     */
+    protected function assertDirectHostReachesTheSameDatabase(string $pooledSystemIdentifier, int $pooledDatabaseOid): void
+    {
+        $driveTenant = $this->requireActiveTenant();
+        try {
+            $directIdentity = $this->findDirectHostDatabaseIdentity(DriveTenantSecretFiles::readVerified($driveTenant->secretDirectory, $driveTenant->getSecretDigests()));
+            $isSameDatabase = $directIdentity !== null
+                && hash_equals($pooledSystemIdentifier, (string)($directIdentity['system_identifier'] ?? ''))
+                && (int)($directIdentity['database_oid'] ?? -1) === $pooledDatabaseOid;
+            $mismatchDetail = $isSameDatabase ? null : 'reaches another database than its pooled connection';
+        } catch (\Throwable $throwable) {
+            $mismatchDetail = 'cannot be asked (' . $throwable::class . '), so it is not known to reach the same database';
+        }
+        if ($mismatchDetail === null) {
+            return;
+        }
+        $this->getIssuesLogService()?->logThrowable(
+            DriveTenantIsolationException::withMessage(sprintf('SECRET_BINDING_MISMATCH: the direct host of tenant %s %s; the tenant is not served.', $driveTenant->id, $mismatchDetail)),
+            LogLevel::ERROR
+        );
+        throw DriveTenantUnavailableException::forCaller();
+    }
+
+    /**
+     * The server identity of the database on the tenant's direct host (`system_identifier`, `database_oid`), on a
+     * connection opened and closed for the question (5 s to connect); null when the answer has no identity
+     *
+     * @return array<string, mixed>|null
+     */
+    protected function findDirectHostDatabaseIdentity(DriveTenantSecretFiles $driveTenantSecretFiles): ?array
+    {
+        $directConnection = DriverManager::getConnection(EntityManagerFactory::getDialect()->connectionParams([
+            'driver' => 'pdo_pgsql',
+            'host' => (string)$driveTenantSecretFiles->findValue('db/directHost'),
+            'port' => (int)$driveTenantSecretFiles->findValue('db/directPort'),
+            'user' => (string)$driveTenantSecretFiles->findValue('db/user'),
+            'password' => (string)$driveTenantSecretFiles->findValue('db/password'),
+            'dbname' => (string)$driveTenantSecretFiles->findValue('db/database'),
+            PdoPgSqlDriver::PARAM_CONNECT_TIMEOUT_SECONDS => self::DIRECT_HOST_CONNECT_TIMEOUT_SECONDS,
+        ]));
+        try {
+            $directIdentity = $directConnection->fetchAssociative(
+                'SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS system_identifier,
+                        (SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AS database_oid'
+            );
+        } finally {
+            $directConnection->close();
+        }
+        return is_array($directIdentity) ? $directIdentity : null;
+    }
+
     protected function assertDatabaseIdentityOfActiveTenant(): void
     {
         $driveTenant = $this->requireActiveTenant();
@@ -349,6 +412,7 @@ class DriveTenantContextService extends Service
             throw DriveTenantUnavailableException::forCaller();
         }
         if ($holderTenantId === $driveTenant->id) {
+            $this->assertDirectHostReachesTheSameDatabase((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid']);
             $this->assertTrustBoundaryOfActiveTenant($driveControlStoreService);
             return;
         }

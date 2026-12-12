@@ -134,6 +134,22 @@ class DriveTenantRegistryTest extends TestCase
         $this->assertSame(DriveTenantRegistryLoader::REASON_SECRET_BINDING_MISMATCH, $registry->skippedEntries->findReasonOfTenant('tenant-b'));
     }
 
+    public function testADirectHostThatIsNotTheEntrysIsSkipped(): void
+    {
+        // review finding: the direct host (schema, locks) was neither fingerprinted nor checked
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->writeSecretFile($this->tenantFileFixture->secretsRoot . '/tenant-b', 'db/directHost', 'other-cluster.internal');
+        $withoutDirectFingerprint = $this->tenantFileFixture->entriesById['tenant-a'];
+        unset($withoutDirectFingerprint['resourceFingerprints']['directDatabase']);
+        $this->tenantFileFixture->entriesById['tenant-a'] = $withoutDirectFingerprint;
+        $registry = DriveTenantRegistryLoader::loadFromContent($this->tenantFileFixture->buildFileContent());
+
+        $this->assertSame([], $registry->tenants->getIds());
+        $this->assertSame(DriveTenantRegistryLoader::REASON_INVALID_ENTRY, $registry->skippedEntries->findReasonOfTenant('tenant-a'), 'the direct database fingerprint is required');
+        $this->assertSame(DriveTenantRegistryLoader::REASON_SECRET_BINDING_MISMATCH, $registry->skippedEntries->findReasonOfTenant('tenant-b'), 'a direct host the entry does not name');
+    }
+
     public function testWrongMarkerIsSkipped(): void
     {
         $this->tenantFileFixture->addTenant('tenant-a');

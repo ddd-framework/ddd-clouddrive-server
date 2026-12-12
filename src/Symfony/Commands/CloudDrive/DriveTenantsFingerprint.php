@@ -63,12 +63,13 @@ class DriveTenantsFingerprint extends Command
         }
         $driveTenantSecretFiles = DriveTenantSecretFiles::readDirectory(rtrim($driveTenantPlatform->secretsRoot, '/') . '/' . $tenantId, DriveTenantSecretFiles::TENANT_FILE_NAMES);
         $databaseFingerprint = DriveTenantFingerprints::buildDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles);
+        $directDatabaseFingerprint = DriveTenantFingerprints::buildDirectDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles);
         $bucketFingerprint = DriveTenantFingerprints::buildBucketFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles);
-        if ($databaseFingerprint === null || $bucketFingerprint === null) {
-            $output->writeln('<error>The secret directory of the tenant lacks db/host, db/port, db/database, storage/url or storage/bucket.</error>');
+        if ($databaseFingerprint === null || $directDatabaseFingerprint === null || $bucketFingerprint === null) {
+            $output->writeln('<error>The secret directory of the tenant lacks db/host, db/port, db/directHost, db/directPort, db/database, storage/url or storage/bucket.</error>');
             return Command::FAILURE;
         }
-        $output->writeln((string)json_encode(['resourceFingerprints' => ['database' => $databaseFingerprint, 'bucket' => $bucketFingerprint]], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        $output->writeln((string)json_encode(['resourceFingerprints' => ['database' => $databaseFingerprint, 'directDatabase' => $directDatabaseFingerprint, 'bucket' => $bucketFingerprint]], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
         return Command::SUCCESS;
     }
 }

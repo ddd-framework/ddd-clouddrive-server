@@ -104,6 +104,7 @@ class TenantFileFixture
             'shares' => ['web' => ['reserved' => 2, 'burst' => 6], 'drive_ingest' => ['reserved' => 0, 'burst' => 2]],
             'resourceFingerprints' => [
                 'database' => DriveTenantFingerprints::buildDatabaseFingerprint($this->fingerprintKey, $databaseValues['host'], $databaseValues['port'], $databaseValues['database']),
+                'directDatabase' => DriveTenantFingerprints::buildDirectDatabaseFingerprint($this->fingerprintKey, $databaseValues['directHost'], $databaseValues['directPort'], $databaseValues['database']),
                 'bucket' => DriveTenantFingerprints::buildBucketFingerprint($this->fingerprintKey, $storageValues['url'], $storageValues['region'], $storageValues['bucket']),
             ],
         ];

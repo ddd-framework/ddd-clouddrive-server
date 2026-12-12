@@ -114,7 +114,7 @@ rescanned when the limit rises).
 | `DriveTenantRegistry`, `DriveTenants`, `DriveTenant`, `DriveTenantPlatform`, `DriveTenantSkippedEntry`, `DriveTenantSkippedEntries` | the loaded registry: served tenants, skipped entries with reasons, the platform block |
 | `DriveTenantHost`, `DriveTenantHosts`, `DriveTenantCredential`, `DriveTenantCredentials`, `DriveTenantCredentialMatch`, `DriveTenantContextKey`, `DriveTenantContextKeys` | hosts with their credential hashes (NORMAL, READ_ONLY, TRANSFER) and context public keys |
 | `DriveTenantShare`, `DriveTenantShares`, `DriveTenantLimits`, `DriveTenantSettingsAllowlist`, `DriveServerSettings` | shares per queue and web, limits, the allowlisted settings overlay read through `DriveServerSettings::get()` |
-| `DriveTenantSecretFiles`, `DriveTenantFingerprints` | the secret directory (digests, verified reads) and the HMAC fingerprints |
+| `DriveTenantSecretFiles`, `DriveTenantFingerprints` | the secret directory (digests, verified reads) and the HMAC fingerprints (`DriveTenantRegistryLoader::RESOURCE_FINGERPRINT_NAMES`; `DriveTenantFingerprints::buildDirectDatabaseFingerprint()`); the direct host's identity check `DriveTenantContextService::DIRECT_HOST_CONNECT_TIMEOUT_SECONDS` |
 | `DriveTenantDatabaseConnectionProvider` | Core's `DatabaseScopeConnectionProviderInterface`: the tenant's pooled and direct connection values |
 | `DriveTenantQueueSelector`, `DriveTenantQueueState`, `DriveTenantQueueStates`, `DriveTenantAdmission` | the selection of the next tenant to ask (reserved first, then least recently served) and one admission of it |
 | `DriveTenantBreakerState`, `DriveTenantRegistrySharedState` | a breaker's state; the registry shared between the processes of a pod |

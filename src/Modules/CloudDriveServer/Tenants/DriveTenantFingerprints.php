@@ -9,7 +9,8 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
 /**
  * HMAC fingerprints under the platform's fingerprint key (`fingerprint-key` of the platform secret directory): of what
- * a tenant's secrets point at (database `host|port|name`, bucket `endpoint|region|bucket`, normalised) and of
+ * a tenant's secrets point at (database `host|port|name` through the pooler and on the direct host, bucket
+ * `endpoint|region|bucket`, normalised) and of
  * credentials that must never be in force again (`retiredCredentialFingerprints`). `app:drive:tenants:fingerprint`
  * prints them from the mounted secrets; no fingerprint reveals the value it was made of.
  */
@@ -25,6 +26,12 @@ class DriveTenantFingerprints
     public static function buildDatabaseFingerprint(string $fingerprintKey, string $host, string $port, string $database): string
     {
         return static::buildFingerprint($fingerprintKey, 'database|' . strtolower(trim($host)) . '|' . (int)trim($port) . '|' . trim($database));
+    }
+
+    /** The fingerprint of the database on the direct (non-pooled) host: schema applies and named locks connect there */
+    public static function buildDirectDatabaseFingerprint(string $fingerprintKey, string $directHost, string $directPort, string $database): string
+    {
+        return static::buildFingerprint($fingerprintKey, 'directDatabase|' . strtolower(trim($directHost)) . '|' . (int)trim($directPort) . '|' . trim($database));
     }
 
     /**
@@ -72,6 +79,15 @@ class DriveTenantFingerprints
         $port = $driveTenantSecretFiles->findValue('db/port');
         $database = $driveTenantSecretFiles->findValue('db/database');
         return $host === null || $port === null || $database === null ? null : static::buildDatabaseFingerprint($fingerprintKey, $host, $port, $database);
+    }
+
+    /** The direct database fingerprint of a tenant's secret files (`db/directHost`, `db/directPort`); null when a file is missing */
+    public static function buildDirectDatabaseFingerprintOfSecretFiles(string $fingerprintKey, DriveTenantSecretFiles $driveTenantSecretFiles): ?string
+    {
+        $directHost = $driveTenantSecretFiles->findValue('db/directHost');
+        $directPort = $driveTenantSecretFiles->findValue('db/directPort');
+        $database = $driveTenantSecretFiles->findValue('db/database');
+        return $directHost === null || $directPort === null || $database === null ? null : static::buildDirectDatabaseFingerprint($fingerprintKey, $directHost, $directPort, $database);
     }
 
     /** The bucket fingerprint of a tenant's secret files; null when a file is missing */
