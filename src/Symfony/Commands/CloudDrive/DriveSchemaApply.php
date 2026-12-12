@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Symfony\Commands\CloudDrive;
 
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineConnection;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Query\DriveDqlFunctions;
 use DDD\Domain\Base\Repo\DB\Dialect\Schema\DdlStatement;
@@ -253,6 +254,8 @@ class DriveSchemaApply extends Command
                 $output->writeln('-- the Messenger table ' . DriveDoctrineTransportFactory::TABLE_NAME . ' (created when missing)');
             } else {
                 $messengerConnection->setup();
+                // the next-due query of the hints reads one delivered row (3.0)
+                EntityManagerFactory::getInstance()->getConnection()->executeStatement(DriveDoctrineConnection::buildDeliveredIndexStatement(DriveDoctrineTransportFactory::TABLE_NAME));
                 $symfonyStyle->text('Messenger table ' . DriveDoctrineTransportFactory::TABLE_NAME . ' ready.');
             }
 

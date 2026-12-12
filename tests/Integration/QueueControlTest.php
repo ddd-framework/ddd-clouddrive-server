@@ -1314,4 +1314,32 @@ class QueueControlTest extends ServerApiTestCase
     {
         return EntityManagerFactory::getInstance()->getConnection();
     }
+
+    public function testTheNextDueTimeIsReadFromOneIndexedRowAndNeverLate(): void
+    {
+        $connection = $this->getDatabaseConnection();
+        $connection->executeStatement(DriveDoctrineConnection::buildDeliveredIndexStatement(DriveDoctrineTransportFactory::TABLE_NAME));
+        $this->assertNull(DriveDoctrineConnection::findNextDueAtOfQueue($connection, DriveDoctrineTransportFactory::TABLE_NAME, self::QUEUE_NAME, 3600));
+        $insert = "INSERT INTO messenger_messages (body, headers, queue_name, created_at, available_at, delivered_at) VALUES ('x', '{}', ?, now(), ?, ?)";
+        $connection->executeStatement($insert, [self::QUEUE_NAME, '2030-01-01 00:00:00', null]);
+        $connection->executeStatement($insert, [self::QUEUE_NAME, '2020-01-01 00:00:00', '2029-01-01 00:00:00']);
+        $connection->executeStatement($insert, ['drive_ingest', '2019-01-01 00:00:00', null]);
+        // the delivered row is due an hour after its delivery: earlier than the waiting one
+        $this->assertSame((int)(new \DateTimeImmutable('2029-01-01 01:00:00', new \DateTimeZone('UTC')))->getTimestamp(), DriveDoctrineConnection::findNextDueAtOfQueue($connection, DriveDoctrineTransportFactory::TABLE_NAME, self::QUEUE_NAME, 3600));
+        $this->assertSame((int)(new \DateTimeImmutable('2030-01-01 00:00:00', new \DateTimeZone('UTC')))->getTimestamp(), DriveDoctrineConnection::findNextDueAtOfQueue($connection, DriveDoctrineTransportFactory::TABLE_NAME, self::QUEUE_NAME, 86400 * 400));
+
+        // never a scan of the queue: both lookups are index scans (the prober has a deadline)
+        $connection->executeStatement('SET enable_seqscan = off');
+        try {
+            $plan = implode("\n", $connection->fetchFirstColumn(
+                'EXPLAIN ' . DriveDoctrineConnection::buildNextDueAtQuery(DriveDoctrineTransportFactory::TABLE_NAME),
+                [self::QUEUE_NAME, self::QUEUE_NAME, 3600]
+            ));
+        } finally {
+            $connection->executeStatement('RESET enable_seqscan');
+        }
+        $this->assertStringNotContainsString('Seq Scan', $plan);
+        $this->assertStringNotContainsString('Sort', $plan, 'each lookup reads the index in order and stops after one row');
+        $this->assertStringContainsString(DriveDoctrineConnection::DELIVERED_INDEX_NAME, $plan);
+    }
 }

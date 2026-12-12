@@ -81,6 +81,8 @@ class DriveTenantsProbe extends Command
         $driveTenantBreakerService = $this->getDriveTenantBreakerService();
         $now = time();
         $tenantsToProbe = [];
+        /** @var array<string, bool> $isHalfOpenProbeByTenantId method-local: whether the tenant's breaker was open */
+        $isHalfOpenProbeByTenantId = [];
         foreach (DriveTenantContextService::instance()->getRegistry()->tenants->getElements() as $driveTenant) {
             if (!$driveTenant->isEnabled) {
                 continue;
@@ -89,7 +91,9 @@ class DriveTenantsProbe extends Command
             if ($driveTenantBreakerState->isOpen && !$driveTenantBreakerState->isProbeDue($now)) {
                 continue;
             }
+            // an open breaker whose backoff is over: the half-open probe; a closed one: the work hints only
             $tenantsToProbe[] = $driveTenant;
+            $isHalfOpenProbeByTenantId[$driveTenant->id] = $driveTenantBreakerState->isOpen;
         }
         /** @var Process[] $runningProcesses by tenant id (method-local) */
         $runningProcesses = [];
@@ -114,6 +118,12 @@ class DriveTenantsProbe extends Command
                 }
                 unset($runningProcesses[$tenantId]);
                 $isSuccessful = !$isTimedOut && $process->getExitCode() === Command::SUCCESS;
+                if (!($isHalfOpenProbeByTenantId[$tenantId] ?? false)) {
+                    // the hints of a tenant whose breaker is closed: a failure here never opens it (only the tenant's
+                    // calls, fetches and acks do); it costs the hints of one round
+                    $output->writeln(sprintf('tenant %s: hints %s', $tenantId, $isSuccessful ? 'ok' : ($isTimedOut ? 'deadline' : 'failed')));
+                    continue;
+                }
                 try {
                     $driveTenantBreakerState = $driveTenantBreakerService->recordProbe($driveTenantsById[$tenantId], $isSuccessful);
                     $output->writeln(sprintf('tenant %s: %s%s', $tenantId, $isSuccessful ? 'ok' : ($isTimedOut ? 'deadline' : 'failed'), $driveTenantBreakerState->isOpen ? ' (breaker open)' : ''));
@@ -149,16 +159,18 @@ class DriveTenantsProbe extends Command
             $driveTenantContextService->enterTenant($driveTenant);
             $connection = EntityManagerFactory::getInstance()->getConnection();
             $connection->fetchOne('SELECT 1');
-            // waiting rows and delivered rows never acknowledged (due again after the redeliver timeout)
-            $nextAvailableAtByQueue = $connection->fetchAllKeyValue(
-                'SELECT queue_name, pg_catalog.date_part(\'epoch\', MIN(' . DriveDoctrineConnection::buildDueAtExpression() . '))::bigint FROM '
-                . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name <> ? GROUP BY queue_name',
-                [DriveDoctrineTransportFactory::DEFAULT_REDELIVER_TIMEOUT_SECONDS, DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]
-            );
+            // waiting rows and delivered rows never acknowledged (due again after the redeliver timeout): one-row index
+            // lookups per queue, never a scan of a long queue (the probe has a deadline)
             /** @var DriveControlStoreService $driveControlStoreService */
             $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
-            foreach ($nextAvailableAtByQueue as $queueName => $nextAvailableAt) {
-                $driveControlStoreService->noteTenantQueueWork((string)$queueName, (int)$nextAvailableAt);
+            foreach (DriveDoctrineTransportFactory::QUEUE_NAMES as $queueName) {
+                if ($queueName === DriveDoctrineTransportFactory::FAILED_QUEUE_NAME) {
+                    continue;
+                }
+                $nextDueAt = DriveDoctrineConnection::findNextDueAtOfQueue($connection, DriveDoctrineTransportFactory::TABLE_NAME, $queueName, DriveDoctrineTransportFactory::DEFAULT_REDELIVER_TIMEOUT_SECONDS);
+                if ($nextDueAt !== null) {
+                    $driveControlStoreService->noteTenantQueueWork($queueName, $nextDueAt);
+                }
             }
             $driveTenantContextService->leaveTenant();
             return Command::SUCCESS;

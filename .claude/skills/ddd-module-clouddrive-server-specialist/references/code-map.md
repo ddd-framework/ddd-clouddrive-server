@@ -121,7 +121,7 @@ rescanned when the limit rises).
 | `DriveTenantContextService` (`…\Services\Server\`) | the active tenant: `enterTenant()` / `leaveTenant()` (Core scope, worker state reset, issues context), `requireActiveTenant()`, `buildCacheKey()`, secret values, scratch reservations (`reserveScratchBytes()`), the refused environment |
 | `DriveTenantBreakerService` (`…\Services\Server\`) | the breaker per tenant in the control store, mirrored in process and cache; `recordStall()`, `recordProbe()` |
 | `DriveTenantRequestSubscriber` (`…\CloudDrive\Security\`) | resolves the credential's tenant before the gateway binds, enters it, leaves it at terminate |
-| `DriveTenantCommandSubscriber`, `DriveTenantsProbe`, `DriveTenantsFingerprint` (`src/Symfony/Commands/CloudDrive/`) | `--tenant` / `--all-tenants` of the drive commands (`PLATFORM_COMMANDS` enter none); `app:drive:tenants:probe` (the prober loop); `app:drive:tenants:fingerprint` (an entry's fingerprints) |
+| `DriveTenantCommandSubscriber`, `DriveTenantsProbe`, `DriveTenantsFingerprint`, `DriveTenantsBreakerReset` (`src/Symfony/Commands/CloudDrive/`) | `--tenant` / `--all-tenants` of the drive commands (`PLATFORM_COMMANDS` enter none); `app:drive:tenants:probe` (the prober loop: half-open probes of open breakers, hints via `DriveDoctrineConnection::findNextDueAtOfQueue()` / `buildNextDueAtQuery()`, index `DELIVERED_INDEX_NAME` from `buildDeliveredIndexStatement()`); `app:drive:tenants:fingerprint` (an entry's fingerprints); `app:drive:tenants:breaker-reset` (closes a breaker) |
 | `DriveTenantIsolationException`, `DriveTenantUnavailableException` (`src/Modules/CloudDriveServer/Exceptions/`) | an access outside the active tenant (the process or request ends); 503 `TENANT_UNAVAILABLE` |
 
 Tenant parts of other classes:
@@ -160,7 +160,7 @@ Tenant parts of other classes:
   `DriveControlStoreService::buildProbeBackoffExpression()` (exponent capped at `DriveControlStoreService::MAX_PROBE_BACKOFF_EXPONENT`);
   `DriveControlStoreApply` (`app:drive:control-store:apply`, the platform's bootstrap with the store's role).
 - Transport: `DriveDoctrineConnection::bindToActiveScope()` (the active tenant's connection),
-  `DriveDoctrineConnection::buildDueAtExpression()` / `DriveDoctrineConnection::findNextAvailableAt()` (due rows incl.
+  `DriveDoctrineConnection::findNextAvailableAt()` (the earliest due time, a lower bound in two one-row index lookups, incl.
   redeliveries of dead consumers, `DriveDoctrineTransportFactory::DEFAULT_REDELIVER_TIMEOUT_SECONDS`),
   `DriveDoctrineTransportFactory::UNBOUND_HOST` (the placeholder before a tenant is entered),
   `DriveQueueReceiptStamp::$tenantId` (a fetched job is acked in the tenant it came from).

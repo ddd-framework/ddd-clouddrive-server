@@ -67,4 +67,22 @@ class TenantCommandsTest extends MultiTenantApiTestCase
         );
         $this->assertSame(1, $this->runConsole(['app:drive:tenants:fingerprint', '../' . $tenantId])->getExitCode(), 'no path outside secretsRoot');
     }
+
+    public function testTheBreakerResetClosesAnOpenBreaker(): void
+    {
+        [$tenantId] = $this->getTenantIds();
+        $controlConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
+        $controlConnection->executeStatement(
+            'INSERT INTO ' . static::$controlSchemaName . '.tenant_breakers (tenant_id, failure_count, window_started_at, is_open, probe_due_at, open_count, changed_at)
+             VALUES (?, 3, pg_catalog.now(), true, pg_catalog.now() + interval \'30 minutes\', 5, pg_catalog.now())
+             ON CONFLICT (tenant_id) DO UPDATE SET failure_count = 3, is_open = true, probe_due_at = EXCLUDED.probe_due_at, open_count = 5',
+            [$tenantId]
+        );
+        $reset = $this->runConsole(['app:drive:tenants:breaker-reset', $tenantId]);
+        $this->assertSame(0, $reset->getExitCode(), $reset->getOutput() . $reset->getErrorOutput());
+        $breakerRow = $controlConnection->fetchAssociative('SELECT is_open, failure_count, probe_due_at, open_count FROM ' . static::$controlSchemaName . '.tenant_breakers WHERE tenant_id = ?', [$tenantId]);
+        $controlConnection->close();
+        $this->assertSame([false, 0, null, 0], [(bool)$breakerRow['is_open'], (int)$breakerRow['failure_count'], $breakerRow['probe_due_at'], (int)$breakerRow['open_count']]);
+        $this->assertSame(1, $this->runConsole(['app:drive:tenants:breaker-reset', '../x'])->getExitCode());
+    }
 }

@@ -1131,8 +1131,10 @@ identifier and database OID); two tenants reaching one database are refused.
 4. Add the entry (credential hashes, host id, the host's context public keys, shares, limits). Check the sums of the
    reservations against the consumers.
 5. `app:drive:schema:apply --tenant=<id> --dryRun`, then without `--dryRun` (the tenant's own role on its direct host:
-   tables and the tenant's job table `drive_messenger_messages`).
-6. Hand the host its credential and the drive URL. The host's client needs no change: its tokens carry the tenant
+   tables and the tenant's job table `messenger_messages`).
+6. Only now hand the host its credential. Never let an entry be called before its schema exists: from the reload of
+   step 4 on the entry is served, and every request or job of it fails (and counts for its breaker) until step 5 ran.
+   Hand the host its credential and the drive URL. The host's client needs no change: its tokens carry the tenant
    (`tn`, docs/api.md › 1.5).
 
 Removing a tenant: set `enabled: false` (requests 401, no polling), later remove the entry and add the id to
@@ -1208,9 +1210,14 @@ Run **one prober per deployment**, beside the maintenance loop, never in a consu
 php app/bin/console app:drive:tenants:probe            # loops; --rounds=N stops, --parallel=8
 ```
 
-Every 30 s it probes each tenant in a subprocess of its own with a 10 s deadline (entering the tenant, asking its
-database, raising the work hints). An open breaker is probed when its backoff is over (30 s doubling to 30 min); a
-successful probe closes it.
+Every 30 s it runs each tenant in a subprocess of its own with a 10 s deadline (entering the tenant, asking its
+database, raising the work hints from one indexed row per queue, never a scan). For a tenant whose breaker is open
+this is the half-open probe, run when the backoff is over (30 s doubling to 30 min): a success closes the breaker, a
+failure doubles the backoff. A closed breaker is never opened by the prober; only the tenant's own calls, fetches and
+acks count.
+
+`app:drive:tenants:breaker-reset <id>` (platform command) closes a tenant's breaker at once and clears its failures
+and backoff, after the cause is fixed; web pods follow within the mirror lifetime (5 s).
 
 ### Commands
 
@@ -1218,7 +1225,7 @@ Tenant commands take `--tenant=<id>` (required in multi-tenant mode) or `--all-t
 `store-probe`, `reconcile`: one subprocess per tenant, one failing tenant does not stop the next; the destructive
 options are refused there). Platform commands enter no tenant: `app:drive:queue:supervise`,
 `app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
-`app:drive:tenants:fingerprint`.
+`app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`.
 
 ### Rollout
 

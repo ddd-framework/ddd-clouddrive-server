@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DateTimeImmutable;
+use Doctrine\DBAL\Connection as DBALConnection;
 use Doctrine\DBAL\Types\Types;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 use Symfony\Component\Messenger\Bridge\Doctrine\Transport\Connection;
@@ -22,6 +23,9 @@ use Throwable;
 #[Exclude]
 class DriveDoctrineConnection extends Connection
 {
+    /** The partial index of delivered rows that keeps the next-due query of an idle queue at one row */
+    public const string DELIVERED_INDEX_NAME = 'drive_messenger_delivered';
+
     public const string DELIVERY_COUNT_HEADER = 'X-Drive-Delivery-Count';
 
     /** @var array<string, int> The delivery count of the rows this connection fetched, by row id */
@@ -60,17 +64,37 @@ class DriveDoctrineConnection extends Connection
      */
     public function findNextAvailableAt(): ?int
     {
-        $nextAvailableAt = $this->driverConnection->fetchOne(
-            sprintf('SELECT pg_catalog.date_part(\'epoch\', MIN(%s))::bigint FROM %s WHERE queue_name = ?', static::buildDueAtExpression(), $this->configuration['table_name']),
-            [(int)$this->configuration['redeliver_timeout'], $this->configuration['queue_name']]
-        );
-        return $nextAvailableAt === false || $nextAvailableAt === null ? null : (int)$nextAvailableAt;
+        return static::findNextDueAtOfQueue($this->driverConnection, $this->configuration['table_name'], $this->configuration['queue_name'], (int)$this->configuration['redeliver_timeout']);
     }
 
-    /** The SQL of a row's due time (one parameter: the redeliver timeout in seconds), as {@see get()} picks rows */
-    public static function buildDueAtExpression(): string
+    /**
+     * The earliest due time of `$queueName` in a job table, never later than the true one, in two index lookups of one
+     * row each (no scan of the queue, however long it is): the first waiting row by `available_at` (the Messenger
+     * index `queue_name, available_at, delivered_at, id`), and the first delivered row by `delivered_at` (the partial
+     * index {@see DELIVERED_INDEX_NAME}) plus the redeliver timeout — a lower bound of every delivered row's due time
+     * (a hint asked a moment early costs one empty fetch). Null: no row.
+     */
+    public static function findNextDueAtOfQueue(DBALConnection $connection, string $tableName, string $queueName, int $redeliverTimeoutSeconds): ?int
     {
-        return 'CASE WHEN delivered_at IS NULL THEN available_at ELSE GREATEST(available_at, delivered_at + pg_catalog.make_interval(secs => ?)) END';
+        $nextDueAt = $connection->fetchOne(static::buildNextDueAtQuery($tableName), [$queueName, $queueName, $redeliverTimeoutSeconds]);
+        return $nextDueAt === false || $nextDueAt === null ? null : (int)$nextDueAt;
+    }
+
+    /** The SQL of {@see findNextDueAtOfQueue()} (parameters: queue, queue, redeliver timeout in seconds) */
+    public static function buildNextDueAtQuery(string $tableName): string
+    {
+        return sprintf('SELECT pg_catalog.date_part(\'epoch\', LEAST(
+                (SELECT available_at FROM %1$s WHERE queue_name = ? AND delivered_at IS NULL ORDER BY available_at LIMIT 1),
+                (SELECT delivered_at FROM %1$s WHERE queue_name = ? AND delivered_at IS NOT NULL ORDER BY delivered_at LIMIT 1) + pg_catalog.make_interval(secs => ?)
+            ))::bigint', $tableName);
+    }
+
+    /**
+     * The DDL of the partial index of delivered rows (`app:drive:schema:apply`; the queries work without it, slower)
+     */
+    public static function buildDeliveredIndexStatement(string $tableName): string
+    {
+        return sprintf('CREATE INDEX IF NOT EXISTS %s ON %s (queue_name, delivered_at) WHERE delivered_at IS NOT NULL', self::DELIVERED_INDEX_NAME, $tableName);
     }
 
     public function get(int $maxRowBytes = DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES): ?array

@@ -103,20 +103,19 @@ class DriveTenantBreakerService extends Service
         }
     }
 
-    /** The prober's half-open (or routine) probe of a tenant: a success closes the breaker, a failure opens or backs off */
+    /**
+     * The prober's half-open probe of an open breaker (plan 3.3.1b, 3.3.5d): a success closes it, a failure backs off.
+     * A closed breaker is never opened by a probe (only the tenant's own calls, fetches and acks count) and keeps the
+     * failures they counted.
+     */
     public function recordProbe(DriveTenant $driveTenant, bool $isSuccessful): DriveTenantBreakerState
     {
         $driveControlStoreService = $this->getDriveControlStoreService();
         $currentState = $this->findState($driveTenant->id);
-        if ($isSuccessful && !$currentState->isOpen) {
-            // a closed breaker stays as it is: a routine probe does not clear the failures calls counted
+        if (!$currentState->isOpen) {
             return $currentState;
         }
-        // a failed probe of a closed breaker opens it at once: the probe is the deliberate check with a hard deadline,
-        // and its rounds (ROUND_SECONDS apart) would never reach the call threshold within its window
-        $driveTenantBreakerState = $isSuccessful || $currentState->isOpen
-            ? $driveControlStoreService->recordTenantBreakerProbe($driveTenant->id, $isSuccessful, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS)
-            : $driveControlStoreService->recordTenantBreakerFailure($driveTenant->id, 1, self::FAILURE_WINDOW_SECONDS, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS);
+        $driveTenantBreakerState = $driveControlStoreService->recordTenantBreakerProbe($driveTenant->id, $isSuccessful, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS);
         $this->rememberState($driveTenantBreakerState);
         return $driveTenantBreakerState;
     }
