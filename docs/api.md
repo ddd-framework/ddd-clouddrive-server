@@ -40,6 +40,7 @@ prose here wins on any difference. Operation of the image: [`operations.md`](ope
 | Header | `Authorization: Bearer <credential>`; one credential per host deployment (e.g. `example` in production, one per development workspace) |
 | Kinds | `NORMAL`; `READ_ONLY` for a development workspace on production data: every mutating route answers 403 `READ_ONLY_CREDENTIAL`; reads never write derived objects (rendition, sanitised SVG): a stored one is served, else the rendition answers `FAILED` |
 | Routes | every JSON route and every byte route `/drive-content/*`. A byte call without a valid credential answers 401 even with a valid token; a READ_ONLY credential reads bytes (E4, I19) and writes none (F3, F4, I16–I18 answer 403 `READ_ONLY_CREDENTIAL`) |
+| `TRANSFER` | the credential of a transfer proxy: reaches only the working-copy byte routes `/drive-content/workingCopies/*`; every other route answers 403 `TRANSFER_CREDENTIAL` (it lists nothing and mints no token) |
 | Missing or unknown | 401 |
 | Storage | a secret of the host; the service holds a SHA-256 hash per credential in its environment (`CLOUDDRIVE_SERVER_API_KEYS`, operations.md) |
 
@@ -209,6 +210,23 @@ this block in nginx 1.29: `Range` passes; the browser's `Authorization` is repla
 service; a direct request to `/internal/drive/…` answers 404; `HEAD` stays `HEAD`, a `POST` to the content URL becomes
 `GET`; of the host's answer only `Set-Cookie` and `Cache-Control` come through (hence the rules of 1.5). nginx resolves
 the host name in `proxy_pass` at start: the service's Kubernetes Service must exist before the host's nginx starts.
+
+### 1.8 Multi-tenant mode
+
+A deployment may serve several host deployments ("tenants", operations.md › Tenants). For a host nothing changes in
+the calls; what it can observe:
+
+| Item | Rule |
+|---|---|
+| Tenant | the tenant is the one of the credential: every credential belongs to exactly one tenant, and the call sees only that tenant's database and bucket. An id of another tenant is unknown (404), never a 403 |
+| Credentials | from the tenant file (hashes per host and kind); the environment's `CLOUDDRIVE_SERVER_API_KEYS` is not read. A tenant that is disabled or whose entry is invalid answers 401 like an unknown credential |
+| 503 `TENANT_UNAVAILABLE` | the tenant exists but cannot be served now: its breaker is open (its database or bucket fails), or its secrets and its entry do not match yet. With `Retry-After: 10`. No data and no detail; retry later |
+| 429 `TOO_MANY_REQUESTS` | the gateway refused the call before its body was read: the tenant's web share (`shares.web.burst`) or `requestsPerMinute` is used up. Body `{"error", "reasonCode"}`. 503 `GATEWAY_UNAVAILABLE` when the gateway's slot file cannot be read |
+| Tokens | delivery, upload and working-copy tokens carry the claim `tn` (the tenant) and are signed with a key of that tenant; a token is valid only with a credential of the same tenant and host. A token of another tenant, or one whose `tn` was changed, is refused like a forged one (403 `TOKEN_INVALID`) |
+| Scans | every scan runs in an ingest job. K11 answers the state reached at once (`PENDING` while the scan is queued; `scanWaitSeconds` is not waited for); read the blob with K10. D3 queues the rescan and answers `PENDING` with `isQueued: true` |
+| Scan verdicts | outcome only: `stateReasonCode` (`SCAN_INFECTED`, `SCAN_FAILED`, `SCAN_TOO_LARGE`, …) and a generic text. The signature name and the scanner's reply are never in an answer, an event or a status (L1 shows no scanner detail to a tenant) |
+| Office renditions, text merges | off whatever the settings say, answered as with renditions switched off (L2 reports them disabled, no rendition is offered); a text conflict of a working copy is kept as a conflict (`NOT_MERGEABLE`) |
+| Metrics | L4 with a tenant's credential: the gauges of its own database, without a tenant label |
 
 ## 2. Routes
 

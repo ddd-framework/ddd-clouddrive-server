@@ -106,6 +106,62 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 declares a size limit and the local room it needs (above the limit a file is blocked with the scan-limit reason and
 rescanned when the limit rises).
 
+## Tenants (3.0.0, `src/Modules/CloudDriveServer/Tenants/` unless named)
+
+| Class | Role |
+|---|---|
+| `DriveTenantRegistryLoader` | reads the tenant file (`CLOUDDRIVE_SERVER_TENANTS_FILE`, `isMultiTenantMode()`), checks every entry, binds secrets by fingerprint, reloads on digest change, keeps a previous generation only while it obeys the rules across entries (`retainPreviousGenerations()`); plain PHP (the gateway's `admit` pool runs it) |
+| `DriveTenantRegistry`, `DriveTenants`, `DriveTenant`, `DriveTenantPlatform`, `DriveTenantSkippedEntry`, `DriveTenantSkippedEntries` | the loaded registry: served tenants, skipped entries with reasons, the platform block |
+| `DriveTenantHost`, `DriveTenantHosts`, `DriveTenantCredential`, `DriveTenantCredentials`, `DriveTenantCredentialMatch`, `DriveTenantContextKey`, `DriveTenantContextKeys` | hosts with their credential hashes (NORMAL, READ_ONLY, TRANSFER) and context public keys |
+| `DriveTenantShare`, `DriveTenantShares`, `DriveTenantLimits`, `DriveTenantSettingsAllowlist`, `DriveServerSettings` | shares per queue and web, limits, the allowlisted settings overlay read through `DriveServerSettings::get()` |
+| `DriveTenantSecretFiles`, `DriveTenantFingerprints` | the secret directory (digests, verified reads) and the HMAC fingerprints |
+| `DriveTenantDatabaseConnectionProvider` | Core's `DatabaseScopeConnectionProviderInterface`: the tenant's pooled and direct connection values |
+| `DriveTenantQueueSelector`, `DriveTenantQueueState`, `DriveTenantQueueStates`, `DriveTenantAdmission` | the selection of the next tenant to ask (reserved first, then least recently served) and one admission of it |
+| `DriveTenantBreakerState`, `DriveTenantRegistrySharedState` | a breaker's state; the registry shared between the processes of a pod |
+| `DriveTenantContextService` (`…\Services\Server\`) | the active tenant: `enterTenant()` / `leaveTenant()` (Core scope, worker state reset, issues context), `requireActiveTenant()`, `buildCacheKey()`, secret values, scratch reservations (`reserveScratchBytes()`), the refused environment |
+| `DriveTenantBreakerService` (`…\Services\Server\`) | the breaker per tenant in the control store, mirrored in process and cache; `recordStall()`, `recordProbe()` |
+| `DriveTenantRequestSubscriber` (`…\CloudDrive\Security\`) | resolves the credential's tenant before the gateway binds, enters it, leaves it at terminate |
+| `DriveTenantCommandSubscriber`, `DriveTenantsProbe`, `DriveTenantsFingerprint` (`src/Symfony/Commands/CloudDrive/`) | `--tenant` / `--all-tenants` of the drive commands (`PLATFORM_COMMANDS` enter none); `app:drive:tenants:probe` (the prober loop); `app:drive:tenants:fingerprint` (an entry's fingerprints) |
+| `DriveTenantIsolationException`, `DriveTenantUnavailableException` (`src/Modules/CloudDriveServer/Exceptions/`) | an access outside the active tenant (the process or request ends); 503 `TENANT_UNAVAILABLE` |
+
+Tenant parts of other classes:
+
+- Credentials and routes: `DriveServiceCredentials::resolveAuthorizationHeader()` (credential → tenant, host, kind; the
+  platform credential), `DriveServiceCredentials::AUTHORIZATION_PATTERN`; single-tenant entries `DriveServiceCredentialEntry`
+  / `DriveServiceCredentialEntries` (`CLOUDDRIVE_SERVER_API_KEYS`); `DriveCallClaims::$tenantId`,
+  `DriveCallClaims::CREDENTIAL_TRANSFER`, `DriveCallClaims::CREDENTIAL_KINDS`; `DriveRoute::$platformCredential` (L4
+  takes the platform credential, enters no tenant); `DriveRequestSubscriber::isTenantPath()`,
+  `DriveRequestSubscriber::assertCredentialOfActiveTenant()` (every route checks the credential's tenant is the active
+  one), `DriveRequestSubscriber::TRANSFER_CREDENTIAL_PATH_PREFIX`, `DriveRequestSubscriber::METRICS_PATH`,
+  `DriveRequestSubscriber::ATTRIBUTE_TENANT_UNAVAILABLE`; reason codes `DriveReasonCodes::TENANT_UNAVAILABLE`,
+  `DriveReasonCodes::TRANSFER_CREDENTIAL`.
+- Gateway: `DriveAdmissionTenantShares` (the web shares for the `admit` pool), `DriveAdmissionSlotFile::isWithinTenantShare()`,
+  `DriveAdmissionSlotRecords::countHeldByTenant()`, `DriveAdmissionSlotRecords::countInState()`, `DriveTenantRequestRate`
+  (`requestsPerMinute`, APCu per pod).
+- Tokens: `DriveContentTokensService::TENANT_CLAIM` (`tn`), `DriveContentTokensService::PLATFORM_SECRET_FILE`
+  (`token-signing-keys`, keys derived per kind and tenant).
+- Store and limits: `DriveBlobsService::getObjectStorageSettings()` (the active tenant's bucket),
+  `DriveSpace::getEffectiveMaxFileSizeBytes()` (capped by `limits.maxFileBytes`).
+- Scans: `DriveMalwareScannersService::markConsumedTransports()` (set at worker start),
+  `DriveMalwareScannersService::buildStoredScanDetail()` (outcome only), `DriveMalwareScannersService::SCAN_OUTSIDE_CONSUMER_DETAIL`;
+  `DriveVersionsService::queueRescanOfBlob()` (D3 in multi-tenant mode).
+- Metrics: `DriveMetricsController::buildPlatformLines()` (the platform view).
+- Control store: `DriveControlStoreService::MULTI_TENANT_TABLE_NAMES`, `DriveControlStoreService::getRequiredTableNames()`,
+  `DriveControlStoreService::findTenantTrustBoundaryViolation()` (a tenant's roles against the store, at its first
+  enter), `DriveControlStoreService::claimTenantDatabaseIdentity()` / `DriveControlStoreService::TENANT_DATABASE_MOVED_SUFFIX`,
+  `DriveControlStoreService::findTenantQueueStates()`, `DriveControlStoreService::closeTenantAdmission()`,
+  `DriveControlStoreService::noteTenantQueueWork()` / `DriveControlStoreService::noteTenantQueueEmpty()` (work hints),
+  `DriveControlStoreService::QUEUE_QUARANTINE_DEATHS` / `DriveControlStoreService::QUEUE_QUARANTINE_SECONDS`, breakers
+  `DriveControlStoreService::findTenantBreakerState()`, `DriveControlStoreService::findOpenBreakerTenantIds()`,
+  `DriveControlStoreService::recordTenantBreakerFailure()`, `DriveControlStoreService::recordTenantBreakerProbe()`,
+  `DriveControlStoreService::buildProbeBackoffExpression()` (exponent capped at `DriveControlStoreService::MAX_PROBE_BACKOFF_EXPONENT`);
+  `DriveControlStoreApply` (`app:drive:control-store:apply`, the platform's bootstrap with the store's role).
+- Transport: `DriveDoctrineConnection::bindToActiveScope()` (the active tenant's connection),
+  `DriveDoctrineConnection::buildDueAtExpression()` / `DriveDoctrineConnection::findNextAvailableAt()` (due rows incl.
+  redeliveries of dead consumers, `DriveDoctrineTransportFactory::DEFAULT_REDELIVER_TIMEOUT_SECONDS`),
+  `DriveDoctrineTransportFactory::UNBOUND_HOST` (the placeholder before a tenant is entered),
+  `DriveQueueReceiptStamp::$tenantId` (a fetched job is acked in the tenant it came from).
+
 ## Messages and handlers (`src/Domain/CloudDrive/MessageHandlers/`)
 
 | Message → handler | Transport |
@@ -113,11 +169,12 @@ rescanned when the limit rises).
 | `DriveIngestVersionMessage` → `DriveIngestVersionHandler` | `drive_ingest`; stamped to `drive_ingest_bulk` when `isBulk` |
 | `DriveOfficeRenditionMessage` → `DriveOfficeRenditionHandler` | `drive_render` |
 | `DriveSpaceTransferMessage` → `DriveSpaceTransferHandler` | `drive_transfer` (setting `asyncTransfer`) |
+| `DriveIngestBlobMessage` → `DriveIngestBlobHandler` | `drive_ingest` (3.0.0): the scan of a completed blob of K11 in multi-tenant mode (`DriveBlobsService::ingestCompletedBlobOfJob()`) |
 
 `DriveJobContextTrait`: a job carries `principalKey`, `onBehalfOfPrincipalKey` and `audience` from the enqueueing call
 and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `drive_failed`.
 
-`DriveQueueMessageInterface`: the three messages (`DriveIngestVersionMessage`, `DriveOfficeRenditionMessage`,
+`DriveQueueMessageInterface`: the messages (`DriveIngestVersionMessage`, `DriveIngestBlobMessage`, `DriveOfficeRenditionMessage`,
 `DriveSpaceTransferMessage`) declare their row schema with `getQueueSchema()` (2.0.0); a new message of a
 `drive-doctrine://` transport implements it and joins `DriveQueueJsonCodec::MESSAGE_CLASSES`.
 

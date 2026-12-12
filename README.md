@@ -17,6 +17,12 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
   supervisor per consumer with phase deadlines; a web gateway that admits a call before reading its body (per-caller
   limits, 411 / 413 / 415 / 429, a minimum body rate); file, descriptor and process limits on the converter, text merges
   through it: [docs/operations.md](docs/operations.md) › Job queue, Web gateway, Timeouts, Converter isolation.
+- **Multi-tenant mode (3.0.0):** one deployment serves several host deployments, each with its own database, bucket
+  and keys, chosen by a tenant file (`CLOUDDRIVE_SERVER_TENANTS_FILE`). A credential resolves to exactly one tenant;
+  every database access, object key, cache and lock key, scratch path and token is bound to it, and a process without
+  an active tenant fails closed. Shared consumers with per-tenant shares, a breaker and prober per tenant, one shared
+  clamd with outcome-only verdicts. Without the file the service runs single-tenant as before:
+  [docs/operations.md](docs/operations.md) › Tenants, [docs/api.md](docs/api.md) › 1.8.
 - **Moving a 0.9 drive in:** a host that ran the embedded drive (client 0.9) exports it, `app:drive:import-0.9` writes
   it into the empty database in one transaction and `app:drive:import-objects` copies the bucket, sha256-checked:
   [docs/operations.md](docs/operations.md) › Import of a 0.9 drive.

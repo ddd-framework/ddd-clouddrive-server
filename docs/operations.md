@@ -1007,8 +1007,258 @@ proxy and monitoring to port 8080; nothing else.
 
 ## Tenants (multi-tenant mode)
 
-One deployment of the service can serve several host deployments, each with its own database, bucket and keys. The
-rest of this guide holds for both modes; this section is what multi-tenant mode adds.
+One deployment of the service can serve several host deployments ("tenants"), each with its own database, bucket and
+keys. The rest of this guide holds for both modes; this section is what multi-tenant mode adds.
+
+**The mode is the tenant file.** `CLOUDDRIVE_SERVER_TENANTS_FILE` (a platform value) names it; without the variable the
+service runs single-tenant exactly as before: the single-tenant environment (`CLOUDDRIVE_SERVER_API_KEYS`,
+`PLATFORM_DB_DEFAULT_*`, the token keys) is read, no tenant code path runs, cache and lock keys are unchanged.
+
+In multi-tenant mode:
+
+- a credential resolves to exactly one tenant; the request, the command (`--tenant`) or the job enters that tenant
+  before any database, store, cache, lock, scratch or token work, and leaves it at the end;
+- nothing runs on the default database: `Base.Database.requireActiveScope` is set for the process (Core's database
+  scopes), so an access outside a tenant fails instead of reaching a database;
+- the single-tenant variables are **refused**: a process that sees any of `PLATFORM_DB_DEFAULT_HOST`, `_DATABASE`,
+  `_USER`, `_PASSWORD`, `_DIRECT_HOST`, `_DIRECT_USER`, `_DIRECT_PASSWORD`, `CLOUDDRIVE_SERVER_API_KEYS`,
+  `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` or `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` serves no tenant
+  (`DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES`); remove them from the deployment;
+- the control store (Control store role) holds the platform's state of every tenant: leases, deaths, the replay
+  ledger, the queue states, admissions and breakers. Every row names its tenant;
+- Office renditions and text merges of working copies are off (the converters run on tenant bytes and need a per-job
+  sandbox this release does not wire): a rendition is not offered, a conflicting text file is kept as a conflict;
+- every malware scan runs in an ingest consumer (Shared malware scanner, below).
+
+### Start checks
+
+A process enters no tenant until all hold: the tenant file is loaded, `Base.Database.requireActiveScope` is on, the
+worker monitoring (`Common.Workers.enabled`) is off, and none of the single-tenant variables above is set. Until then
+every enter fails as an isolation failure (a request ends with an error, a job or command stops) naming the reason;
+nothing reaches a database. Checked once per registry generation.
+
+### The tenant file
+
+JSON or YAML (data only: no objects, tags or constants), at most 4 MiB, `apiVersion: clouddrive.tenants/v1`:
+
+```yaml
+apiVersion: clouddrive.tenants/v1
+platform:
+  consumers: { drive_ingest: 3, drive_ingest_bulk: 2, drive_render: 2, drive_transfer: 2 }   # live consumers per queue
+  webSlots: 14                       # FPM children the tenants share (pm.max_children - 2)
+  credentials: [ { sha256: "<hex>" } ]   # the platform credential: /metrics platform view, no tenant
+  retiredTenantIds: [ ]              # ids that never come back
+  secretsRoot: /var/run/tenant-secrets
+  platformSecretsDirectory: /var/run/platform-secrets
+  reloadIntervalSeconds: 5
+tenants:
+  - id: tenant-a                     # [a-z][a-z0-9-]{0,38}[a-z0-9], never reused
+    enabled: true
+    hosts:
+      - hostId: host-a               # the iss of the host's call contexts
+        keys: [ { kind: NORMAL, sha256: "<hex>" }, { kind: READ_ONLY, sha256: "<hex>" }, { kind: TRANSFER, sha256: "<hex>" } ]
+        contextPublicKeys: [ "<Ed25519 public key, base64>" ]
+    shares:
+      web: { reserved: 2, burst: 6 }
+      drive_ingest: { reserved: 1, burst: 2 }
+    limits: { maxFileBytes: 524288000, renditionScratchBytes: 1073741824, webScratchBytes: 1073741824, requestsPerMinute: 600 }
+    settings: { accessEventRetentionDays: 30 }      # only the allowlisted keys (DriveTenantSettingsAllowlist)
+    resourceFingerprints: { database: "hmac:…", bucket: "hmac:…" }
+    retiredCredentialFingerprints: [ ]
+    legacyTokenKeysUntil: null       # moving a single-tenant deployment in: its old tokens are read until then (≤ 31 days)
+    sourceStores: [ ]                # named stores app:drive:import-objects may copy from for this tenant
+```
+
+### Skipped entries
+
+**Each entry is checked on its own;** an invalid one is skipped with a reason (log, `drive_tenants_skipped`), the
+others are served. Unknown fields, a bad id, a reserved or retired id, a setting outside the allowlist: the entry is
+skipped. Across entries: a credential hash in two entries is dropped from both; a duplicate id disables every entry
+with it; two entries on one database or bucket fingerprint are both skipped (`SHARED_RESOURCE`); per queue
+Σ reserved ≤ consumers − 1 and burst ≤ consumers − 1 (consumers > 1), on the web Σ reserved ≤ webSlots and burst
+≤ webSlots: the entries that overflow are skipped in file order (`RESERVED_EXCEEDS_CONSUMERS`,
+`BURST_EXCEEDS_CONSUMERS`, `RESERVED_EXCEEDS_WEB_SLOTS`). A tenant that is not served answers 401 like an unknown
+credential.
+
+### Settings
+
+`settings` of an entry overrides only the allowlisted paths (`DriveTenantSettingsAllowlist::ALLOWED_SETTINGS`):
+`spaceKinds` (per kind `quotaBytes`, `maxFileSizeBytes`, `keptVersions`, `versionRetentionDays`, `trashRetentionDays`,
+`label`), `typePolicies` (`allowedFamilies`, `allowedExtensions`, `allowedContentTypes`, `maxFileSizeBytes`,
+`refusesContentMismatch`), `adminLinkTemplate`, `accessEventRetentionDays`, `accessEventDedupSeconds`, `systemFolders`,
+`workingCopyExcludedNames`, `unfinishedUploadExpiryHours`, `officeRenditions.enabled` (stays off this release),
+`archives.maxFiles`, `archives.maxTotalBytes`, `archives.maxSelection`, `archives.lifetimeSeconds`, `maxBytesRead`,
+`asyncTransfer`. Any other path skips the entry (`SETTING_NOT_ALLOWED`). The values are data: checked by type, never
+evaluated. Inside a tenant every read of these settings sees the overlay; outside a tenant the platform's values.
+
+### Reload
+
+Every `reloadIntervalSeconds` the file and every secret directory are compared by digest; a change loads
+again. A file that cannot be read or parsed keeps the last good registry (`drive_tenant_registry_error` 1). The file
+and the secrets change at different moments: a served tenant whose changed secrets do not match its entry yet keeps
+its previous generation (logged as an alert after 120 s), but only while that generation still obeys the rules across
+entries and the entry is not disabled; a tenant without a previous generation answers 503 `TENANT_UNAVAILABLE` until
+its secrets match.
+
+### Secrets layout
+
+The secrets are files, never environment values, and never named by the tenant file (no free path):
+
+| Directory | File | Content |
+|---|---|---|
+| `<secretsRoot>/<id>/` | `tenant-id` | the tenant id (must equal the entry's id) |
+| | `db/host`, `db/port`, `db/database`, `db/user`, `db/password` | the tenant database through the pooler |
+| | `db/directHost`, `db/directPort` | the same database without the pooler (schema, locks) |
+| | `storage/url`, `storage/bucket`, `storage/accessKeyId`, `storage/secretAccessKey`; optional `storage/region`, `storage/pathStyle` | the tenant bucket |
+| | `queue/signingKey` | the MAC key of the tenant's job rows (raw or base64, a comma list during a rotation) |
+| `<platformSecretsDirectory>/` | `fingerprint-key` | the HMAC key of the fingerprints (≥ 16 bytes) |
+| | `token-signing-keys` | the secret the tenants' token keys are derived from (`HMAC(<kind>:<tenant>)`) |
+
+The control store's role stays in the environment (`PLATFORM_DB_DRIVE_CONTROL_*`), as in single-tenant mode.
+
+**Secrets are bound to the entry:** the database and bucket the files point at must match the entry's
+`resourceFingerprints` (`SECRET_BINDING_MISMATCH` otherwise), so a copied secret directory never serves another
+tenant's database. On its first connection in a process each tenant database is also identified server-side (system
+identifier and database OID); two tenants reaching one database are refused.
+
+### Onboarding a tenant
+
+1. Create the database and its role under the PostgreSQL rules below, and an empty bucket (`app:drive:store-probe
+   --tenant=<id>` checks it once the entry is served).
+2. Mount the secret directory `<secretsRoot>/<id>/`.
+3. `app:drive:tenants:fingerprint <id>` prints the entry's `resourceFingerprints` from the mounted secrets (no secret
+   is printed).
+4. Add the entry (credential hashes, host id, the host's context public keys, shares, limits). Check the sums of the
+   reservations against the consumers.
+5. `app:drive:schema:apply --tenant=<id> --dryRun`, then without `--dryRun` (the tenant's own role on its direct host:
+   tables and the tenant's job table `drive_messenger_messages`).
+6. Hand the host its credential and the drive URL. The host's client needs no change: its tokens carry the tenant
+   (`tn`, docs/api.md › 1.5).
+
+Removing a tenant: set `enabled: false` (requests 401, no polling), later remove the entry and add the id to
+`retiredTenantIds`.
+
+### Moving a tenant's database
+
+New secrets and new `resourceFingerprints`, and remove the tenant's row from the control store's `tenant_databases`
+(the server identity recorded at its first connection) before the entry is reloaded. Until then the tenant is refused
+(the recorded identity names another database).
+
+### Rotation
+
+- **Host credential:** add the new hash to the host's `keys`, let the host switch, remove the old hash; to make sure
+  the old one never returns, add `app:drive:tenants:fingerprint <id> --credentialFile=<file>` to
+  `retiredCredentialFingerprints`.
+- **Database or bucket password:** replace the secret file; the next connection of each process uses it (the
+  generation changes, open connections of the old generation are not reused).
+- **Queue signing key:** `queue/signingKey` as a comma list (new first), then `app:drive:queue:resign --tenant=<id>`,
+  then drop the old key (Job queue › Rotating the key).
+- **Token keys:** `token-signing-keys` as a comma list (new first); tokens live at most minutes.
+- **Fingerprint key:** a new `fingerprint-key` needs new `resourceFingerprints` and `retiredCredentialFingerprints`
+  in every entry in the same reload.
+
+### PostgreSQL between tenant databases
+
+Either a cluster per tenant (closes every point below), or one shared cluster with **all** of:
+
+- `REVOKE CONNECT ON DATABASE … FROM PUBLIC` on every database, `CONNECT` for its own role only; no tenant role with
+  `CREATEDB`, `CREATEROLE`, `pg_read_all_stats`, `pg_monitor` or superuser;
+- `ALTER ROLE … CONNECTION LIMIT n` and `ALTER DATABASE … CONNECTION LIMIT n` per tenant, Σ n ≤ `max_connections`
+  minus the superuser and platform connections;
+- `temp_file_limit` per role; `statement_timeout` and `idle_in_transaction_session_timeout` per role;
+- **opaque database and role names** (`d_<hash>`, `r_<hash>`): every role can read `pg_database` and `pg_roles`;
+- PgBouncer: `max_db_connections` per database, and client connections limited per database and user (or a pooler
+  per tenant, or no network path from holders of tenant credentials to the shared pooler);
+- size alerts per database and for the disk and WAL volume.
+
+What remains under a shared cluster: activity counters of other databases are visible; a tenant holding its own
+credentials can slow the others (I/O, WAL) and can stop the cluster (disk or WAL full, the shared lock table,
+transaction-id wraparound through an old snapshot). Role timeouts are defaults it can override. If that is not
+acceptable for a tenant, give it its own cluster.
+
+### Job queue
+
+Each tenant's jobs stay in its own database (`drive_messenger_messages`, signed with its own key); the consumers are
+shared. A consumer asks one tenant at a time, admitted atomically for all consumers of the queue by the control store
+(`tenant_admissions`): tenants below their `reserved` share first, then by least recently served among those below
+their `burst`; a tenant whose breaker is open, whose queue is paused, or that already holds its burst is not asked.
+The live consumers are counted from the supervisors' heartbeats.
+
+- **Fetch deadline:** an admission that is not closed within the fetch deadline is a stall: the tenant's breaker opens
+  at once, so a silent tenant database holds one consumer for one deadline, not the queue.
+- **Quarantine:** 3 job deaths of a tenant on one queue within 30 minutes pause that tenant on that queue for 30
+  minutes; other tenants are not affected.
+- **Work hints:** a sender raises its tenant's hint after its commit; the prober raises the hints of every waiting or
+  redelivered job, so a lost hint costs at most one prober round.
+
+### Breaker and prober
+
+A tenant's breaker opens after 3 failures of its own database or store within 60 s, at once on a stalled fetch, a
+killed fetch or a failed probe. An open breaker answers that tenant's requests 503 `TENANT_UNAVAILABLE` (with
+`Retry-After`), skips its commands (`--all-tenants` exits 75 for it) and its jobs. The state lives in the control
+store; a store that cannot be read counts as every breaker open (fail closed).
+
+Run **one prober per deployment**, beside the maintenance loop, never in a consumer:
+
+```bash
+php app/bin/console app:drive:tenants:probe            # loops; --rounds=N stops, --parallel=8
+```
+
+Every 30 s it probes each tenant in a subprocess of its own with a 10 s deadline (entering the tenant, asking its
+database, raising the work hints). An open breaker is probed when its backoff is over (30 s doubling to 30 min); a
+successful probe closes it.
+
+### Commands
+
+Tenant commands take `--tenant=<id>` (required in multi-tenant mode) or `--all-tenants` (`maintain`, `schema:apply`,
+`store-probe`, `reconcile`: one subprocess per tenant, one failing tenant does not stop the next; the destructive
+options are refused there). Platform commands enter no tenant: `app:drive:queue:supervise`,
+`app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
+`app:drive:tenants:fingerprint`.
+
+### Rollout
+
+The order of an upgrade in multi-tenant mode: `app:drive:control-store:apply` with the control store's role (the
+platform tables, the tenant tables included; the bootstrap the consumers' trust check needs), then
+`app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`, then the deployments (web, consumers, the
+maintenance loop per tenant, the prober).
+
+### Shares
+
+`shares.<queue>.{reserved, burst}` bound a tenant's concurrent jobs per queue (Job queue, above); `shares.web` its FPM
+slots at the gateway (the slot file of the pod, `reserved` kept free for it, at most `burst` held). Above its burst a
+request ends 429 `TOO_MANY_REQUESTS` before its body is read.
+
+### Limits
+
+- `limits.requestsPerMinute` is counted per pod at the gateway's admission in APCu; without APCu the limit is not
+  enforced (the web share still bounds the tenant).
+- `limits.maxFileBytes` caps a tenant's file (a space's own maximum is capped by it); the ingest reads at most that
+  many bytes from the store.
+- `limits.renditionScratchBytes`, `limits.webScratchBytes`: Scratch, below.
+
+### Scratch
+
+A process reserves its bytes in `<temp>/drive/.reservations` (one file under a lock, shared by the pod) before it
+writes them; a dead process's reservation is dropped. `webScratchBytes` bounds a tenant's temp files (archives) on a
+web pod. Blob bytes are copied to scratch for a scan only in ingest consumers.
+
+### Sizing
+
+- Per queue: live consumers ≥ Σ reserved + 1. Consumers below that (pods lost) break the bounds; alert on the live
+  count.
+- `webSlots` = `pm.max_children` − 2; Σ `shares.web.reserved` ≤ `webSlots`.
+- The control store grows with the jobs of all tenants (Control store sizing applies to the sum).
+- clamd: Σ live ingest consumers ≤ `MaxThreads` − 1.
+
+### Monitoring
+
+`/metrics` with the platform credential (the file's `platform.credentials`) is the platform view: `drive_up`,
+`drive_tenants_served`, `drive_tenants_skipped`, `drive_tenant_registry_error`, and per tenant (label `tenant`) only
+the platform's own facts: `drive_tenant_breaker_open`, `drive_tenant_queue_due`, `drive_tenant_jobs_running`. No number
+is read from a tenant database there, and no scanner detail. A tenant credential gets the tenant view: the usual
+gauges of its own database, without a tenant label. `/api/drive/system/status` shows a tenant no shared scanner
+detail.
 
 ### Shared malware scanner (clamd)
 

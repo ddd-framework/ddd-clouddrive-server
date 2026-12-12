@@ -415,7 +415,7 @@ class DriveTenantContextService extends Service
     }
 
     /**
-     * Whether a tenant may be served now: its breaker is closed (docs/operations.md › Tenants › Breaker). Its
+     * Whether a tenant may be served now: its breaker is closed (docs/operations.md › Tenants › Breaker and prober). Its
      * secrets are verified when its resources are built.
      */
     public function isTenantServable(DriveTenant $driveTenant): bool

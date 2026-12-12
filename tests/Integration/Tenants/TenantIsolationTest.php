@@ -92,7 +92,8 @@ class TenantIsolationTest extends MultiTenantApiTestCase
         $this->assertSame('content of ' . $firstTenantId, static::body($this->callBytesAs($firstTenantId, 'GET', $url)), 'precondition: its owner reads the bytes');
         foreach (array_slice($this->getTenantIds(), 1) as $otherTenantId) {
             $replay = $this->callBytesAs($otherTenantId, 'GET', $url);
-            $this->assertContains($replay->getStatusCode(), [401, 403], $otherTenantId . ' replays the delivery: ' . $replay->getContent());
+            $this->assertSame(403, $replay->getStatusCode(), $otherTenantId . ' replays the delivery: ' . $replay->getContent());
+            $this->assertSame('TOKEN_INVALID', static::json($replay)['reasonCode'] ?? null, 'refused like a forged token');
             $this->assertStringNotContainsString('content of ' . $firstTenantId, static::body($replay));
         }
     }

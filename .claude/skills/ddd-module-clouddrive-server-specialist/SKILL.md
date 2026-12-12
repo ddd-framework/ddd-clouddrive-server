@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server: image, clamd, converter limits, signed job queue, control store role, queue supervisor, web gateway, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply first, workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, EdDSA contexts, operation keys, tokens, transfers, scanners, list sort/filters, file origins, system folders work/.agent, ZIP downloads, node names, version trash, canEmptyTrash. Use when deploying, upgrading, lists 500 after a rollout, rotating a secret, adding a route or scanner, a 401 CONTEXT_*/CREDENTIAL_*, a 403 TOKEN_*, a 408, 411, 413, 415, 429 or 502 before the body, a 409 NODE_LOCKED_BY_TRANSFER or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, NAME_UNSAFE_CHARACTERS, a 404 CONTENT_OBJECT_MISSING, rows in drive_failed, a consumer killed, consumers fetch nothing (CONTROL_STORE_*), drive_control grows, or rolling back to 1.0.3."
+description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server: image, clamd, converter limits, signed job queue, control store role, queue supervisor, web gateway, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply first, workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, EdDSA contexts, operation keys, tokens, transfers, scanners, file origins, system folders, ZIP, node names, version trash, canEmptyTrash. Use when deploying, upgrading, lists 500 after a rollout, rotating a secret, adding a route or scanner, a 401 CONTEXT_*/CREDENTIAL_*, a 403 TOKEN_*, a 408, 411, 413, 415, 429 or 502 before the body, a 409 NODE_LOCKED_BY_TRANSFER or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, NAME_UNSAFE_CHARACTERS, a 404 CONTENT_OBJECT_MISSING, rows in drive_failed, a consumer killed, consumers fetch nothing (CONTROL_STORE_*), or serving several hosts (multi-tenant tenant file, a 503 TENANT_UNAVAILABLE)."
 metadata:
   author: mgamadeus
   version: 2.1.0
@@ -96,6 +96,36 @@ ignored by the diff, never dropped.
 | Web gateway (2.0.0) | no body byte before admission: nginx limits per source + raw `Authorization`, 411 chunked, 415 form/multipart, 413 above 1 MiB (64 MiB on the four PUT byte routes), `auth_request` to the FPM pool `admit` (`app/gateway/admit.php`, no kernel: 401, or a slot of `DriveAdmissionSlotFile`, else 429 / 503); `DriveGatewaySubscriber` binds the slot to the FPM child, reads the body at ≥ 64 KiB/s (408) under a progress rule the next admission enforces from outside (`judgeBodyProgress()`: the child's socket reads, `rchar` of `/proc/<pid>/io`, ≥ 64 KiB per second per 30 s window whatever length was declared; a trickle is ended, 502), frees the slot in the last shutdown function; every slot write is checked (a failed or short write, flush or truncate: 503, never an admission that did not reach the file); dead children's spool files (`upload_tmp_dir` `/var/lib/clouddrive/spool`) deleted before their slot is freed, a failed sweep keeps the slot; an `Authorization` header above 200 bytes 401 before the limits; probes bypass it on their own FPM pool `probe` (GET/HEAD, no body, limited; 14 slots of `pm.max_children` 16). the container's start empties the spool before it writes free slots (`emptySpoolDirectory()`, `admit.php --init <slots> <count> <spool>`; a spool it cannot empty stops the start). **Host:** spool volume 1152Mi on the PHP container |
 | Timeouts | database connect 3 s (`Base.Database.scopes.DEFAULT.connectTimeoutSeconds`, Core's `PdoPgSqlDriver`; the control store the same): a silent server or a pooler in PAUSE fails the connect instead of hanging |
 | Logs | JSON on stderr; tokens redacted; errors on Core's `issues` channel (`Common.Issues`, `PLATFORM_LOGGING_WORKSPACE`) |
+
+## Multi-tenant mode (3.0.0)
+
+One deployment serves several hosts, each a tenant with its own database, bucket and keys; `docs/operations.md` ›
+Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [references/code-map.md](references/code-map.md)
+› Tenants the classes.
+
+- **Mode:** `CLOUDDRIVE_SERVER_TENANTS_FILE` (`DriveTenantRegistryLoader`, JSON or YAML, `clouddrive.tenants/v1`).
+  Without it single-tenant, unchanged (cache keys byte-identical). With it the single-tenant variables are refused
+  (`DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES`) and `Base.Database.requireActiveScope` holds.
+- **Binding:** a credential resolves to one tenant (`DriveServiceCredentials`); `DriveTenantRequestSubscriber` enters
+  it before any route work, `DriveTenantCommandSubscriber` for `--tenant` / `--all-tenants`, the transport for a job.
+  `DriveTenantContextService::enterTenant()` switches Core's database scope; cache and lock keys
+  (`buildCacheKey()`), the store client (`DriveBlobsService::getObjectStorage()`), scratch, the settings overlay
+  (`DriveServerSettings`) and tokens (claim `tn`, key per tenant, `DriveContentTokensService`) follow the active
+  tenant. No tenant active in multi-tenant mode: fail closed.
+- **Entries:** checked one by one, skipped with a reason; secrets in `<secretsRoot>/<id>/` bound by
+  `resourceFingerprints` (`app:drive:tenants:fingerprint`); the database identified server-side on first use
+  (control store `tenant_databases`).
+- **Queue:** jobs in each tenant's own `drive_messenger_messages`; shared consumers admitted per tenant by
+  `DriveControlStoreService::admitTenantFetch()` (shares, breaker, quarantine, live consumers; `tenant_admissions`);
+  a stalled admission opens the breaker. `DriveTenantBreakerService` + `app:drive:tenants:probe` (one per
+  deployment). Upgrade: `app:drive:control-store:apply`, then `app:drive:schema:apply --all-tenants`.
+- **Scans** only in ingest consumers (`DriveMalwareScannersService::isIngestConsumerProcess()`; K11 / D3 queue
+  `DriveIngestBlobMessage` / the ingest, answer `PENDING`); verdicts are outcome only, the scanner's words go to the
+  platform log. Office renditions and text merges are off.
+- **Process state:** `config/process-state-classification.php`, enforced by `tests/Kernel/ProcessStateInventoryTest.php`;
+  a new static or service property needs its entry.
+- **Tests:** `tests/Integration/Tenants/` (`MultiTenantApiTestCase`, stage `test-multi-tenant`; isolation suite with
+  two and three tenants, `TenantIsolationTest`).
 
 ## Relationship to the client
 

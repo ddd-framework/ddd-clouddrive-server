@@ -14,7 +14,7 @@ use Psr\Log\LogLevel;
 use Throwable;
 
 /**
- * The breaker of a tenant (docs/operations.md › Tenants › Breaker, plan §3.3.1b): {@see FAILURE_THRESHOLD} failures of
+ * The breaker of a tenant (docs/operations.md › Tenants › Breaker and prober, plan §3.3.1b): {@see FAILURE_THRESHOLD} failures of
  * its own resources (database not reachable, secrets that do not match, an enter that fails) within
  * {@see FAILURE_WINDOW_SECONDS} open it. While it is open the tenant's calls end 503 `TENANT_UNAVAILABLE` without
  * connecting and its jobs are not taken. It closes only by a successful half-open probe of the prober loop

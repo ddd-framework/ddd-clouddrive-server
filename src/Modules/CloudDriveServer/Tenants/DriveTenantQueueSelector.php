@@ -7,7 +7,7 @@ namespace DDD\Modules\CloudDriveServer\Tenants;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
 /**
- * The order in which a consumer of one queue asks the tenants for a job (docs/operations.md › Tenants › Fairness):
+ * The order in which a consumer of one queue asks the tenants for a job (docs/operations.md › Tenants › Job queue):
  *
  * 1. only served tenants whose breaker is closed and whose queue may hold a due row (a hint, or unknown);
  * 2. never a tenant that already runs its burst on this queue;

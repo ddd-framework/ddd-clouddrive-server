@@ -1,5 +1,91 @@
 # Changelog
 
+## Unreleased
+
+**Multi-tenant mode.** One deployment can serve several host deployments, each with its own database, bucket and keys,
+chosen by a tenant file (`CLOUDDRIVE_SERVER_TENANTS_FILE`, JSON or YAML, `clouddrive.tenants/v1`). Without the file
+the service runs single-tenant as before. Operator's sheet: docs/operations.md › Tenants; what a host observes:
+docs/api.md › 1.8.
+
+### BREAKING
+
+- PHP API: `DriveServiceCredentials::verifyAuthorizationHeader()` returns a `DriveTenantCredentialMatch` (tenant,
+  host, kind) and `DriveServiceCredentials::readEntries()` a `DriveServiceCredentialEntries`. Code of a host kernel
+  that calls them changes with them.
+- The web gateway's slot record grows to 121 bytes (a 40-character tenant id). The container's start writes the slot
+  file fresh; nothing to migrate.
+- A new job `DriveIngestBlobMessage` on `drive_ingest` (the scan of a completed K11 blob in multi-tenant mode). The
+  reference kernel routes it; **a kernel of your own adds**
+  `DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage: drive_ingest` to its Messenger routing.
+
+### Added
+
+- feat(tenants): tenant registry with per-entry checks (skipped entries with a reason, the others served), secrets
+  per tenant in `<secretsRoot>/<id>/` bound to the entry by HMAC fingerprints, server-side identity of each tenant
+  database, reload by digest keeping the last good registry and, during a secret rotation, the previous generation.
+- feat(tenants): a credential resolves to exactly one tenant, entered before any route, command (`--tenant`,
+  `--all-tenants`) or job; Core's database scope, cache and lock keys, the store client, scratch, the settings overlay
+  (allowlisted keys only) and tokens (claim `tn`, key per tenant) follow the active tenant. No active tenant in
+  multi-tenant mode fails closed (`Base.Database.requireActiveScope`). The single-tenant secrets and database values
+  in the environment are refused there.
+- feat(tenants): `TRANSFER` credentials (environment `<hostId>:TRANSFER:<sha256>` or the tenant file) reach only the
+  working-copy byte routes; elsewhere 403 `TRANSFER_CREDENTIAL`.
+- feat(tenants): job queue across tenant databases: each tenant's jobs in its own `drive_messenger_messages`, signed
+  with its own key; shared consumers admitted per tenant atomically by the control store (`tenant_admissions`;
+  reserved shares first, then least recently served within burst; live consumers by heartbeat); quarantine of a
+  tenant on a queue after 3 job deaths in 30 minutes; a breaker per tenant in the control store (3 failures in 60 s,
+  at once on a stalled or killed fetch or a failed probe; an unreadable store counts as open) and the prober loop
+  `app:drive:tenants:probe`.
+- feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
+  `limits.maxFileBytes`, scratch reserved before it is written.
+- feat(tenants): one shared clamd: every scan runs in an ingest consumer (D3 and K11 queue it and answer `PENDING`,
+  D3 with `isQueued`), a tenant sees only the outcome; the scanner's words go to the platform log.
+- feat(tenants): `/metrics` with the platform credential is the platform view (registry, breakers, queue facts of the
+  control store; no tenant database asked); with a tenant credential the tenant's own gauges.
+- feat(tenants): `app:drive:control-store:apply` (the control store's tables with its own role, the platform's
+  bootstrap) and `app:drive:tenants:fingerprint` (an entry's `resourceFingerprints`, a retired credential's
+  fingerprint; prints no secret).
+- test: the process-state inventory (`tests/Kernel/ProcessStateInventoryTest.php`,
+  `config/process-state-classification.php`) and the isolation suite with two and three tenant databases and buckets
+  (`tests/Integration/Tenants/`).
+
+### Fixed (also single-tenant)
+
+- fix(queue): the job queue binds the active database scope in single-tenant mode too (a transport never keeps a
+  connection of a scope it was created in).
+
+### Limits of this release
+
+- Office renditions and text merges are off in multi-tenant mode whatever the settings say (their converters need a
+  per-job sandbox not wired yet). Single-tenant unchanged.
+- The tenant file is accepted as JSON or YAML (data only).
+- The breaker state lives in the control store (not in a cache); a cache only mirrors it.
+- The test suites run the buckets on SeaweedFS (S3-compatible); a provider's guarantees are still checked with
+  `app:drive:store-probe`.
+
+### Host steps
+
+Single-tenant deployments: none beyond the routing line for a kernel of your own (BREAKING above). The schema apply
+and control store apply of every release stay as they are.
+
+Moving to multi-tenant mode (docs/operations.md › Tenants):
+
+1. Platform secrets: `fingerprint-key` and `token-signing-keys` in the platform secret directory; per tenant its
+   secret directory (database, bucket, queue key, `tenant-id`).
+2. Write the tenant file (`app:drive:tenants:fingerprint <id>` for each entry's fingerprints), set
+   `CLOUDDRIVE_SERVER_TENANTS_FILE`, remove `PLATFORM_DB_DEFAULT_*` (direct ones included),
+   `CLOUDDRIVE_SERVER_API_KEYS`, `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`, `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` from the
+   deployment, set `Base.Database.requireActiveScope` and leave `Common.Workers.enabled` off.
+3. `app:drive:control-store:apply` (the tenant tables of the control store), then
+   `app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`.
+4. Size consumers to Σ reserved + 1 per queue, `webSlots` to `pm.max_children` − 2; one prober
+   (`app:drive:tenants:probe`) per deployment beside the maintenance loop (`app:drive:maintain --all-tenants`).
+5. The shared clamd: `DisableCache yes`, reachable only from ingest consumers (docs/operations.md › Tenants › Shared
+   malware scanner). Shared PostgreSQL cluster: the rules of docs/operations.md › Tenants › PostgreSQL between tenant
+   databases, or a cluster per tenant.
+6. A single-tenant deployment moved in as a tenant keeps its old tokens readable with `legacyTokenKeysUntil` (at most
+   31 days).
+
 ## 2.1.0
 
 - feat(metrics): `/metrics` adds the gauge `drive_queue_oldest_age_seconds{queue_name}`, one series per queue of
