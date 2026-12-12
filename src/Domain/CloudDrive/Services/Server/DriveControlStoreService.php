@@ -937,7 +937,7 @@ class DriveControlStoreService extends Service
         $connection = $this->getConnection();
         $connection->beginTransaction();
         try {
-            $this->executeControlStatement(
+            $insertedKillCount = $this->executeControlStatement(
                 // the tenant of a kill is the tenant of its lease (the supervisor serves no tenant)
                 // (or of its fetch admission: a kill in FETCH while one tenant was asked)
                 'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, COALESCE((SELECT lease.tenant_id FROM %s.leases lease WHERE lease.lease_id = CAST(? AS uuid)), ' . ($this->hasTenantAdmissionsTable() ? '(SELECT admission.tenant_id FROM %s.tenant_admissions admission WHERE admission.admission_id = CAST(? AS uuid))' : 'CAST(? AS text)') . ', ?), ?, ?, ?, ?, pg_catalog.to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
@@ -954,7 +954,12 @@ class DriveControlStoreService extends Service
                 }
             }
             if ($driveQueueControlEvent->isAckKill()) {
-                $this->reconcileAckKillOfLease((string)$driveQueueControlEvent->leaseId);
+                $ackKilledTenantId = $this->reconcileAckKillOfLease((string)$driveQueueControlEvent->leaseId);
+                if ($insertedKillCount > 0 && $ackKilledTenantId !== null && $this->hasTenantAdmissionsTable()) {
+                    // the ack (the delete in the tenant's database) hung past its deadline: the tenant's own database
+                    // stalled, its breaker opens at once as for a stalled fetch (an event applied twice counts once)
+                    $this->recordTenantBreakerFailure($ackKilledTenantId, 1, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
+                }
             }
             $connection->commit();
         } catch (Throwable $throwable) {
@@ -970,23 +975,25 @@ class DriveControlStoreService extends Service
      * redeliver_timeout and is deleted there when its outcome was recorded, else handled again). The lease is locked:
      * an open one is closed ACK_KILLED; one a successor or the reaper already closed DIED (the event arrived late) is
      * corrected to ACK_KILLED and its job's death count lowered by one. Once ACK_KILLED nothing changes again
-     * (idempotent). Runs inside the caller's transaction.
+     * (idempotent). Runs inside the caller's transaction. Answers the lease's tenant (null without the lease, or for
+     * the single-tenant `default`).
      */
-    protected function reconcileAckKillOfLease(string $leaseId): void
+    protected function reconcileAckKillOfLease(string $leaseId): ?string
     {
         $leaseRow = $this->getConnection()->fetchAssociative(
             $this->qualify('SELECT tenant_id, queue, origin_uuid, closed_at IS NULL AS is_open, outcome FROM %s.leases WHERE lease_id = ? FOR UPDATE'),
             [$leaseId]
         );
         if ($leaseRow === false) {
-            return;
+            return null;
         }
+        $tenantId = (string)$leaseRow['tenant_id'] !== DriveQueueLease::DEFAULT_TENANT_ID ? (string)$leaseRow['tenant_id'] : null;
         if ((bool)$leaseRow['is_open']) {
             $this->executeControlStatement('UPDATE %s.leases SET closed_at = pg_catalog.now(), outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_ACK_KILLED, $leaseId]);
-            return;
+            return $tenantId;
         }
         if ($leaseRow['outcome'] !== DriveQueueLease::OUTCOME_DIED) {
-            return;
+            return $tenantId;
         }
         $this->executeControlStatement('UPDATE %s.leases SET outcome = ? WHERE lease_id = ?', [DriveQueueLease::OUTCOME_ACK_KILLED, $leaseId]);
         if ($leaseRow['origin_uuid'] !== null) {
@@ -999,6 +1006,7 @@ class DriveControlStoreService extends Service
             // no death of the tenant's history either (a pause it caused stays: it was decided on what was known)
             $this->executeControlStatement('DELETE FROM %s.tenant_queue_deaths WHERE lease_id = ?', [$leaseId]);
         }
+        return $tenantId;
     }
 
     /**

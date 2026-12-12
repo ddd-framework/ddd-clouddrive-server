@@ -173,12 +173,16 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $this->closeAdmissionLogged($driveTenantAdmission);
                 throw $throwable;
             }
-            $this->closeAdmissionLogged($driveTenantAdmission);
             if ($envelopes !== []) {
+                // the lease replaced the admission at the attach; a refused or released row leaves it to close here
+                $this->closeAdmissionLogged($driveTenantAdmission);
                 return $envelopes;
             }
+            // the admission stays until the last statement on the tenant's database of this fetch (the next due time,
+            // the leave): a kill at the fetch deadline while one of them hangs is still the tenant's (its breaker)
             $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $driveTenantAdmission->hintSequence, $this->driveDoctrineConnection->findNextAvailableAt()));
             $driveTenantContextService->leaveTenant();
+            $this->closeAdmissionLogged($driveTenantAdmission);
         }
         return [];
     }
