@@ -10,7 +10,12 @@ use DDD\Tests\CloudDriveServer\Support\DeadlineTestDriveTenantsProbe;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\TenantControlStoreTestTrait;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
+use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRequestSubscriber;
 use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpKernel\Event\ExceptionEvent;
+use Symfony\Component\HttpKernel\HttpKernelInterface;
 
 /**
  * The breaker (plan §3.3.1b, review findings): authoritative in the control store (a lost mirror never closes it),
@@ -85,5 +90,22 @@ class TenantBreakerTest extends ServerApiTestCase
         // open and not due: the next round does not probe it
         $driveTenantsProbe->runRound(8, $output);
         $this->assertStringNotContainsString('tenant-a', $output->fetch());
+    }
+
+    public function testAFailureOfAServedTenantsResourcesCountsTowardsItsBreaker(): void
+    {
+        // review finding: a secret mismatch after the enter ended 503 without being counted
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $tenantA = $driveTenantContextService->getRegistry()->findServedTenant('tenant-a');
+        $driveRequestSubscriber = new DriveRequestSubscriber();
+        $kernel = $this->createMock(HttpKernelInterface::class);
+        for ($failure = 0; $failure < DriveTenantBreakerService::FAILURE_THRESHOLD; $failure++) {
+            $driveTenantContextService->enterTenant($tenantA);
+            $exceptionEvent = new ExceptionEvent($kernel, Request::create('/api/drive/nodes'), HttpKernelInterface::MAIN_REQUEST, new \RuntimeException('wrapped', 0, DriveTenantUnavailableException::forCaller()));
+            $driveRequestSubscriber->onException($exceptionEvent);
+            $this->assertInstanceOf(DriveTenantUnavailableException::class, $exceptionEvent->getThrowable());
+            $driveTenantContextService->abandonTenant();
+        }
+        $this->assertTrue((new DriveTenantBreakerService())->isOpen($tenantA));
     }
 }

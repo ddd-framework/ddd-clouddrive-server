@@ -289,8 +289,17 @@ class DriveRequestSubscriber implements EventSubscriberInterface
             $this->rollBackAndRelease($driveRunningOperation);
         }
         $throwable = $event->getThrowable();
-        if ($throwable instanceof DriveTenantUnavailableException) {
+        $tenantUnavailableException = $throwable;
+        while ($tenantUnavailableException !== null && !$tenantUnavailableException instanceof DriveTenantUnavailableException) {
+            $tenantUnavailableException = $tenantUnavailableException->getPrevious();
+        }
+        if ($tenantUnavailableException instanceof DriveTenantUnavailableException) {
+            // the tenant's own resources failed while it was served (its secrets no longer match, its database or
+            // store refused): its breaker counts it (a refusal before the tenant was entered has no active tenant)
+            DriveTenantContextService::instance()->recordFailureOfActiveTenant();
             $request->attributes->set(self::ATTRIBUTE_TENANT_UNAVAILABLE, true);
+            $event->setThrowable($tenantUnavailableException);
+            $throwable = $tenantUnavailableException;
         }
         // an unknown route or a method the route does not take, on any path of the service (its API, its byte routes,
         // `/healthz`, `/metrics`, anything else): JSON in the error format of docs/api.md, never the HTML error page of
