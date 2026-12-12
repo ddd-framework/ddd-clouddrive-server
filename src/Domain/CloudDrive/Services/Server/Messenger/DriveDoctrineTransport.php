@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueSelector;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
@@ -373,7 +374,15 @@ class DriveDoctrineTransport extends DoctrineTransport
         $driveTenantContextService = DriveTenantContextService::instance();
         if ($driveTenantContextService->isMultiTenantMode() && $this->driveDoctrineConnection->getQueueName() !== $this->failedQueueName) {
             $delayMilliseconds = $envelope->last(DelayStamp::class)?->getDelay() ?? 0;
-            $this->noteTenantQueueQuietly(fn () => $this->getDriveControlStoreService()->noteTenantQueueWork($this->driveDoctrineConnection->getQueueName(), time() + intdiv(max(0, $delayMilliseconds), 1000)));
+            // the hint only once the row is visible: raised inside the sender's transaction, a poll before its commit
+            // would find no row and lower the hint again, and the job would wait for the prober's next round
+            /** @var DriveAfterCommitService $driveAfterCommitService */
+            $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
+            $driveAfterCommitService->runAfterCommit(
+                fn (string $queueName, int $availableAt) => $this->noteTenantQueueQuietly(fn () => $this->getDriveControlStoreService()->noteTenantQueueWork($queueName, $availableAt)),
+                $this->driveDoctrineConnection->getQueueName(),
+                time() + intdiv(max(0, $delayMilliseconds), 1000)
+            );
         }
         return $sentEnvelope;
     }

@@ -9,7 +9,11 @@ use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage;
+use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
+use Symfony\Component\Messenger\Envelope;
 
 /**
  * The multi-tenant job queue end to end (review finding): uploads of two tenants queue their ingests in their own
@@ -55,6 +59,29 @@ class TenantTransportEndToEndTest extends MultiTenantApiTestCase
         } catch (DriveTenantIsolationException) {
             $this->addToAssertionCount(1);
         }
+    }
+
+    public function testTheWorkHintIsRaisedOnlyAfterTheSendersCommit(): void
+    {
+        $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_transfer', [], new DriveQueueSerializer());
+        $controlConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
+        $readHintSequence = static fn (): int => (int)$controlConnection->fetchOne(
+            'SELECT COALESCE(MAX(hint_seq), 0) FROM ' . static::$controlSchemaName . '.tenant_queues WHERE queue = ? AND tenant_id = ?',
+            ['drive_transfer', 'tenant-a']
+        );
+        $hintBefore = $readHintSequence();
+        $this->runInTenant('tenant-a', function () use ($driveDoctrineTransport, $readHintSequence, $hintBefore): void {
+            $connection = EntityManagerFactory::getInstance()->getConnection();
+            $connection->beginTransaction();
+            $driveDoctrineTransport->send(new Envelope(new DriveSpaceTransferMessage(4711)));
+            $this->assertSame($hintBefore, $readHintSequence(), 'no hint while the row is not committed (a poll would lower it again)');
+            $connection->commit();
+            /** @var DriveAfterCommitService $driveAfterCommitService */
+            $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
+            $driveAfterCommitService->runPending();
+        });
+        $this->assertSame($hintBefore + 1, $readHintSequence(), 'raised after the commit');
+        $controlConnection->close();
     }
 
     protected function countQueuedRows(string $tenantId): int
