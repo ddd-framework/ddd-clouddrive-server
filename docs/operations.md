@@ -78,12 +78,17 @@ of 0.5.1.
 
 **3.1.0** (no schema change, `app:drive:schema:apply` is a no-op; an image and a pod step for multi-tenant mode):
 Office renditions and text merges work again in multi-tenant mode, each job in a bubblewrap sandbox of its own
-(Converter isolation › Sandbox). The image ships bubblewrap. Multi-tenant deployments that want them give the web pods
-(merges run in requests) and the `drive_render` consumers a runtime that allows the sandbox (user namespaces and an
-unmasked `/proc`, see there) and set `officeRenditions.enabled`; without that runtime nothing changes: renditions stay
-off with the reason in L1 (`converterSandboxProblem`) and `drive_renditions_problem`, merges keep the conflict. A
-tenant entry's `limits.renditionScratchBytes` now sizes its jobs' tmpfs: count it in the pod's memory limit.
-Single-tenant deployments are unchanged unless they choose `officeRenditions.isolation: 'sandbox'`.
+(Converter isolation › Sandbox). The image ships bubblewrap; the sandbox needs mgamadeus/ddd 4.3.1 or later (its
+sandbox root and `/dev` read-only; an older Core keeps the sandbox off). Multi-tenant deployments that want them give
+the web pods (merges run in requests) and the `drive_render` consumers a runtime that allows the sandbox (gVisor, or
+the shipped seccomp profile and an unmasked `/proc`: Sandbox › Runtime) and set `officeRenditions.enabled`; without
+that runtime nothing changes: renditions stay off with the reason in L1 (`converterSandboxProblem`) and
+`drive_renditions_problem`, merges keep the conflict. A tenant entry's `limits.renditionScratchBytes` now sizes its
+jobs' tmpfs: count it in the pod's memory limit. Text merges now run under an address-space cap of their own (1 GiB) at
+every isolation level. A rendition reads its source only up to the blob's recorded size and refuses a stored object
+whose size differs (`UNAVAILABLE`, tried again later). A scratch reservation checks the pod's room and, apart, the
+tenant's web budget (another tenant's reservations no longer count against it). Single-tenant deployments are
+otherwise unchanged unless they choose `officeRenditions.isolation: 'sandbox'`.
 
 **3.0.0** (multi-tenant mode; single-tenant deployments keep working unchanged, no data move). The schema step adds
 the partial index `drive_messenger_delivered` on the job table, built CONCURRENTLY on a connection of its own to the
@@ -520,7 +525,9 @@ Settings (`officeRenditions` of `CloudDrive.Server.settings`):
 The three limits are set by the runner (`run --max-file-bytes N --max-open-files N --max-processes N --`, soft and
 hard, in the child before `execve`); the address space stays `addressSpaceBytes` (`prlimit`). **Text merges** of
 working copies (`git merge-file`, `DriveTextMergeService`) run through the same runner and limits, as the converter uid
-where the image allows it, with their own 30 s timeout and without the address-space cap; a merge the runner cannot run
+where the image allows it, with their own 30 s timeout and their own address space
+(`DriveTextMergeService::MERGE_ADDRESS_SPACE_BYTES`, 1 GiB: three texts of 2 MiB with the most lines the size allows
+need 768 MiB, ordinary text a few MiB; above it git ends and the merge is not mergeable); a merge the runner cannot run
 answers as not mergeable. **Network:** the render pods need the database and the bucket only. The deployment gives
 them a NetworkPolicy without any other egress, clamd included (the ingest workers scan; a converter exploit must not
 reach the scanner or anything else in the cluster):
@@ -570,16 +577,33 @@ tenants' jobs, the sandbox does not. Per job:
 - **Files:** the image's system directories (`/usr`, `/bin`, `/lib*`, a few files of `/etc`, and `/etc/libreoffice`)
   read-only, a fresh `/proc` and `/dev`, and the job's working directory **read-only** (`<temp>/drive/<tenant>/<pid>/ddd-…`
   in multi-tenant mode, so a job of another tenant does not even exist in it). Nothing else of the host: no tenant
-  secret, no other job, no temp file of the worker. The converter writes only into the sandbox's tmpfs `/tmp`
-  (`HOME`), whose size is the job's scratch; LibreOffice's profile is copied there, the PDF is written there and
-  leaves the sandbox on standard output, which the worker streams into the job directory up to its cap (100 MiB for a
-  PDF, 8 MiB for a merge; more stops the job: `TOO_LARGE`).
+  secret, no other job, no temp file of the worker. The sandbox's own root and its `/dev` (bubblewrap's tmpfs mounts,
+  without a size cap) are remounted read-only after the last mount, `/dev/shm` included (Core's
+  `IsolatedProcess::createSandboxed()` from mgamadeus/ddd 4.3.1; `DriveConverterIsolationService::findWritableMountProblem()`
+  checks every job's mounts and keeps the sandbox off when one is writable beside `/tmp`). The converter writes only
+  into the sandbox's tmpfs `/tmp` (`HOME`), whose size is the job's scratch; LibreOffice's profile is copied there, the
+  PDF is written there and leaves the sandbox on standard output, which the worker streams into the job directory up
+  to its cap (100 MiB for a PDF, 8 MiB for a merge; more stops the job: `TOO_LARGE`).
+- **Documents:** macros never run (`MacroSecurityLevel` 3, `DisableMacrosExecution`), links are never updated on load
+  (a linked section keeps its stored text, a linked picture is not fetched), formulas are not recalculated on load (a
+  cell that refers to a local file shows its stored result), active content is off; inside the sandbox there is
+  neither a network nor another tenant's file to reach. The fonts are the image's (`/usr`, `/etc/fonts`); a
+  document's embedded fonts are its own.
 - **Limits:** time (`timeoutSeconds`, 30 s for a merge: `timeout`, then the process is killed), address space
   (`addressSpaceBytes`, `prlimit` around bubblewrap), file size, descriptors and processes (`maxFileBytes`,
   `maxOpenFiles`, `maxProcesses`: `prlimit` inside the sandbox; the process count is per job, its user namespace is
   its own), the tmpfs size (`sandboxScratchBytes`, in multi-tenant mode the tenant's `limits.renditionScratchBytes`
-  when its entry sets it; 16 MiB for a merge). Before a job writes on the host, its source and result bytes are
-  reserved against the pod's scratch (Tenants › Scratch); a refused reservation fails the job as `UNAVAILABLE`.
+  when its entry sets it; 16 MiB for a merge). A merge has its own address space
+  (`DriveTextMergeService::MERGE_ADDRESS_SPACE_BYTES`) and at most `DriveTextMergeService::MERGE_SANDBOX_MAX_PROCESSES`
+  processes (`DriveTextMergeService::buildMergeSettings()`). Before a job writes on the host, its source and result
+  bytes are reserved (Tenants › Scratch); a refused reservation fails the job as `UNAVAILABLE` (a merge: `NOT_MERGEABLE`)
+  before the converter starts. A rendition reads its source only up to the blob's recorded size (one byte more tells
+  it grew) and refuses a stored size that differs.
+- **No memory limit per job.** The address space is a limit per process (`RLIMIT_AS`); a job's memory is at most
+  its processes (`maxProcesses`; 16 for a merge) times `addressSpaceBytes`, plus its tmpfs. A memory cgroup per job
+  would need a writable, delegated cgroup tree in the container, which Docker and Kubernetes mount read-only, and
+  bubblewrap creates none. The bound of all jobs together is the pod's memory limit (cgroup of the container): a job
+  that exceeds it is killed with the pod's other processes, so size the pod for its concurrent jobs.
 - **Environment:** only `PATH`, `HOME`, `TMPDIR`, `LANG`.
 
 | Key (`officeRenditions`) | Default | Meaning |
@@ -599,19 +623,39 @@ consumer stores the transient failure `UNAVAILABLE` (tried again after 10 minute
 merge answers `NOT_MERGEABLE` (the client keeps both versions). Never an unsandboxed converter. The probe is made per
 process, so web pods (merges) and `drive_render` consumers (renditions) both need the runtime.
 
-**Runtime.** bubblewrap needs unprivileged user namespaces and a `/proc` it can mount:
+**Runtime.** bubblewrap needs unprivileged user namespaces, the system calls that build them and a `/proc` it can
+mount. In production give the pods exactly that, and nothing more:
 
-- Docker: `--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`
-  (the default seccomp profile refuses user namespaces, the default masked `/proc` refuses a new procfs). Ubuntu hosts
-  from 24.04 also restrict unprivileged user namespaces through AppArmor
-  (`kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `bwrap`).
-- Kubernetes: the render and web pods under gVisor (`runtimeClassName`), or a seccomp profile that allows user
-  namespaces plus `procMount: Unmasked` (which needs `hostUsers: false`). Keep `allowPrivilegeEscalation: false`; the
-  sandbox needs no capability.
+- **Recommended: an isolated runtime.** The render and web pods under gVisor (`runtimeClassName: gvisor`) or a
+  comparable sandboxed runtime: user namespaces and procfs are the runtime's own, the host kernel's attack surface is
+  not reached. Keep `allowPrivilegeEscalation: false`; the sandbox needs no capability.
+- **Or the shipped seccomp profile:** `docker/seccomp/converter-sandbox.json` is Docker's default profile
+  (moby/profiles, the pinned commit in `docker/seccomp/build-converter-sandbox-profile.php`, which rebuilds it) plus
+  one rule for `clone`, `unshare`, `mount`, `umount2` and `pivot_root` without CAP_SYS_ADMIN; everything else stays
+  refused as by default (`ConverterSandboxSeccompProfileTest` checks no capability-only call is allowed). With it the
+  pod needs an unmasked `/proc`:
+  - Docker: `--security-opt seccomp=docker/seccomp/converter-sandbox.json --security-opt systempaths=unconfined`, on
+    an AppArmor host also an AppArmor profile that allows `mount` (Docker's `docker-default` refuses it; a profile is
+    not shipped: `apparmor=unconfined` is the fallback, and it takes the mount and file rules away from the whole
+    container). Ubuntu hosts from 24.04 also restrict unprivileged user namespaces through AppArmor
+    (`kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `bwrap`).
+  - Kubernetes: the profile as a `Localhost` seccomp profile of the node (`seccompProfile: { type: Localhost,
+    localhostProfile: <path below the kubelet's seccomp directory> }`), `procMount: Unmasked` (which needs
+    `hostUsers: false`, a user namespace of the pod).
+  - The risk that remains: user namespaces and mounts are allowed to every process of the pod (PHP included), so a
+    kernel flaw reachable through them is reachable from a compromised worker; the unmasked `/proc` shows the
+    container's `/proc` paths that Docker otherwise masks (`/proc/kcore` and similar, still not readable without
+    capabilities).
+- **Not for production:** `--security-opt seccomp=unconfined --security-opt apparmor=unconfined` lifts every
+  system-call filter and the AppArmor confinement of the whole container (PHP and every converter); use it on a
+  development machine or as a short fallback only, knowing that an exploit of a parser then reaches every system call
+  of the kernel.
 
 Check a container: L1 `converterSandboxProblem` is `null`. The suite `tests/Sandbox` (`tests/Sandbox/run-in-image.sh`,
-in the image's base stage) checks every rule above in a container that allows the sandbox, and in a default container
-that renditions and merges are off.
+in the image's base stage) checks every rule above in a container with the shipped seccomp profile, and that
+renditions and merges are off in a default container and with the profile but a masked `/proc`.
+`tests/Sandbox/run-mutations.sh` breaks each guarantee in a copy of the checkout and expects its test to fail (one line
+per guarantee: CAUGHT or SURVIVED).
 
 **Code.**
 
@@ -621,7 +665,9 @@ that renditions and merges are off.
   (set by `DriveOfficeRenditionsService::getSettings()`), the `prlimit` options
   `DriveOfficeRenditionSettings::buildSandboxLimitArguments()`.
 - Availability: `DriveConverterIsolationService::findSandboxProblem()` (a `commandPrefix`, an unreadable seccomp
-  program, then the runtime probe), `DriveConverterIsolationService::rememberSandboxRuntimeProblem()` (the probe's
+  program, a writable mount beside `/tmp`: `DriveConverterIsolationService::findWritableMountProblem()` with
+  `DriveConverterIsolationService::SANDBOX_READ_ONLY_REMOUNTS`, `DriveConverterIsolationService::SANDBOX_TMPFS_PATH` and
+  `DriveConverterIsolationService::BUBBLEWRAP_MOUNT_OPTIONS`, then the runtime probe), `DriveConverterIsolationService::rememberSandboxRuntimeProblem()` (the probe's
   answer given, for tests and a start check); the probe job may take
   `DriveConverterIsolationService::SANDBOX_PROBE_TIMEOUT_SECONDS`.
 - A job: `DriveConverterIsolationService::createJobWorkingDirectory()` (below the tenant's temp directory),
@@ -638,10 +684,15 @@ that renditions and merges are off.
   inside); the run is a `DriveConverterRun` with `DriveConverterRun::ISOLATION_LEVEL_SANDBOX` and
   `DriveConverterRun::$standardOutputFilePath`. Merges: `DriveTextMergeService::MERGE_SANDBOX_SCRATCH_BYTES`,
   `DriveTextMergeService::MAX_MERGE_OUTPUT_BYTES`.
+- Outside the sandbox: `DriveConverterIsolationService::buildConverterCommand()` (the runner's command line) refuses the
+  sandbox level, the sandbox setting and multi-tenant mode, so the deprecated
+  `DriveOfficeRenditionsService::createConvertProcess()` cannot start an unsandboxed converter there either (both are
+  removed in the next major).
 
-**Not enforced:** no seccomp filter unless `sandboxSeccompProgramPath` names one; the tmpfs caps bytes, not inodes (its
-inodes cost the pod's memory, which its limit bounds); local-file references inside a document resolve inside the
-sandbox, which holds the job's own input and the image only.
+**Not enforced:** no seccomp filter inside the sandbox unless `sandboxSeccompProgramPath` names one (the container's
+profile still applies around it); the tmpfs caps bytes, not inodes (its inodes cost the pod's memory, which its limit
+bounds); no memory limit per job (above); a local-file reference inside a document is never followed on load (links
+are not updated) and could only resolve inside the sandbox, which holds the job's own input and the image.
 
 ## Poison messages
 
@@ -1456,14 +1507,17 @@ request ends 429 `TOO_MANY_REQUESTS` before its body is read.
 
 ### Scratch
 
-A process reserves its bytes in `<temp>/drive/.reservations` (one file under a lock, shared by the pod) before it
-writes them; a dead process's reservation is dropped. Every download of an object to scratch (the ingest's copy for
+A process reserves its bytes in `<temp>/drive/.reservations` (one file per process, `<bytes> <tenant>`, under a lock
+shared by the pod) before it writes them; a dead process's reservation is dropped. Two budgets are checked apart
+(`DriveTenantContextService::reserveScratchBytes()`): the pod's room (`DriveBlobsService::findPodScratchBytes()`:
+`ingest.localScratchBytes` and the free space; every tenant's reservations count) and, in a web pod, the tenant's
+`webScratchBytes` (only the tenant's own reservations and files count; another tenant's never fill it). Every download of an object to scratch (the ingest's copy for
 a scan, the picture facts of a streamed ingest, an import's copy) is reserved first and stops one byte past the size
 that was checked; a write that does not take every byte (a full disk) fails the job instead of leaving a short file.
 Blob bytes are copied to scratch only in ingest consumers, render consumers and console commands, never in a web
 process: archives stream from the store. A rendition reserves its source and the largest PDF before it downloads; a
-text merge (web) reserves its three texts and its largest result, and is refused (`NOT_MERGEABLE`) when the tenant's
-`webScratchBytes` (the room of its temp files in one web pod) has less room left.
+text merge (web) reserves its three texts and its largest result, and is refused (`NOT_MERGEABLE`) when the pod or the
+tenant's `webScratchBytes` (the room of its temp files in one web pod) has less room left.
 
 ### Sizing
 
