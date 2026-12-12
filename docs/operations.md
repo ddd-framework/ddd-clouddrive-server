@@ -78,20 +78,34 @@ of 0.5.1.
 
 **3.1.0** (no schema change, `app:drive:schema:apply` is a no-op; an image and a pod step for multi-tenant mode):
 Office renditions and text merges work again in multi-tenant mode, each job in a bubblewrap sandbox of its own
-(Converter isolation › Sandbox). The image ships bubblewrap; the sandbox needs mgamadeus/ddd 4.3.1 or later (its
-sandbox root and `/dev` read-only; an older Core keeps the sandbox off). Multi-tenant deployments that want them give
-the web pods (their probe decides the rendition offer) and the `drive_render` consumers a runtime that allows the
-sandbox (gVisor, or the shipped seccomp profile and an unmasked `/proc`: Sandbox › Runtime; under Pod Security
-`restricted` only gVisor) and set `officeRenditions.enabled`; without
-that runtime nothing changes: renditions stay off with the reason in L1 (`converterSandboxProblem`) and
-`drive_renditions_problem`, merges keep the conflict. A tenant entry's `limits.renditionScratchBytes` now sizes its
-jobs' tmpfs: count it in the pod's memory limit. Text merges now run under an address-space cap of their own (1 GiB) at
-every isolation level. A rendition reads its source only up to the blob's recorded size and refuses a stored object
-whose size differs (`UNAVAILABLE`, tried again later). A scratch reservation checks the pod's room and, apart, the
-tenant's web budget (another tenant's reservations no longer count against it). Single-tenant deployments are
-otherwise unchanged unless they choose `officeRenditions.isolation: 'sandbox'`. Multi-tenant deployments need no
-database file of their own any more (the image's turns `requireActiveScope` on with a tenant file); a mounted copy
-keeps the key. New tenant entries start with `enabled: false` (Tenants › Onboarding a tenant).
+(Converter isolation › Sandbox). What an operator of a 3.0.x multi-tenant deployment changes:
+1. **Image** 3.1.0 for every role. It ships bubblewrap and the seccomp program
+   (`/usr/local/lib/clouddrive/converter-sandbox.bpf`) and requires mgamadeus/ddd 4.3.1 or later (its sandbox root
+   and `/dev` read-only; an older Core keeps the sandbox off). The upgrade order stays Tenants › Rollout.
+2. **Runtime per role:** the web pods (their probe decides the rendition offer) and the `drive_render` consumers get a
+   runtime that runs the sandbox: recommended gVisor (`runtimeClassName: gvisor`, a RuntimeClass with handler `runsc`
+   installed on the nodes; admitted under Pod Security `restricted`; the gVisor facts were checked only in a nested
+   `runsc` on arm64, not in a cluster), or the shipped seccomp profile with an unmasked
+   `/proc` (Pod Security `baseline`; Sandbox › Runtime). `drive_ingest`, `drive_ingest_bulk`, `drive_transfer`, the
+   maintenance loop and the prober keep the default runtime. Without this step nothing changes: renditions stay off
+   with the reason in L1 (`converterSandboxProblem`) and `drive_renditions_problem`, merges keep the conflict.
+3. **Settings:** `officeRenditions.enabled` on to offer renditions (the sandbox is forced, `isolation` is ignored);
+   under gVisor `officeRenditions.maxProcesses` above the pod's own `www-data` processes plus a job's (Sandbox ›
+   Runtime); a tenant entry's `limits.renditionScratchBytes` (else `officeRenditions.sandboxScratchBytes`, 256 MiB)
+   now sizes each of its jobs' tmpfs: count it in the render pods' memory limit.
+4. **Database file:** nothing to mount for `Base/Database.php` any more: the image's file turns `requireActiveScope`
+   on by itself with a tenant file. Drop a copy mounted only for that key; a copy kept for other reasons keeps the key.
+5. **Onboarding:** new tenant entries start with `enabled: false`, get `app:drive:schema:apply --tenant=<id>` (dry run
+   first: it names each block's target database) and `app:drive:store-probe --tenant=<id>`, and are enabled afterwards
+   (Tenants › Onboarding a tenant).
+6. **Check:** L1 `converterSandboxProblem` is `null` on a web pod, `drive_renditions_problem` is 0.
+
+For every deployment: text merges run under an address-space cap of their own (1 GiB) at every isolation level; a
+rendition reads its source only up to the blob's recorded size and refuses a stored object whose size differs
+(`UNAVAILABLE`, tried again later); a scratch reservation checks the pod's room and, apart, the tenant's web budget
+(another tenant's reservations no longer count against it). Single-tenant deployments change nothing unless they
+choose `officeRenditions.isolation: 'sandbox'` (outside the image they then provide the seccomp program or set
+`sandboxSeccompProgramPath` empty).
 
 **3.0.0** (multi-tenant mode; single-tenant deployments keep working unchanged, no data move). The schema step adds
 the partial index `drive_messenger_delivered` on the job table, built CONCURRENTLY on a connection of its own to the
@@ -660,7 +674,8 @@ mount. In production give the pods exactly that, and nothing more:
   `runsc`) or a comparable sandboxed runtime: user namespaces and procfs are the runtime's own, the host kernel's
   attack surface is not reached. Keep `allowPrivilegeEscalation: false`; the sandbox needs no capability, no
   `procMount: Unmasked`, no AppArmor change and no runsc flag beyond the defaults. Under gVisor (runsc
-  release-20261207, platform systrap, default flags; checked in a nested `runsc do` on arm64, not in a cluster) the
+  release-20261207, platform systrap, default flags; checked only in a nested `runsc do` on arm64, neither in a
+  cluster nor on amd64: confirm it on your nodes with L1 `converterSandboxProblem` and the suite) the
   sandbox suite shows: bubblewrap builds its namespaces as the image's `www-data`, the job's network namespace has
   loopback only, a fresh IPC namespace per job (the next job sees no object of the one before), the read-only root
   and `/dev`, the seccomp program in force (SysV shared memory and `memfd_create` answer EPERM, the runtime probe
@@ -748,10 +763,10 @@ per guarantee: CAUGHT or SURVIVED).
   inside); the run is a `DriveConverterRun` with `DriveConverterRun::ISOLATION_LEVEL_SANDBOX` and
   `DriveConverterRun::$standardOutputFilePath`. Merges: `DriveTextMergeService::MERGE_SANDBOX_SCRATCH_BYTES`,
   `DriveTextMergeService::MAX_MERGE_OUTPUT_BYTES`.
-- Outside the sandbox: `DriveConverterIsolationService::buildConverterCommand()` (the runner's command line) refuses the
-  sandbox level, the sandbox setting and multi-tenant mode, so the deprecated
-  `DriveOfficeRenditionsService::createConvertProcess()` cannot start an unsandboxed converter there either (both are
-  removed in the next major).
+- Outside the sandbox: `DriveConverterIsolationService::buildConverterCommand()` (the runner's command line, still
+  used by `runConverter()` for the uid levels) refuses the sandbox level, the sandbox setting and multi-tenant mode, so
+  the deprecated `DriveOfficeRenditionsService::createConvertProcess()` cannot start an unsandboxed converter there
+  either (it is removed in the next major).
 
 **Not enforced:** single-tenant with an empty `sandboxSeccompProgramPath`: no seccomp filter inside the sandbox (the
 container's profile still applies around it); the program refuses SysV IPC and memfd only, every other system call the

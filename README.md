@@ -23,6 +23,12 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
   an active tenant fails closed. Shared consumers with per-tenant shares, a breaker and prober per tenant, one shared
   clamd with outcome-only verdicts. Without the file the service runs single-tenant as before:
   [docs/operations.md](docs/operations.md) › Tenants, [docs/api.md](docs/api.md) › 1.8.
+- **Converter sandbox (3.1.0):** Office renditions (LibreOffice) and text merges (`git merge-file`) run each in a
+  bubblewrap sandbox of their own (no network, read-only root, a tmpfs per job, a seccomp program refusing SysV IPC
+  and memfd), forced in multi-tenant mode; where the pod's runtime cannot run it, nothing converts (fail closed). The
+  web and render pods need gVisor or the shipped seccomp profile with an unmasked `/proc`:
+  [docs/operations.md](docs/operations.md) › Converter isolation › Sandbox; a Kubernetes reference:
+  [docs/examples/kubernetes-multi-tenant.yaml](docs/examples/kubernetes-multi-tenant.yaml).
 - **Moving a 0.9 drive in:** a host that ran the embedded drive (client 0.9) exports it, `app:drive:import-0.9` writes
   it into the empty database in one transaction and `app:drive:import-objects` copies the bucket, sha256-checked:
   [docs/operations.md](docs/operations.md) › Import of a 0.9 drive.
@@ -32,8 +38,8 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 
 ## Requirements
 
-- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 4.1 (the `PLATFORM_*` env names, settings
-  from config only), `mgamadeus/ddd-clouddrive` 1.0 (its entity classes)
+- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 4.3.1 (the `PLATFORM_*` env names, settings
+  from config only, the read-only converter sandbox), `mgamadeus/ddd-clouddrive` 1.0 or 2.0 (its entity classes)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
   superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported
 - an S3-compatible bucket for the service alone (`app:drive:store-probe` checks it)
@@ -84,7 +90,8 @@ else `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`), a job whose lease was taken ove
 not fenced). 2.1.0 changes no table. 3.0.0 adds the partial index `drive_messenger_delivered` and switches the
 consumers **before** web and the maintenance loop (a 2.1.0 consumer refuses the new job `DriveIngestBlobMessage`; a
 kernel of your own routes it to `drive_ingest`); multi-tenant mode runs `app:drive:control-store:apply` first, then
-the apply with `--all-tenants`. [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue, › Tenants.
+the apply with `--all-tenants`. 3.1.0 changes no table: renditions and merges in multi-tenant mode need the sandbox runtime on the web and
+`drive_render` pods, and new tenant entries start disabled. [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue, › Tenants.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and

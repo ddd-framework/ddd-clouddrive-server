@@ -7325,6 +7325,10 @@ components:
           type:
           - integer
           - 'null'
+        scannerProblem:
+          type:
+          - string
+          - 'null'
         ingestBacklog:
           type: integer
         bulkIngestBacklog:
@@ -7335,6 +7339,12 @@ components:
           type:
           - string
           - 'null'
+        converterSandboxProblem:
+          type:
+          - string
+          - 'null'
+          description: Why renditions and text merges are off although renditions are configured on (the converter
+            sandbox cannot run in this process); null otherwise
         staleTransferIds:
           type: array
           items:

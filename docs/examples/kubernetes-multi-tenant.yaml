@@ -13,7 +13,10 @@
 # Runtime of the converter sandbox: clouddrive-web and drive-render run under the gVisor RuntimeClass (Converter
 # isolation › Runtime: web decides the rendition offer with its own probe, drive-render converts). Without gVisor the
 # namespace may still enforce Pod Security `restricted`, but renditions and merges stay off; the commented variant at
-# drive-render needs `baseline` and a node-local seccomp and AppArmor profile.
+# drive-render needs `baseline` and a node-local seccomp and AppArmor profile. The RuntimeClass `gvisor` (handler
+# `runsc`) is the cluster's: install gVisor on the nodes first. The sandbox under gVisor was checked only in a nested
+# `runsc` on arm64, not in a cluster and not on amd64: after the rollout, L1 `converterSandboxProblem` must be null on
+# a web pod. The other roles keep the default runtime.
 #
 # Secrets are files, never env, except the control store's login and APP_SECRET:
 #   platform  fingerprint-key, token-signing-keys, APP_SECRET: generated once in the cluster

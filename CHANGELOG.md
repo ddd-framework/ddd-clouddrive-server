@@ -61,18 +61,21 @@
 
 ### Deprecated
 
-- `DriveConverterIsolationService::buildConverterCommand()` and `DriveOfficeRenditionsService::createConvertProcess()`
-  throw `UNAVAILABLE` for the sandbox and in multi-tenant mode (never an unsandboxed converter there); both are removed
-  in the next major.
+- `DriveOfficeRenditionsService::createConvertProcess()` (deprecated before) and
+  `DriveConverterIsolationService::buildConverterCommand()` throw `UNAVAILABLE` for the sandbox and in multi-tenant
+  mode (never an unsandboxed converter there). `createConvertProcess()` is removed in the next major;
+  `buildConverterCommand()` stays the command line of the uid levels (`runConverter()`).
 
 ### Upgrade
 
 - Multi-tenant deployments that want renditions and merges give the `drive_render` consumers and the web pods a
-  runtime that runs the sandbox: recommended gVisor (or a comparable isolated runtime); otherwise the shipped seccomp
+  runtime that runs the sandbox: recommended gVisor (or a comparable isolated runtime; the gVisor behaviour was checked
+  only in a nested `runsc` on arm64, not in a cluster or on amd64); otherwise the shipped seccomp
   profile with an unmasked `/proc` (Docker: `seccomp=docker/seccomp/converter-sandbox.json`, `systempaths=unconfined`,
   on AppArmor hosts a profile that allows `mount`; Kubernetes: a `Localhost` profile and `procMount: Unmasked`).
   `seccomp=unconfined` / `apparmor=unconfined` only on development machines. Count each job's tmpfs in the pod's
-  memory limit (docs/operations.md › Converter isolation › Sandbox, Rollout › 3.1.0). Without it nothing changes.
+  memory limit (docs/operations.md › Converter isolation › Sandbox, Rollout › 3.1.0: the operator's steps from 3.0.x).
+  The ingest, transfer, maintenance and prober pods keep their runtime. Without it nothing changes.
 - Single-tenant installations with `officeRenditions.isolation: 'sandbox'` outside the image must provide the seccomp
   program at `/usr/local/lib/clouddrive/converter-sandbox.bpf` (build it with `docker/sandbox-seccomp`), point
   `sandboxSeccompProgramPath` to their own, or set it empty (no filter); otherwise renditions and merges answer
