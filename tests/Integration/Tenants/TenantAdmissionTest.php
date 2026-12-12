@@ -193,12 +193,43 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         };
         $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
         $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $alwaysExpiredDriveControlStoreService;
+        // the tenant's own time took nearly the whole deadline at every poll
+        $hookedDriveDoctrineTransport->measuredTenantShareOverride = DriveDoctrineTransport::EXPIRED_ATTACH_TENANT_SHARE;
         $this->runInTenant('tenant-a', fn () => $hookedDriveDoctrineTransport->send(new Envelope(new DriveIngestBlobMessage(987655, 'file.txt'))));
         for ($poll = 1; $poll <= DriveDoctrineTransport::EXPIRED_ATTACHES_FOR_STALL; $poll++) {
             $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time(), 'tenant-a'));
             $this->assertSame([], [...$hookedDriveDoctrineTransport->get()], 'released unrun');
             $this->assertSame($poll === DriveDoctrineTransport::EXPIRED_ATTACHES_FOR_STALL ? 1 : 0, $this->findBreakerFailureCount('tenant-a'), 'counted once, at the third in a row');
         }
+    }
+
+    public function testExpiredAttachesTheTenantsTimeDidNotCauseAreNoStall(): void
+    {
+        // review finding: every third expired attach was a stall, also when the store's delays used up the admission
+        $this->writeFreshHeartbeats(3);
+        $alwaysExpiredDriveControlStoreService = new class () extends DriveControlStoreService {
+            public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, ?string $originUuid, int $handleDeadlineSeconds, bool $isFetchAttach = false, ?string $admissionId = null): string
+            {
+                return self::ATTACH_RESULT_ADMISSION_EXPIRED;
+            }
+        };
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $alwaysExpiredDriveControlStoreService;
+        $this->runInTenant('tenant-a', fn () => $hookedDriveDoctrineTransport->send(new Envelope(new DriveIngestBlobMessage(987656, 'file.txt'))));
+        // the tenant answered quickly; the platform's time expired the admission
+        $hookedDriveDoctrineTransport->measuredTenantShareOverride = 0.5;
+        for ($poll = 1; $poll <= 2 * DriveDoctrineTransport::EXPIRED_ATTACHES_FOR_STALL; $poll++) {
+            $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time(), 'tenant-a'));
+            $this->assertSame([], [...$hookedDriveDoctrineTransport->get()], 'released unrun');
+        }
+        $this->assertSame(0, $this->findBreakerFailureCount('tenant-a'), 'repetition alone is no stall');
+        // two expiries the tenant caused, one the platform caused, two more: the platform's expiry ended the row
+        foreach ([DriveDoctrineTransport::EXPIRED_ATTACH_TENANT_SHARE, DriveDoctrineTransport::EXPIRED_ATTACH_TENANT_SHARE, 0.5, DriveDoctrineTransport::EXPIRED_ATTACH_TENANT_SHARE, DriveDoctrineTransport::EXPIRED_ATTACH_TENANT_SHARE] as $tenantShare) {
+            $hookedDriveDoctrineTransport->measuredTenantShareOverride = $tenantShare;
+            $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time(), 'tenant-a'));
+            $this->assertSame([], [...$hookedDriveDoctrineTransport->get()]);
+        }
+        $this->assertSame(0, $this->findBreakerFailureCount('tenant-a'), 'no three in a row');
     }
 
     protected function insertLiveLease(string $tenantId, string $messageId): string

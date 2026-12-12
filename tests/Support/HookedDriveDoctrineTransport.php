@@ -11,6 +11,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransport;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
 use Symfony\Component\Messenger\Envelope;
 
 /**
@@ -33,6 +34,17 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
     public float $secondsPerClockReading = 0.0;
 
     protected float $clockOffsetSeconds = 0.0;
+
+    /** The tenant's share of the fetch deadline its admissions report as measured (null: measured) */
+    public ?float $measuredTenantShareOverride = null;
+
+    protected function findMeasuredTenantSecondsOfAdmission(DriveTenantAdmission $driveTenantAdmission): float
+    {
+        if ($this->measuredTenantShareOverride !== null) {
+            return $this->measuredTenantShareOverride * $this->getDriveQueueSettings()->fetchDeadlineSeconds;
+        }
+        return parent::findMeasuredTenantSecondsOfAdmission($driveTenantAdmission);
+    }
 
     protected function findNowSeconds(): float
     {

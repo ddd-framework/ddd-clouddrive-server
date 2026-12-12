@@ -69,8 +69,17 @@ use Throwable;
 #[Exclude]
 class DriveDoctrineTransport extends DoctrineTransport
 {
-    /** Fetches of a tenant in a row whose admission expired before the attach, counted as one stall of it */
+    /**
+     * Fetches of a tenant in a row whose admission expired before the attach after the tenant used most of the fetch
+     * deadline ({@see EXPIRED_ATTACH_TENANT_SHARE}), counted as one stall of it
+     */
     public const int EXPIRED_ATTACHES_FOR_STALL = 3;
+
+    /**
+     * The share of the fetch deadline the tenant's own time must have taken for an expired attach to count towards
+     * {@see EXPIRED_ATTACHES_FOR_STALL}: an expiry the platform's time mostly caused is no evidence against the tenant
+     */
+    public const float EXPIRED_ATTACH_TENANT_SHARE = 0.9;
 
     /** The admission whose tenant time is measured now, the seconds measured, the start of the open tenant span */
     protected ?string $measuredAdmissionId = null;
@@ -296,10 +305,12 @@ class DriveDoctrineTransport extends DoctrineTransport
     }
 
     /**
-     * A fetch of the tenant whose admission expired before the attach: the {@see EXPIRED_ATTACHES_FOR_STALL}th in a row
-     * (tenant time just under the deadline plus the store's time, every poll) is a stall of the tenant, counted once
-     * for its admission ({@see DriveControlStoreService::closeTenantAdmissionAsStall()}); a run of the tenant ends the
-     * row. A failure to count it is logged.
+     * A fetch of the tenant whose admission expired before the attach. Repetition alone is no evidence: it counts only
+     * when the tenant's own measured time took {@see EXPIRED_ATTACH_TENANT_SHARE} of the fetch deadline (tenant time
+     * just under the deadline plus the store's time, every poll), and the {@see EXPIRED_ATTACHES_FOR_STALL}th such
+     * fetch in a row is a stall of the tenant, counted once for its admission
+     * ({@see DriveControlStoreService::closeTenantAdmissionAsStall()}). An expiry the platform's time caused, or a run
+     * of the tenant, ends the row. A failure to count it is logged.
      */
     protected function countExpiredAttach(?DriveTenantAdmission $driveTenantAdmission): void
     {
@@ -307,6 +318,10 @@ class DriveDoctrineTransport extends DoctrineTransport
             return;
         }
         $tenantId = $driveTenantAdmission->tenantId;
+        if ($this->findMeasuredTenantSecondsOfAdmission($driveTenantAdmission) < self::EXPIRED_ATTACH_TENANT_SHARE * $this->getDriveQueueSettings()->fetchDeadlineSeconds) {
+            unset($this->expiredAttachCountsByTenantId[$tenantId]);
+            return;
+        }
         $this->expiredAttachCountsByTenantId[$tenantId] = ($this->expiredAttachCountsByTenantId[$tenantId] ?? 0) + 1;
         if ($this->expiredAttachCountsByTenantId[$tenantId] < self::EXPIRED_ATTACHES_FOR_STALL) {
             return;
@@ -317,6 +332,18 @@ class DriveDoctrineTransport extends DoctrineTransport
         } catch (Throwable $throwable) {
             $this->logControlFailure('counting the expired fetches of tenant ' . $tenantId . ' as a stall', $throwable);
         }
+    }
+
+    /**
+     * The tenant time measured for an admission so far (its open tenant span included); 0 for an admission not measured
+     */
+    protected function findMeasuredTenantSecondsOfAdmission(DriveTenantAdmission $driveTenantAdmission): float
+    {
+        if ($this->measuredAdmissionId !== $driveTenantAdmission->admissionId) {
+            return 0.0;
+        }
+        $openSpanSeconds = $this->tenantSpanStartedAt === null ? 0.0 : max(0.0, $this->findNowSeconds() - $this->tenantSpanStartedAt);
+        return $this->measuredTenantSeconds + $openSpanSeconds;
     }
 
     /** The clock of the tenant-time measure (seconds, fractions) */
