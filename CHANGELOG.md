@@ -43,7 +43,8 @@ docs/api.md › 1.8.
 - feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
   `limits.maxFileBytes`, scratch reserved before it is written; every local copy reads at most the reserved bytes
   (a store without ranged reads, `StreamingObjectStorage`, is refused for copies and import sources).
-- feat(tenants): one shared clamd: every scan runs in an ingest consumer (D3 and K11 queue it and answer `PENDING`,
+- feat(tenants): one shared clamd: every scan runs in an ingest consumer (D3 and K11 queue it and answer `PENDING`;
+  K11, F5 and F7 with `scanWaitSeconds` commit the job first and wait for it, at most 10 s, answering the state reached;
   D3 with `isQueued`, answering the blob's state now, never a `PENDING` it does not have), a tenant sees only the
   outcome; the scanner's words go to the platform log.
 - fix(scans): a blob without a version whose scan failed (`SCAN_FAILED`, an EXTERNAL space's blob of K9-K11) is
@@ -75,9 +76,6 @@ docs/api.md › 1.8.
   per-job sandbox not wired yet). Single-tenant unchanged.
 - The tenant file is accepted as JSON or YAML (data only).
 - `limits.webScratchBytes` is accepted and read by nothing yet: no web path writes a tenant's bytes to scratch.
-- `scanWaitSeconds` (K11, upload completion) is not waited for in multi-tenant mode: the scan job is sent with the
-  call's transaction, so the consumer sees it only after the answer; the call answers the state reached (`PENDING`,
-  `SCAN_FAILED` while a failed scan is queued again) and the caller reads the blob or version again.
 - The breaker state lives in the control store (not in a cache); a cache only mirrors it. While the control store
   cannot be read, a pod serves on the last state it read for at most `settings.tenants.breakerStaleServingSeconds`
   (default 300 s), then fails closed (every breaker open).

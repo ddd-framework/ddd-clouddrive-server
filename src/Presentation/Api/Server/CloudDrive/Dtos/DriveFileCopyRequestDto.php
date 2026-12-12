@@ -41,6 +41,10 @@ class DriveFileCopyRequestDto extends RequestDto
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?array $fileWrite = null;
 
+    /**
+     * @var int|null Above 0: the scan runs inside the call; multi-tenant the call waits for its scan job, at most 10 s,
+     * and shows the state reached
+     */
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?int $scanWaitSeconds = null;
 }

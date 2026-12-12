@@ -173,7 +173,7 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
     }
 
     /** @return array<string, mixed> the node of a file the tenant's SYSTEM caller uploaded */
-    public function uploadFileAs(string $tenantId, int $driveSpaceId, string $name, string $content): array
+    public function uploadFileAs(string $tenantId, int $driveSpaceId, string $name, string $content, ?int $scanWaitSeconds = null): array
     {
         $claims = static::systemClaims();
         $reservation = $this->callAs($tenantId, 'POST', '/api/drive/spaces/' . $driveSpaceId . '/uploads', [
@@ -187,7 +187,7 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
             $put = $this->callBytesAs($tenantId, 'PUT', '/drive-content/uploads/content', $content, ['X-Drive-Token' => (string)$reservationData['uploadToken'], 'Content-Type' => 'application/octet-stream']);
             $this->assertSame(200, $put->getStatusCode(), (string)$put->getContent());
         }
-        $complete = $this->callAs($tenantId, 'POST', '/api/drive/uploads/' . (int)$reservationData['driveBlobId'] . '/complete', ['name' => $name], $claims, 'complete-' . $tenantId . '-' . $name);
+        $complete = $this->callAs($tenantId, 'POST', '/api/drive/uploads/' . (int)$reservationData['driveBlobId'] . '/complete', ['name' => $name, ...($scanWaitSeconds !== null ? ['scanWaitSeconds' => $scanWaitSeconds] : [])], $claims, 'complete-' . $tenantId . '-' . $name);
         $this->assertSame(200, $complete->getStatusCode(), (string)$complete->getContent());
         return static::json($complete);
     }
@@ -210,6 +210,22 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
      */
     public function runConsole(array $arguments, int $timeoutSeconds = 120): Process
     {
+        $process = $this->createConsoleProcess($arguments, $timeoutSeconds);
+        $process->run();
+        return $process;
+    }
+
+    /** A consumer started in the background (the caller waits for it) */
+    public function startConsumer(string $queueName, int $limit, int $timeLimitSeconds = 20): Process
+    {
+        $process = $this->createConsoleProcess(['messenger:consume', $queueName, '--limit=' . $limit, '--time-limit=' . $timeLimitSeconds, '--no-ansi', '-vv'], $timeLimitSeconds + 60);
+        $process->start();
+        return $process;
+    }
+
+    /** @param string[] $arguments */
+    protected function createConsoleProcess(array $arguments, int $timeoutSeconds): Process
+    {
         $environment = ['APP_STAGE' => self::STAGE];
         foreach ($_ENV as $variableName => $value) {
             if (is_string($value)) {
@@ -219,9 +235,7 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
         foreach (DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES as $refusedVariableName) {
             $environment[$refusedVariableName] = false;
         }
-        $process = new Process([PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', ...$arguments], null, $environment, null, $timeoutSeconds);
-        $process->run();
-        return $process;
+        return new Process([PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', ...$arguments], null, $environment, null, $timeoutSeconds);
     }
 
     /** Runs a closure inside a tenant (its database, store and keys) and leaves it */

@@ -45,6 +45,7 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\ObjectStorage\ObjectStorage;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageUploadedPart;
+use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineEntityRegistry;
 use DDD\Infrastructure\ObjectStorage\StreamingObjectStorage;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Infrastructure\Services\DDDService;
@@ -79,6 +80,11 @@ class DriveBlobsService extends EntitiesService
 
     /** @var int The chunks a blob above the scan limit is hashed in, straight from the store (never a local copy) */
     public const int STREAMED_HASH_CHUNK_BYTES = 8 * 1024 * 1024;
+
+    /** The longest wait of K11's `scanWaitSeconds` in multi-tenant mode (§3.3.17) */
+    public const int MAX_SCAN_WAIT_SECONDS = 10;
+
+    public const int SCAN_WAIT_POLL_MICROSECONDS = 200000;
 
     /** @var int The first bytes the type rules read of a blob that is not fetched whole */
     public const int CONTENT_HEAD_BYTES = 65536;
@@ -1415,6 +1421,45 @@ class DriveBlobsService extends EntitiesService
             throw $throwable;
         }
         return true;
+    }
+
+    /**
+     * Multi-tenant K11, F5 and F7 with `scanWaitSeconds`: waits until the blob's ingest job settled it (a state other than PENDING
+     * and SCAN_FAILED, or its job handled since the last dispatch) or `$waitSeconds` (at most
+     * {@see MAX_SCAN_WAIT_SECONDS}) passed, polling the blob's row; the dispatch must be committed before
+     * ({@see DriveOperationsService::commitCurrentOperationWork()}). The wait holds the call's gateway slot, so it counts
+     * against the tenant's web share. Answers the blob as it is then, null when it is gone.
+     */
+    public function waitForIngestOfBlob(int $driveBlobId, int $waitSeconds): ?DriveBlob
+    {
+        $waitEndsAt = microtime(true) + max(0, min($waitSeconds, self::MAX_SCAN_WAIT_SECONDS));
+        while (!$this->isIngestOfBlobSettled($driveBlobId) && microtime(true) < $waitEndsAt) {
+            usleep(self::SCAN_WAIT_POLL_MICROSECONDS);
+        }
+        DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveBlob::class, $driveBlobId);
+        $driveBlob = $this->find($driveBlobId, false);
+        return $driveBlob instanceof DriveBlob ? $driveBlob : null;
+    }
+
+    /** Whether the blob's ingest has settled: neither PENDING nor SCAN_FAILED, or its job handled since the last dispatch */
+    protected function isIngestOfBlobSettled(int $driveBlobId): bool
+    {
+        $repoClass = $this->getEntitySetRepoClassInstance();
+        $alias = $repoClass::getBaseModelAlias();
+        $rows = $repoClass::createQueryBuilder()
+            ->select("{$alias}.state AS state", "{$alias}.ingestHandledAt AS ingestHandledAt", "{$alias}.ingestDispatchedAt AS ingestDispatchedAt")
+            ->from(DBDriveBlob::BASE_ORM_MODEL, $alias)
+            ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
+            ->getQuery()->getArrayResult();
+        if ($rows === []) {
+            return true;
+        }
+        $row = $rows[0];
+        if (!in_array($row['state'], [DriveBlob::STATE_PENDING, DriveBlob::STATE_SCAN_FAILED], true)) {
+            return true;
+        }
+        // every dispatch clears the handled stamp: a stamp at all is the completion of the last dispatch's job
+        return $row['ingestHandledAt'] !== null && ($row['ingestDispatchedAt'] === null || $row['ingestHandledAt'] >= $row['ingestDispatchedAt']);
     }
 
     /**

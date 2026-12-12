@@ -6243,7 +6243,7 @@ components:
           type:
           - number
           - 'null'
-          description: Wait up to this long for the scan before answering
+          description: Wait up to this long for the scan before answering (multi-tenant for its scan job, at most 10 s; the answer shows the state reached)
       required:
       - name
     DriveVersionsBulkRequestDto:
@@ -6679,6 +6679,7 @@ components:
           type:
           - number
           - 'null'
+          description: Wait up to this long for the scan before answering (multi-tenant for its scan job, at most 10 s; the answer shows the state reached)
     DriveBlobDeliveryRequestDto:
       type: object
       description: A delivery of a blob the host checked at the provider
@@ -6821,6 +6822,7 @@ components:
           type:
           - number
           - 'null'
+          description: Wait up to this long for the scan before answering (multi-tenant for its scan job, at most 10 s; the answer shows the state reached)
       required:
       - sourceDriveNodeId
       - name

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Domain\CloudDrive\Services\Server\DriveOperationsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
@@ -140,13 +142,23 @@ class DriveSystemBlobsController extends DriveServiceController
         $driveBlob = $driveBlobsService->completeUpload($driveBlob);
         $fileName = $requestDto->fileName !== null && trim($requestDto->fileName) !== '' ? trim($requestDto->fileName) : null;
         if (DriveTenantContextService::instance()->isMultiTenantMode()) {
-            // multi-tenant: the scan runs in an ingest consumer of the tenant (§3.3.17): queued with this call's
-            // transaction, answered in the state reached (PENDING, or SCAN_FAILED while its scan is queued again;
-            // scanWaitSeconds is not waited for; read the blob with K10). Sent once while one waits.
-            if (in_array($driveBlob->state, [DriveBlob::STATE_PENDING, DriveBlob::STATE_SCAN_FAILED], true)) {
-                $driveBlobsService->dispatchIngestOfBlobWithoutVersion((int)$driveBlob->id, $fileName);
+            // multi-tenant: the scan runs in an ingest consumer of the tenant (§3.3.17), sent once while one waits.
+            // With scanWaitSeconds the dispatch is committed first (the consumer sees the job only then), then the
+            // call waits up to min(scanWaitSeconds, 10 s) for the job, holding its gateway slot (the tenant's web
+            // share); the answer is the state reached (PENDING, or SCAN_FAILED while its scan is queued again)
+            if (!in_array($driveBlob->state, [DriveBlob::STATE_PENDING, DriveBlob::STATE_SCAN_FAILED], true)) {
+                return DriveServerResponses::buildBlobResponse($driveBlob);
             }
-            return DriveServerResponses::buildBlobResponse($driveBlob);
+            $driveBlobsService->dispatchIngestOfBlobWithoutVersion((int)$driveBlob->id, $fileName);
+            $scanWaitSeconds = min(max(0, (int)$requestDto->scanWaitSeconds), DriveBlobsService::MAX_SCAN_WAIT_SECONDS);
+            if ($scanWaitSeconds === 0) {
+                return DriveServerResponses::buildBlobResponse($driveBlob);
+            }
+            /** @var DriveOperationsService $driveOperationsService */
+            $driveOperationsService = DDDService::instance()->getService(DriveOperationsService::class);
+            $driveOperationsService->commitCurrentOperationWork();
+            $waitedBlob = $driveBlobsService->waitForIngestOfBlob((int)$driveBlob->id, $scanWaitSeconds);
+            return DriveServerResponses::buildBlobResponse($waitedBlob ?? $driveBlob);
         }
         $driveTypePolicy = $driveTypePoliciesService->buildTypePolicyForSpace($driveSpace, $driveSpacesService->getCurrentAudience());
         $ingestedBlob = $driveBlobsService->ingestBlob($driveBlob, true, $driveTypePolicy, $fileName);

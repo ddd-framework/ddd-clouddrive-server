@@ -4,6 +4,13 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersions;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersion;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNode;
+use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineEntityRegistry;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveOperationsService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
@@ -79,7 +86,8 @@ class DriveUploadsController extends DriveServiceController
 
     /**
      * F5: completes an upload into a file: a new file or a new version on top of `expectedLatestVersionId`; a newer
-     * version meanwhile is 200 with `isConflict`. `scanWaitSeconds` > 0 runs the scan inside the call.
+     * version meanwhile is 200 with `isConflict`. `scanWaitSeconds` > 0 runs the scan inside the call (multi-tenant: waits
+     * for its job, at most 10 s, {@see waitForScanOfWrittenFile()}).
      */
     #[Post('/uploads/{driveBlobId}/complete')]
     #[Summary('DriveUpload Completion')]
@@ -100,6 +108,7 @@ class DriveUploadsController extends DriveServiceController
             DriveFileWriteFields::fromRequestArray($requestDto->fileWrite),
             static::parseExpiry($requestDto->expiresAt)
         );
+        static::waitForScanOfWrittenFile($driveFileWriteResult, (int)$driveBlob->id, $requestDto->scanWaitSeconds, $driveBlobsService);
         return static::buildWriteResponse($driveFileWriteResult);
     }
 
@@ -177,6 +186,7 @@ class DriveUploadsController extends DriveServiceController
             null,
             true
         );
+        static::waitForScanOfWrittenFile($driveFileWriteResult, (int)$copiedBlob->id, $requestDto->scanWaitSeconds, $driveBlobsService);
         return static::buildWriteResponse($driveFileWriteResult);
     }
 
@@ -272,6 +282,37 @@ class DriveUploadsController extends DriveServiceController
      *
      * @throws BadRequestException
      */
+    /**
+     * Multi-tenant with `scanWaitSeconds` (F5, F7): the scan runs in an ingest consumer, so the write is committed
+     * first, then the call waits up to min(scanWaitSeconds, {@see DriveBlobsService::MAX_SCAN_WAIT_SECONDS}) for the
+     * job ({@see DriveBlobsService::waitForIngestOfBlob()}), holding its gateway slot (the tenant's web share), and the
+     * written file is read again: the answer shows the state reached. Single-tenant the scan already ran in the call.
+     */
+    public static function waitForScanOfWrittenFile(DriveFileWriteResult $driveFileWriteResult, int $driveBlobId, ?int $scanWaitSeconds, DriveBlobsService $driveBlobsService): void
+    {
+        $waitSeconds = min(max(0, (int)$scanWaitSeconds), DriveBlobsService::MAX_SCAN_WAIT_SECONDS);
+        if ($waitSeconds === 0 || $driveFileWriteResult->driveNode === null || !DriveTenantContextService::instance()->isMultiTenantMode()) {
+            return;
+        }
+        /** @var DriveOperationsService $driveOperationsService */
+        $driveOperationsService = DDDService::instance()->getService(DriveOperationsService::class);
+        $driveOperationsService->commitCurrentOperationWork();
+        $driveBlobsService->waitForIngestOfBlob($driveBlobId, $waitSeconds);
+        $driveNodeId = (int)$driveFileWriteResult->driveNode->id;
+        $doctrineEntityRegistry = DoctrineEntityRegistry::getInstance();
+        $doctrineEntityRegistry->forgetEntity(DBDriveNode::class, $driveNodeId);
+        if ($driveFileWriteResult->driveFileVersion !== null) {
+            $doctrineEntityRegistry->forgetEntity(DBDriveFileVersion::class, (int)$driveFileWriteResult->driveFileVersion->id);
+        }
+        $doctrineEntityRegistry->forgetSetsOfRepoClass(DBDriveFileVersions::class);
+        /** @var DriveNodesService $driveNodesService */
+        $driveNodesService = DDDService::instance()->getService(DriveNodesService::class);
+        $reloadedNode = $driveNodesService->find($driveNodeId, false);
+        if ($reloadedNode instanceof DriveNode) {
+            $driveFileWriteResult->driveNode = $reloadedNode;
+        }
+    }
+
     public static function buildWriteResponse(DriveFileWriteResult $driveFileWriteResult): DriveNodeGetResponseDto
     {
         if ($driveFileWriteResult->driveNode === null) {

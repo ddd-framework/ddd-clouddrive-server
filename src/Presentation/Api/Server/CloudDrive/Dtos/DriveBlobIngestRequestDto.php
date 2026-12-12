@@ -17,7 +17,10 @@ class DriveBlobIngestRequestDto extends RequestDto
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?string $fileName = null;
 
-    /** @var int|null The ingest runs inside the call; kept for the API (the call waits for it anyway) */
+    /**
+     * @var int|null Single-tenant the ingest runs inside the call (the call waits anyway). Multi-tenant: how long the
+     * call waits for its ingest job, at most 10 s; 0 or none answers at once
+     */
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?int $scanWaitSeconds = null;
 }

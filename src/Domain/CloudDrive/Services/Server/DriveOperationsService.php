@@ -114,6 +114,27 @@ class DriveOperationsService extends EntitiesService implements WorkerStateReset
         $this->currentLeaseExtendedAt = null;
     }
 
+    /**
+     * Commits the work of the request's running operation now, before the answer (a call that waits for what another
+     * process does with it: K11 with `scanWaitSeconds` waits for its ingest job, which the consumer sees only once
+     * committed), and runs the work queued for after the commit. The operation's result is then stored in a statement
+     * of its own when the answer is built; a retry before that finds the work done and answers the same (the work is
+     * idempotent: one waiting job per blob). Without a running operation nothing happens.
+     */
+    public function commitCurrentOperationWork(): void
+    {
+        if ($this->currentOperation === null) {
+            return;
+        }
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        while ($connection->isTransactionActive()) {
+            $connection->commit();
+        }
+        /** @var DriveAfterCommitService $driveAfterCommitService */
+        $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
+        $driveAfterCommitService->runPending();
+    }
+
     public function endCurrentOperation(): void
     {
         $this->currentOperation = null;

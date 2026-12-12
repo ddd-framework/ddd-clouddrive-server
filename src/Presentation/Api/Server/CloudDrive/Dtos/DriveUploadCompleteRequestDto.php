@@ -25,7 +25,10 @@ class DriveUploadCompleteRequestDto extends ClientDriveUploadCompleteRequestDto
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?string $expiresAt = null;
 
-    /** @var int|null Above 0: the scan runs inside the call (at most 60 s) and the answer shows the released file */
+    /**
+     * @var int|null Above 0: the scan runs inside the call (at most 60 s) and the answer shows the released file;
+     * multi-tenant the call waits for its scan job, at most 10 s, and shows the state reached
+     */
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?int $scanWaitSeconds = null;
 }

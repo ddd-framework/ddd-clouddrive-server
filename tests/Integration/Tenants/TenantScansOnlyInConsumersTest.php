@@ -170,6 +170,52 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
         $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', $driveBlobId));
     }
 
+    public function testK11WaitsUpToScanWaitSecondsForItsCommittedJob(): void
+    {
+        // K11 with scanWaitSeconds: the dispatch is committed first, the call waits for the consumer's scan
+        $driveBlobId = $this->reserveAndUploadExternalBlob('external:drive:4', 'k9-4', 'wait.txt', 'wai');
+        $consumerProcess = $this->startConsumer('drive_ingest', 1, 30);
+        try {
+            $waited = $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'wait.txt', 'scanWaitSeconds' => 10], static::systemClaims(), 'k11-wait');
+        } finally {
+            $consumerProcess->wait();
+        }
+        $this->assertSame(200, $waited->getStatusCode(), (string)$waited->getContent());
+        $this->assertSame(DriveBlob::STATE_RELEASED, static::json($waited)['driveBlob']['state'], 'the state the job reached within the wait');
+
+        // nobody consumes: the wait ends at min(scanWaitSeconds, 10 s) with the state reached
+        $waitingBlobId = $this->reserveAndUploadExternalBlob('external:drive:5', 'k9-5', 'nobody.txt', 'nob');
+        $startedAt = microtime(true);
+        $unconsumed = $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $waitingBlobId . '/ingest', ['fileName' => 'nobody.txt', 'scanWaitSeconds' => 60], static::systemClaims(), 'k11-nobody');
+        $waitedSeconds = microtime(true) - $startedAt;
+        $this->assertSame(DriveBlob::STATE_PENDING, static::json($unconsumed)['driveBlob']['state']);
+        $this->assertGreaterThanOrEqual(DriveBlobsService::MAX_SCAN_WAIT_SECONDS - 1, $waitedSeconds, 'it waited');
+        $this->assertLessThan(DriveBlobsService::MAX_SCAN_WAIT_SECONDS + 5, $waitedSeconds, 'never past 10 s');
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'the job is committed and waits');
+    }
+
+    public function testAnUploadCompletionWaitsUpToScanWaitSecondsForItsCommittedJob(): void
+    {
+        $driveSpace = $this->createSpaceAs('tenant-a', 'space-scan-wait');
+        $consumerProcess = $this->startConsumer('drive_ingest', 1, 30);
+        try {
+            $completed = $this->uploadFileAs('tenant-a', (int)$driveSpace['id'], 'waited.txt', 'waited', 10);
+        } finally {
+            $consumerProcess->wait();
+        }
+        $this->assertNotNull($completed['driveNode']['latestVersionId'] ?? null);
+        $this->assertSame($completed['driveNode']['latestVersionId'], $completed['driveNode']['currentVersionId'] ?? null, 'the answer shows the version released by the consumer within the wait');
+    }
+
+    protected function reserveAndUploadExternalBlob(string $spaceKey, string $reservationKey, string $fileName, string $content): int
+    {
+        $external = $this->callAs('tenant-a', 'PUT', '/api/drive/system/spaces/keys/' . rawurlencode($spaceKey), ['spaceKind' => 'externalDrive', 'audience' => 'INTERNAL', 'title' => 'External', 'scopeKeys' => []], static::systemClaims(), 'create-' . $reservationKey);
+        $externalSpaceId = (int)static::json($external)['driveSpace']['id'];
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/system/spaces/' . $externalSpaceId . '/blobs', ['sizeBytes' => strlen($content), 'contentType' => 'text/plain', 'fileName' => $fileName], static::systemClaims(), $reservationKey))['reservation'];
+        $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', $content, ['X-Drive-Token' => (string)$reservation['uploadToken']]);
+        return (int)$reservation['driveBlobId'];
+    }
+
     public function testAVersionlessIngestThatFailsOnTheWayLeavesTheBlobToTheMaintenance(): void
     {
         // review finding: a read cut short (or a scratch write) was swallowed and stamped handled: PENDING, no job
