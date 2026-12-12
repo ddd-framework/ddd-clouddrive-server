@@ -24,6 +24,7 @@ use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotRe
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotRecords;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionTenantShares;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -141,20 +142,27 @@ class DriveTenantRequestPathTest extends TestCase
         $driveTenantContextService->buildCacheKey('clouddrive.nodes.5');
     }
 
-    public function testMultiTenantModeRefusesSingleTenantEnvironmentValues(): void
+    /** @return array<string, string[]> */
+    public static function provideSingleTenantDatabaseVariables(): array
+    {
+        return ['host' => ['PLATFORM_DB_DEFAULT_HOST'], 'direct host' => ['PLATFORM_DB_DEFAULT_DIRECT_HOST']];
+    }
+
+    #[DataProvider('provideSingleTenantDatabaseVariables')]
+    public function testMultiTenantModeRefusesSingleTenantEnvironmentValues(string $variableName): void
     {
         $this->tenantFileFixture->addTenant('tenant-a');
         $this->tenantFileFixture->installMultiTenantProcess();
-        putenv('PLATFORM_DB_DEFAULT_HOST=127.0.0.1');
+        putenv($variableName . '=127.0.0.1');
         try {
             $this->tenantFileFixture->entriesById['tenant-a']['limits'] = ['maxFileBytes' => 1000];
             $this->tenantFileFixture->install();
             $driveTenantContextService = DriveTenantContextService::instance();
-            $this->assertStringContainsString('PLATFORM_DB_DEFAULT_HOST', (string)$driveTenantContextService->findMultiTenantConfigurationError());
+            $this->assertStringContainsString($variableName, (string)$driveTenantContextService->findMultiTenantConfigurationError());
             $this->expectException(DriveTenantIsolationException::class);
             $driveTenantContextService->enterTenant($driveTenantContextService->getRegistry()->findServedTenant('tenant-a'));
         } finally {
-            putenv('PLATFORM_DB_DEFAULT_HOST');
+            putenv($variableName);
         }
     }
 
