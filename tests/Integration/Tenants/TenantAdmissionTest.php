@@ -63,9 +63,12 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
 
     protected function tearDown(): void
     {
-        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.heartbeats WHERE queue = ?', ['drive_ingest']);
-        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_admissions');
-        $this->controlConnection->close();
+        // a test skipped in setUp (no S3 store in this run) never opened the control connection
+        if (isset($this->controlConnection)) {
+            $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.heartbeats WHERE queue = ?', ['drive_ingest']);
+            $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_admissions');
+            $this->controlConnection->close();
+        }
         parent::tearDown();
     }
 
