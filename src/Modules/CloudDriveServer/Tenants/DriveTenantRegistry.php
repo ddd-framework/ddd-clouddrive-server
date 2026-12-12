@@ -59,12 +59,14 @@ class DriveTenantRegistry
                 }
             }
         }
+        $tenantMatch = $match;
         foreach ($this->platform->credentialHashes as $platformCredentialHash) {
             if (hash_equals($platformCredentialHash, $credentialHash)) {
                 $match = new DriveTenantCredentialMatch(null, null, self::CREDENTIAL_KIND_PLATFORM, true);
             }
         }
-        return $match;
+        // a hash that is a tenant's and the platform's authenticates nobody (the loader removes it; checked again here)
+        return $tenantMatch !== null && $match?->isPlatform ? null : $match;
     }
 
     /** The context key of a host of a tenant (base64 of the raw Ed25519 key); null when unknown */

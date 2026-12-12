@@ -169,7 +169,7 @@ class DriveTenantRegistryLoader
             }
             $driveTenants->add($tenantOrSkippedEntry);
         }
-        static::applyCrossEntryRules($driveTenants, $driveTenantSkippedEntries, $driveTenantPlatform);
+        $driveTenantPlatform = static::applyCrossEntryRules($driveTenants, $driveTenantSkippedEntries, $driveTenantPlatform);
         $generationSource = '';
         foreach ($driveTenants->getElements() as $driveTenant) {
             $generationSource .= $driveTenant->id . '=' . $driveTenant->generation . ';';
@@ -408,8 +408,11 @@ class DriveTenantRegistryLoader
         );
     }
 
-    /** Conflicts between entries (class docblock › Across entries), in file order */
-    protected static function applyCrossEntryRules(DriveTenants $driveTenants, DriveTenantSkippedEntries $driveTenantSkippedEntries, DriveTenantPlatform $driveTenantPlatform): void
+    /**
+     * Conflicts between entries (class docblock › Across entries), in file order. Answers the platform without the
+     * credential hashes that are also a tenant's (a conflicting hash authenticates nobody).
+     */
+    protected static function applyCrossEntryRules(DriveTenants $driveTenants, DriveTenantSkippedEntries $driveTenantSkippedEntries, DriveTenantPlatform $driveTenantPlatform): DriveTenantPlatform
     {
         $skip = static function (DriveTenant $driveTenant, string $reason, string $detail = '') use ($driveTenants, $driveTenantSkippedEntries): void {
             $driveTenants->remove($driveTenant->id);
@@ -448,6 +451,7 @@ class DriveTenantRegistryLoader
             $countsByHash[$platformCredentialHash] = ($countsByHash[$platformCredentialHash] ?? 0) + 1;
         }
         $conflictingHashes = array_keys(array_filter($countsByHash, static fn (int $count): bool => $count > 1));
+        $driveTenantPlatform = $driveTenantPlatform->withoutCredentialHashes($conflictingHashes);
         foreach ($driveTenants->getElements() as $driveTenant) {
             $driveTenantHosts = new DriveTenantHosts();
             foreach ($driveTenant->hosts->getElements() as $driveTenantHost) {
@@ -488,6 +492,7 @@ class DriveTenantRegistryLoader
                 $reservedSumsByPool[$driveTenantShare->pool] = ($reservedSumsByPool[$driveTenantShare->pool] ?? 0) + $driveTenantShare->reserved;
             }
         }
+        return $driveTenantPlatform;
     }
 
     protected static function isFingerprint(mixed $value): bool

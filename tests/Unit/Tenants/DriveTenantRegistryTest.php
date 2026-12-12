@@ -97,6 +97,19 @@ class DriveTenantRegistryTest extends TestCase
         $this->assertSame('tenant-b', $registry->resolveCredential($this->tenantFileFixture->credentialsById['tenant-b'])?->tenantId);
     }
 
+    public function testCredentialOfATenantAndThePlatformAuthenticatesNobody(): void
+    {
+        // review finding: a tenant hash copied into the platform credentials resolved as PLATFORM
+        $credentialA = $this->tenantFileFixture->addTenant('tenant-a');
+        $platformCredential = 'platform-' . bin2hex(random_bytes(12));
+        $this->tenantFileFixture->platform['credentials'] = [['sha256' => hash('sha256', $credentialA)], ['sha256' => hash('sha256', $platformCredential)]];
+        $registry = DriveTenantRegistryLoader::loadFromContent($this->tenantFileFixture->buildFileContent());
+
+        $this->assertNull($registry->resolveCredential($credentialA));
+        $this->assertNotContains(hash('sha256', $credentialA), $registry->platform->credentialHashes);
+        $this->assertTrue($registry->resolveCredential($platformCredential)?->isPlatform);
+    }
+
     public function testDuplicateHostIdLeavesBothEntries(): void
     {
         $this->tenantFileFixture->addTenant('tenant-a', hostId: 'shared-host');

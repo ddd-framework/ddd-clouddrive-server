@@ -57,4 +57,22 @@ class DriveTenantPlatform
     {
         return array_keys($this->consumersByQueue);
     }
+
+    /**
+     * The platform without the given credential hashes (conflicting ones)
+     *
+     * @param string[] $credentialHashes
+     */
+    public function withoutCredentialHashes(array $credentialHashes): static
+    {
+        return new static(
+            $this->consumersByQueue,
+            $this->webSlots,
+            array_values(array_diff($this->credentialHashes, $credentialHashes)),
+            $this->retiredTenantIds,
+            $this->secretsRoot,
+            $this->platformSecretsDirectory,
+            $this->reloadIntervalSeconds,
+        );
+    }
 }
