@@ -70,6 +70,66 @@ class DriveTenantRegistryReloadTest extends TestCase
         $this->assertSame(['tenant-a'], $later->findTenantIdsWithBindingMismatchOlderThan(DriveTenantRegistryLoader::BINDING_MISMATCH_ALERT_SECONDS, $now + 200));
     }
 
+    public function testADisabledEntryIsNotServedByItsPreviousGeneration(): void
+    {
+        $tenantsFilePath = $this->installWithMismatchOfTenantA();
+        $this->tenantFileFixture->entriesById['tenant-a']['enabled'] = false;
+        file_put_contents($tenantsFilePath, $this->tenantFileFixture->buildFileContent());
+        $after = DriveTenantRegistryLoader::getCurrentRegistry(time() + 10);
+        $this->assertNull($after->findServedTenant('tenant-a'), 'a disable is never overruled by a kept generation');
+        $this->assertNotNull($after->findServedTenant('tenant-b'));
+    }
+
+    public function testAPreviousGenerationOnTheBucketOfANewEntryIsNotKept(): void
+    {
+        $tenantsFilePath = $this->installWithMismatchOfTenantA();
+        $this->tenantFileFixture->addTenant('tenant-c', [], ['bucket' => 'b-tenant-a', 'accessKeyId' => 'kc', 'secretAccessKey' => 'sc']);
+        $this->tenantFileFixture->entriesById['tenant-c']['resourceFingerprints']['bucket'] = $this->tenantFileFixture->entriesById['tenant-a']['resourceFingerprints']['bucket'];
+        file_put_contents($tenantsFilePath, $this->tenantFileFixture->buildFileContent());
+        $after = DriveTenantRegistryLoader::getCurrentRegistry(time() + 10);
+        $this->assertNull($after->findServedTenant('tenant-a'), 'two tenants on one bucket never serve together');
+        $this->assertNotNull($after->findServedTenant('tenant-c'), 'the new file wins');
+    }
+
+    public function testAPreviousGenerationWithTheHostOfANewEntryIsNotKept(): void
+    {
+        $tenantsFilePath = $this->installWithMismatchOfTenantA();
+        $this->tenantFileFixture->addTenant('tenant-c', [], [], 'host-tenant-a');
+        file_put_contents($tenantsFilePath, $this->tenantFileFixture->buildFileContent());
+        $after = DriveTenantRegistryLoader::getCurrentRegistry(time() + 10);
+        $this->assertNull($after->findServedTenant('tenant-a'), 'one hostId resolves to one tenant');
+        $this->assertNotNull($after->findServedTenant('tenant-c'));
+    }
+
+    public function testAPreviousGenerationThatWouldOverbookTheConsumersIsNotKept(): void
+    {
+        $tenantsFilePath = $this->installWithMismatchOfTenantA(['web' => ['reserved' => 2, 'burst' => 6], 'drive_ingest' => ['reserved' => 1, 'burst' => 2]]);
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->entriesById['tenant-c']['shares']['drive_ingest'] = ['reserved' => 2, 'burst' => 2];
+        file_put_contents($tenantsFilePath, $this->tenantFileFixture->buildFileContent());
+        $after = DriveTenantRegistryLoader::getCurrentRegistry(time() + 10);
+        $this->assertNotNull($after->findServedTenant('tenant-c'));
+        $this->assertNull($after->findServedTenant('tenant-a'), 'Σ reserved ≤ consumers − 1 holds with the kept generations too');
+    }
+
+    /**
+     * tenant-a and tenant-b served, then tenant-a's secret volume changes before the file (its generation would be kept)
+     *
+     * @param array<string, array<string, int>>|null $sharesOfTenantA
+     */
+    protected function installWithMismatchOfTenantA(?array $sharesOfTenantA = null): string
+    {
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->addTenant('tenant-b');
+        if ($sharesOfTenantA !== null) {
+            $this->tenantFileFixture->entriesById['tenant-a']['shares'] = $sharesOfTenantA;
+        }
+        $tenantsFilePath = $this->tenantFileFixture->install();
+        $this->assertNotNull(DriveTenantRegistryLoader::getCurrentRegistry(time())->findServedTenant('tenant-a'));
+        $this->tenantFileFixture->writeSecretFile($this->tenantFileFixture->secretsRoot . '/tenant-a', 'db/database', 'db_tenant_a_moved');
+        return $tenantsFilePath;
+    }
+
     public function testEntryThatNeverMatchedAnswersUnavailable(): void
     {
         $credentialA = $this->tenantFileFixture->addTenant('tenant-a');

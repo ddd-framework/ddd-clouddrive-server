@@ -137,14 +137,16 @@ class DriveTenantRegistryLoader
      * different moments) keeps its previous generation while it matched before; the generation serves only what was
      * built from its own bytes (a new connection or store verifies the secrets again and fails). The time of the
      * mismatch is kept across reloads (an alert after {@see BINDING_MISMATCH_ALERT_SECONDS}). A previous tenant one of
-     * whose credential hashes now belongs to another entry or the platform is not kept.
+     * whose credential hashes now belongs to another entry or the platform is not kept, nor one whose entry now says
+     * `enabled: false`, nor one that would break a rule across entries together with the served ones (database or bucket,
+     * hostId, credential hash, legacy token keys, shares): the new file wins every such conflict.
      */
     public static function retainPreviousGenerations(DriveTenantRegistry $driveTenantRegistry, DriveTenantRegistry $previousRegistry, int $now): DriveTenantRegistry
     {
         $retainedTenants = new DriveTenants();
         $bindingMismatchSinceByTenantId = [];
         foreach ($driveTenantRegistry->skippedEntries->getElements() as $driveTenantSkippedEntry) {
-            if ($driveTenantSkippedEntry->reason !== self::REASON_SECRET_BINDING_MISMATCH) {
+            if ($driveTenantSkippedEntry->reason !== self::REASON_SECRET_BINDING_MISMATCH || $driveTenantSkippedEntry->isEntryDisabled) {
                 continue;
             }
             $previousTenant = $previousRegistry->findServedTenant($driveTenantSkippedEntry->tenantIdOrIndex);
@@ -157,13 +159,48 @@ class DriveTenantRegistryLoader
                     $isConflicting = $isConflicting || $driveTenantRegistry->isCredentialHashTaken($driveTenantCredential->sha256);
                 }
             }
-            if ($isConflicting) {
+            if ($isConflicting || !$previousTenant->isEnabled || !static::isRetentionCompatible($driveTenantRegistry, $retainedTenants, $previousTenant)) {
                 continue;
             }
             $retainedTenants->add($previousTenant);
             $bindingMismatchSinceByTenantId[$previousTenant->id] = $previousRegistry->findBindingMismatchSince($previousTenant->id) ?? $now;
         }
         return $retainedTenants->getElements() === [] ? $driveTenantRegistry : $driveTenantRegistry->withRetainedTenants($retainedTenants, $bindingMismatchSinceByTenantId);
+    }
+
+    /**
+     * Whether a previous generation can be served beside the tenants of the new file (and the generations kept so far)
+     * without breaking a rule across entries: the rules run on the combined set and must leave every tenant and the
+     * platform's credentials exactly as they are.
+     */
+    protected static function isRetentionCompatible(DriveTenantRegistry $driveTenantRegistry, DriveTenants $retainedTenants, DriveTenant $candidateTenant): bool
+    {
+        $combinedTenants = new DriveTenants();
+        foreach ([...$driveTenantRegistry->tenants->getElements(), ...$retainedTenants->getElements(), $candidateTenant] as $driveTenant) {
+            $combinedTenants->add($driveTenant);
+        }
+        $signaturesBefore = static::buildCrossEntrySignatures($combinedTenants);
+        $driveTenantPlatform = static::applyCrossEntryRules($combinedTenants, new DriveTenantSkippedEntries(), $driveTenantRegistry->platform);
+        return $driveTenantPlatform->credentialHashes === $driveTenantRegistry->platform->credentialHashes
+            && static::buildCrossEntrySignatures($combinedTenants) === $signaturesBefore;
+    }
+
+    /** @return string[] per tenant what the rules across entries may change: hosts, credential hashes, legacy keys */
+    protected static function buildCrossEntrySignatures(DriveTenants $driveTenants): array
+    {
+        $signatures = [];
+        foreach ($driveTenants->getElements() as $driveTenant) {
+            $signature = $driveTenant->id . '|' . $driveTenant->legacyTokenKeysUntil;
+            foreach ($driveTenant->hosts->getElements() as $driveTenantHost) {
+                $signature .= '|' . $driveTenantHost->hostId;
+                foreach ($driveTenantHost->credentials->getElements() as $driveTenantCredential) {
+                    $signature .= ',' . $driveTenantCredential->sha256;
+                }
+            }
+            $signatures[] = $signature;
+        }
+        sort($signatures);
+        return $signatures;
     }
 
     /** The key of a pool's shared state (APCu) of one tenant file */
@@ -385,7 +422,7 @@ class DriveTenantRegistryLoader
                 $pendingCredentialHashes[] = $driveTenantCredential->sha256;
             }
         }
-        $refuseBinding = static fn (string $detail): DriveTenantSkippedEntry => new DriveTenantSkippedEntry($label, self::REASON_SECRET_BINDING_MISMATCH, $detail, $isEnabled ? $pendingCredentialHashes : []);
+        $refuseBinding = static fn (string $detail): DriveTenantSkippedEntry => new DriveTenantSkippedEntry($label, self::REASON_SECRET_BINDING_MISMATCH, $detail, $isEnabled ? $pendingCredentialHashes : [], !$isEnabled);
         $secretDirectory = $driveTenantPlatform->secretsRoot . '/' . $tenantId;
         $driveTenantSecretFiles = DriveTenantSecretFiles::readDirectory($secretDirectory, DriveTenantSecretFiles::TENANT_FILE_NAMES);
         foreach (DriveTenantSecretFiles::TENANT_FILE_NAMES as $fileName) {

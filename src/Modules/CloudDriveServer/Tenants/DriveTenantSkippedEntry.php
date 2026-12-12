@@ -23,6 +23,8 @@ class DriveTenantSkippedEntry
          * answered 503 `TENANT_UNAVAILABLE` (the secrets and the file change at different moments, §2.3), never served.
          */
         public readonly array $pendingCredentialHashes = [],
+        /** The entry says `enabled: false`: never served, not even by a previous generation */
+        public readonly bool $isEntryDisabled = false,
     ) {
     }
 }
