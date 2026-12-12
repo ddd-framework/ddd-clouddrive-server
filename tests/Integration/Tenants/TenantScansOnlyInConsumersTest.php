@@ -14,6 +14,9 @@ use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
 use DDD\Tests\CloudDriveServer\Support\CappedReadDriveBlobsService;
+use DDD\Tests\CloudDriveServer\Support\FailingIngestDriveBlobsService;
+use DDD\Tests\CloudDriveServer\Support\ServiceOverrideDriveIngestBlobHandler;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\RecordingDriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveScanResult;
@@ -165,6 +168,59 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
         $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), implode("\n", $maintenanceLines));
         $this->runConsumer('drive_ingest', 1);
         $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', $driveBlobId));
+    }
+
+    public function testAVersionlessIngestThatFailsOnTheWayLeavesTheBlobToTheMaintenance(): void
+    {
+        // review finding: a read cut short (or a scratch write) was swallowed and stamped handled: PENDING, no job
+        $external = $this->callAs('tenant-a', 'PUT', '/api/drive/system/spaces/keys/' . rawurlencode('external:drive:3'), ['spaceKind' => 'externalDrive', 'audience' => 'INTERNAL', 'title' => 'External', 'scopeKeys' => []], static::systemClaims(), 'create-ext-3');
+        $externalSpaceId = (int)static::json($external)['driveSpace']['id'];
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/system/spaces/' . $externalSpaceId . '/blobs', ['sizeBytes' => 3, 'contentType' => 'text/plain', 'fileName' => 'cut.txt'], static::systemClaims(), 'k9-3'))['reservation'];
+        $driveBlobId = (int)$reservation['driveBlobId'];
+        $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', 'cut', ['X-Drive-Token' => (string)$reservation['uploadToken']]);
+        $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'cut.txt'], static::systemClaims(), 'k11-cut');
+        $this->assertSame(DriveBlob::STATE_PENDING, $this->findBlobStateOfTenant('tenant-a', $driveBlobId));
+
+        $failingIngestDriveBlobsService = new FailingIngestDriveBlobsService();
+        $serviceOverrideDriveIngestBlobHandler = new ServiceOverrideDriveIngestBlobHandler();
+        $serviceOverrideDriveIngestBlobHandler->driveBlobsServiceOverride = $failingIngestDriveBlobsService;
+        // the retry state cannot be written either: the job fails, Messenger retries it, nothing is stamped
+        $failingIngestDriveBlobsService->isRetryStateUnwritable = true;
+        $isRethrown = false;
+        try {
+            $this->runInTenant('tenant-a', static fn () => $serviceOverrideDriveIngestBlobHandler(new DriveIngestBlobMessage($driveBlobId, 'cut.txt')));
+        } catch (\Throwable) {
+            $isRethrown = true;
+        }
+        $this->assertTrue($isRethrown, 'thrown for Messenger\'s retry');
+        $this->assertSame([DriveBlob::STATE_PENDING, null], $this->findStateAndHandledStampOfTenant('tenant-a', $driveBlobId), 'still pending, the job still waits');
+
+        $failingIngestDriveBlobsService->isRetryStateUnwritable = false;
+        $this->runInTenant('tenant-a', static fn () => $serviceOverrideDriveIngestBlobHandler(new DriveIngestBlobMessage($driveBlobId, 'cut.txt')));
+        [$state, $handledAt] = $this->findStateAndHandledStampOfTenant('tenant-a', $driveBlobId);
+        $this->assertSame(DriveBlob::STATE_SCAN_FAILED, $state, 'a state the failed-scan maintenance sends again');
+        $this->assertNotNull($handledAt, 'the job is done');
+        $sentAgain = $this->runInTenant('tenant-a', static function () use ($driveBlobId): array {
+            /** @var DriveBlobsService $driveBlobsService */
+            $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+            DDDService::instance()->deactivateEntityRightsRestrictions();
+            try {
+                return $driveBlobsService->findBlobsWithFailedScan(1000)->getEntityIds();
+            } finally {
+                DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+            }
+        });
+        $this->assertContains($driveBlobId, $sentAgain);
+    }
+
+    /** @return array{0: ?string, 1: ?string} */
+    protected function findStateAndHandledStampOfTenant(string $tenantId, int $driveBlobId): array
+    {
+        $row = $this->runInTenant($tenantId, static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+            'SELECT "state", "ingestHandledAt" FROM "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel::getTableName() . '" WHERE "id" = ?',
+            [$driveBlobId]
+        ));
+        return [$row['state'] ?? null, $row['ingestHandledAt'] ?? null];
     }
 
     public function testARescanAnswersTheBlobsStateNotAPendingItDoesNotHave(): void

@@ -438,7 +438,8 @@ class DriveBlobsService extends EntitiesService
                 return $driveBlob;
             }
             if ($writtenBytes < $storedBytes) {
-                // a read cut short: the message is retried, a partial file is never scanned or hashed
+                // a read cut short: a partial file is never scanned or hashed; the job's handler leaves the blob
+                // SCAN_FAILED, sent again by the failed-scan maintenance (DriveIngestBlobHandler)
                 throw new InternalErrorException(sprintf('Drive blob %d: the store delivered %d of %d bytes.', (int)$driveBlob->id, $writtenBytes, $storedBytes));
             }
             $sha256 = (string)hash_file('sha256', $temporaryFilePath);
@@ -1414,6 +1415,25 @@ class DriveBlobsService extends EntitiesService
             throw $throwable;
         }
         return true;
+    }
+
+    /**
+     * An ingest job of a blob without a version failed on the way (a read cut short, a scratch write, a store or
+     * database hiccup): a PENDING blob becomes SCAN_FAILED with `$reason`, so the failed-scan maintenance
+     * ({@see findBlobsWithFailedScan()}) or the next K11 call sends it again. A blob in any other state keeps
+     * it. Throws when it cannot be written (the caller lets the job be retried instead).
+     */
+    public function markIngestFailedForRetry(int $driveBlobId, string $reason): void
+    {
+        $repoClass = $this->getEntitySetRepoClassInstance();
+        $alias = $repoClass::getBaseModelAlias();
+        $repoClass::createQueryBuilder()
+            ->update(DBDriveBlob::BASE_ORM_MODEL, $alias)
+            ->set("{$alias}.state", ':scanFailedState')->setParameter('scanFailedState', DriveBlob::STATE_SCAN_FAILED)
+            ->set("{$alias}.stateReason", ':stateReason')->setParameter('stateReason', mb_substr(DriveBlob::STATE_REASON_SCAN_FAILED_PREFIX . ': ' . $reason . '; sent again by the maintenance', 0, 1000))
+            ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
+            ->andWhere("{$alias}.state = :pendingState")->setParameter('pendingState', DriveBlob::STATE_PENDING)
+            ->getQuery()->execute();
     }
 
     /** Stamps that an ingest worker finished a message for the blob (database time; also after a failed ingest) */
