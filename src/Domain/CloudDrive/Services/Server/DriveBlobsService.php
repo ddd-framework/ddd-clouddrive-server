@@ -422,7 +422,7 @@ class DriveBlobsService extends EntitiesService
                 DriveScanResult::OUTCOME_INFECTED, DriveScanResult::OUTCOME_TOO_LARGE => DriveBlob::STATE_BLOCKED,
                 default => DriveBlob::STATE_SCAN_FAILED,
             };
-            $driveBlob->stateReason = $driveScanResult->detail;
+            $driveBlob->stateReason = $this->getDriveMalwareScannersService()->buildStoredScanDetail($driveScanResult);
             $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
             // the record of the scan ({@see buildRecordedScanCondition()}): the scanner's limit; null = released without a
             // scan (a system folder without `scan`), never reused for another write and scanned before it leaves the folder
@@ -528,7 +528,7 @@ class DriveBlobsService extends EntitiesService
             DriveScanResult::OUTCOME_INFECTED, DriveScanResult::OUTCOME_TOO_LARGE => DriveBlob::STATE_BLOCKED,
             default => DriveBlob::STATE_SCAN_FAILED,
         };
-        $driveBlob->stateReason = $driveScanResult->detail;
+        $driveBlob->stateReason = $this->getDriveMalwareScannersService()->buildStoredScanDetail($driveScanResult);
         $driveBlob->stateReasonCode = $driveScanResult->findStateReasonCode();
         $driveBlob->scanLimitBytes = $driveScanResult->scanLimitBytes ?? $this->getDriveMalwareScannersService()->findMaxScannableFileBytes();
         $driveBlob->expiresAt = null;
