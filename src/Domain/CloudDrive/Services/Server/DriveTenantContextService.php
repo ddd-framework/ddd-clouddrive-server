@@ -435,7 +435,8 @@ class DriveTenantContextService extends Service
             ));
             $this->reportControlStoreTime(false);
         } catch (\Throwable $throwable) {
-            $this->reportControlStoreTime(false);
+            // the time stays with the side that failed: the tenant's connection was asked as the tenant's time, the
+            // store as the platform's (what follows for a store failure is the store's too)
             $isTenantCause = $throwable instanceof DriveControlStoreUnavailableException && $throwable->isApplicationConnectionFailure;
             $this->getIssuesLogService()?->logThrowable(
                 DriveTenantIsolationException::withMessage(sprintf('CONTROL_STORE_TRUST_BOUNDARY: tenant %s cannot be verified now: %s', $driveTenant->id, $throwable->getMessage())),
@@ -545,12 +546,12 @@ class DriveTenantContextService extends Service
             $holderTenantId = $driveControlStoreService->claimTenantDatabaseIdentity((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid'], $driveTenant->id);
             $driveControlStoreService->noteStoreReadSucceeded();
         } catch (\Throwable $throwable) {
-            // the control store cannot confirm the binding: fail closed, as the platform's cause (no tenant's breaker)
+            // the control store cannot confirm the binding: fail closed, as the platform's cause (no tenant's breaker);
+            // the time stays the platform's (what follows is the store's: remembering the failure, the close)
             $driveControlStoreService->rememberReadFailure();
             throw DriveTenantUnavailableException::forPlatformCause();
-        } finally {
-            $this->reportControlStoreTime(false);
         }
+        $this->reportControlStoreTime(false);
         if ($holderTenantId === $driveTenant->id) {
             $this->assertDirectHostReachesTheSameDatabase((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid']);
             $this->assertTrustBoundaryOfActiveTenant($driveControlStoreService);

@@ -191,18 +191,21 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $envelopes = $this->getFromActiveScope($driveTenantAdmission);
             } catch (DriveTenantUnavailableException|DBALException|TransportException $tenantFailure) {
                 $driveTenantContextService->setControlStoreTimeReporter(null);
+                $driveTenantContextService->abandonTenant();
+                // what follows runs on the control store (the breaker, the close): the platform's time
+                $this->attributeFetchTo($driveTenantAdmission, true);
                 // the tenant's own database or secrets: its breaker counts it, the other tenants are asked; the
                 // control store failing to confirm it is the platform's cause, counted for nobody
                 if (!$tenantFailure instanceof DriveTenantUnavailableException || !$tenantFailure->isPlatformCause) {
                     $driveTenantBreakerService->recordFailure($driveTenant);
                 }
-                $driveTenantContextService->abandonTenant();
                 $this->closeAdmissionLogged($driveTenantAdmission);
                 $this->logIssue(DriveQueueControlException::withMessage('A tenant could not be asked for a job (' . $tenantFailure::class . ')'), ['queue' => $queueName, 'tenant' => $driveTenant->id]);
                 continue;
             } catch (Throwable $throwable) {
                 $driveTenantContextService->setControlStoreTimeReporter(null);
                 $driveTenantContextService->abandonTenant();
+                $this->attributeFetchTo($driveTenantAdmission, true);
                 $this->closeAdmissionLogged($driveTenantAdmission);
                 throw $throwable;
             }
@@ -361,7 +364,8 @@ class DriveDoctrineTransport extends DoctrineTransport
     {
         $isStall = false;
         if ($this->measuredAdmissionId === $driveTenantAdmission->admissionId) {
-            $this->measureTenantTimeOfAdmission($driveTenantAdmission, true);
+            // the close runs on the control store: the platform's time, on every path (a kill there counts for nobody)
+            $this->attributeFetchTo($driveTenantAdmission, true);
             $isStall = $this->measuredTenantSeconds >= $this->getDriveQueueSettings()->fetchDeadlineSeconds;
         }
         try {

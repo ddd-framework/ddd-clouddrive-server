@@ -764,6 +764,75 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertSame([], array_values(array_diff($observedQuestions, ['store:platform', 'tenant:tenant'])), 'each question is charged to the side it asks');
     }
 
+    public function testAFailedStoreStepOfTheEnterStaysThePlatformsTimeUntilTheClose(): void
+    {
+        // review finding: after a failed claim the phase went back to the tenant, and the breaker write and the close
+        // of the admission on the store ran as the tenant's time
+        foreach (['claim', 'trust'] as $failingStep) {
+            $this->writeFreshHeartbeats(3);
+            $recordingDriveQueueConsumerService = new class () extends DriveQueueConsumerService {
+                /** @var string[] `FETCH` reports of an admission in order: `platform` or `tenant` */
+                public array $reportedFetchAttributions = [];
+
+                public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds, bool $isPlatformTime = false): void
+                {
+                    if ($phase === self::PHASE_FETCH && $leaseId !== null) {
+                        $this->reportedFetchAttributions[] = $isPlatformTime ? 'platform' : 'tenant';
+                    }
+                }
+            };
+            $failingDriveControlStoreService = new class ($failingStep) extends DriveControlStoreService {
+                public ?string $attributionsAtFailure = null;
+
+                public function __construct(public string $failingStep)
+                {
+                }
+
+                public function claimTenantDatabaseIdentity(string $systemIdentifier, int $databaseOid, string $tenantId): string
+                {
+                    if ($this->failingStep === 'claim') {
+                        throw new \RuntimeException('the store stalls at the claim');
+                    }
+                    return parent::claimTenantDatabaseIdentity($systemIdentifier, $databaseOid, $tenantId);
+                }
+
+                protected function isRoleOfServer(string $roleName): bool
+                {
+                    throw new \RuntimeException('the store stalls at the role check');
+                }
+            };
+            $freshDriveTenantContextService = new class ($failingDriveControlStoreService) extends DriveTenantContextService {
+                public function __construct(protected DriveControlStoreService $failingDriveControlStoreService)
+                {
+                    parent::__construct();
+                }
+
+                protected function getDriveControlStoreService(): DriveControlStoreService
+                {
+                    return $this->failingDriveControlStoreService;
+                }
+            };
+            $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+            $hookedDriveDoctrineTransport->driveQueueConsumerServiceOverride = $recordingDriveQueueConsumerService;
+            $hookedDriveDoctrineTransport->driveTenantContextServiceOverride = $freshDriveTenantContextService;
+            try {
+                $this->assertSame([], [...$hookedDriveDoctrineTransport->get()]);
+            } finally {
+                // the failure is remembered (in the cache too): forgotten for the next case and test
+                $failingDriveControlStoreService->noteStoreReadSucceeded();
+            }
+            $reported = $recordingDriveQueueConsumerService->reportedFetchAttributions;
+            $this->assertContains('platform', $reported, $failingStep);
+            // the failed store step, the breaker's bookkeeping and the close: no tenant span between them
+            $this->assertSame(['platform', 'platform', 'platform'], array_slice($reported, -3), $failingStep . ': the store\'s steps after the failure are the platform\'s');
+            if ($failingStep === 'claim') {
+                $afterClaim = array_slice($reported, (int)array_search('platform', $reported, true));
+                $this->assertNotContains('tenant', $afterClaim, 'never back to the tenant after a failed claim');
+            }
+            $this->assertSame(0, $this->findBreakerFailureCount('tenant-a'), $failingStep . ': nothing counted for tenant-a');
+        }
+    }
+
     public function testADatabaseSilentAfterTheHandshakeOpensItsBreakerOnFreshConsumers(): void
     {
         // review finding: the whole enter was the platform's time, so a tenant database that hung on the identity
