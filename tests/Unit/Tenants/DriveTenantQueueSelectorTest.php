@@ -19,7 +19,7 @@ class DriveTenantQueueSelectorTest extends TestCase
     protected function setUp(): void
     {
         $this->tenantFileFixture = new TenantFileFixture();
-        // drive_ingest: 3 consumers; a and b reserve 1 each, c reserves none, burst 2 each
+        // drive_ingest: 3 live consumers; a and b reserve 1 each, c reserves none, burst 2 each
         foreach (['tenant-a' => 1, 'tenant-b' => 1, 'tenant-c' => 0] as $tenantId => $reserved) {
             $this->tenantFileFixture->addTenant($tenantId);
             $this->tenantFileFixture->entriesById[$tenantId]['shares']['drive_ingest'] = ['reserved' => $reserved, 'burst' => 2];
@@ -40,7 +40,7 @@ class DriveTenantQueueSelectorTest extends TestCase
         $states->add(new DriveTenantQueueState('tenant-b', 1, 0, 70, 0, true));
 
         // 1 of 3 consumers busy (c): a and b below reserved come first; c's burst would leave 0 free for 2 unused reserved
-        $this->assertSame(['tenant-a', 'tenant-b'], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000));
+        $this->assertSame(['tenant-a', 'tenant-b'], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000, [], 3));
     }
 
     public function testBurstTenantIsAskedWhenOthersHaveNoWorkAndNeverAboveItsBurst(): void
@@ -50,10 +50,10 @@ class DriveTenantQueueSelectorTest extends TestCase
         $states->add(new DriveTenantQueueState('tenant-a', 0, 9223372036, 0, 0, true));
         $states->add(new DriveTenantQueueState('tenant-b', 0, 9223372036, 0, 0, true));
         $states->add(new DriveTenantQueueState('tenant-c', 3, 0, 0, 0, true));
-        $this->assertSame(['tenant-c'], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000));
+        $this->assertSame(['tenant-c'], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000, [], 3));
 
         $states->add(new DriveTenantQueueState('tenant-c', 3, 0, 0, 2, true));
-        $this->assertSame([], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000), 'never above its burst');
+        $this->assertSame([], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000, [], 3), 'never above its burst');
     }
 
     public function testOpenBreakerAndFutureRowsAreNotAsked(): void
@@ -61,6 +61,6 @@ class DriveTenantQueueSelectorTest extends TestCase
         $registry = DriveTenantRegistryLoader::loadFromContent($this->tenantFileFixture->buildFileContent());
         $states = new DriveTenantQueueStates();
         $states->add(new DriveTenantQueueState('tenant-a', 1, 2000, 0, 0, true));
-        $this->assertSame(['tenant-b'], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000, ['tenant-c']));
+        $this->assertSame(['tenant-b'], DriveTenantQueueSelector::orderTenantsToAsk($registry, $states, 'drive_ingest', 1000, ['tenant-c'], 3));
     }
 }

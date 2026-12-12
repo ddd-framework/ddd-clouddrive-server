@@ -1417,7 +1417,7 @@ class DriveControlStoreService extends Service
         );
     }
 
-    /** The number of consumers of a queue with a heartbeat younger than `$freshSeconds` */
+    /** The number of consumers of a queue with a heartbeat younger than `$freshSeconds` (0 also when the store is unavailable; {@see measureLiveConsumers()} tells the two apart) */
     public function countLiveConsumers(string $queueName, int $freshSeconds): int
     {
         if (!$this->isAvailable()) {
@@ -1834,17 +1834,16 @@ class DriveControlStoreService extends Service
                     [$queueName]
                 ))
             )));
-            $liveConsumerCount = (int)$connection->fetchOne(
-                $this->qualify('SELECT pg_catalog.count(*) FROM %s.heartbeats WHERE queue = ? AND beat_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)'),
-                [$queueName, $heartbeatFreshSeconds]
-            );
+            // measured, never the configured number: the other consumers with a fresh heartbeat, plus this one (it is
+            // asking); no heartbeat at all leaves one consumer, so only reserved work is admitted beyond it
+            $liveConsumerCount = $this->measureLiveConsumers($queueName, $heartbeatFreshSeconds, $consumerId);
             $orderedTenantIds = DriveTenantQueueSelector::orderTenantsToAsk(
                 $driveTenantRegistry,
                 $driveTenantQueueStates,
                 $queueName,
                 time(),
                 $notAskedTenantIds,
-                $liveConsumerCount > 0 ? $liveConsumerCount : null
+                $liveConsumerCount
             );
             $driveTenantAdmission = null;
             if ($orderedTenantIds !== []) {
@@ -1865,6 +1864,21 @@ class DriveControlStoreService extends Service
             throw $throwable;
         }
         return $driveTenantAdmission ?? ($stalledTenantIds !== [] ? new DriveTenantAdmission('', '', $queueName, 0, $stalledTenantIds) : null);
+    }
+
+    /**
+     * The live consumers of `$queueName` as measured: the consumers whose supervisor beat within
+     * `$heartbeatFreshSeconds`, plus `$askingConsumerId` when it is not among them (it is running: it asks). Without
+     * `$askingConsumerId` only the heartbeats (the metrics). Throws when the store cannot be read (unavailable is no
+     * number; the caller admits nothing).
+     */
+    public function measureLiveConsumers(string $queueName, int $heartbeatFreshSeconds, ?string $askingConsumerId = null): int
+    {
+        $freshConsumerCount = (int)$this->getConnection()->fetchOne(
+            $this->qualify('SELECT pg_catalog.count(*) FROM %s.heartbeats WHERE queue = ? AND beat_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?) AND consumer_id <> ?'),
+            [$queueName, $heartbeatFreshSeconds, (string)$askingConsumerId]
+        );
+        return $freshConsumerCount + ($askingConsumerId !== null ? 1 : 0);
     }
 
     /** Multi-tenant: the fetch of an admission ended (found a job, found none, or failed) */

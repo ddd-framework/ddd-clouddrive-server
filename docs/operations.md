@@ -1182,7 +1182,8 @@ Each tenant's jobs stay in its own database (`drive_messenger_messages`, signed 
 shared. A consumer asks one tenant at a time, admitted atomically for all consumers of the queue by the control store
 (`tenant_admissions`): tenants below their `reserved` share first, then by least recently served among those below
 their `burst`; a tenant whose breaker is open, whose queue is paused, or that already holds its burst is not asked.
-The live consumers are counted from the supervisors' heartbeats.
+The live consumers are measured: the consumers with a fresh supervisor heartbeat plus the asking one, never the
+file's number. When heartbeats stop, burst work stops before reserved work.
 
 - **Fetch deadline:** an admission that is not closed within the fetch deadline is a stall: the tenant's breaker opens
   at once, so a silent tenant database holds one consumer for one deadline, not the queue.
@@ -1246,8 +1247,8 @@ web pod. Blob bytes are copied to scratch for a scan only in ingest consumers.
 
 ### Sizing
 
-- Per queue: live consumers ≥ Σ reserved + 1. Consumers below that (pods lost) break the bounds; alert on the live
-  count.
+- Per queue: live consumers ≥ Σ reserved + 1. Consumers below that (pods lost) break the bounds; alert on
+  `drive_consumers_reservation_deficit{queue_name} > 0` (platform view of `/metrics`, next to `drive_consumers_live`).
 - `webSlots` = `pm.max_children` − 2; Σ `shares.web.reserved` ≤ `webSlots`.
 - The control store grows with the jobs of all tenants (Control store sizing applies to the sum).
 - clamd: Σ live ingest consumers ≤ `MaxThreads` − 1.
@@ -1256,7 +1257,9 @@ web pod. Blob bytes are copied to scratch for a scan only in ingest consumers.
 
 `/metrics` with the platform credential (the file's `platform.credentials`) is the platform view: `drive_up`,
 `drive_tenants_served`, `drive_tenants_skipped`, `drive_tenant_registry_error`, and per tenant (label `tenant`) only
-the platform's own facts: `drive_tenant_breaker_open`, `drive_tenant_queue_due`, `drive_tenant_jobs_running`. No number
+the platform's own facts: `drive_tenant_breaker_open`, `drive_tenant_queue_due`, `drive_tenant_jobs_running`; per
+queue `drive_consumers_live` and `drive_consumers_reservation_deficit` (no sample while the control store cannot be
+read). No number
 is read from a tenant database there, and no scanner detail. A tenant credential gets the tenant view: the usual
 gauges of its own database, without a tenant label. `/api/drive/system/status` shows a tenant no shared scanner
 detail.

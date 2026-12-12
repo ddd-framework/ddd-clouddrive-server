@@ -32,10 +32,10 @@ class DriveTenantQueueSelector
         string $queueName,
         int $now,
         array $openBreakerTenantIds = [],
-        ?int $consumerCount = null,
+        int $consumerCount = 1,
     ): array {
-        // the live consumers (their supervisors' heartbeats) when known, else the file's number
-        $consumerCount ??= $driveTenantRegistry->platform->getConsumersOfQueue($queueName);
+        // the live consumers as measured (heartbeats and the asking consumer), never the file's number: when they
+        // drop, burst work stops before reserved work does
         $belowReservedTenants = [];
         $burstTenants = [];
         $unusedReservedByTenantId = [];
@@ -69,5 +69,26 @@ class DriveTenantQueueSelector
             }
         }
         return $orderedTenantIds;
+    }
+
+    /**
+     * The consumers missing on `$queueName` for the reserved shares to hold: max(0, Σ reserved of the served tenants
+     * + 1 − `$liveConsumerCount`) (the platform rule Σ reserved ≤ live − 1; `drive_consumers_reservation_deficit`)
+     */
+    public static function findReservationDeficit(DriveTenantRegistry $driveTenantRegistry, string $queueName, int $liveConsumerCount): int
+    {
+        $reservedSum = 0;
+        foreach ($driveTenantRegistry->tenants->getElements() as $driveTenant) {
+            if ($driveTenant->isEnabled) {
+                $reservedSum += $driveTenant->shares->findShareOfPool($queueName)->reserved;
+            }
+        }
+        return max(0, $reservedSum + 1 - $liveConsumerCount);
+    }
+
+    /** @return string[] the job queues tenants share (the file's `platform.consumers` and the drive's queues) */
+    public static function getQueueNamesWithShares(DriveTenantRegistry $driveTenantRegistry): array
+    {
+        return array_values(array_unique([...DriveTenantRegistryLoader::QUEUE_POOLS, ...$driveTenantRegistry->platform->getQueueNames()]));
     }
 }

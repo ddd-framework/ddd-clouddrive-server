@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
@@ -15,6 +16,7 @@ use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactor
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveReleaseHeaderSubscriber;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueSelector;
 use DDD\Presentation\Base\Controller\HttpController;
 use DDD\Presentation\Base\OpenApi\Attributes\Summary;
 use DDD\Presentation\Base\Router\Routes\Get;
@@ -126,6 +128,23 @@ class DriveMetricsController extends HttpController
         } catch (Throwable) {
             // the control store is not reachable or has no tenant tables yet: no queue facts
         }
+        $liveSamples = [];
+        $deficitSamples = [];
+        try {
+            /** @var DriveControlStoreService $driveControlStoreService */
+            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+            $heartbeatFreshSeconds = DriveQueueSettings::fromConfig()->heartbeatStaleSeconds;
+            foreach (DriveTenantQueueSelector::getQueueNamesWithShares($driveTenantRegistry) as $queueName) {
+                // measured (fresh supervisor heartbeats); an unreadable store gives no sample rather than a zero
+                $liveConsumerCount = $driveControlStoreService->measureLiveConsumers($queueName, $heartbeatFreshSeconds);
+                $liveSamples[] = [['queue_name' => $queueName], $liveConsumerCount];
+                $deficitSamples[] = [['queue_name' => $queueName], DriveTenantQueueSelector::findReservationDeficit($driveTenantRegistry, $queueName, $liveConsumerCount)];
+            }
+        } catch (Throwable) {
+            $liveSamples = $deficitSamples = [];
+        }
+        static::addGauge($lines, 'drive_consumers_live', 'Consumers of the queue with a fresh supervisor heartbeat (control store).', $liveSamples);
+        static::addGauge($lines, 'drive_consumers_reservation_deficit', 'Consumers missing for the reserved shares of the queue: max(0, sum of reserved + 1 - live). Above 0 the bounds of the reserved shares do not hold.', $deficitSamples);
         static::addGauge($lines, 'drive_tenant_jobs_running', 'Jobs of the tenant under a lease (control store).', $runningSamples);
         static::addGauge($lines, 'drive_tenant_queue_due', 'The control store knows due work of the tenant in the queue.', $dueSamples);
         return $lines;
