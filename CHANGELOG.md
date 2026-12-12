@@ -34,7 +34,7 @@ docs/api.md › 1.8.
   with its own key; shared consumers admitted per tenant atomically by the control store (`tenant_admissions`;
   reserved shares first, then least recently served within burst; live consumers by heartbeat); quarantine of a
   tenant on a queue after 3 job deaths in 30 minutes; a breaker per tenant in the control store (3 failures in 60 s,
-  at once on a stalled or killed fetch or a failed probe; an unreadable store counts as open) and the prober loop
+  stalled and killed fetches and killed acks count as failures; the control store's time is the platform's) and the prober loop
   `app:drive:tenants:probe`.
 - feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
   `limits.maxFileBytes`, scratch reserved before it is written.

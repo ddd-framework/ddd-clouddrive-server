@@ -111,20 +111,25 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertSame('tenant-a', $this->admitAndRelease('consumer-1'), 'deaths before the pause are not counted again');
     }
 
-    public function testAKillInTheAckIsTheTenantsAndOpensItsBreaker(): void
+    public function testKillsInTheAckCountForTheTenantsBreaker(): void
     {
-        $leaseId = '00000000-0000-4000-8000-0000000000bb';
-        $this->controlConnection->executeStatement(
-            'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
-             VALUES (?, ?, ?, ?, ?, gen_random_uuid(), gen_random_uuid(), pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
-            [$leaseId, 'consumer-1', 'tenant-a', 'drive_ingest', '77']
-        );
-        $this->assertFalse((new DriveTenantBreakerService())->findState('tenant-a')->isOpen, 'precondition: closed');
-        // the delete of the handled row hung in tenant-a's database past the ack deadline; the supervisor killed the child
-        $this->getTenantControlStoreService()->applyControlEvent(DriveQueueControlEvent::createKill('consumer-1', 'drive_ingest', DriveQueueConsumerService::PHASE_ACK, $leaseId));
-        $this->assertSame('ACK_KILLED', $this->controlConnection->fetchOne('SELECT outcome FROM ' . static::$controlSchemaName . '.leases WHERE lease_id = ?', [$leaseId]), 'no death of the job');
-        $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen, 'but a stall of the tenant\'s database: its breaker');
-        $this->assertFalse((new DriveTenantBreakerService())->findState('tenant-b')->isOpen);
+        $this->assertFalse($this->isBreakerOpen('tenant-a'), 'precondition: closed');
+        foreach ([1, 2, 3] as $killNumber) {
+            $leaseId = '00000000-0000-4000-8000-0000000000b' . $killNumber;
+            $this->controlConnection->executeStatement(
+                'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+                 VALUES (?, ?, ?, ?, ?, gen_random_uuid(), gen_random_uuid(), pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
+                [$leaseId, 'consumer-1', 'tenant-a', 'drive_ingest', '7' . $killNumber]
+            );
+            // the delete of the handled row hung in tenant-a's database past the ack deadline; the supervisor killed the child
+            $driveQueueControlEvent = DriveQueueControlEvent::createKill('consumer-1', 'drive_ingest', DriveQueueConsumerService::PHASE_ACK, $leaseId);
+            $this->getTenantControlStoreService()->applyControlEvent($driveQueueControlEvent);
+            $this->getTenantControlStoreService()->applyControlEvent($driveQueueControlEvent);
+            $this->assertSame('ACK_KILLED', $this->controlConnection->fetchOne('SELECT outcome FROM ' . static::$controlSchemaName . '.leases WHERE lease_id = ?', [$leaseId]), 'no death of the job');
+            $this->assertSame($killNumber, $this->findBreakerFailureCount('tenant-a'), 'a failure of the tenant, counted once per event');
+            $this->assertSame($killNumber >= 3, $this->isBreakerOpen('tenant-a'), 'three ack stalls within the window open the breaker');
+        }
+        $this->assertFalse($this->isBreakerOpen('tenant-b'));
     }
 
     public function testTheFetchAdmissionLastsUntilTheTenantsLastStatementOfTheFetch(): void
@@ -180,21 +185,23 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         return $driveTenantAdmission?->tenantId;
     }
 
-    public function testAStalledFetchOpensTheTenantsBreaker(): void
+    public function testStalledFetchesCountForTheTenantsBreaker(): void
     {
-        $this->controlConnection->executeStatement(
-            'INSERT INTO ' . static::$controlSchemaName . '.tenant_admissions (admission_id, queue, tenant_id, consumer_id, admitted_at, deadline)
-             VALUES (?, ?, ?, ?, pg_catalog.now() - interval \'1 minute\', pg_catalog.now() - interval \'30 seconds\')',
-            ['00000000-0000-4000-8000-0000000000aa', 'drive_ingest', 'tenant-a', 'consumer-gone']
-        );
         // a consumer of this process polls (built like the container's transport, no tenant active)
         $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_ingest', [], new DriveQueueSerializer());
-        $this->assertSame([], [...$driveDoctrineTransport->get()]);
-        $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen, 'the stalled tenant\'s breaker is open');
+        foreach ([1, 2, 3] as $stallNumber) {
+            $this->controlConnection->executeStatement(
+                'INSERT INTO ' . static::$controlSchemaName . '.tenant_admissions (admission_id, queue, tenant_id, consumer_id, admitted_at, deadline)
+                 VALUES (?, ?, ?, ?, pg_catalog.now() - interval \'1 minute\', pg_catalog.now() - interval \'30 seconds\')',
+                ['00000000-0000-4000-8000-0000000000a' . $stallNumber, 'drive_ingest', 'tenant-a', 'consumer-gone']
+            );
+            $this->assertSame([], [...$driveDoctrineTransport->get()]);
+            $this->assertSame($stallNumber >= 3, $this->isBreakerOpen('tenant-a'), 'one stall is a failure; three within the window open the breaker (§3.3.1b)');
+        }
         $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_admissions'));
     }
 
-    public function testASupervisorKillInFetchIsTheTenantsAndOpensItsBreaker(): void
+    public function testSupervisorKillsInFetchAreTheTenantsAndCountForItsBreaker(): void
     {
         $this->writeFreshHeartbeats(3);
         $driveTenantAdmission = $this->admit('consumer-1');
@@ -202,8 +209,15 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         // the child waited on tenant-a past its fetch deadline; the supervisor's kill names the admission it reported
         $this->getTenantControlStoreService()->applyControlEvent(DriveQueueControlEvent::createKill('consumer-1', 'drive_ingest', DriveQueueConsumerService::PHASE_FETCH, $driveTenantAdmission->admissionId));
         $this->assertSame('tenant-a', $this->controlConnection->fetchOne('SELECT tenant_id FROM ' . static::$controlSchemaName . '.kills WHERE lease_id = ?', [$driveTenantAdmission->admissionId]), 'the kill is the tenant\'s, not default');
-        $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen);
-        $this->assertNull($this->admit('consumer-2'), 'no consumer waits on it again');
+        $this->assertSame(1, $this->findBreakerFailureCount('tenant-a'), 'a failure of the tenant');
+        $this->assertFalse($this->isBreakerOpen('tenant-a'), 'one kill does not open it (a slow moment)');
+        foreach (['consumer-2', 'consumer-3'] as $consumerId) {
+            $nextAdmission = $this->admit($consumerId);
+            $this->assertSame('tenant-a', $nextAdmission?->tenantId);
+            $this->getTenantControlStoreService()->applyControlEvent(DriveQueueControlEvent::createKill($consumerId, 'drive_ingest', DriveQueueConsumerService::PHASE_FETCH, $nextAdmission->admissionId));
+        }
+        $this->assertTrue($this->isBreakerOpen('tenant-a'), 'three within the window do');
+        $this->assertNull($this->admit('consumer-4'), 'no consumer waits on it again');
     }
 
     public function testAPredecessorsLeasesAreSettledBeforeATenantIsChosen(): void
@@ -266,6 +280,66 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_admissions');
         $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ADMISSION_EXPIRED, $attach($lateAdmission, '3'), 'nor under one that was removed (expired and reaped as a stall)');
         $this->assertSame(1, $countLeases());
+    }
+
+    public function testTheControlStoresTimeInAFetchIsThePlatformsNotTheTenants(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        $recordingDriveQueueConsumerService = new class () extends DriveQueueConsumerService {
+            /** @var array<int, string|null> the lease (admission) id of every FETCH report, in order */
+            public array $reportedFetchAttributions = [];
+
+            public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds): void
+            {
+                if ($phase === self::PHASE_FETCH) {
+                    $this->reportedFetchAttributions[] = $leaseId;
+                }
+            }
+        };
+        $observingDriveControlStoreService = new class ($recordingDriveQueueConsumerService) extends DriveControlStoreService {
+            /** @var array<string, string|null> the attribution in force when a statement of the control store started */
+            public array $attributionsAtControlStatements = [];
+
+            public function __construct(public DriveQueueConsumerService $recordingConsumerService)
+            {
+            }
+
+            public function claimLease(string $consumerId, string $queueName, int $deadlineSeconds): ?\DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease
+            {
+                $this->attributionsAtControlStatements['claimLease'] = $this->findCurrentAttribution();
+                return parent::claimLease($consumerId, $queueName, $deadlineSeconds);
+            }
+
+            public function noteTenantQueueEmpty(string $queueName, int $seenHintSequence, ?int $nextAvailableAt): void
+            {
+                $this->attributionsAtControlStatements['noteTenantQueueEmpty'] = $this->findCurrentAttribution();
+                parent::noteTenantQueueEmpty($queueName, $seenHintSequence, $nextAvailableAt);
+            }
+
+            protected function findCurrentAttribution(): ?string
+            {
+                $reported = $this->recordingConsumerService->reportedFetchAttributions;
+                return $reported === [] ? 'none' : end($reported);
+            }
+        };
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $observingDriveControlStoreService;
+        $hookedDriveDoctrineTransport->driveQueueConsumerServiceOverride = $recordingDriveQueueConsumerService;
+        $this->assertSame([], [...$hookedDriveDoctrineTransport->get()], 'tenant-a has no job');
+        $admissionIds = array_values(array_filter($recordingDriveQueueConsumerService->reportedFetchAttributions));
+        $this->assertNotSame([], $admissionIds, 'the statements on tenant-a\'s database run under its admission');
+        $this->assertCount(1, array_unique($admissionIds));
+        $this->assertSame(['claimLease' => null, 'noteTenantQueueEmpty' => null], $observingDriveControlStoreService->attributionsAtControlStatements, 'the control store\'s statements are the platform\'s');
+    }
+
+    protected function isBreakerOpen(string $tenantId): bool
+    {
+        return (bool)$this->controlConnection->fetchOne('SELECT is_open FROM ' . static::$controlSchemaName . '.tenant_breakers WHERE tenant_id = ?', [$tenantId]);
+    }
+
+    protected function findBreakerFailureCount(string $tenantId): int
+    {
+        return (int)$this->controlConnection->fetchOne('SELECT failure_count FROM ' . static::$controlSchemaName . '.tenant_breakers WHERE tenant_id = ?', [$tenantId]);
     }
 
     protected function admit(string $consumerId): ?DriveTenantAdmission

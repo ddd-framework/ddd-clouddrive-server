@@ -1185,8 +1185,10 @@ their `burst`; a tenant whose breaker is open, whose queue is paused, or that al
 The live consumers are measured: the consumers with a fresh supervisor heartbeat plus the asking one, never the
 file's number. When heartbeats stop, burst work stops before reserved work.
 
-- **Fetch deadline:** an admission that is not closed within the fetch deadline is a stall: the tenant's breaker opens
-  at once, so a silent tenant database holds one consumer for one deadline, not the queue.
+- **Fetch deadline:** the deadline is on the database's clock. An admission that is not closed within it is a stall,
+  a failure of the tenant for its breaker; so is a supervisor kill while the fetch ran on the tenant's database
+  (FETCH) or deleted the handled row (ACK). The time the fetch spends on the control store is the platform's: a slow
+  control store is never counted against a tenant.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
   10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); the
   deaths that caused a pause do not count towards the next. Other tenants are not affected.
@@ -1195,8 +1197,8 @@ file's number. When heartbeats stop, burst work stops before reserved work.
 
 ### Breaker and prober
 
-A tenant's breaker opens after 3 failures of its own database or store within 60 s, at once on a stalled fetch, a
-killed fetch or a failed probe. An open breaker answers that tenant's requests 503 `TENANT_UNAVAILABLE` (with
+A tenant's breaker opens after 3 failures of its own database or store within 60 s (calls, stalled or killed
+fetches, killed acks). An open breaker answers that tenant's requests 503 `TENANT_UNAVAILABLE` (with
 `Retry-After`), skips its commands (`--all-tenants` exits 75 for it) and its jobs. The state lives in the control
 store; a store that cannot be read counts as every breaker open (fail closed).
 

@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Support;
 
 use Closure;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransport;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
@@ -22,6 +23,8 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
     public ?Closure $afterRowDelete = null;
 
     public ?DriveControlStoreService $driveControlStoreServiceOverride = null;
+
+    public ?DriveQueueConsumerService $driveQueueConsumerServiceOverride = null;
 
     public static function forQueue(string $queueName): static
     {
@@ -48,5 +51,10 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
     protected function getDriveControlStoreService(): DriveControlStoreService
     {
         return $this->driveControlStoreServiceOverride ?? parent::getDriveControlStoreService();
+    }
+
+    protected function getDriveQueueConsumerService(): DriveQueueConsumerService
+    {
+        return $this->driveQueueConsumerServiceOverride ?? parent::getDriveQueueConsumerService();
     }
 }

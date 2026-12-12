@@ -90,13 +90,14 @@ class DriveTenantBreakerService extends Service
     }
 
     /**
-     * A stalled fetch of a tenant (its database took the whole fetch deadline: a supervisor kill, an admission that
-     * expired): opens its breaker at once, so no consumer waits on it again until the prober finds it answering
+     * A stalled fetch of a tenant (its database took the whole fetch deadline: an admission that expired): a failure
+     * of the tenant like any other, {@see FAILURE_THRESHOLD} of them within {@see FAILURE_WINDOW_SECONDS} open its
+     * breaker (one slow moment, or a slow control store, does not)
      */
     public function recordStall(string $tenantId): void
     {
         try {
-            $this->rememberState($this->getDriveControlStoreService()->recordTenantBreakerFailure($tenantId, 1, self::FAILURE_WINDOW_SECONDS, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS));
+            $this->rememberState($this->getDriveControlStoreService()->recordTenantBreakerFailure($tenantId, self::FAILURE_THRESHOLD, self::FAILURE_WINDOW_SECONDS, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS));
         } catch (Throwable $throwable) {
             $this->logBookkeepingFailure('a stall of tenant ' . $tenantId . ' was not recorded', $throwable);
         }

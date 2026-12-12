@@ -155,8 +155,8 @@ class DriveDoctrineTransport extends DoctrineTransport
                 continue;
             }
             // the fetch deadline per tenant: the supervisor kills a fetch that waits on one tenant (its kill names the
-            // admission, so the tenant's breaker opens), never one that asked many tenants in turn
-            $driveQueueConsumerService->reportPhase(DriveQueueConsumerService::PHASE_FETCH, $queueName, $driveTenantAdmission->admissionId, $driveQueueSettings->fetchDeadlineSeconds);
+            // admission, so it counts for the tenant's breaker), never one that asked many tenants in turn
+            $this->attributeFetchTo($driveTenantAdmission);
             try {
                 $driveTenantContextService->enterTenant($driveTenant);
                 $this->driveDoctrineConnection->bindToActiveScope();
@@ -179,9 +179,22 @@ class DriveDoctrineTransport extends DoctrineTransport
                 return $envelopes;
             }
             // the admission stays until the last statement on the tenant's database of this fetch (the next due time,
-            // the leave): a kill at the fetch deadline while one of them hangs is still the tenant's (its breaker)
-            $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $driveTenantAdmission->hintSequence, $this->driveDoctrineConnection->findNextAvailableAt()));
+            // the leave): a kill at the fetch deadline while one of them hangs is still the tenant's (its breaker);
+            // the control store's statements in between are the platform's
+            $this->attributeFetchTo($driveTenantAdmission);
+            $nextAvailableAt = null;
+            $isNextAvailableAtRead = false;
+            try {
+                $nextAvailableAt = $this->driveDoctrineConnection->findNextAvailableAt();
+                $isNextAvailableAtRead = true;
+            } catch (Throwable $throwable) {
+                $this->logControlFailure('reading the next due time of tenant ' . $driveTenant->id . '; its hint stays', $throwable);
+            }
             $driveTenantContextService->leaveTenant();
+            $this->attributeFetchTo(null);
+            if ($isNextAvailableAtRead) {
+                $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $driveTenantAdmission->hintSequence, $nextAvailableAt));
+            }
             $this->closeAdmissionLogged($driveTenantAdmission);
         }
         return [];
@@ -209,6 +222,22 @@ class DriveDoctrineTransport extends DoctrineTransport
             $this->logControlFailure('settling this consumer\'s leftovers before choosing a tenant (pending control events, predecessor deaths, a possibly written lease)', $throwable);
             return false;
         }
+    }
+
+    /**
+     * Multi-tenant: tells the supervisor whose time the fetch spends now — the admission's tenant while statements run
+     * on its database (a kill at the deadline names the admission and counts for that tenant's breaker), the platform
+     * (`null`, no lease named) while they run on the control store, so a slow control store is never blamed on a
+     * tenant. Each report starts the fetch deadline anew.
+     */
+    protected function attributeFetchTo(?DriveTenantAdmission $driveTenantAdmission): void
+    {
+        $this->getDriveQueueConsumerService()->reportPhase(
+            DriveQueueConsumerService::PHASE_FETCH,
+            $this->driveDoctrineConnection->getQueueName(),
+            $driveTenantAdmission?->admissionId,
+            $this->getDriveQueueSettings()->fetchDeadlineSeconds
+        );
     }
 
     /** Closes an admission; a close that fails is logged (the admission then expires and reads as a stall) */
@@ -287,6 +316,9 @@ class DriveDoctrineTransport extends DoctrineTransport
         }
         $driveQueueSettings = $this->getDriveQueueSettings();
         $driveQueueConsumerService = $this->getDriveQueueConsumerService();
+        if ($driveTenantAdmission !== null) {
+            $this->attributeFetchTo(null);
+        }
         $driveQueueLease = $isFailedQueue ? null : $this->claimLease($driveQueueConsumerService, $queueName, $driveQueueSettings);
         if (!$isFailedQueue && $driveQueueLease === null) {
             // fail closed: without a lease there is no replay, age or death check, so nothing is fetched (the control
@@ -294,8 +326,15 @@ class DriveDoctrineTransport extends DoctrineTransport
             return [];
         }
         $driveQueueConsumerService->setCurrentLeaseId(null);
+        if ($driveTenantAdmission !== null) {
+            $this->attributeFetchTo($driveTenantAdmission);
+        }
         try {
             $doctrineEnvelope = $this->driveDoctrineConnection->get($driveQueueSettings->maxRowBytes);
+            if ($driveTenantAdmission !== null) {
+                // the queue control's checks run on the control store: the platform's time
+                $this->attributeFetchTo(null);
+            }
         } catch (RetryableException) {
             $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
             return [];

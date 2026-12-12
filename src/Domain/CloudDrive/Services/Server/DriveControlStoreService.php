@@ -950,15 +950,16 @@ class DriveControlStoreService extends Service
                     [$driveQueueControlEvent->leaseId]
                 );
                 if ($stalledTenantId !== false) {
-                    $this->recordTenantBreakerFailure((string)$stalledTenantId, 1, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
+                    // a failure of the tenant: three within the window open its breaker (§3.3.1b)
+                    $this->recordTenantBreakerFailure((string)$stalledTenantId, DriveTenantBreakerService::FAILURE_THRESHOLD, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
                 }
             }
             if ($driveQueueControlEvent->isAckKill()) {
                 $ackKilledTenantId = $this->reconcileAckKillOfLease((string)$driveQueueControlEvent->leaseId);
                 if ($insertedKillCount > 0 && $ackKilledTenantId !== null && $this->hasTenantAdmissionsTable()) {
-                    // the ack (the delete in the tenant's database) hung past its deadline: the tenant's own database
-                    // stalled, its breaker opens at once as for a stalled fetch (an event applied twice counts once)
-                    $this->recordTenantBreakerFailure($ackKilledTenantId, 1, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
+                    // the ack (the delete in the tenant's database) hung past its deadline: a failure of the tenant's
+                    // own database, counted as for a stalled fetch (an event applied twice counts once)
+                    $this->recordTenantBreakerFailure($ackKilledTenantId, DriveTenantBreakerService::FAILURE_THRESHOLD, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
                 }
             }
             $connection->commit();
@@ -1847,12 +1848,15 @@ class DriveControlStoreService extends Service
             );
             $driveTenantAdmission = null;
             if ($orderedTenantIds !== []) {
-                $admittedAt = time();
-                $driveTenantAdmission = new DriveTenantAdmission(DriveMessageIdentityStamp::generateUuid(), $orderedTenantIds[0], $queueName, $admittedAt + $fetchDeadlineSeconds, $stalledTenantIds, $driveTenantQueueStates->findStateOfTenant($orderedTenantIds[0])->hintSequence);
-                $this->executeControlStatement(
-                    'INSERT INTO %s.tenant_admissions (admission_id, queue, tenant_id, consumer_id, admitted_at, deadline) VALUES (?, ?, ?, ?, pg_catalog.to_timestamp(?), pg_catalog.to_timestamp(?))',
-                    [$driveTenantAdmission->admissionId, $queueName, $driveTenantAdmission->tenantId, $consumerId, $admittedAt, $driveTenantAdmission->deadline]
+                // the deadline on the database's clock, the clock it is compared with (never PHP's time())
+                $admissionId = DriveMessageIdentityStamp::generateUuid();
+                $deadline = (int)$connection->fetchOne(
+                    $this->qualify('INSERT INTO %s.tenant_admissions (admission_id, queue, tenant_id, consumer_id, admitted_at, deadline)
+                        VALUES (?, ?, ?, ?, pg_catalog.now(), pg_catalog.now() + pg_catalog.make_interval(secs => ?))
+                        RETURNING pg_catalog.date_part(\'epoch\', deadline)::bigint'),
+                    [$admissionId, $queueName, $orderedTenantIds[0], $consumerId, $fetchDeadlineSeconds]
                 );
+                $driveTenantAdmission = new DriveTenantAdmission($admissionId, $orderedTenantIds[0], $queueName, $deadline, $stalledTenantIds, $driveTenantQueueStates->findStateOfTenant($orderedTenantIds[0])->hintSequence);
                 // its turn: the next consumers prefer the others, whatever this fetch finds
                 $this->noteTenantQueueServedOf($queueName, $driveTenantAdmission->tenantId);
             }
