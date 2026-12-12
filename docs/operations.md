@@ -587,8 +587,13 @@ mode uses it whatever `isolation` says: the runner's uid levels share one uid an
 tenants' jobs, the sandbox does not. Per job:
 
 - **Namespaces:** fresh user, pid, ipc, mount, uts, net and cgroup namespaces, a new session, killed with its parent,
-  no capability, no new user namespace inside. The net namespace has loopback only and no route: no socket to clamd,
-  a tenant database, the control store, the store or anything else. The ipc namespace dies with the job: no SysV
+  no capability, no new user namespace inside. The net namespace has no address and no route: no socket to clamd,
+  a tenant database, the control store, the store or anything else. Core (mgamadeus/ddd 4.3.2) creates it with
+  `unshare --user --map-user --map-group --net` before bubblewrap (util-linux 2.36.1 or later; the image build
+  checks it), loopback stays down; only where `unshare` cannot does bubblewrap create it (`--unshare-net`, loopback
+  up). The mount check reads the arguments of the mode Core chose for the job
+  (`DriveConverterIsolationService::buildSandboxBubblewrapArguments()`, both modes in the availability check:
+  `DriveConverterIsolationService::SANDBOX_NETWORK_NAMESPACE_MODES`). The ipc namespace dies with the job: no SysV
   object or POSIX queue reaches the next job. Every process of the job ends with its PID namespace (one that left its
   session included); what is still in it afterwards is killed by its namespace.
 - **Files:** the image's system directories (`/usr`, `/bin`, `/lib*`, a few files of `/etc`, and `/etc/libreoffice`)
@@ -683,7 +688,7 @@ mount. In production give the pods exactly that, and nothing more:
   release-20261207, platform systrap, default flags; checked only in a nested `runsc do` on arm64, neither in a
   cluster nor on amd64: confirm it on your nodes with L1 `converterSandboxProblem` and the suite) the
   sandbox suite shows: bubblewrap builds its namespaces as the image's `www-data`, the job's network namespace has
-  loopback only, a fresh IPC namespace per job (the next job sees no object of the one before), the read-only root
+  no route, a fresh IPC namespace per job (the next job sees no object of the one before), the read-only root
   and `/dev`, the seccomp program in force (SysV shared memory and `memfd_create` answer EPERM, the runtime probe
   passes), the time, file-size and address-space limits, LibreOffice renditions and git merges. Two differences:
   - **`maxProcesses` counts every process of the uid in the pod.** gVisor counts RLIMIT_NPROC per uid across the

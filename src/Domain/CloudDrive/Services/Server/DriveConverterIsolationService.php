@@ -41,8 +41,9 @@ use Symfony\Component\Process\ExecutableFinder;
  *   process of the worker's uid whose working directory or HOME / TMPDIR lies in the job directory is killed.
  *
  * - SANDBOX (isolation `sandbox`, forced in multi-tenant mode): a bubblewrap sandbox of its own per job (Core's
- *   {@see IsolatedProcess::createSandboxed()}): fresh user, pid, ipc, mount, uts, net and cgroup namespaces (no network
- *   but loopback, so no socket to clamd, a database or the store), no capability, the image's system directories and
+ *   {@see IsolatedProcess::createSandboxed()}): fresh user, pid, ipc, mount, uts, net and cgroup namespaces (a network
+ *   namespace without an address or a route, loopback down where Core creates it with `unshare --net`, so no socket to
+ *   clamd, a database or the store), no capability, the image's system directories and
  *   the job's working directory read-only, nothing else of the host; every write lands in the sandbox's tmpfs of
  *   `sandboxScratchBytes` (a tenant's `limits.renditionScratchBytes`); file size, descriptors and processes are capped
  *   by `prlimit` inside it, time and address space outside it. The result leaves on standard output only, into a file
@@ -174,6 +175,9 @@ class DriveConverterIsolationService extends Service
     /** bubblewrap options that bind a host path writable (`<option> <source> <destination>`) */
     public const array BUBBLEWRAP_WRITABLE_BIND_OPTIONS = ['--bind', '--dev-bind', '--bind-try', '--dev-bind-try', '--bind-fd', '--overlay', '--tmp-overlay'];
 
+    /** The network namespace modes of Core's sandbox: the mount check covers the arguments of each */
+    public const array SANDBOX_NETWORK_NAMESPACE_MODES = [IsolatedProcess::SANDBOX_NETWORK_NAMESPACE_BY_UNSHARE, IsolatedProcess::SANDBOX_NETWORK_NAMESPACE_BY_BUBBLEWRAP];
+
     /** bubblewrap options that bind a host path read-only (`<option> <source> <destination>`) */
     public const array BUBBLEWRAP_READ_ONLY_BIND_OPTIONS = ['--ro-bind', '--ro-bind-try', '--ro-bind-fd'];
 
@@ -258,14 +262,30 @@ class DriveConverterIsolationService extends Service
             return 'officeRenditions.sandboxSeccompProgramPath is empty: multi-tenant mode runs a converter only under the seccomp program that refuses SysV IPC and memfd_create (the image\'s ' . DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH . ')';
         }
         $driveConverterSandboxRequest = DriveConverterSandboxRequest::create($this->findSandboxScratchBytes($driveOfficeRenditionSettings), 1);
-        $writableMountProblem = static::findWritableMountProblem(
-            IsolatedProcess::buildBubblewrapArguments('/nonexistent/clouddrive-sandbox-job', $this->buildSandboxSettings($driveOfficeRenditionSettings, '/nonexistent/clouddrive-sandbox-job', $driveConverterSandboxRequest), false),
-            $driveConverterSandboxRequest->scratchBytes
-        );
-        if ($writableMountProblem !== null) {
-            return $writableMountProblem;
+        // the arguments of every network namespace mode Core may choose (it adapts them per mode)
+        $probeSettings = $this->buildSandboxSettings($driveOfficeRenditionSettings, '/nonexistent/clouddrive-sandbox-job', $driveConverterSandboxRequest);
+        foreach (static::SANDBOX_NETWORK_NAMESPACE_MODES as $networkNamespaceMode) {
+            $writableMountProblem = static::findWritableMountProblem(
+                IsolatedProcess::buildBubblewrapArgumentsForNetworkNamespaceMode('/nonexistent/clouddrive-sandbox-job', $probeSettings, false, $networkNamespaceMode),
+                $driveConverterSandboxRequest->scratchBytes
+            );
+            if ($writableMountProblem !== null) {
+                return $writableMountProblem;
+            }
         }
         return $this->findSandboxRuntimeProblem();
+    }
+
+    /**
+     * The bubblewrap arguments a job's sandbox runs with in a network namespace mode: Core's own adaptation
+     * ({@see IsolatedProcess::buildBubblewrapArgumentsForNetworkNamespaceMode()}), the arguments of the command it
+     * builds.
+     *
+     * @return string[]
+     */
+    public static function buildSandboxBubblewrapArguments(string $workingDirectory, IsolatedSandboxSettings $isolatedSandboxSettings, string $networkNamespaceMode): array
+    {
+        return IsolatedProcess::buildBubblewrapArgumentsForNetworkNamespaceMode($workingDirectory, $isolatedSandboxSettings, $isolatedSandboxSettings->seccompProgramPath !== null, $networkNamespaceMode);
     }
 
     /**
@@ -600,14 +620,6 @@ class DriveConverterIsolationService extends Service
         $standardOutputFilePath = $workingDirectory . '/' . static::SANDBOX_STANDARD_OUTPUT_FILE_NAME;
         $sandboxCommand = $this->buildSandboxCommand($driveOfficeRenditionSettings, $binary, $arguments, $driveConverterSandboxRequest);
         $isolatedSandboxSettings = $this->buildSandboxSettings($driveOfficeRenditionSettings, $workingDirectory, $driveConverterSandboxRequest);
-        // this job's own mounts: no writable mount beside its /tmp, or no job
-        $writableMountProblem = static::findWritableMountProblem(
-            IsolatedProcess::buildBubblewrapArguments($workingDirectory, $isolatedSandboxSettings, $isolatedSandboxSettings->seccompProgramPath !== null),
-            $driveConverterSandboxRequest->scratchBytes
-        );
-        if ($writableMountProblem !== null) {
-            throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, $writableMountProblem);
-        }
         $isolatedSandboxProcess = IsolatedProcess::createSandboxed(
             $sandboxCommand[0],
             array_slice($sandboxCommand, 1),
@@ -616,6 +628,16 @@ class DriveConverterIsolationService extends Service
             $timeoutSeconds ?? $driveOfficeRenditionSettings->timeoutSeconds,
             $isAddressSpaceCapped ? $driveOfficeRenditionSettings->addressSpaceBytes : null
         );
+        // this job's own mounts, in the arguments of the mode Core chose (before the process starts): no writable mount
+        // beside its /tmp, or no job
+        $writableMountProblem = static::findWritableMountProblem(
+            static::buildSandboxBubblewrapArguments($workingDirectory, $isolatedSandboxSettings, $isolatedSandboxProcess->networkNamespaceMode),
+            $driveConverterSandboxRequest->scratchBytes
+        );
+        if ($writableMountProblem !== null) {
+            $isolatedSandboxProcess->removeSandboxInfoFile();
+            throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, $writableMountProblem);
+        }
         $standardOutputHandle = @fopen($standardOutputFilePath, 'xb');
         if ($standardOutputHandle === false) {
             $isolatedSandboxProcess->removeSandboxInfoFile();

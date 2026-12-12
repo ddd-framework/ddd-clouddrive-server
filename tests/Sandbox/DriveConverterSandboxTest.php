@@ -243,6 +243,40 @@ class DriveConverterSandboxTest extends TestCase
         );
     }
 
+    /**
+     * The mount check reads the arguments the job's command really carries: those of the network namespace mode Core
+     * chose, in the command line of the process it built (`unshare --user --map-user … --net` before bubblewrap in the
+     * preferred mode, needing util-linux 2.36.1)
+     */
+    public function testTheMountCheckReadsTheArgumentsOfTheBuiltCommand(): void
+    {
+        $this->assertMatchesRegularExpression('/util-linux 2\.(3[6-9]|[4-9][0-9])/', (string)shell_exec('unshare --version'), 'unshare --map-user needs util-linux 2.36.1');
+        $this->enterTenant('tenant-a');
+        $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+        $jobWorkingDirectory = $driveConverterIsolationService->createJobWorkingDirectory('office-render');
+        $driveOfficeRenditionSettings = DriveOfficeRenditionSettings::fromArray(['isolation' => DriveOfficeRenditionSettings::ISOLATION_SANDBOX]);
+        $driveConverterSandboxRequest = DriveConverterSandboxRequest::create(16 * 1024 * 1024, 1048576);
+        $isolatedSandboxSettings = $driveConverterIsolationService->buildSandboxSettings($driveOfficeRenditionSettings, $jobWorkingDirectory, $driveConverterSandboxRequest);
+        $isolatedSandboxProcess = IsolatedProcess::createSandboxed('true', [], $jobWorkingDirectory, $isolatedSandboxSettings);
+        try {
+            $checkedArguments = DriveConverterIsolationService::buildSandboxBubblewrapArguments($jobWorkingDirectory, $isolatedSandboxSettings, $isolatedSandboxProcess->networkNamespaceMode);
+            $commandLine = $isolatedSandboxProcess->process->getCommandLine();
+            $this->assertStringContainsString(implode(' ', array_map('escapeshellarg', $checkedArguments)), $commandLine, 'the checked arguments are the command\'s');
+            $this->assertNull(DriveConverterIsolationService::findWritableMountProblem($checkedArguments, $driveConverterSandboxRequest->scratchBytes));
+            if ($isolatedSandboxProcess->networkNamespaceMode === IsolatedProcess::SANDBOX_NETWORK_NAMESPACE_BY_UNSHARE) {
+                $this->assertMatchesRegularExpression("/'--user' '--map-user=\\d+' '--map-group=\\d+' '--net' '--'/", $commandLine);
+            }
+        } finally {
+            $isolatedSandboxProcess->removeSandboxInfoFile();
+        }
+        foreach (DriveConverterIsolationService::SANDBOX_NETWORK_NAMESPACE_MODES as $networkNamespaceMode) {
+            $this->assertNull(
+                DriveConverterIsolationService::findWritableMountProblem(DriveConverterIsolationService::buildSandboxBubblewrapArguments($jobWorkingDirectory, $isolatedSandboxSettings, $networkNamespaceMode), $driveConverterSandboxRequest->scratchBytes),
+                $networkNamespaceMode
+            );
+        }
+    }
+
     public function testAJobEndsAtItsTimeLimit(): void
     {
         $this->enterTenant('tenant-a');

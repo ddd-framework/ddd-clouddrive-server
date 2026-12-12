@@ -47,7 +47,8 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 # LibreOffice (writer, calc, impress, no Java) and fonts for the PDF renditions; prlimit (util-linux) caps the
 # converter's address space; setcap (libcap2-bin) gives the converter runner its capabilities; bubblewrap runs every
 # conversion and text merge in a sandbox of its own (isolation `sandbox`, always in multi-tenant mode; the container
-# needs user namespaces and an unmasked /proc for it, docs/operations.md › Converter isolation › Sandbox); file/libmagic
+# needs user namespaces and an unmasked /proc for it, docs/operations.md › Converter isolation › Sandbox; util-linux
+# 2.36.1 or later: Core creates the sandbox's network namespace with `unshare --map-user`, checked here); file/libmagic
 # for content sniffing; bash for the `web` entrypoint (and the descriptor closing of isolated processes)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -60,6 +61,8 @@ RUN apt-get update \
     && pecl install imagick apcu \
     && docker-php-ext-enable imagick apcu \
     && php -r 'exit(class_exists("Imagick") && Imagick::queryFormats("PNG") !== [] ? 0 : 1);' \
+    && unshareVersion="$(unshare --version | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)" \
+    && if [ "$(printf '%s\n' 2.36.1 "$unshareVersion" | sort -V | head -1)" != 2.36.1 ]; then echo "util-linux $unshareVersion: the sandbox's network namespace needs unshare --map-user (2.36.1)" >&2; exit 1; fi \
     && apt-get purge -y --auto-remove libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev \
     && apt-get install -y --no-install-recommends libpq5 libicu72 libzip4 libpng16-16 libjpeg62-turbo libfreetype6 libmagickwand-6.q16-6 \
     && rm -rf /var/lib/apt/lists/*

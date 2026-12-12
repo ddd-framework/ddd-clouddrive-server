@@ -38,7 +38,7 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 
 ## Requirements
 
-- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 4.3.1 (the `PLATFORM_*` env names, settings
+- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 4.3.2 (the `PLATFORM_*` env names, settings
   from config only, the read-only converter sandbox), `mgamadeus/ddd-clouddrive` 1.0 or 2.0 (its entity classes)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
   superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported

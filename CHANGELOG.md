@@ -23,6 +23,12 @@
   The container's profile `docker/seccomp/converter-sandbox.json` is unchanged: bubblewrap itself still creates the
   job's namespaces before the program applies.
 
+- Requires `mgamadeus/ddd` ^4.3.2: the sandbox's network namespace is created by `unshare --user --net` before
+  bubblewrap (loopback down, no address, no route; bubblewrap's `--unshare-net` only where `unshare` cannot), which
+  also runs under gVisor. The mount check reads the arguments of the mode Core chose for each job
+  (`DriveConverterIsolationService::buildSandboxBubblewrapArguments()`); the image build requires util-linux 2.36.1
+  (`unshare --map-user`).
+
 ### Upgrade
 
 - Nothing to change for tenants without a prefix. Changing a tenant's prefix later is changing its store: it needs
