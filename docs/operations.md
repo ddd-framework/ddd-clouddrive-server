@@ -1209,6 +1209,19 @@ credentials can slow the others (I/O, WAL) and can stop the cluster (disk or WAL
 transaction-id wraparound through an old snapshot). Role timeouts are defaults it can override. If that is not
 acceptable for a tenant, give it its own cluster.
 
+**Statement timeouts of a tenant database.** The drive does not use Core's statement timeout per scope
+(`DatabaseScopeConnectionValues::$statementTimeoutSeconds`, setting `Base.Database.scopes.<SCOPE>.statementTimeoutSeconds`):
+its provider (`DriveTenantDatabaseConnectionProvider`) leaves it unset. Core sends that timeout as a session `SET` on
+connect, and behind a transaction-mode pooler such a `SET` stays on the server connection: it reaches the next client
+of that connection, and the tenant's own statements may run on another server connection without it. Core therefore
+refuses the timeout for a pooled PostgreSQL scope (host or port other than the direct host and port), which is how the
+drive reaches its tenant databases. The limits stay where they hold behind the pooler: the role's
+`statement_timeout` (`ALTER ROLE … SET statement_timeout`, see the list above) as the general bound, and the drive's
+own 3 s `SET LOCAL statement_timeout` inside the bounded transactions of entering a tenant (Job queue › Fetch
+deadline), which ends with the transaction (the identity question on the direct host runs on a connection of its
+own, past the pooler, opened and closed for it, with the same 3 s). Do not set `Base.Database.scopes.<SCOPE>.statementTimeoutSeconds` for a
+tenant scope: on a pooled tenant every connect would fail.
+
 ### Job queue
 
 Each tenant's jobs stay in its own database (table `messenger_messages`, signed with its own key); the consumers are

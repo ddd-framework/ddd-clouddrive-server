@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- chore(deps): requires `mgamadeus/ddd` ^4.3.0. Core now empties the scope-bound state of its services on every change
+  of the database scope (issues context, named object stores, OAuth configuration). The drive already set its tenant
+  label (`tenant` in the issues context) after the switch and keeps no store under a name (a tenant's store is built
+  and keyed by `DriveBlobsService`), so nothing changes for a deployment; a test now holds that the label of the
+  previous tenant never reaches an event of the next one.
+- `config/process-state-classification.php` no longer classifies Core's service properties: Core's own file does (the
+  issues context, the named stores, the OAuth client and the active locales as reset on a scope change). The
+  inventory now covers controllers too; the drive's controllers keep no state.
+
+### Documentation
+
+- docs/operations.md › Tenants › PostgreSQL between tenant databases: why the drive does not use Core's statement
+  timeout per scope (`statementTimeoutSeconds`, refused on pooled PostgreSQL) and keeps the role's timeout plus its
+  own 3 s `SET LOCAL` on entering a tenant; `Base.Database.scopes.<SCOPE>.statementTimeoutSeconds` must stay unset for
+  a tenant scope.
+
 ## 3.0.1
 
 ### Fixed
