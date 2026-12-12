@@ -25,6 +25,8 @@ use Symfony\Component\HttpKernel\KernelEvents;
  * 2. {@see PRIORITY_ENTER} (after the gateway): the credential again — missing or unknown 401, a tenant not served
  *    (disabled, skipped) 401 like an unknown credential, a tenant whose breaker is open or whose secrets do not match
  *    its generation 503 `TENANT_UNAVAILABLE`; then the tenant is entered ({@see DriveTenantContextService::enterTenant()}).
+ *    `/metrics` with a tenant credential is entered the same way (the tenant view); with the platform credential it
+ *    enters no tenant (the platform view).
  * 3. At the end of the request (`kernel.terminate`, last) the tenant is left; an open transaction is rolled back first.
  *
  * {@see DriveRequestSubscriber} checks at every route that the credential's tenant is the active one.
@@ -50,12 +52,12 @@ class DriveTenantRequestSubscriber implements EventSubscriberInterface
     public function onRequestResolveTenant(RequestEvent $requestEvent): void
     {
         $request = $requestEvent->getRequest();
-        if (!$requestEvent->isMainRequest() || !DriveTenantContextService::instance()->isMultiTenantMode() || !DriveRequestSubscriber::isDrivePath($request->getPathInfo())) {
+        if (!$requestEvent->isMainRequest() || !DriveTenantContextService::instance()->isMultiTenantMode() || !DriveRequestSubscriber::isTenantPath($request->getPathInfo())) {
             return;
         }
         try {
             $driveTenantCredentialMatch = DriveServiceCredentials::verifyAuthorizationHeader($request->headers->get('Authorization'));
-        } catch (DriveServiceUnauthorizedException) {
+        } catch (DriveServiceUnauthorizedException|DriveTenantUnavailableException) {
             return;
         }
         $request->attributes->set(self::ATTRIBUTE_TENANT_ID, $driveTenantCredentialMatch->tenantId);
@@ -69,7 +71,12 @@ class DriveTenantRequestSubscriber implements EventSubscriberInterface
     {
         $request = $requestEvent->getRequest();
         $driveTenantContextService = DriveTenantContextService::instance();
-        if (!$requestEvent->isMainRequest() || !$driveTenantContextService->isMultiTenantMode() || !DriveRequestSubscriber::isDrivePath($request->getPathInfo())) {
+        if (!$requestEvent->isMainRequest() || !$driveTenantContextService->isMultiTenantMode() || !DriveRequestSubscriber::isTenantPath($request->getPathInfo())) {
+            return;
+        }
+        if ($request->getPathInfo() === DriveRequestSubscriber::METRICS_PATH
+            && DriveServiceCredentials::resolveAuthorizationHeader($request->headers->get('Authorization'))->isPlatform) {
+            // the platform's monitoring: the platform view of `/metrics`, inside no tenant
             return;
         }
         $driveTenantCredentialMatch = DriveServiceCredentials::verifyAuthorizationHeader($request->headers->get('Authorization'));

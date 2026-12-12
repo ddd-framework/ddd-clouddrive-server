@@ -32,6 +32,7 @@ use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveTrashedVersionsGetResponseDt
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveVersionsBulkRequestDto;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodesBulkResponseDto;
 use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveFileVersionStatesResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveNodeBytesGetRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveVersionRescanRequestDto;
@@ -156,6 +157,7 @@ class DriveVersionsController extends DriveServiceController
             throw new NotFoundException('The content of the version is gone.');
         }
         $responseDto = new DriveVersionRescanResponseDto();
+        $responseDto->isQueued = DriveTenantContextService::instance()->isMultiTenantMode();
         $responseDto->state = $driveVersionsService->rescanBlob($driveBlob);
         return $responseDto;
     }

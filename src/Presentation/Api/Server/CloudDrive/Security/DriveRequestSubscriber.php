@@ -55,6 +55,8 @@ use Throwable;
  */
 class DriveRequestSubscriber implements EventSubscriberInterface
 {
+    public const string METRICS_PATH = '/metrics';
+
     public const string HEADER_CONTEXT = 'X-Drive-Context';
 
     public const string HEADER_CONTEXT_ID = 'X-Drive-Context-Id';
@@ -154,6 +156,19 @@ class DriveRequestSubscriber implements EventSubscriberInterface
         /** @var DriveRoute $driveRoute */
         $driveRoute = $driveRoutes[0];
         $request = $event->getRequest();
+        if ($driveRoute->platformCredential && DriveTenantContextService::instance()->isMultiTenantMode()) {
+            $platformCredential = DriveServiceCredentials::resolveAuthorizationHeader($request->headers->get('Authorization'));
+            if ($platformCredential->isPlatform) {
+                // the platform credential (monitoring): no tenant, no host, no database of a tenant
+                if (DriveTenantContextService::instance()->getActiveTenant() !== null) {
+                    throw DriveTenantIsolationException::withMessage('A platform request runs inside a tenant.');
+                }
+                $claims = DriveCallClaims::forSystem('platform');
+                $claims->credentialKind = $platformCredential->kind;
+                $request->attributes->set(self::ATTRIBUTE_PREVIOUS_CLAIMS, [DriveCallContextService::instance()->setClaims($claims)]);
+                return;
+            }
+        }
         $credential = DriveServiceCredentials::verifyAuthorizationHeader($request->headers->get('Authorization'));
         static::assertCredentialOfActiveTenant($credential);
         if ($credential->kind === DriveCallClaims::CREDENTIAL_TRANSFER) {
@@ -327,6 +342,12 @@ class DriveRequestSubscriber implements EventSubscriberInterface
             }
             $event->setThrowable(new DriveServiceUnavailableException('The database of the drive service is not reachable.', 503, $throwable));
         }
+    }
+
+    /** Multi-tenant: a path whose request runs inside the credential's tenant (the API, the byte routes, `/metrics`) */
+    public static function isTenantPath(string $pathInfo): bool
+    {
+        return static::isDrivePath($pathInfo) || $pathInfo === self::METRICS_PATH;
     }
 
     /** A path of the service's own API (`/api/drive/`) or byte routes (`/drive-content/`) */

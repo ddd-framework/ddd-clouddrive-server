@@ -13,7 +13,9 @@ use Attribute;
  * - `systemOnly`: a USER context answers 403 `SYSTEM_ONLY` (1.4);
  * - `operationKey`: `X-Drive-Operation-Key` is required (4.2), the route runs in one transaction with its operation
  *   record, and a replay rebuilds the answer from the stored ids by `resultKind`;
- * - `withoutContext`: the route takes the credential only (A1 checks the JWS of its body itself).
+ * - `withoutContext`: the route takes the credential only (A1 checks the JWS of its body itself);
+ * - `platformCredential`: multi-tenant, the platform credential (monitoring) is taken as well; it enters no tenant
+ *   (`/metrics`: the platform view).
  */
 #[Attribute(Attribute::TARGET_METHOD)]
 class DriveRoute
@@ -51,6 +53,7 @@ class DriveRoute
         public bool $operationKey = false,
         public string $resultKind = self::RESULT_RAW,
         public bool $withoutContext = false,
+        public bool $platformCredential = false,
     ) {
     }
 }

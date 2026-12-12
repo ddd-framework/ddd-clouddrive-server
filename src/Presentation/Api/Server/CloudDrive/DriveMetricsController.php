@@ -5,12 +5,17 @@ declare(strict_types=1);
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService;
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTransfersService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveReleaseHeaderSubscriber;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Presentation\Base\Controller\HttpController;
 use DDD\Presentation\Base\OpenApi\Attributes\Summary;
 use DDD\Presentation\Base\Router\Routes\Get;
@@ -25,7 +30,8 @@ use Throwable;
  * READ_ONLY credential is enough). Gauges: the waiting messages per queue (every queue of the service, `drive_failed`
  * included, empty ones as 0), the age of the oldest message ready for a consumer per queue (0 when none), the scanner
  * (reachable, signature age, a problem), transfers prepared longer than `preparedTransferWarningMinutes`, the release
- * (docs/operations.md › Monitoring).
+ * (docs/operations.md › Monitoring). Multi-tenant: a tenant credential gets these gauges of its own database only; the
+ * platform credential gets the platform view ({@see buildPlatformLines()}).
  */
 class DriveMetricsController extends HttpController
 {
@@ -33,12 +39,16 @@ class DriveMetricsController extends HttpController
 
     #[Get('/metrics')]
     #[Summary('DriveService Metrics')]
-    #[DriveRoute(withoutContext: true)]
+    #[DriveRoute(withoutContext: true, platformCredential: true)]
     public function getDriveMetrics(
         DriveMalwareScannersService $driveMalwareScannersService,
         DriveOfficeRenditionsService $driveOfficeRenditionsService,
         DriveTransfersService $driveTransfersService
     ): Response {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if ($driveTenantContextService->isMultiTenantMode() && $driveTenantContextService->getActiveTenant() === null) {
+            return static::buildResponse(static::buildPlatformLines($driveMalwareScannersService));
+        }
         $status = DriveServiceStatusController::collectStatus($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService);
         $lines = [];
         static::addGauge($lines, 'drive_up', 'The service answers and reaches its database.', [[[], 1]]);
@@ -60,7 +70,67 @@ class DriveMetricsController extends HttpController
         static::addGauge($lines, 'drive_scanner_problem', 'The scanner refuses or is missing (the reason is in L1).', [[[], $status->scannerProblem !== null ? 1 : 0]]);
         static::addGauge($lines, 'drive_transfers_stale', 'Transfers prepared longer than preparedTransferWarningMinutes.', [[[], count($status->staleTransferIds)]]);
         static::addGauge($lines, 'drive_renditions_problem', 'Office renditions are enabled but not routed to a worker.', [[[], $status->renditionRoutingProblem !== null ? 1 : 0]]);
+        return static::buildResponse($lines);
+    }
+
+    /** @param string[] $lines */
+    protected static function buildResponse(array $lines): Response
+    {
         return new Response(implode("\n", $lines) . "\n", Response::HTTP_OK, ['Content-Type' => self::CONTENT_TYPE, 'Cache-Control' => 'no-store']);
+    }
+
+    /**
+     * Multi-tenant, the platform credential: the platform view. Per tenant (label `tenant`) only what the platform
+     * holds itself — the breaker and the queue facts of the control store — never a number read from a tenant's
+     * database; the shared scanner; the registry (served and skipped entries). A tenant credential gets the tenant view
+     * instead (the gauges above, read inside its own database, without any tenant label).
+     *
+     * @return string[]
+     */
+    public static function buildPlatformLines(DriveMalwareScannersService $driveMalwareScannersService): array
+    {
+        $driveTenantRegistry = DriveTenantContextService::instance()->getRegistry();
+        $lines = [];
+        static::addGauge($lines, 'drive_up', 'The service answers (platform view: no tenant database is asked).', [[[], 1]]);
+        static::addGauge($lines, 'drive_release_info', 'The release of the running image (label release).', [[['release' => DriveReleaseHeaderSubscriber::getRelease()], 1]]);
+        static::addGauge($lines, 'drive_tenants_served', 'Tenants the registry serves.', [[[], count($driveTenantRegistry->tenants->getIds())]]);
+        static::addGauge($lines, 'drive_tenants_skipped', 'Entries of the tenant file that are not served (their reasons are in the log).', [[[], count($driveTenantRegistry->skippedEntries->getElements())]]);
+        static::addGauge($lines, 'drive_tenant_registry_error', 'The tenant file could not be read (the last good registry is served).', [[[], $driveTenantRegistry->loadError !== null ? 1 : 0]]);
+        /** @var DriveTenantBreakerService $driveTenantBreakerService */
+        $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+        $openTenantIds = $driveTenantBreakerService->findOpenTenantIds();
+        $breakerSamples = [];
+        foreach ($driveTenantRegistry->tenants->getIds() as $tenantId) {
+            $breakerSamples[] = [['tenant' => $tenantId], in_array($tenantId, $openTenantIds, true) ? 1 : 0];
+        }
+        static::addGauge($lines, 'drive_tenant_breaker_open', 'The breaker of the tenant is open (its requests and jobs answer TENANT_UNAVAILABLE).', $breakerSamples);
+        $runningSamples = [];
+        $dueSamples = [];
+        try {
+            /** @var DriveControlStoreService $driveControlStoreService */
+            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+            $now = time();
+            foreach (DriveDoctrineTransportFactory::QUEUE_NAMES as $queueName) {
+                $driveTenantQueueStates = $driveControlStoreService->findTenantQueueStates($queueName);
+                foreach ($driveTenantRegistry->tenants->getIds() as $tenantId) {
+                    $driveTenantQueueState = $driveTenantQueueStates->findStateOfTenant($tenantId);
+                    $runningSamples[] = [['tenant' => $tenantId, 'queue_name' => $queueName], $driveTenantQueueState->runningCount];
+                    $dueSamples[] = [['tenant' => $tenantId, 'queue_name' => $queueName], $driveTenantQueueState->hasHint && $driveTenantQueueState->mayHaveDueWork($now) ? 1 : 0];
+                }
+            }
+        } catch (Throwable) {
+            // the control store is not reachable or has no tenant tables yet: no queue facts
+        }
+        static::addGauge($lines, 'drive_tenant_jobs_running', 'Jobs of the tenant under a lease (control store).', $runningSamples);
+        static::addGauge($lines, 'drive_tenant_queue_due', 'The control store knows due work of the tenant in the queue.', $dueSamples);
+        $isScannerReachable = false;
+        try {
+            $driveMalwareScanner = $driveMalwareScannersService->findConfiguredScanner();
+            $isScannerReachable = $driveMalwareScanner instanceof ClamdDriveMalwareScannerService ? $driveMalwareScanner->isReachable() : $driveMalwareScanner !== null;
+        } catch (Throwable) {
+        }
+        static::addGauge($lines, 'drive_scanner_up', 'The shared malware scanner answers.', [[[], $isScannerReachable ? 1 : 0]]);
+        return $lines;
     }
 
     /**

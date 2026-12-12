@@ -1005,6 +1005,31 @@ proxy and monitoring to port 8080; nothing else.
   `stderr`, `serviceName` `clouddrive-server`) and `PLATFORM_LOGGING_WORKSPACE` set it lands in the log collector as ECS
   JSON lines with `service.name`; every other log line is JSON on stderr too (level warning).
 
+## Tenants (multi-tenant mode)
+
+One deployment of the service can serve several host deployments, each with its own database, bucket and keys. The
+rest of this guide holds for both modes; this section is what multi-tenant mode adds.
+
+### Shared malware scanner (clamd)
+
+One clamd serves every tenant. Before the first tenant goes live, and after every change to clamd's image or config:
+
+- [ ] `DisableCache yes` in `clamd.conf`. With the cache on, a scan of bytes another tenant uploaded before answers
+      faster than a cold scan; the timing tells a tenant whether someone else holds the same file. Check with
+      `clamconf | grep DisableCache` inside the clamd container.
+- [ ] clamd accepts connections only from the ingest consumer pods (`drive_ingest`, `drive_ingest_bulk`). Use a
+      NetworkPolicy: no web pod, no render pod, no other namespace. In multi-tenant mode every scan runs in an ingest
+      consumer. A rescan from the web is queued (docs/api.md D3), and a scan attempted in a web process is refused and
+      recorded as FAILED.
+- [ ] clamd has no egress except its signature mirror.
+- [ ] Σ live ingest consumers (`drive_ingest` + `drive_ingest_bulk`) ≤ clamd `MaxThreads` − 1, so a scan never waits
+      for a thread.
+- [ ] `StreamMaxLength` and the scan limits are the same for every tenant. A tenant's `maxFileBytes` above the
+      scanner's limit is blocked `SCAN_TOO_LARGE` as in single-tenant mode.
+
+A tenant sees only the outcome of a scan (`stateReasonCode` `SCAN_INFECTED`, `SCAN_FAILED`, `SCAN_TOO_LARGE`, …) and a
+generic text. The signature name and clamd's reply go to the platform log only.
+
 ## Commands
 
 | Command | Purpose |

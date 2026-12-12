@@ -378,12 +378,35 @@ class DriveVersionsService extends EntitiesService
     }
 
     /**
-     * Scans a blob whose scan failed again and releases (or blocks) every version on it. Answers the blob's state.
+     * Queues the scan of a blob: one ingest message (with the scan) per version on it, to `drive_ingest`; the consumer
+     * scans and releases or blocks. Answers PENDING ({@see DriveVersionRescanResponseDto::$isQueued}).
+     *
+     * @throws InternalErrorException
+     */
+    public function queueRescanOfBlob(DriveBlob $driveBlob): string
+    {
+        $driveFileVersions = $this->findVersionsOfBlob($driveBlob);
+        if ($driveFileVersions->count() === 0) {
+            throw new InternalErrorException(sprintf('Blob %d has no version to scan.', (int)$driveBlob->id));
+        }
+        foreach ($driveFileVersions->getElements() as $driveFileVersion) {
+            $this->ingestVersion($driveFileVersion, true, null, true);
+        }
+        return DriveBlob::STATE_PENDING;
+    }
+
+    /**
+     * Scans a blob whose scan failed again and releases (or blocks) every version on it. Answers the blob's state;
+     * multi-tenant the scan is queued ({@see queueRescanOfBlob()}).
      *
      * @throws InternalErrorException
      */
     public function rescanBlob(DriveBlob $driveBlob): string
     {
+        if (DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // multi-tenant: a scan runs only in an ingest consumer, never in the request; the rescan is queued
+            return $this->queueRescanOfBlob($driveBlob);
+        }
         $effectiveBlob = $this->getDriveBlobsService()->ingestBlob($driveBlob);
         foreach ($this->findVersionsOfBlob($driveBlob, $effectiveBlob)->getElements() as $driveFileVersion) {
             $this->releaseVersion($driveFileVersion, $effectiveBlob);
