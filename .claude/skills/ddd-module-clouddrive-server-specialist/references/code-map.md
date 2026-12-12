@@ -163,7 +163,11 @@ Tenant parts of other classes:
   `DriveControlStoreApply` (`app:drive:control-store:apply`, the platform's bootstrap with the store's role).
 - Admission and queue facts: `DriveControlStoreService::measureLiveConsumers()` (fresh heartbeats plus the asking
   consumer; throws when unreadable), `DriveControlStoreService::findPausedTenantIdsOfQueue()` (quarantine pauses),
-  `DriveControlStoreService::ATTACH_RESULT_ADMISSION_EXPIRED` (the admission turned into the lease only while valid).
+  `DriveControlStoreService::ATTACH_RESULT_ADMISSION_EXPIRED` (the admission turned into the lease only while valid);
+  hints name their tenant (`DriveControlStoreService::noteTenantQueueEmpty()`, `noteTenantQueueWork()`), a failed one
+  is counted by `DriveControlStoreService::recordBookkeepingFailure()` (`DriveControlStoreService::BOOKKEEPING_HINT_EMPTY`,
+  `DriveControlStoreService::BOOKKEEPING_HINT_WORK`; read by `DriveControlStoreService::findBookkeepingFailureCounts()`
+  as `DriveTenantBookkeepingFailureCounts` of `DriveTenantBookkeepingFailureCount`).
 - Transport: `DriveDoctrineConnection::bindToActiveScope()` (the active tenant's connection),
   `DriveDoctrineConnection::findNextAvailableAt()` (the earliest due time, a lower bound in two one-row index lookups, incl.
   redeliveries of dead consumers, `DriveDoctrineTransportFactory::DEFAULT_REDELIVER_TIMEOUT_SECONDS`),

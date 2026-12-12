@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBookkeepingFailureCounts;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBookkeepingFailureCount;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueSelector;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
@@ -120,7 +122,12 @@ class DriveControlStoreService extends Service
     /** The cap of the doubling of a breaker's probe backoff (2^16 × the first probe exceeds any maximum) */
     public const int MAX_PROBE_BACKOFF_EXPONENT = 16;
 
-    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions', 'tenant_queue_deaths', 'tenant_queue_pauses'];
+    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions', 'tenant_queue_deaths', 'tenant_queue_pauses', 'tenant_bookkeeping_failures'];
+
+    /** Bookkeeping operations counted by {@see recordBookkeepingFailure()} */
+    public const string BOOKKEEPING_HINT_EMPTY = 'hint_empty';
+
+    public const string BOOKKEEPING_HINT_WORK = 'hint_work';
 
     /**
      * Deaths of a tenant's jobs on one queue within the queue's window ({@see getQueueQuarantineWindowSeconds()}) that
@@ -1600,6 +1607,14 @@ class DriveControlStoreService extends Service
                 paused_until timestamptz NOT NULL,
                 PRIMARY KEY (queue, tenant_id)
             )',
+            // multi-tenant (3.0): failed bookkeeping steps of a tenant's queue (hints), counted for the metrics
+            'CREATE TABLE IF NOT EXISTS %s.tenant_bookkeeping_failures (
+                tenant_id text NOT NULL,
+                operation text NOT NULL,
+                failure_count bigint NOT NULL,
+                last_failed_at timestamptz NOT NULL,
+                PRIMARY KEY (tenant_id, operation)
+            )',
             // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
             'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
             'REVOKE ALL ON ALL TABLES IN SCHEMA %s FROM PUBLIC',
@@ -1784,27 +1799,59 @@ class DriveControlStoreService extends Service
      * Multi-tenant: a row was written to `$queueName` of the active tenant, due at `$availableAt` — its hint is raised
      * and its earliest due time lowered, so the consumers ask that tenant again.
      */
-    public function noteTenantQueueWork(string $queueName, int $availableAt): void
+    public function noteTenantQueueWork(string $queueName, int $availableAt, ?string $tenantId = null): void
     {
         $this->executeControlStatement(
             'INSERT INTO %s.tenant_queues AS state (queue, tenant_id, hint_seq, not_before) VALUES (?, ?, 1, pg_catalog.to_timestamp(?))
              ON CONFLICT (queue, tenant_id) DO UPDATE SET hint_seq = state.hint_seq + 1,
                 not_before = LEAST(COALESCE(state.not_before, EXCLUDED.not_before), EXCLUDED.not_before)',
-            [$queueName, $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID), $availableAt]
+            [$queueName, $tenantId ?? $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID), $availableAt]
         );
     }
 
     /**
-     * Multi-tenant: a fetch of the active tenant found no due row — its hint goes down to the next row's time (none:
-     * no hint) unless a send raised it meanwhile (`$seenHintSequence` is no longer the store's).
+     * Multi-tenant: a fetch of `$tenantId` (named, the fetch has left the tenant by now) found no due row — its hint
+     * goes down to the next row's time (none: no hint) unless a send raised it meanwhile (`$seenHintSequence` is no
+     * longer the store's).
      */
-    public function noteTenantQueueEmpty(string $queueName, int $seenHintSequence, ?int $nextAvailableAt): void
+    public function noteTenantQueueEmpty(string $queueName, string $tenantId, int $seenHintSequence, ?int $nextAvailableAt): void
     {
         $this->executeControlStatement(
             'INSERT INTO %s.tenant_queues AS state (queue, tenant_id, hint_seq, not_before) VALUES (?, ?, 0, CAST(? AS timestamptz))
              ON CONFLICT (queue, tenant_id) DO UPDATE SET not_before = EXCLUDED.not_before WHERE state.hint_seq = ?',
-            [$queueName, $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID), $nextAvailableAt === null ? 'infinity' : gmdate('Y-m-d H:i:sP', $nextAvailableAt), $seenHintSequence]
+            [$queueName, $tenantId, $nextAvailableAt === null ? 'infinity' : gmdate('Y-m-d H:i:sP', $nextAvailableAt), $seenHintSequence]
         );
+    }
+
+    /**
+     * Multi-tenant: counts a failed bookkeeping step of a tenant's queue (a hint not written; `$operation` e.g.
+     * {@see BOOKKEEPING_HINT_EMPTY}), exported as `drive_tenant_bookkeeping_failures_total`; a store that cannot take the
+     * count leaves it to the log line the caller writes. Never throws.
+     */
+    public function recordBookkeepingFailure(string $tenantId, string $operation): void
+    {
+        try {
+            $this->executeControlStatement(
+                'INSERT INTO %s.tenant_bookkeeping_failures AS failure (tenant_id, operation, failure_count, last_failed_at) VALUES (?, ?, 1, pg_catalog.now())
+                 ON CONFLICT (tenant_id, operation) DO UPDATE SET failure_count = LEAST(failure.failure_count + 1, 9000000000000000000), last_failed_at = pg_catalog.now()',
+                [$tenantId, $operation]
+            );
+        } catch (Throwable) {
+        }
+    }
+
+    /**
+     * Multi-tenant: the failed bookkeeping steps per tenant and operation (`drive_tenant_bookkeeping_failures_total`)
+     *
+     * @throws Throwable when the store cannot be read
+     */
+    public function findBookkeepingFailureCounts(): DriveTenantBookkeepingFailureCounts
+    {
+        $driveTenantBookkeepingFailureCounts = new DriveTenantBookkeepingFailureCounts();
+        foreach ($this->getConnection()->fetchAllAssociative($this->qualify('SELECT tenant_id, operation, failure_count FROM %s.tenant_bookkeeping_failures ORDER BY tenant_id, operation')) as $row) {
+            $driveTenantBookkeepingFailureCounts->add(new DriveTenantBookkeepingFailureCount((string)$row['tenant_id'], (string)$row['operation'], (int)$row['failure_count']));
+        }
+        return $driveTenantBookkeepingFailureCounts;
     }
 
     /**

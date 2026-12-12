@@ -217,10 +217,10 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
             /** @var int[] admissions in progress when the next due time of the empty queue had been read */
             public array $admissionCountsAfterTheTenantsStatements = [];
 
-            public function noteTenantQueueEmpty(string $queueName, int $seenHintSequence, ?int $nextAvailableAt): void
+            public function noteTenantQueueEmpty(string $queueName, string $tenantId, int $seenHintSequence, ?int $nextAvailableAt): void
             {
                 $this->admissionCountsAfterTheTenantsStatements[] = (int)$this->getConnection()->fetchOne($this->qualify('SELECT pg_catalog.count(*) FROM %s.tenant_admissions'));
-                parent::noteTenantQueueEmpty($queueName, $seenHintSequence, $nextAvailableAt);
+                parent::noteTenantQueueEmpty($queueName, $tenantId, $seenHintSequence, $nextAvailableAt);
             }
         };
         $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
@@ -388,10 +388,10 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
                 return parent::claimLease($consumerId, $queueName, $deadlineSeconds);
             }
 
-            public function noteTenantQueueEmpty(string $queueName, int $seenHintSequence, ?int $nextAvailableAt): void
+            public function noteTenantQueueEmpty(string $queueName, string $tenantId, int $seenHintSequence, ?int $nextAvailableAt): void
             {
                 $this->attributionsAtControlStatements['noteTenantQueueEmpty'] = $this->findCurrentAttribution();
-                parent::noteTenantQueueEmpty($queueName, $seenHintSequence, $nextAvailableAt);
+                parent::noteTenantQueueEmpty($queueName, $tenantId, $seenHintSequence, $nextAvailableAt);
             }
 
             protected function findCurrentAttribution(): ?string
@@ -408,6 +408,42 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertNotSame([], $admissionIds, 'the statements on tenant-a\'s database run under its admission');
         $this->assertCount(1, array_unique($admissionIds));
         $this->assertSame(['claimLease' => null, 'noteTenantQueueEmpty' => null], $observingDriveControlStoreService->attributionsAtControlStatements, 'the control store\'s statements are the platform\'s');
+    }
+
+    public function testAnEmptyFetchLowersTheTenantsHintAfterLeavingIt(): void
+    {
+        // review finding: the hint was written after the leave, for no tenant, and the failure was swallowed
+        $this->writeFreshHeartbeats(3);
+        $this->controlConnection->executeStatement(
+            'UPDATE ' . static::$controlSchemaName . '.tenant_queues SET not_before = \'infinity\' WHERE queue = ? AND tenant_id = ?',
+            ['drive_ingest', 'tenant-b']
+        );
+        $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_ingest', [], new DriveQueueSerializer());
+        $this->assertSame([], [...$driveDoctrineTransport->get()], 'tenant-a has no job');
+        $this->assertSame('infinity', $this->controlConnection->fetchOne('SELECT not_before::text FROM ' . static::$controlSchemaName . '.tenant_queues WHERE queue = ? AND tenant_id = ?', ['drive_ingest', 'tenant-a']), 'no due row: no hint');
+        $this->assertFalse($this->controlConnection->fetchOne('SELECT failure_count FROM ' . static::$controlSchemaName . '.tenant_bookkeeping_failures WHERE tenant_id = ?', ['tenant-a']));
+    }
+
+    public function testAHintThatCannotBeWrittenIsCounted(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        $failingHintDriveControlStoreService = new class () extends DriveControlStoreService {
+            public function noteTenantQueueEmpty(string $queueName, string $tenantId, int $seenHintSequence, ?int $nextAvailableAt): void
+            {
+                throw new \RuntimeException('the hint is not written');
+            }
+        };
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $failingHintDriveControlStoreService;
+        $this->assertSame([], [...$hookedDriveDoctrineTransport->get()]);
+        $this->assertSame(1, (int)$this->controlConnection->fetchOne(
+            'SELECT failure_count FROM ' . static::$controlSchemaName . '.tenant_bookkeeping_failures WHERE tenant_id = ? AND operation = ?',
+            ['tenant-a', DriveControlStoreService::BOOKKEEPING_HINT_EMPTY]
+        ));
+        /** @var DriveMalwareScannersService $driveMalwareScannersService */
+        $driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
+        $this->assertContains('drive_tenant_bookkeeping_failures_total{tenant="tenant-a",operation="hint_empty"} 1', DriveMetricsController::buildPlatformLines($driveMalwareScannersService));
+        $failingHintDriveControlStoreService->getConnection()->close();
     }
 
     protected function isBreakerOpen(string $tenantId): bool

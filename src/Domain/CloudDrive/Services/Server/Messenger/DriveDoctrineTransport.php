@@ -193,7 +193,11 @@ class DriveDoctrineTransport extends DoctrineTransport
             $driveTenantContextService->leaveTenant();
             $this->attributeFetchTo(null);
             if ($isNextAvailableAtRead) {
-                $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $driveTenantAdmission->hintSequence, $nextAvailableAt));
+                $this->noteTenantQueueQuietly(
+                    fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $driveTenantAdmission->tenantId, $driveTenantAdmission->hintSequence, $nextAvailableAt),
+                    $driveTenantAdmission->tenantId,
+                    DriveControlStoreService::BOOKKEEPING_HINT_EMPTY
+                );
             }
             $this->closeAdmissionLogged($driveTenantAdmission);
         }
@@ -251,12 +255,17 @@ class DriveDoctrineTransport extends DoctrineTransport
     }
 
     /** A hint of the fairness bookkeeping; its failure costs an extra fetch, never a job (logged) */
-    protected function noteTenantQueueQuietly(callable $note): void
+    /**
+     * A hint step that must not fail the fetch or the send: a failure is logged and counted per tenant and operation
+     * ({@see DriveControlStoreService::recordBookkeepingFailure()}, `drive_tenant_bookkeeping_failures_total`)
+     */
+    protected function noteTenantQueueQuietly(callable $note, string $tenantId, string $operation): void
     {
         try {
             $note();
         } catch (Throwable $throwable) {
-            $this->logControlFailure('noting a tenant\'s queue hint', $throwable);
+            $this->logControlFailure('noting the queue hint of tenant ' . $tenantId . ' (' . $operation . ')', $throwable);
+            $this->getDriveControlStoreService()->recordBookkeepingFailure($tenantId, $operation);
         }
     }
 
@@ -504,8 +513,14 @@ class DriveDoctrineTransport extends DoctrineTransport
             // would find no row and lower the hint again, and the job would wait for the prober's next round
             /** @var DriveAfterCommitService $driveAfterCommitService */
             $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
+            // the sender's tenant, named: the hint never depends on what is active when the commit runs it
+            $senderTenantId = $driveTenantContextService->requireActiveTenant()->id;
             $driveAfterCommitService->runAfterCommit(
-                fn (string $queueName, int $availableAt) => $this->noteTenantQueueQuietly(fn () => $this->getDriveControlStoreService()->noteTenantQueueWork($queueName, $availableAt)),
+                fn (string $queueName, int $availableAt) => $this->noteTenantQueueQuietly(
+                    fn () => $this->getDriveControlStoreService()->noteTenantQueueWork($queueName, $availableAt, $senderTenantId),
+                    $senderTenantId,
+                    DriveControlStoreService::BOOKKEEPING_HINT_WORK
+                ),
                 $this->driveDoctrineConnection->getQueueName(),
                 time() + intdiv(max(0, $delayMilliseconds), 1000)
             );

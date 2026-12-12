@@ -165,6 +165,17 @@ class DriveMetricsController extends HttpController
         static::addGauge($lines, 'drive_consumers_reservation_deficit', 'Consumers missing for the reserved shares of the queue: max(0, sum of reserved + 1 - live). Above 0 the bounds of the reserved shares do not hold.', $deficitSamples);
         static::addGauge($lines, 'drive_tenant_jobs_running', 'Jobs of the tenant under a lease (control store).', $runningSamples);
         static::addGauge($lines, 'drive_tenant_queue_due', 'The control store knows due work of the tenant in the queue.', $dueSamples);
+        $bookkeepingSamples = [];
+        try {
+            /** @var DriveControlStoreService $driveControlStoreService */
+            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+            foreach ($driveControlStoreService->findBookkeepingFailureCounts()->getElements() as $driveTenantBookkeepingFailureCount) {
+                $bookkeepingSamples[] = [['tenant' => $driveTenantBookkeepingFailureCount->tenantId, 'operation' => $driveTenantBookkeepingFailureCount->operation], $driveTenantBookkeepingFailureCount->failureCount];
+            }
+        } catch (Throwable) {
+            $bookkeepingSamples = [];
+        }
+        static::addCounter($lines, 'drive_tenant_bookkeeping_failures_total', 'Failed bookkeeping steps of the tenant\'s queue (operation hint_empty, hint_work: a hint not written; the jobs wait for the prober).', $bookkeepingSamples);
         static::addGauge($lines, 'drive_queue_paused', 'The tenant is paused on the queue (quarantine after repeated job deaths; logged when it starts).', $pausedSamples);
         return $lines;
     }
@@ -238,8 +249,26 @@ class DriveMetricsController extends HttpController
      */
     protected static function addGauge(array &$lines, string $metricName, string $help, array $samples): void
     {
+        static::addMetric($lines, $metricName, 'gauge', $help, $samples);
+    }
+
+    /**
+     * @param string[] $lines
+     * @param array<int, array{0: array<string, string>, 1: int|float}> $samples labels and value
+     */
+    protected static function addCounter(array &$lines, string $metricName, string $help, array $samples): void
+    {
+        static::addMetric($lines, $metricName, 'counter', $help, $samples);
+    }
+
+    /**
+     * @param string[] $lines
+     * @param array<int, array{0: array<string, string>, 1: int|float}> $samples labels and value
+     */
+    protected static function addMetric(array &$lines, string $metricName, string $metricType, string $help, array $samples): void
+    {
         $lines[] = '# HELP ' . $metricName . ' ' . $help;
-        $lines[] = '# TYPE ' . $metricName . ' gauge';
+        $lines[] = '# TYPE ' . $metricName . ' ' . $metricType;
         foreach ($samples as [$labels, $value]) {
             $labelParts = [];
             foreach ($labels as $labelName => $labelValue) {

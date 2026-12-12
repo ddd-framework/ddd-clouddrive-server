@@ -49,7 +49,7 @@ docs/api.md › 1.8.
   (`DriveBlobsService::dispatchIngestOfBlobWithoutVersion()`); before, it stayed `SCAN_FAILED` for good.
 - feat(tenants): `/metrics` with the platform credential is the platform view (registry, breakers, queue facts of the
   control store; no tenant database asked: `drive_tenant_up`, `drive_tenant_breaker_open`, `drive_queue_paused`,
-  `drive_consumers_live`, `drive_consumers_reservation_deficit`, …), admitted by the shipped gateway for `/metrics` only; with a tenant
+  `drive_consumers_live`, `drive_consumers_reservation_deficit`, `drive_tenant_bookkeeping_failures_total`, …), admitted by the shipped gateway for `/metrics` only; with a tenant
   credential the tenant's own gauges. The gateway answers a tenant waiting for its secrets 503 `TENANT_UNAVAILABLE`
   with `Retry-After` (its decision: `DriveGatewayAdmission`).
 - feat(tenants): `app:drive:control-store:apply` (the control store's tables with its own role, the platform's
@@ -96,8 +96,8 @@ Moving to multi-tenant mode (docs/operations.md › Tenants):
    `CLOUDDRIVE_SERVER_TENANTS_FILE`, remove `PLATFORM_DB_DEFAULT_*` (direct ones included),
    `CLOUDDRIVE_SERVER_API_KEYS`, `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`, `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` from the
    deployment, set `Base.Database.requireActiveScope` and leave `Common.Workers.enabled` off.
-3. `app:drive:control-store:apply` (the tenant tables of the control store, `tenant_queue_deaths` and
-   `tenant_queue_pauses` included), then
+3. `app:drive:control-store:apply` (the tenant tables of the control store, `tenant_queue_deaths`,
+   `tenant_queue_pauses` and `tenant_bookkeeping_failures` included), then
    `app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`.
 4. Size consumers to Σ reserved + 1 per queue, `webSlots` to `pm.max_children` − 2; one prober
    (`app:drive:tenants:probe`) per deployment beside the maintenance loop (`app:drive:maintain --all-tenants`).
