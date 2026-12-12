@@ -37,9 +37,11 @@ class DriveIngestVersionMessage extends AppMessage implements DriveQueueMessageI
     public bool $isBulk = false;
 
     /**
-     * The stamp of the dispatch this message belongs to (`Y-m-d H:i:s`): its completion marks only that dispatch
-     * handled ({@see \\DDD\\Domain\\CloudDrive\\Services\\Server\\DriveBlobsService::markIngestHandled()}); null in a message of an
-     * earlier release
+     * The dispatch this message belongs to (the blob's `ingestDispatchedAt`, `Y-m-d H:i:s`): its completion marks only
+     * that dispatch handled ({@see \DDD\Domain\CloudDrive\Services\Server\DriveBlobsService::markIngestHandled()}).
+     * No field of the queue schema: it travels as a
+     * {@see \DDD\Domain\CloudDrive\Services\Server\Messenger\DriveIngestDispatchStamp}, which a consumer of an
+     * earlier release drops; null in a job of an earlier release (its completion stamps as before)
      */
     public ?string $ingestDispatchedAt = null;
 
@@ -88,8 +90,7 @@ class DriveIngestVersionMessage extends AppMessage implements DriveQueueMessageI
             DriveQueueField::int('driveFileVersionId', true),
             DriveQueueField::bool('isScanned'),
             DriveQueueField::string('workingCopyKey', DriveQueueSchema::NAME_MAX_LENGTH, true),
-            DriveQueueField::bool('isBulk'),
-            DriveQueueField::string('ingestDispatchedAt', 19, true)
+            DriveQueueField::bool('isBulk')
         );
     }
 }

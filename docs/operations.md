@@ -551,7 +551,10 @@ crash must not lose (`DriveQueueSerializer`, `DriveDoctrineTransport`, `DriveCon
 **Row format.** One schema per message class (`DriveQueueMessageInterface::getQueueSchema()`, flat fields of fixed
 types, `DriveQueueSchema`); the codec (`DriveQueueJsonCodec`) builds the message without its constructor from exactly
 those fields and knows a fixed list of stamps (delay, redelivery, failure transport, error details without a stack
-trace, the identity stamp). No PHP unserialization anywhere in the consumer; the only one left reads 1.0.x rows in
+trace, the identity stamp, and since 3.0.0 the dispatch stamp of an ingest job, `DriveIngestDispatchStamp`). A new
+stamp, never a new field, carries what a release adds: a consumer drops a stamp it does not know unread, while a row
+whose fields differ from the schema is refused — so rows of the previous release decode on the new one and the other way
+round during a rolling deploy. No PHP unserialization anywhere in the consumer; the only one left reads 1.0.x rows in
 `app:drive:queue:resign` with an allow-list of classes. Every send gets a new identity stamp (`DriveMessageIdentityStamp`:
 `uuid`, `originUuid` — the first send of a job, kept by its retries —, `sentAt`, `keyId`). The row carries an HMAC-SHA256
 over body and headers under a queue key derived from `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` (no new secret; the first
