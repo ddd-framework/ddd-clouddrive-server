@@ -85,6 +85,8 @@
   isolation › Runtime).
 - In multi-tenant mode the web pods need the control store's login too (breakers, identity confirmation), unlike
   single-tenant web pods. `/readyz` stays 503 while the tenant file holds no verified entry.
+- Accepts `mgamadeus/ddd-clouddrive` ^2.0 beside ^1.0 (its `DriveServiceUnavailableException` answers 503 there; the
+  server neither throws nor catches the client's exception, its own `DriveServiceUnavailableException` is unchanged).
 - Requires `mgamadeus/ddd` ^4.3.1 (its sandbox root and `/dev` read-only; the drive keeps the sandbox off on a Core
   that leaves them writable).
 
