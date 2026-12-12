@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
-use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
@@ -142,10 +141,10 @@ class DriveSystemBlobsController extends DriveServiceController
         $fileName = $requestDto->fileName !== null && trim($requestDto->fileName) !== '' ? trim($requestDto->fileName) : null;
         if (DriveTenantContextService::instance()->isMultiTenantMode()) {
             // multi-tenant: the scan runs in an ingest consumer of the tenant (§3.3.17): queued with this call's
-            // transaction, answered PENDING (scanWaitSeconds is not waited for; read the blob with K10)
-            if ($driveBlob->state === DriveBlob::STATE_PENDING) {
-                $driveBlobsService->markIngestDispatched((int)$driveBlob->id);
-                (new DriveIngestBlobMessage((int)$driveBlob->id, $fileName))->dispatch();
+            // transaction, answered in the state reached (PENDING, or SCAN_FAILED while its scan is queued again;
+            // scanWaitSeconds is not waited for; read the blob with K10). Sent once while one waits.
+            if (in_array($driveBlob->state, [DriveBlob::STATE_PENDING, DriveBlob::STATE_SCAN_FAILED], true)) {
+                $driveBlobsService->dispatchIngestOfBlobWithoutVersion((int)$driveBlob->id, $fileName);
             }
             return DriveServerResponses::buildBlobResponse($driveBlob);
         }

@@ -6980,10 +6980,17 @@ components:
             $ref: '#/components/schemas/DriveFileVersionListItem'
     DriveVersionRescanResponseDto:
       type: object
-      description: The blob state after the rescan was started
+      description: The blob state after the rescan, or its state now while the queued scan waits (multi-tenant)
+      required:
+        - state
+        - isQueued
       properties:
         state:
           type: string
+          description: The blob's state after the scan; with isQueued its state now (e.g. SCAN_FAILED, RELEASED) until the queued scan ran
+        isQueued:
+          type: boolean
+          description: True when the scan was queued for an ingest consumer of the tenant instead of run in the request (multi-tenant mode); read the version with D5 for the outcome
     DriveContentGrantResponseDto:
       type: object
       description: A grant

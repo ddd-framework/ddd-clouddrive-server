@@ -25,7 +25,7 @@ class TenantScansAndMetricsTest extends MultiTenantApiTestCase
 
         $response = $this->callAs('tenant-a', 'POST', '/api/drive/versions/' . $versionId . '/rescan', [], static::systemClaims(), 'rescan-1');
         $this->assertSame(200, $response->getStatusCode(), (string)$response->getContent());
-        $this->assertSame(['state' => DriveBlob::STATE_PENDING, 'isQueued' => true], array_intersect_key(static::json($response), ['state' => 1, 'isQueued' => 1]));
+        $this->assertSame(['state' => DriveBlob::STATE_RELEASED, 'isQueued' => true], array_intersect_key(static::json($response), ['state' => 1, 'isQueued' => 1]), 'the state it has until the queued scan ran');
 
         $countIngestMessages = static fn (): int => (int)\DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory::getInstance()->getConnection()->fetchOne(
             'SELECT COUNT(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . " WHERE queue_name = 'drive_ingest'"

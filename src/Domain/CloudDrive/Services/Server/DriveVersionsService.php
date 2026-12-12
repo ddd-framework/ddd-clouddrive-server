@@ -385,7 +385,9 @@ class DriveVersionsService extends EntitiesService
 
     /**
      * Queues the scan of a blob: one ingest message (with the scan) per version on it, to `drive_ingest`; the consumer
-     * scans and releases or blocks. Answers PENDING ({@see DriveVersionRescanResponseDto::$isQueued}).
+     * scans and releases or blocks. Answers the blob's state now (SCAN_FAILED stays SCAN_FAILED until the consumer
+     * scanned it; never a PENDING the blob does not have), {@see DriveVersionRescanResponseDto::$isQueued} says it is
+     * queued.
      *
      * @throws InternalErrorException
      */
@@ -398,7 +400,7 @@ class DriveVersionsService extends EntitiesService
         foreach ($driveFileVersions->getElements() as $driveFileVersion) {
             $this->ingestVersion($driveFileVersion, true, null, true);
         }
-        return DriveBlob::STATE_PENDING;
+        return (string)$driveBlob->state;
     }
 
     /**

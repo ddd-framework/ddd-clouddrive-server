@@ -550,7 +550,9 @@ class DriveMaintenanceService extends Service
     /**
      * Scans blobs again whose scan failed (scanner missing, no signatures): one ingest message per version of such a
      * blob to the transport `drive_ingest` ({@see dispatchIngestOfVersions()}); the worker scans and releases (or
-     * blocks). No scan runs in the maintenance process. A failed blob without a version is left to the blob sweep.
+     * blocks). No scan runs in the maintenance process. A failed blob without a version (an EXTERNAL space's blob of
+     * K9-K11) gets its blob ingest again ({@see DriveBlobsService::dispatchIngestOfBlobWithoutVersion()}, once while
+     * one waits).
      *
      * @return string[]
      */
@@ -568,7 +570,16 @@ class DriveMaintenanceService extends Service
             }
             $versionsOfBlob = $this->getDriveVersionsService()->findVersionsOfBlob($failedBlob);
             if ($versionsOfBlob->count() === 0) {
-                $resultLines[] = sprintf('blob %d of space %d failed its scan and has no version: left to the blob sweep', (int)$failedBlob->id, (int)$failedBlob->driveSpaceId);
+                if ($isDryRun) {
+                    $resultLines[] = sprintf('would dispatch the ingest of blob %d of space %d (no version): scan again (its scan failed)', (int)$failedBlob->id, (int)$failedBlob->driveSpaceId);
+                    continue;
+                }
+                try {
+                    $isDispatched = $this->getDriveBlobsService()->dispatchIngestOfBlobWithoutVersion((int)$failedBlob->id);
+                    $resultLines[] = sprintf($isDispatched ? 'dispatched the ingest of blob %d of space %d (no version): scan again (its scan failed)' : 'the ingest of blob %d of space %d (no version) is already queued', (int)$failedBlob->id, (int)$failedBlob->driveSpaceId);
+                } catch (Throwable $throwable) {
+                    $resultLines[] = sprintf('the ingest of blob %d could not be dispatched: %s', (int)$failedBlob->id, $throwable->getMessage());
+                }
                 continue;
             }
             foreach ($versionsOfBlob->getElements() as $versionOfBlob) {

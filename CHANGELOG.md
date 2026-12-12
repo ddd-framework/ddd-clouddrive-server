@@ -39,7 +39,11 @@ docs/api.md › 1.8.
 - feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
   `limits.maxFileBytes`, scratch reserved before it is written.
 - feat(tenants): one shared clamd: every scan runs in an ingest consumer (D3 and K11 queue it and answer `PENDING`,
-  D3 with `isQueued`), a tenant sees only the outcome; the scanner's words go to the platform log.
+  D3 with `isQueued`, answering the blob's state now, never a `PENDING` it does not have), a tenant sees only the
+  outcome; the scanner's words go to the platform log.
+- fix(scans): a blob without a version whose scan failed (`SCAN_FAILED`, an EXTERNAL space's blob of K9-K11) is
+  scanned again: K11 and the maintenance queue its ingest again, once while one waits
+  (`DriveBlobsService::dispatchIngestOfBlobWithoutVersion()`); before, it stayed `SCAN_FAILED` for good.
 - feat(tenants): `/metrics` with the platform credential is the platform view (registry, breakers, queue facts of the
   control store; no tenant database asked), admitted by the shipped gateway for `/metrics` only; with a tenant
   credential the tenant's own gauges. The gateway answers a tenant waiting for its secrets 503 `TENANT_UNAVAILABLE`

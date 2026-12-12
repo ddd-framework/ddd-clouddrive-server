@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
@@ -120,6 +121,69 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
             return $writtenBytes;
         });
         $this->assertSame(11, $writtenBytes, 'the checked size and one byte to see that it grew, never the whole object');
+    }
+
+    public function testAVersionlessBlobWhoseScanFailedIsQueuedAgainOnce(): void
+    {
+        $external = $this->callAs('tenant-a', 'PUT', '/api/drive/system/spaces/keys/' . rawurlencode('external:drive:2'), ['spaceKind' => 'externalDrive', 'audience' => 'INTERNAL', 'title' => 'External', 'scopeKeys' => []], static::systemClaims(), 'create-ext-2');
+        $externalSpaceId = (int)static::json($external)['driveSpace']['id'];
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/system/spaces/' . $externalSpaceId . '/blobs', ['sizeBytes' => 3, 'contentType' => 'text/plain', 'fileName' => 'ext.txt'], static::systemClaims(), 'k9-2'))['reservation'];
+        $driveBlobId = (int)$reservation['driveBlobId'];
+        $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', 'ext', ['X-Drive-Token' => (string)$reservation['uploadToken']]);
+        $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'ext.txt'], static::systemClaims(), 'k11-a');
+        $this->runConsumer('drive_ingest', 1);
+        // its scan could not run (scanner away): handled, SCAN_FAILED, no version that maintenance could requeue
+        $this->markScanFailedOfTenant('tenant-a', $driveBlobId);
+
+        $retried = $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'ext.txt'], static::systemClaims(), 'k11-b');
+        $this->assertSame(200, $retried->getStatusCode(), (string)$retried->getContent());
+        $this->assertSame(DriveBlob::STATE_SCAN_FAILED, static::json($retried)['driveBlob']['state'], 'the state it has, the scan queued');
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'K11 queues the scan again');
+        $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'ext.txt'], static::systemClaims(), 'k11-c');
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'once while one waits');
+        $this->runConsumer('drive_ingest', 1);
+        $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', $driveBlobId));
+
+        // the maintenance does the same for one nobody asks for again
+        $this->markScanFailedOfTenant('tenant-a', $driveBlobId);
+        $maintenanceLines = $this->runInTenant('tenant-a', static function (): array {
+            /** @var DriveMaintenanceService $driveMaintenanceService */
+            $driveMaintenanceService = DDDService::instance()->getService(DriveMaintenanceService::class);
+            DDDService::instance()->deactivateEntityRightsRestrictions();
+            try {
+                return [...$driveMaintenanceService->rescanFailedScans(false), ...$driveMaintenanceService->rescanFailedScans(false)];
+            } finally {
+                DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+            }
+        });
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), implode("\n", $maintenanceLines));
+        $this->runConsumer('drive_ingest', 1);
+        $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', $driveBlobId));
+    }
+
+    public function testARescanAnswersTheBlobsStateNotAPendingItDoesNotHave(): void
+    {
+        $driveSpace = $this->createSpaceAs('tenant-a', 'space-rescan-failed');
+        $upload = $this->uploadFileAs('tenant-a', (int)$driveSpace['id'], 'f.txt', 'scan failed');
+        $this->runConsumer('drive_ingest', 1);
+        $versionId = (int)($upload['driveNode']['latestVersionId'] ?? $upload['driveNode']['currentVersionId']);
+        $driveBlobId = (int)$this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT "driveBlobId" FROM "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel::getTableName() . '" WHERE "id" = ?',
+            [$versionId]
+        ));
+        $this->markScanFailedOfTenant('tenant-a', $driveBlobId);
+        $rescan = $this->callAs('tenant-a', 'POST', '/api/drive/versions/' . $versionId . '/rescan', [], static::systemClaims(), 'rescan-failed');
+        $this->assertSame(200, $rescan->getStatusCode(), (string)$rescan->getContent());
+        $this->assertSame(['state' => DriveBlob::STATE_SCAN_FAILED, 'isQueued' => true], array_intersect_key(static::json($rescan), ['state' => 1, 'isQueued' => 1]));
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'));
+    }
+
+    protected function markScanFailedOfTenant(string $tenantId, int $driveBlobId): void
+    {
+        $this->runInTenant($tenantId, static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel::getTableName() . '" SET "state" = ?, "stateReason" = ?, "ingestHandledAt" = now() - interval \'1 minute\', "ingestDispatchedAt" = now() - interval \'2 minutes\' WHERE "id" = ?', // stamps keep whole seconds
+            [DriveBlob::STATE_SCAN_FAILED, DriveBlob::STATE_REASON_SCAN_FAILED_PREFIX . ': the scanner was away', $driveBlobId]
+        ));
     }
 
     protected function countQueuedRowsOfTenant(string $tenantId, string $queueName): int

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageByteRange;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
@@ -1296,6 +1297,34 @@ class DriveBlobsService extends EntitiesService
             ->set("{$alias}.ingestDispatchedAt", $isDispatched ? 'CURRENT_TIMESTAMP()' : 'NULL')
             ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
             ->getQuery()->execute();
+    }
+
+    /**
+     * Sends the ingest of a blob without a version ({@see DriveIngestBlobMessage}, K11's job) once: the dispatch stamp
+     * is set by one compare-and-set that holds only while the blob is PENDING or SCAN_FAILED and has no waiting ingest
+     * message ({@see addNoPendingIngestMessageCondition()}), so a repeated K11 call or maintenance run sends no second
+     * message. False: nothing sent (another message waits, or the blob left those states).
+     */
+    public function dispatchIngestOfBlobWithoutVersion(int $driveBlobId, ?string $fileName = null): bool
+    {
+        $repoClass = $this->getEntitySetRepoClassInstance();
+        $alias = $repoClass::getBaseModelAlias();
+        $queryBuilder = $repoClass::createQueryBuilder()
+            ->update(DBDriveBlob::BASE_ORM_MODEL, $alias)
+            ->set("{$alias}.ingestDispatchedAt", 'CURRENT_TIMESTAMP()')
+            ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
+            ->andWhere("{$alias}.state IN (:ingestibleStates)")->setParameter('ingestibleStates', [DriveBlob::STATE_PENDING, DriveBlob::STATE_SCAN_FAILED]);
+        $this->addNoPendingIngestMessageCondition($queryBuilder, $alias);
+        if ((int)$queryBuilder->getQuery()->execute() !== 1) {
+            return false;
+        }
+        try {
+            (new DriveIngestBlobMessage($driveBlobId, $fileName))->dispatch();
+        } catch (Throwable $throwable) {
+            $this->markIngestDispatched($driveBlobId, false);
+            throw $throwable;
+        }
+        return true;
     }
 
     /** Stamps that an ingest worker finished a message for the blob (database time; also after a failed ingest) */
