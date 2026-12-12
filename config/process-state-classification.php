@@ -40,7 +40,7 @@ return [
         'DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService::$isRenditionRoutingProblemLogged' => 'a log-once switch of the process',
         'DDD\Domain\CloudDrive\Services\Server\DriveTransactionsService::$savepointCount' => 'a counter for savepoint names; a tenant switch refuses an open transaction',
         'DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnavailableException::$defaultCode' => 'the HTTP status of the exception class: code',
-        'src/Domain/CloudDrive/Services/Server/DriveControlStoreService.php:116' => 'the name of the application connection the trust check reads (DEFAULT / DIRECT), no database scope',
+        'src/Domain/CloudDrive/Services/Server/DriveControlStoreService.php:117' => 'the name of the application connection the trust check reads (DEFAULT / DIRECT), no database scope',
         'DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService->$signatureCheckedAt' => 'the shared scanner\'s signature check (platform state, never shown to a tenant)',
         'DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService->$signatureRefusal' => 'the shared scanner\'s signature refusal (platform state, never shown to a tenant)',
         'DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService->$driveMalwareScanners' => 'the scanners of the image',
