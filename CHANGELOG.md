@@ -39,8 +39,10 @@ docs/api.md › 1.8.
   tenant on a queue after 3 job deaths within 3 × (handle deadline + 120 s) + 10 min, paused for 30 minutes
   (`app:drive:tenants:queue-unpause` lifts it); a breaker per tenant in the control store (3 failures in 60 s,
   supervisor kills of a fetch or an ack on the tenant's database count, once per admission or lease; the phase pipe
-  and the control event mark the control store's time as the platform's, a kill there counts for nobody) and the prober loop
-  `app:drive:tenants:probe`.
+  and the control event mark the control store's time as the platform's, a kill there counts for nobody; a fetch
+  whose tenant time adds up past the fetch deadline is a stall at its close; a control store that cannot confirm a
+  tenant's identity costs it nothing) and the prober loop `app:drive:tenants:probe` (only a probe that finds the
+  database taking writes clears the backoff).
 - feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
   `limits.maxFileBytes`, scratch reserved before it is written; every local copy reads at most the reserved bytes
   (a store without ranged reads, `StreamingObjectStorage`, is refused for copies and import sources).
