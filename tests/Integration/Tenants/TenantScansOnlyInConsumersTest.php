@@ -135,12 +135,18 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
         // its scan could not run (scanner away): handled, SCAN_FAILED, no version that maintenance could requeue
         $this->markScanFailedOfTenant('tenant-a', $driveBlobId);
 
+        // review finding: the failed scan's completion and K11's new dispatch fall into one stored second (whole
+        // seconds; the completion stamped at or after the dispatch's second): the completion must not read as the new job's
+        $this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel::getTableName() . '" SET "ingestHandledAt" = now() + interval \'5 seconds\' WHERE "id" = ?',
+            [$driveBlobId]
+        ));
         $retried = $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'ext.txt'], static::systemClaims(), 'k11-b');
         $this->assertSame(200, $retried->getStatusCode(), (string)$retried->getContent());
         $this->assertSame(DriveBlob::STATE_SCAN_FAILED, static::json($retried)['driveBlob']['state'], 'the state it has, the scan queued');
         $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'K11 queues the scan again');
         $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'ext.txt'], static::systemClaims(), 'k11-c');
-        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'once while one waits');
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'once while one waits (the dispatch cleared the earlier completion)');
         $this->runConsumer('drive_ingest', 1);
         $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', $driveBlobId));
 

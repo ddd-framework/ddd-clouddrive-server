@@ -1327,9 +1327,9 @@ class DriveBlobsService extends EntitiesService
 
     /**
      * Keeps only blobs without a waiting ingest message: never dispatched, handled since the last dispatch, or the last
-     * dispatch older than `ingestLostMessageHours` (a lost message). The same rule as
-     * {@see DriveBlob::hasPendingIngestMessage()}; the maintenance filters in SQL so a batch never fills with blobs it
-     * skips.
+     * dispatch older than `ingestLostMessageHours` (a lost message). Every dispatch clears `ingestHandledAt`, so
+     * "handled since" is never a completion of an earlier message in the same second (the stamps keep whole seconds).
+     * The maintenance filters in SQL so a batch never fills with blobs it skips.
      */
     public function addNoPendingIngestMessageCondition(DoctrineQueryBuilder $queryBuilder, string $blobAlias, string $parameterSuffix = ''): DoctrineQueryBuilder
     {
@@ -1350,16 +1350,21 @@ class DriveBlobsService extends EntitiesService
     }
 
     /**
-     * Stamps the dispatch of an ingest message for the blob (database time), before the message is sent; `$isDispatched`
-     * false clears it again when the dispatch failed.
+     * Stamps the dispatch of an ingest message for the blob (database time), before the message is sent, and clears
+     * the handled stamp of the message before it ({@see addNoPendingIngestMessageCondition()}); `$isDispatched` false
+     * clears the dispatch again when it failed.
      */
     public function markIngestDispatched(int $driveBlobId, bool $isDispatched = true): void
     {
         $repoClass = $this->getEntitySetRepoClassInstance();
         $alias = $repoClass::getBaseModelAlias();
-        $repoClass::createQueryBuilder()
+        $queryBuilder = $repoClass::createQueryBuilder()
             ->update(DBDriveBlob::BASE_ORM_MODEL, $alias)
-            ->set("{$alias}.ingestDispatchedAt", $isDispatched ? 'CURRENT_TIMESTAMP()' : 'NULL')
+            ->set("{$alias}.ingestDispatchedAt", $isDispatched ? 'CURRENT_TIMESTAMP()' : 'NULL');
+        if ($isDispatched) {
+            $queryBuilder->set("{$alias}.ingestHandledAt", 'NULL');
+        }
+        $queryBuilder
             ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
             ->getQuery()->execute();
     }
@@ -1377,6 +1382,8 @@ class DriveBlobsService extends EntitiesService
         $queryBuilder = $repoClass::createQueryBuilder()
             ->update(DBDriveBlob::BASE_ORM_MODEL, $alias)
             ->set("{$alias}.ingestDispatchedAt", 'CURRENT_TIMESTAMP()')
+            // the new message is not handled yet: a completion of the last one in this same second never reads as its
+            ->set("{$alias}.ingestHandledAt", 'NULL')
             ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
             ->andWhere("{$alias}.state IN (:ingestibleStates)")->setParameter('ingestibleStates', [DriveBlob::STATE_PENDING, DriveBlob::STATE_SCAN_FAILED]);
         $this->addNoPendingIngestMessageCondition($queryBuilder, $alias);
