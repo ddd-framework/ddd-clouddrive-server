@@ -85,4 +85,24 @@ class DriveTenantLimitsTest extends TestCase
         $driveTextMergeService = DDDService::instance()->getService(DriveTextMergeService::class);
         $this->assertSame(DriveTextMergeResult::OUTCOME_NOT_MERGEABLE, $driveTextMergeService->mergeTexts("a\n", "b\n", "c\n")->outcome);
     }
+
+    public function testScratchIsReservedForTheWholePodBeforeItIsWritten(): void
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $reservationsDirectory = sys_get_temp_dir() . '/' . DriveTenantContextService::TEMPORARY_DIRECTORY_NAME . '/.reservations';
+        @mkdir($reservationsDirectory, 0700, true);
+        // another live consumer of the pod (this test's parent process) holds 900 bytes; a dead one held 5000
+        file_put_contents($reservationsDirectory . '/' . posix_getppid(), '900');
+        file_put_contents($reservationsDirectory . '/999998', '5000');
+        try {
+            $this->assertFalse($driveTenantContextService->reserveScratchBytes(200, 1000), 'the reservations of the pod count together');
+            $this->assertTrue($driveTenantContextService->reserveScratchBytes(100, 1000), 'a dead process holds nothing');
+            $this->assertFileDoesNotExist($reservationsDirectory . '/999998');
+            $driveTenantContextService->releaseScratchBytes();
+            $this->assertFileDoesNotExist($reservationsDirectory . '/' . getmypid());
+        } finally {
+            @unlink($reservationsDirectory . '/' . posix_getppid());
+            $driveTenantContextService->releaseScratchBytes();
+        }
+    }
 }

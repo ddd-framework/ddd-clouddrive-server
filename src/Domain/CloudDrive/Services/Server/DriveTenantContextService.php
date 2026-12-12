@@ -491,6 +491,62 @@ class DriveTenantContextService extends Service
         return max(0, $driveTenant->limits->webScratchBytes - static::measureDirectoryBytes($this->getTenantTemporaryDirectory($driveTenant->id)));
     }
 
+    /**
+     * Multi-tenant: reserves `$bytes` of the pod's scratch for this process before it writes them, under a lock shared
+     * by every process of the pod (`<temp>/drive/.reservations`): refused when the reservations of the live processes
+     * and this one would exceed `$limitBytes`. A dead process's reservation is dropped. Single-tenant: always granted
+     * (unchanged). Released with {@see releaseScratchBytes()}.
+     */
+    public function reserveScratchBytes(int $bytes, int $limitBytes): bool
+    {
+        if (!$this->isMultiTenantMode()) {
+            return true;
+        }
+        $reservationsDirectory = $this->getScratchReservationsDirectory();
+        $lockHandle = @fopen($reservationsDirectory . '.lock', 'c');
+        if ($lockHandle === false || !flock($lockHandle, LOCK_EX)) {
+            return false;
+        }
+        try {
+            $reservedBytes = 0;
+            foreach (glob($reservationsDirectory . '/*') ?: [] as $reservationFile) {
+                $processId = (int)basename($reservationFile);
+                if ($processId === getmypid()) {
+                    continue;
+                }
+                if ($processId <= 0 || !static::isProcessAlive($processId)) {
+                    @unlink($reservationFile);
+                    continue;
+                }
+                $reservedBytes += (int)@file_get_contents($reservationFile);
+            }
+            if ($reservedBytes + $bytes > $limitBytes) {
+                return false;
+            }
+            return @file_put_contents($reservationsDirectory . '/' . getmypid(), (string)$bytes) !== false;
+        } finally {
+            flock($lockHandle, LOCK_UN);
+            fclose($lockHandle);
+        }
+    }
+
+    /** Gives this process's scratch reservation back */
+    public function releaseScratchBytes(): void
+    {
+        if ($this->isMultiTenantMode()) {
+            @unlink($this->getScratchReservationsDirectory() . '/' . getmypid());
+        }
+    }
+
+    protected function getScratchReservationsDirectory(): string
+    {
+        $reservationsDirectory = rtrim(sys_get_temp_dir(), '/') . '/' . self::TEMPORARY_DIRECTORY_NAME . '/.reservations';
+        if (!is_dir($reservationsDirectory) && !@mkdir($reservationsDirectory, 0700, true) && !is_dir($reservationsDirectory)) {
+            throw DriveTenantIsolationException::withMessage('The scratch reservations directory cannot be created.');
+        }
+        return $reservationsDirectory;
+    }
+
     /** Whether this process serves web requests (its pod's scratch is shared by the FPM children) */
     protected function isWebProcess(): bool
     {

@@ -9,6 +9,10 @@ use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
+use DDD\Tests\CloudDriveServer\Support\CappedReadDriveBlobsService;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\RecordingDriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveScanResult;
@@ -82,6 +86,40 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
         ));
         $this->assertSame('blocked by the malware scan', $storedDetail, 'the tenant gets the outcome only');
         $this->assertSame(['tenant-a: stream: Win.Test.EICAR_HDB-1 FOUND'], $recordingDriveMalwareScannersService->platformLogLines, 'the signature name is in the platform\'s log, with the tenant');
+    }
+
+    public function testNoWebProcessDownloadsATenantsBytesForAnIngest(): void
+    {
+        $driveSpace = $this->createSpaceAs('tenant-a', 'space-guard');
+        $upload = $this->uploadFileAs('tenant-a', (int)$driveSpace['id'], 'g.txt', 'guarded');
+        $driveBlobId = (int)$this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT MAX("id") FROM "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel::getTableName() . '"'
+        ));
+        $this->expectException(DriveTenantIsolationException::class);
+        $this->runInTenant('tenant-a', static function () use ($driveBlobId): void {
+            /** @var DriveBlobsService $driveBlobsService */
+            $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+            DDDService::instance()->deactivateEntityRightsRestrictions();
+            try {
+                $driveBlobsService->ingestBlob($driveBlobsService->find($driveBlobId, false), false);
+            } finally {
+                DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+            }
+        });
+    }
+
+    public function testTheIngestsReadOfAnObjectStopsAtTheCheckedSize(): void
+    {
+        $cappedReadDriveBlobsService = new CappedReadDriveBlobsService();
+        $writtenBytes = $this->runInTenant('tenant-a', static function () use ($cappedReadDriveBlobsService): int {
+            $cappedReadDriveBlobsService->getObjectStorage()->putObject('test/grown-object', str_repeat('x', 4096), 'application/octet-stream');
+            $filePath = (string)DriveTenantContextService::instance()->createTemporaryFile('capped-');
+            $cappedReadDriveBlobsService->saveObjectToFileUpToForTest('test/grown-object', $filePath, 10);
+            $writtenBytes = (int)filesize($filePath);
+            unlink($filePath);
+            return $writtenBytes;
+        });
+        $this->assertSame(11, $writtenBytes, 'the checked size and one byte to see that it grew, never the whole object');
     }
 
     protected function countQueuedRowsOfTenant(string $tenantId, string $queueName): int

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
+use DDD\Infrastructure\ObjectStorage\ObjectStorageByteRange;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveUploadObject;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
@@ -406,9 +408,24 @@ class DriveBlobsService extends EntitiesService
             $driveBlob->updatePartialIgnoringRights('state', 'stateReason', 'stateReasonCode');
             return $driveBlob;
         }
-        $temporaryFilePath = DriveTenantContextService::instance()->createTemporaryFile('drive-ingest-');
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if ($driveTenantContextService->isMultiTenantMode() && !$driveMalwareScannersService->isIngestConsumerProcess()) {
+            // multi-tenant: a tenant's bytes are downloaded for an ingest in an ingest consumer only, never in a web
+            // process (the callers queue the ingest there; this guard keeps any other path closed)
+            throw DriveTenantIsolationException::withMessage('An ingest runs in an ingest consumer only in multi-tenant mode.');
+        }
+        // multi-tenant: the bytes are reserved against the pod's scratch before they are written (every consumer of
+        // the pod together), and the write stops at the size that was checked
+        if (!$driveTenantContextService->reserveScratchBytes($neededScratchBytes, $localScratchBytes ?? PHP_INT_MAX)) {
+            $driveBlob->state = DriveBlob::STATE_SCAN_FAILED;
+            $driveBlob->stateReason = mb_substr(sprintf('%s: not enough local room to check the file now (needs %d bytes); checked again by the maintenance', DriveBlob::STATE_REASON_SCAN_FAILED_PREFIX, $neededScratchBytes), 0, 1000);
+            $driveBlob->stateReasonCode = DriveBlob::STATE_REASON_CODE_SCAN_NO_LOCAL_ROOM;
+            $driveBlob->updatePartialIgnoringRights('state', 'stateReason', 'stateReasonCode');
+            return $driveBlob;
+        }
+        $temporaryFilePath = $driveTenantContextService->createTemporaryFile('drive-ingest-');
         try {
-            if (!$this->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $temporaryFilePath)) {
+            if (!$this->saveObjectToFileUpTo((string)$driveBlob->storageKey, $temporaryFilePath, $storedBytes)) {
                 $this->markFailedWithCode($driveBlob, 'the object is missing in the store', DriveBlob::STATE_REASON_CODE_STORE_OBJECT_MISSING);
                 return $driveBlob;
             }
@@ -465,6 +482,7 @@ class DriveBlobsService extends EntitiesService
             return $driveBlob;
         } finally {
             @unlink($temporaryFilePath);
+            $driveTenantContextService->releaseScratchBytes();
         }
     }
 
@@ -762,6 +780,35 @@ class DriveBlobsService extends EntitiesService
             $limits[] = $tenantScratchRoomBytes;
         }
         return $limits === [] ? null : min($limits);
+    }
+
+    /**
+     * Writes an object to a file, multi-tenant at most `$maxBytes + 1` bytes (a ranged read: an object that grew after
+     * its head never fills more of the scratch than was reserved; the caller sees the extra byte and refuses it).
+     * Single-tenant the whole object, unchanged. False when the object is missing.
+     */
+    protected function saveObjectToFileUpTo(string $storageKey, string $filePath, int $maxBytes): bool
+    {
+        $objectStorage = $this->getObjectStorage();
+        if (!DriveTenantContextService::instance()->isMultiTenantMode() || !$objectStorage instanceof StreamingObjectStorage) {
+            return $objectStorage->saveObjectToFile($storageKey, $filePath);
+        }
+        $chunks = $objectStorage->readObjectChunks($storageKey, ObjectStorageByteRange::fromFirstAndLastByte(0, $maxBytes));
+        if ($chunks === null) {
+            return false;
+        }
+        $fileHandle = fopen($filePath, 'wb');
+        if ($fileHandle === false) {
+            throw new InternalErrorException('The scratch file cannot be written.');
+        }
+        try {
+            foreach ($chunks as $chunk) {
+                fwrite($fileHandle, $chunk);
+            }
+        } finally {
+            fclose($fileHandle);
+        }
+        return true;
     }
 
     public function getDriveMalwareScannersService(): DriveMalwareScannersService
