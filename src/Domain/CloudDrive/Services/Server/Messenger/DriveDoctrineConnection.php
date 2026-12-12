@@ -117,16 +117,20 @@ class DriveDoctrineConnection extends Connection
      * closed afterwards; never on the pooled connection. CONCURRENTLY: sends and fetches go on while it is built. An
      * invalid index a failed earlier build left (IF NOT EXISTS would keep it) is dropped first. The build waits for
      * every older open transaction of the database: at most `$lockTimeoutSeconds` (`lock_timeout` of that session).
-     * Null: the index is there and valid. Else why it is not (the queries work without it): the wait, or the
-     * database's own error. Its unfinished index is dropped when that can be done without waiting as well; else it
+     * Null: the index is there and valid. Else why it is not (the queries work without it): the direct host not
+     * reachable, the wait, or the database's own error. Its unfinished index is dropped when that can be done without waiting as well; else it
      * stays invalid (not used, kept up to date by writes) until the next apply rebuilds it.
      */
     public static function ensureDeliveredIndex(string $tableName, int $lockTimeoutSeconds = self::DELIVERED_INDEX_LOCK_TIMEOUT_SECONDS): ?string
     {
         $directConnection = static::openDirectConnectionOfActiveScope();
         try {
-            // 1 valid, 0 invalid, no row: none
-            $validity = $directConnection->fetchOne('SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [self::DELIVERED_INDEX_NAME]);
+            try {
+                // 1 valid, 0 invalid, no row: none (the first statement connects)
+                $validity = $directConnection->fetchOne('SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [self::DELIVERED_INDEX_NAME]);
+            } catch (\Doctrine\DBAL\Exception $exception) {
+                return 'the direct host cannot be asked (' . $exception::class . ': ' . $exception->getMessage() . ')';
+            }
             if ($validity !== false && (int)$validity === 1) {
                 return null;
             }

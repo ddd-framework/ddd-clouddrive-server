@@ -1344,6 +1344,28 @@ class QueueControlTest extends ServerApiTestCase
         $this->assertSame(1, (int)$connection->fetchOne('SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [DriveDoctrineConnection::DELIVERED_INDEX_NAME]));
         // the pooled connection's session is never touched (review finding: set_config on a pooled connection)
         $this->assertSame($lockTimeoutBefore, (string)$connection->fetchOne('SHOW lock_timeout'));
+        // a direct host that cannot be reached is a warning, never an exception of the apply (review finding)
+        $directPortEnvName = EntityManagerFactory::getEnvName(EntityManagerFactory::getActiveScope() ?? EntityManagerFactory::SCOPE_DEFAULT, 'DIRECT_PORT');
+        $directPortBefore = getenv($directPortEnvName);
+        $serverDirectPortBefore = $_SERVER[$directPortEnvName] ?? null;
+        $envDirectPortBefore = $_ENV[$directPortEnvName] ?? null;
+        $_SERVER[$directPortEnvName] = $_ENV[$directPortEnvName] = '1';
+        putenv($directPortEnvName . '=1');
+        try {
+            $this->assertStringContainsString('the direct host cannot be asked', (string)DriveDoctrineConnection::ensureDeliveredIndex(DriveDoctrineTransportFactory::TABLE_NAME));
+        } finally {
+            if ($serverDirectPortBefore === null) {
+                unset($_SERVER[$directPortEnvName]);
+            } else {
+                $_SERVER[$directPortEnvName] = $serverDirectPortBefore;
+            }
+            if ($envDirectPortBefore === null) {
+                unset($_ENV[$directPortEnvName]);
+            } else {
+                $_ENV[$directPortEnvName] = $envDirectPortBefore;
+            }
+            putenv($directPortBefore === false ? $directPortEnvName : $directPortEnvName . '=' . $directPortBefore);
+        }
     }
 
     public function testTheNextDueTimeIsReadFromOneIndexedRowAndNeverLate(): void
