@@ -7,7 +7,9 @@ namespace DDD\Tests\CloudDriveServer\Unit;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\ObjectStorage\FilesystemObjectStorage;
+use DDD\Infrastructure\ObjectStorage\ObjectStorage;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageByteRange;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Tests\CloudDriveServer\Support\FailingWriteStreamWrapper;
 use PHPUnit\Framework\TestCase;
 
@@ -59,5 +61,28 @@ class DriveBoundedObjectCopyTest extends TestCase
         stream_wrapper_register(FailingWriteStreamWrapper::PROTOCOL, FailingWriteStreamWrapper::class);
         $this->expectException(InternalErrorException::class);
         DriveBlobsService::copyObjectToFileUpTo($filesystemStore, 'object', FailingWriteStreamWrapper::PROTOCOL . '://scratch', 50);
+    }
+
+    public function testAStoreWithoutRangedReadsIsRefusedInMultiTenantModeBeforeAByteIsRead(): void
+    {
+        // review finding: a custom store without StreamingObjectStorage wrote the whole object, unbounded by the scratch
+        $wholeObjectOnlyStore = $this->createMock(ObjectStorage::class);
+        $wholeObjectOnlyStore->expects($this->never())->method('saveObjectToFile');
+        putenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME . '=' . $this->directory . '/tenants.yaml');
+        try {
+            DriveBlobsService::copyObjectToFileUpTo($wholeObjectOnlyStore, 'object', $this->directory . '/copy', 10);
+            $this->fail('refused');
+        } catch (InternalErrorException $internalErrorException) {
+            $this->assertStringContainsString('cannot read in ranges', $internalErrorException->getMessage());
+        } finally {
+            putenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME);
+        }
+    }
+
+    public function testAStoreWithoutRangedReadsStillCopiesWholeObjectsSingleTenant(): void
+    {
+        $wholeObjectOnlyStore = $this->createMock(ObjectStorage::class);
+        $wholeObjectOnlyStore->expects($this->once())->method('saveObjectToFile')->willReturnCallback(static fn (string $key, string $filePath): bool => file_put_contents($filePath, str_repeat('z', 40)) === 40);
+        $this->assertSame(40, DriveBlobsService::copyObjectToFileUpTo($wholeObjectOnlyStore, 'object', $this->directory . '/copy', 10), 'unchanged without tenants');
     }
 }

@@ -119,6 +119,7 @@ class DriveObjectImportService extends Service
             }
             return DriveStoredObjectDigest::create($sizeBytes, hash_final($hashContext));
         }
+        DriveBlobsService::throwUnlessWholeObjectCopyAllowed($objectStorage);
         $temporaryFilePath = $this->createTemporaryFilePath();
         try {
             if (!$objectStorage->saveObjectToFile($storageKey, $temporaryFilePath)) {
@@ -334,6 +335,10 @@ class DriveObjectImportService extends Service
         $sourceObjectStorage = $objectStorageService->getObjectStorage($sourceStoreName);
         if ($sourceObjectStorage === null) {
             throw new InternalErrorException((string)($objectStorageService->getObjectStorageNotConfiguredReason($sourceStoreName) ?? sprintf('The source store "%s" is not configured.', $sourceStoreName)));
+        }
+        if ($activeTenant !== null && !$sourceObjectStorage instanceof StreamingObjectStorage) {
+            // multi-tenant: every copy is bounded by ranged reads; a store that reads only whole objects is refused
+            throw new InternalErrorException(sprintf('The source store "%s" cannot read in ranges (StreamingObjectStorage): refused in multi-tenant mode.', $sourceStoreName));
         }
         $sourceSettings = $objectStorageService->getObjectStorageSettings($sourceStoreName);
         $targetSettings = $driveBlobsService->getObjectStorageSettings();

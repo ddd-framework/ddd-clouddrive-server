@@ -1068,7 +1068,7 @@ tenants:
     resourceFingerprints: { database: "hmac:…", directDatabase: "hmac:…", bucket: "hmac:…" }   # app:drive:tenants:fingerprint
     retiredCredentialFingerprints: [ ]
     legacyTokenKeysUntil: null       # moving a single-tenant deployment in: its old tokens are read until then (≤ 31 days)
-    sourceStores: [ ]                # named stores app:drive:import-objects may copy from for this tenant
+    sourceStores: [ ]                # named stores app:drive:import-objects may copy from (ranged reads: s3, filesystem)
 ```
 
 ### Skipped entries

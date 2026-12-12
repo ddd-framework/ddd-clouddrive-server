@@ -46,6 +46,7 @@ use DDD\Infrastructure\ObjectStorage\ObjectStorage;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageUploadedPart;
 use DDD\Infrastructure\ObjectStorage\StreamingObjectStorage;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\ObjectStorageService;
 use DDD\Infrastructure\Untrusted\RasterImageDecoder;
@@ -796,6 +797,19 @@ class DriveBlobsService extends EntitiesService
     }
 
     /**
+     * Multi-tenant a store without ranged reads ({@see StreamingObjectStorage}) is refused for every local copy or
+     * digest: its only read is the whole object, unbounded by the scratch reserved for it. Single-tenant it is allowed.
+     *
+     * @throws InternalErrorException
+     */
+    public static function throwUnlessWholeObjectCopyAllowed(ObjectStorage $objectStorage): void
+    {
+        if (DriveTenantRegistryLoader::isMultiTenantMode()) {
+            throw new InternalErrorException(sprintf('The object store (%s) cannot read in ranges: multi-tenant, only stores with ranged reads (StreamingObjectStorage) are copied.', $objectStorage::class));
+        }
+    }
+
+    /**
      * Writes an object of the drive's store to a file, multi-tenant at most `$maxBytes + 1` bytes
      * ({@see copyObjectToFileUpTo()}); single-tenant the whole object, unchanged. Answers the bytes written (the caller
      * compares them with the size it checked), null when the object is missing.
@@ -819,13 +833,16 @@ class DriveBlobsService extends EntitiesService
      * Writes an object to a local file, at most `$maxBytes + 1` bytes from a streaming store (a ranged read: an object
      * that grew after its head never fills more of the scratch than was reserved; the caller sees the extra byte and
      * refuses it). Every write is checked (a full disk throws, never a silently short file). A store that cannot read
-     * in ranges writes the whole object. Answers the bytes written, null when the object is missing.
+     * in ranges writes the whole object, single-tenant only: multi-tenant it is refused before a byte is read (the
+     * scratch reserved for the checked size would not bound it). Answers the bytes written, null when the object is
+     * missing.
      *
-     * @throws InternalErrorException a write to the file that failed
+     * @throws InternalErrorException a write to the file that failed, or a store without ranged reads (multi-tenant)
      */
     public static function copyObjectToFileUpTo(ObjectStorage $objectStorage, string $storageKey, string $filePath, int $maxBytes): ?int
     {
         if (!$objectStorage instanceof StreamingObjectStorage) {
+            static::throwUnlessWholeObjectCopyAllowed($objectStorage);
             if (!$objectStorage->saveObjectToFile($storageKey, $filePath)) {
                 return null;
             }

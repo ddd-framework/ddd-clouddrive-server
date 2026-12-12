@@ -41,7 +41,8 @@ docs/api.md › 1.8.
   and the control event mark the control store's time as the platform's, a kill there counts for nobody) and the prober loop
   `app:drive:tenants:probe`.
 - feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
-  `limits.maxFileBytes`, scratch reserved before it is written.
+  `limits.maxFileBytes`, scratch reserved before it is written; every local copy reads at most the reserved bytes
+  (a store without ranged reads, `StreamingObjectStorage`, is refused for copies and import sources).
 - feat(tenants): one shared clamd: every scan runs in an ingest consumer (D3 and K11 queue it and answer `PENDING`,
   D3 with `isQueued`, answering the blob's state now, never a `PENDING` it does not have), a tenant sees only the
   outcome; the scanner's words go to the platform log.
