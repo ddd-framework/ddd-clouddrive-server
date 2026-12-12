@@ -259,6 +259,24 @@ class DriveBlobsService extends EntitiesService
     }
 
     /**
+     * The job of {@see \DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage}: the scan and type policy of a
+     * completed blob without a version (K11 in multi-tenant mode), in an ingest consumer. A blob already RELEASED or
+     * BLOCKED, or gone, is left as it is.
+     *
+     * @throws InternalErrorException
+     */
+    public function ingestCompletedBlobOfJob(int $driveBlobId, ?string $fileName, string $audience): ?DriveBlob
+    {
+        $driveBlob = $this->find($driveBlobId, false);
+        if (!$driveBlob instanceof DriveBlob || in_array($driveBlob->state, [DriveBlob::STATE_RELEASED, DriveBlob::STATE_BLOCKED, DriveBlob::STATE_PURGING], true)) {
+            return $driveBlob instanceof DriveBlob ? $driveBlob : null;
+        }
+        $driveSpace = $this->getDriveSpacesService()->find((int)$driveBlob->driveSpaceId, false);
+        $driveTypePolicy = $driveSpace instanceof DriveSpace ? $this->getDriveTypePoliciesService()->buildTypePolicyForSpace($driveSpace, $audience) : null;
+        return $this->ingestBlob($driveBlob, true, $driveTypePolicy, $fileName);
+    }
+
+    /**
      * The upload's bytes arrived: the server completes a multipart upload (never onto an existing object), reads the
      * stored size and compares it with the announced one. Answers the blob in the state `$nextState` (PENDING for a
      * version, STAGED for a working copy).

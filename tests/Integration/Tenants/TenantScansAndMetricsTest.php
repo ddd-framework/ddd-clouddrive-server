@@ -19,7 +19,9 @@ class TenantScansAndMetricsTest extends MultiTenantApiTestCase
     {
         $driveSpace = $this->createSpaceAs('tenant-a', 'space-rescan');
         $upload = $this->uploadFileAs('tenant-a', (int)$driveSpace['id'], 'a.txt', 'content of tenant a');
-        $versionId = (int)$upload['driveNode']['currentVersionId'];
+        $versionId = (int)($upload['driveNode']['latestVersionId'] ?? $upload['driveNode']['currentVersionId']);
+        $consumer = $this->runConsumer('drive_ingest', 1);
+        $this->assertSame(0, $consumer->getExitCode(), $consumer->getOutput() . $consumer->getErrorOutput());
 
         $response = $this->callAs('tenant-a', 'POST', '/api/drive/versions/' . $versionId . '/rescan', [], static::systemClaims(), 'rescan-1');
         $this->assertSame(200, $response->getStatusCode(), (string)$response->getContent());
@@ -36,13 +38,13 @@ class TenantScansAndMetricsTest extends MultiTenantApiTestCase
     {
         $driveSpace = $this->createSpaceAs('tenant-a', 'space-metrics');
         $upload = $this->uploadFileAs('tenant-a', (int)$driveSpace['id'], 'm.txt', 'metrics');
-        $this->callAs('tenant-a', 'POST', '/api/drive/versions/' . (int)$upload['driveNode']['currentVersionId'] . '/rescan', [], static::systemClaims(), 'rescan-m');
+        $this->assertSame(200, $this->callAs('tenant-a', 'POST', '/api/drive/versions/' . (int)($upload['driveNode']['latestVersionId'] ?? $upload['driveNode']['currentVersionId']) . '/rescan', [], static::systemClaims(), 'rescan-m')->getStatusCode());
 
         $tenantAMetrics = (string)$this->callApi('GET', '/metrics', null, null, null, [], $this->tenantFileFixture->credentialsById['tenant-a'])->getContent();
         $tenantBResponse = $this->callApi('GET', '/metrics', null, null, null, [], $this->tenantFileFixture->credentialsById['tenant-b']);
         $this->assertSame(200, $tenantBResponse->getStatusCode(), (string)$tenantBResponse->getContent());
         $tenantBMetrics = (string)$tenantBResponse->getContent();
-        $this->assertStringContainsString('drive_messenger_messages{queue_name="drive_ingest"} 1', $tenantAMetrics);
+        $this->assertStringContainsString('drive_messenger_messages{queue_name="drive_ingest"} 2', $tenantAMetrics, 'the upload\'s ingest and the rescan');
         $this->assertStringContainsString('drive_messenger_messages{queue_name="drive_ingest"} 0', $tenantBMetrics, 'tenant b sees its own queue only');
         foreach ([$tenantAMetrics, $tenantBMetrics] as $tenantMetrics) {
             $this->assertStringNotContainsString('tenant=', $tenantMetrics, 'a tenant view names no tenant');

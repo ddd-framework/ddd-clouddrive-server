@@ -7,7 +7,9 @@ namespace DDD\Tests\CloudDriveServer\Support;
 use DDD\Domain\CloudDrive\Services\Server\DriveStoreProbeService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
+use DDD\Infrastructure\Libs\Config;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Process\Process;
 use Throwable;
 
 /**
@@ -20,6 +22,9 @@ use Throwable;
 abstract class MultiTenantApiTestCase extends ServerApiTestCase
 {
     use TenantControlStoreTestTrait;
+
+    /** The stage of the suite and its consumers (app/config/app/@stages/test-multi-tenant) */
+    public const string STAGE = 'test-multi-tenant';
 
     public const string S3_ACCESS_KEY = 'ddd-clouddrive-test';
 
@@ -62,6 +67,8 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
             $this->tenantFileFixture->entriesById[$tenantId]['hosts'][0]['keys'][] = ['kind' => 'TRANSFER', 'sha256' => hash('sha256', $transferCredential)];
             $this->tenantFileFixture->entriesById[$tenantId]['hosts'][0]['contextPublicKeys'] = [['kid' => ServerTestEnvironment::KEY_ID, 'key' => $publicKey]];
         }
+        // the tenant databases are prepared: from here on every database access needs a tenant (as in the consumers)
+        Config::setStage(self::STAGE);
         $this->tenantFileFixture->installMultiTenantProcess();
     }
 
@@ -70,6 +77,7 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
         if (isset($this->tenantFileFixture)) {
             $this->tenantFileFixture->uninstall();
             $this->uninstallTenantControlStore();
+            Config::setStage(ServerTestEnvironment::STAGE);
         }
         parent::tearDown();
     }
@@ -176,6 +184,33 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
         $complete = $this->callAs($tenantId, 'POST', '/api/drive/uploads/' . (int)$reservationData['driveBlobId'] . '/complete', ['name' => $name], $claims, 'complete-' . $tenantId . '-' . $name);
         $this->assertSame(200, $complete->getStatusCode(), (string)$complete->getContent());
         return static::json($complete);
+    }
+
+    /**
+     * `messenger:consume` of a queue as its own process (a consumer pod's worker) in multi-tenant mode: the tenant file,
+     * the control store and the stage of this suite; it ends after `$limit` messages or `$timeLimitSeconds`. Answers the
+     * process (ended).
+     */
+    public function runConsumer(string $queueName, int $limit, int $timeLimitSeconds = 20): Process
+    {
+        $environment = ['APP_STAGE' => self::STAGE];
+        foreach ($_ENV as $variableName => $value) {
+            if (is_string($value)) {
+                $environment[$variableName] ??= $value;
+            }
+        }
+        foreach (DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES as $refusedVariableName) {
+            $environment[$refusedVariableName] = false;
+        }
+        $consumer = new Process(
+            [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', 'messenger:consume', $queueName, '--limit=' . $limit, '--time-limit=' . $timeLimitSeconds, '--no-ansi', '-vv'],
+            null,
+            $environment,
+            null,
+            $timeLimitSeconds + 60
+        );
+        $consumer->run();
+        return $consumer;
     }
 
     /** Runs a closure inside a tenant (its database, store and keys) and leaves it */

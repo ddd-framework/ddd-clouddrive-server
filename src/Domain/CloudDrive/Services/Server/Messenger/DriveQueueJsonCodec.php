@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueField;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueFields;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveQueueMessageInterface;
@@ -43,6 +44,7 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
     /** @var class-string<DriveQueueMessageInterface>[] The only message classes the drive's queue carries */
     public const array MESSAGE_CLASSES = [
         DriveIngestVersionMessage::class,
+        DriveIngestBlobMessage::class,
         DriveOfficeRenditionMessage::class,
         DriveSpaceTransferMessage::class,
     ];
@@ -63,6 +65,7 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
      */
     public const array QUEUE_NAMES_BY_MESSAGE_CLASS = [
         DriveIngestVersionMessage::class => ['drive_ingest', 'drive_ingest_bulk'],
+        DriveIngestBlobMessage::class => ['drive_ingest'],
         DriveOfficeRenditionMessage::class => ['drive_render'],
         DriveSpaceTransferMessage::class => ['drive_transfer'],
     ];

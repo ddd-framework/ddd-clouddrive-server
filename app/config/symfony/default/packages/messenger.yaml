@@ -32,5 +32,6 @@ framework:
         serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
     routing:
       DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage: drive_ingest
+      DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage: drive_ingest
       DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage: drive_render
       DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage: drive_transfer

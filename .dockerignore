@@ -8,3 +8,4 @@ composer.dev.lock
 tests/Support/kernel/.env.test
 app/config/app/@stages/test
 app/config/app/@stages/test-async-ingest
+app/config/app/@stages/test-multi-tenant

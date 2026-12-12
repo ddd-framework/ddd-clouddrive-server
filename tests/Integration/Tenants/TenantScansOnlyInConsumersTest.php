@@ -1,0 +1,91 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
+
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
+
+/**
+ * R-D8 (review finding): in multi-tenant mode every path that scans hands the scan to an ingest consumer of the tenant
+ * — an upload that asks to wait for its scan, the system ingest of an EXTERNAL blob (K11), a rescan — and the scanner
+ * refuses any process that is not an ingest consumer, a console command included.
+ */
+class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
+{
+    public function testAnUploadWaitingForItsScanIsStillQueued(): void
+    {
+        $driveSpace = $this->createSpaceAs('tenant-a', 'space-wait');
+        $claims = static::systemClaims();
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/spaces/' . (int)$driveSpace['id'] . '/uploads', ['sizeBytes' => 4, 'contentType' => 'text/plain', 'fileName' => 'w.txt'], $claims, 'reserve-w'))['reservation'];
+        $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', 'wait', ['X-Drive-Token' => (string)$reservation['uploadToken'], 'Content-Type' => 'application/octet-stream']);
+        $complete = $this->callAs('tenant-a', 'POST', '/api/drive/uploads/' . (int)$reservation['driveBlobId'] . '/complete', ['name' => 'w.txt', 'scanWaitSeconds' => 30], $claims, 'complete-w');
+        $this->assertSame(200, $complete->getStatusCode(), (string)$complete->getContent());
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'the scan waits for a consumer, not in the request');
+        $this->assertSame(DriveBlob::STATE_PENDING, $this->findBlobStateOfTenant('tenant-a', (int)$reservation['driveBlobId']));
+
+        $consumer = $this->runConsumer('drive_ingest', 1);
+        $this->assertSame(0, $consumer->getExitCode(), $consumer->getOutput() . $consumer->getErrorOutput());
+        $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', (int)$reservation['driveBlobId']));
+    }
+
+    public function testTheSystemIngestOfAnExternalBlobIsAJob(): void
+    {
+        $external = $this->callAs('tenant-a', 'PUT', '/api/drive/system/spaces/keys/' . rawurlencode('external:drive:1'), ['spaceKind' => 'externalDrive', 'audience' => 'INTERNAL', 'title' => 'External', 'scopeKeys' => []], static::systemClaims(), 'create-ext');
+        $this->assertSame(200, $external->getStatusCode(), (string)$external->getContent());
+        $externalSpaceId = (int)static::json($external)['driveSpace']['id'];
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/system/spaces/' . $externalSpaceId . '/blobs', ['sizeBytes' => 3, 'contentType' => 'text/plain', 'fileName' => 'ext.txt'], static::systemClaims(), 'k9'))['reservation'];
+        $this->assertSame(200, $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', 'ext', ['X-Drive-Token' => (string)$reservation['uploadToken']])->getStatusCode());
+
+        $ingested = $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . (int)$reservation['driveBlobId'] . '/ingest', ['fileName' => 'ext.txt', 'scanWaitSeconds' => 30], static::systemClaims(), 'k11');
+        $this->assertSame(200, $ingested->getStatusCode(), (string)$ingested->getContent());
+        $this->assertSame(DriveBlob::STATE_PENDING, static::json($ingested)['driveBlob']['state'], 'not scanned in the request');
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'));
+        $this->assertSame(0, $this->countQueuedRowsOfTenant('tenant-b', 'drive_ingest'));
+
+        $consumer = $this->runConsumer('drive_ingest', 1);
+        $this->assertSame(0, $consumer->getExitCode(), $consumer->getOutput() . $consumer->getErrorOutput());
+        $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', (int)$reservation['driveBlobId']));
+    }
+
+    public function testTheScannerRefusesEveryProcessButAnIngestConsumer(): void
+    {
+        /** @var DriveMalwareScannersService $driveMalwareScannersService */
+        $driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
+        $filePath = (string)tempnam(sys_get_temp_dir(), 'scan-');
+        file_put_contents($filePath, 'x');
+        try {
+            $driveMalwareScannersService->markConsumedTransports([]);
+            $this->assertSame(DriveMalwareScannersService::SCAN_OUTSIDE_CONSUMER_DETAIL, $driveMalwareScannersService->scanFile($filePath)->detail, 'a console command (CLI) does not scan');
+            $driveMalwareScannersService->markConsumedTransports(['drive_render']);
+            $this->assertSame(DriveMalwareScannersService::SCAN_OUTSIDE_CONSUMER_DETAIL, $driveMalwareScannersService->scanFile($filePath)->detail, 'nor a consumer of another queue');
+            $driveMalwareScannersService->markConsumedTransports(['drive_ingest']);
+            $this->assertNotSame(DriveMalwareScannersService::SCAN_OUTSIDE_CONSUMER_DETAIL, $driveMalwareScannersService->scanFile($filePath)->detail);
+        } finally {
+            $driveMalwareScannersService->markConsumedTransports([]);
+            unlink($filePath);
+        }
+    }
+
+    protected function countQueuedRowsOfTenant(string $tenantId, string $queueName): int
+    {
+        return (int)$this->runInTenant($tenantId, static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT COUNT(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ?',
+            [$queueName]
+        ));
+    }
+
+    protected function findBlobStateOfTenant(string $tenantId, int $driveBlobId): ?string
+    {
+        $state = $this->runInTenant($tenantId, static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT "state" FROM "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel::getTableName() . '" WHERE "id" = ?',
+            [$driveBlobId]
+        ));
+        return $state === false ? null : (string)$state;
+    }
+}

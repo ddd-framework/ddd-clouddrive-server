@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
@@ -125,7 +127,7 @@ class DriveSystemBlobsController extends DriveServiceController
         return DriveServerResponses::buildBlobResponseOfId($requestDto->driveBlobId);
     }
 
-    /** K11: completes the upload, then scan and type policy of the space, inside the call */
+    /** K11: completes the upload, then scan and type policy of the space, inside the call (multi-tenant: queued) */
     #[Post('/system/blobs/{driveBlobId}/ingest')]
     #[Summary('DriveBlob Ingest')]
     #[DriveRoute(mutating: true, systemOnly: true, operationKey: true, resultKind: DriveRoute::RESULT_BLOB)]
@@ -138,6 +140,15 @@ class DriveSystemBlobsController extends DriveServiceController
         $driveSpace = $driveSpacesService->requireSpaceWithRight((int)$driveBlob->driveSpaceId);
         $driveBlob = $driveBlobsService->completeUpload($driveBlob);
         $fileName = $requestDto->fileName !== null && trim($requestDto->fileName) !== '' ? trim($requestDto->fileName) : null;
+        if (DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // multi-tenant: the scan runs in an ingest consumer of the tenant (§3.3.17): queued with this call's
+            // transaction, answered PENDING (scanWaitSeconds is not waited for; read the blob with K10)
+            if ($driveBlob->state === DriveBlob::STATE_PENDING) {
+                $driveBlobsService->markIngestDispatched((int)$driveBlob->id);
+                (new DriveIngestBlobMessage((int)$driveBlob->id, $fileName))->dispatch();
+            }
+            return DriveServerResponses::buildBlobResponse($driveBlob);
+        }
         $driveTypePolicy = $driveTypePoliciesService->buildTypePolicyForSpace($driveSpace, $driveSpacesService->getCurrentAudience());
         $ingestedBlob = $driveBlobsService->ingestBlob($driveBlob, true, $driveTypePolicy, $fileName);
         // the maintenance may have swept the blob as an abandoned PENDING one while it was ingested: then the answer

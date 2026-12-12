@@ -250,6 +250,12 @@ class DriveVersionsService extends EntitiesService
      */
     public function ingestVersion(DriveFileVersion $driveFileVersion, bool $isScanned = true, ?string $workingCopyKey = null, ?bool $async = null, bool $isBulk = false): void
     {
+        if (DriveTenantContextService::instance()->isMultiTenantMode()
+            && !$this->getDriveBlobsService()->getDriveMalwareScannersService()->isIngestConsumerProcess()) {
+            // multi-tenant: an ingest (its scan) runs only in an ingest consumer, whatever the caller asked (a seed
+            // write, `scanWaitSeconds`, an import); the consumer itself ingests in place
+            $async = true;
+        }
         if ($async ?? (bool)DriveServerSettings::get('settings.asyncIngest')) {
             $driveBlobId = (int)$driveFileVersion->driveBlobId;
             $this->getDriveBlobsService()->markIngestDispatched($driveBlobId);

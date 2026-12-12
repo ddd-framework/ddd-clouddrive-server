@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
@@ -69,6 +70,9 @@ class DriveQueueWorkerSubscriber implements EventSubscriberInterface
 
     public function onWorkerStarted(WorkerStartedEvent $workerStartedEvent): void
     {
+        // a consumer of an ingest queue is the only process that may scan in multi-tenant mode (§3.3.17)
+        $driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
+        $driveMalwareScannersService->markConsumedTransports($workerStartedEvent->getWorker()->getMetadata()->getTransportNames());
         $this->getDriveQueueConsumerService()->emptyScratchDirectory();
         $this->reportPhase(DriveQueueConsumerService::PHASE_FETCH, '', null, $this->getDriveQueueSettings()->fetchDeadlineSeconds);
     }
