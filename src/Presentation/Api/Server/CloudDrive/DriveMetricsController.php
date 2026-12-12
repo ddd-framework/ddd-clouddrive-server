@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
-use DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
@@ -82,7 +81,8 @@ class DriveMetricsController extends HttpController
     /**
      * Multi-tenant, the platform credential: the platform view. Per tenant (label `tenant`) only what the platform
      * holds itself — the breaker and the queue facts of the control store — never a number read from a tenant's
-     * database; the shared scanner; the registry (served and skipped entries). A tenant credential gets the tenant view
+     * database; the registry (served and skipped entries). The shared clamd is not asked from a web pod (its ingress is
+     * the ingest consumers'): monitor it with its own exporter. A tenant credential gets the tenant view
      * instead (the gauges above, read inside its own database, without any tenant label).
      *
      * @return string[]
@@ -123,13 +123,6 @@ class DriveMetricsController extends HttpController
         }
         static::addGauge($lines, 'drive_tenant_jobs_running', 'Jobs of the tenant under a lease (control store).', $runningSamples);
         static::addGauge($lines, 'drive_tenant_queue_due', 'The control store knows due work of the tenant in the queue.', $dueSamples);
-        $isScannerReachable = false;
-        try {
-            $driveMalwareScanner = $driveMalwareScannersService->findConfiguredScanner();
-            $isScannerReachable = $driveMalwareScanner instanceof ClamdDriveMalwareScannerService ? $driveMalwareScanner->isReachable() : $driveMalwareScanner !== null;
-        } catch (Throwable) {
-        }
-        static::addGauge($lines, 'drive_scanner_up', 'The shared malware scanner answers.', [[[], $isScannerReachable ? 1 : 0]]);
         return $lines;
     }
 

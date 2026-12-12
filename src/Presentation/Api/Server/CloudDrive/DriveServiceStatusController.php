@@ -14,6 +14,7 @@ use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
 use DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTransfersService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Libs\Config;
@@ -41,7 +42,10 @@ class DriveServiceStatusController extends DriveServiceController
         return static::collectStatus($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService);
     }
 
-    /** L1's facts, also read by `/metrics` ({@see DriveMetricsController}) */
+    /**
+     * L1's facts, also read by `/metrics` ({@see DriveMetricsController}). Multi-tenant mode asks no shared clamd here:
+     * `isScannerReachable` true, no signature age, no problem text (the platform monitors clamd itself).
+     */
     public static function collectStatus(
         DriveMalwareScannersService $driveMalwareScannersService,
         DriveOfficeRenditionsService $driveOfficeRenditionsService,
@@ -50,7 +54,12 @@ class DriveServiceStatusController extends DriveServiceController
         $responseDto = new DriveServiceStatusResponseDto();
         $responseDto->scannerName = $driveMalwareScannersService->findConfiguredScannerName();
         $driveMalwareScanner = $driveMalwareScannersService->findConfiguredScanner();
-        if ($driveMalwareScanner instanceof ClamdDriveMalwareScannerService) {
+        if ($driveMalwareScanner instanceof ClamdDriveMalwareScannerService && DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // multi-tenant: the shared clamd is reached from ingest consumers only and is the platform's to monitor; a
+            // tenant learns nothing of it here (no reply text of clamd reaches a tenant, §3.3.17)
+            $responseDto->isScannerReachable = true;
+            $responseDto->scannerProblem = null;
+        } elseif ($driveMalwareScanner instanceof ClamdDriveMalwareScannerService) {
             $responseDto->isScannerReachable = $driveMalwareScanner->isReachable();
             $versionReply = $responseDto->isScannerReachable ? $driveMalwareScanner->findVersion() : null;
             $responseDto->signatureAgeHours = static::findSignatureAgeHours($versionReply);
