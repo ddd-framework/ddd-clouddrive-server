@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Support;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
@@ -53,6 +54,9 @@ trait TenantControlStoreTestTrait
         $driveControlStoreService->resetConnection();
         $driveControlStoreService->forgetAvailability();
         $driveControlStoreService->applySchema();
+        /** @var DriveTenantBreakerService $driveTenantBreakerService */
+        $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+        $driveTenantBreakerService->forgetMirroredStates();
         // the tenants' rows of every table (a test starts without leases, deaths or hints of the one before)
         foreach ([...DriveControlStoreService::TABLE_NAMES, ...DriveControlStoreService::MULTI_TENANT_TABLE_NAMES] as $tableName) {
             if (in_array($tableName, ['heartbeats'], true)) {

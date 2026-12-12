@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
 use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueSelector;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
@@ -117,20 +118,41 @@ class DriveDoctrineTransport extends DoctrineTransport
         $driveControlStoreService = $this->getDriveControlStoreService();
         /** @var DriveTenantBreakerService $driveTenantBreakerService */
         $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
-        // one read of the store: a tenant whose breaker is open is asked by the prober only, never by a consumer
-        try {
-            $openBreakerTenantIds = $driveTenantBreakerService->findOpenTenantIds();
-        } catch (Throwable $throwable) {
-            // fail closed: no tenant is asked on breakers nobody can read
-            $this->logControlFailure('reading the tenants\' breakers; no tenant was asked', $throwable);
-            return [];
-        }
-        $driveTenantQueueStates = $driveControlStoreService->findTenantQueueStates($queueName);
-        foreach (DriveTenantQueueSelector::orderTenantsToAsk($driveTenantRegistry, $driveTenantQueueStates, $queueName, time(), $openBreakerTenantIds) as $tenantId) {
-            $driveTenant = $driveTenantRegistry->findServedTenant($tenantId);
+        $driveQueueSettings = $this->getDriveQueueSettings();
+        $driveQueueConsumerService = $this->getDriveQueueConsumerService();
+        $askedTenantIds = [];
+        foreach ($driveTenantRegistry->tenants->getIds() as $ignored) {
+            // one tenant per admission, admitted atomically for every consumer of the queue (shares, breakers,
+            // quarantine, live consumers); a state nobody can read admits nothing
+            try {
+                $driveTenantAdmission = $driveControlStoreService->admitTenantFetch(
+                    $driveTenantRegistry,
+                    $queueName,
+                    $driveQueueConsumerService->getConsumerId(),
+                    $driveQueueSettings->fetchDeadlineSeconds,
+                    $driveQueueSettings->heartbeatStaleSeconds,
+                    $askedTenantIds
+                );
+            } catch (Throwable $throwable) {
+                $this->logControlFailure('admitting a fetch; no tenant was asked', $throwable);
+                return [];
+            }
+            foreach ($driveTenantAdmission?->stalledTenantIds ?? [] as $stalledTenantId) {
+                // a fetch of that tenant took its whole deadline (its consumer died or was killed waiting on it)
+                $driveTenantBreakerService->recordStall($stalledTenantId);
+            }
+            if ($driveTenantAdmission === null || $driveTenantAdmission->tenantId === '') {
+                return [];
+            }
+            $askedTenantIds[] = $driveTenantAdmission->tenantId;
+            $driveTenant = $driveTenantRegistry->findServedTenant($driveTenantAdmission->tenantId);
             if ($driveTenant === null) {
+                $this->closeAdmissionLogged($driveTenantAdmission);
                 continue;
             }
+            // the fetch deadline per tenant: the supervisor kills a fetch that waits on one tenant (its kill names the
+            // admission, so the tenant's breaker opens), never one that asked many tenants in turn
+            $driveQueueConsumerService->reportPhase(DriveQueueConsumerService::PHASE_FETCH, $queueName, $driveTenantAdmission->admissionId, $driveQueueSettings->fetchDeadlineSeconds);
             try {
                 $driveTenantContextService->enterTenant($driveTenant);
                 $this->driveDoctrineConnection->bindToActiveScope();
@@ -139,29 +161,41 @@ class DriveDoctrineTransport extends DoctrineTransport
                 // the tenant's own database or secrets: its breaker counts it, the other tenants are asked
                 $driveTenantBreakerService->recordFailure($driveTenant);
                 $driveTenantContextService->abandonTenant();
+                $this->closeAdmissionLogged($driveTenantAdmission);
                 $this->logIssue(DriveQueueControlException::withMessage('A tenant could not be asked for a job (' . $tenantFailure::class . ')'), ['queue' => $queueName, 'tenant' => $driveTenant->id]);
                 continue;
             } catch (Throwable $throwable) {
                 $driveTenantContextService->abandonTenant();
+                $this->closeAdmissionLogged($driveTenantAdmission);
                 throw $throwable;
             }
+            $this->closeAdmissionLogged($driveTenantAdmission);
             if ($envelopes !== []) {
-                $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueServed($queueName));
                 return $envelopes;
             }
-            $seenHintSequence = $driveTenantQueueStates->findStateOfTenant($driveTenant->id)->hintSequence;
-            $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $seenHintSequence, $this->driveDoctrineConnection->findNextAvailableAt()));
+            $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $driveTenantAdmission->hintSequence, $this->driveDoctrineConnection->findNextAvailableAt()));
             $driveTenantContextService->leaveTenant();
         }
         return [];
     }
 
-    /** A hint or turn of the fairness bookkeeping; its failure costs an extra fetch, never a job */
+    /** Closes an admission; a close that fails is logged (the admission then expires and reads as a stall) */
+    protected function closeAdmissionLogged(DriveTenantAdmission $driveTenantAdmission): void
+    {
+        try {
+            $this->getDriveControlStoreService()->closeTenantAdmission($driveTenantAdmission);
+        } catch (Throwable $throwable) {
+            $this->logControlFailure('closing the fetch admission of tenant ' . $driveTenantAdmission->tenantId, $throwable);
+        }
+    }
+
+    /** A hint of the fairness bookkeeping; its failure costs an extra fetch, never a job (logged) */
     protected function noteTenantQueueQuietly(callable $note): void
     {
         try {
             $note();
-        } catch (Throwable) {
+        } catch (Throwable $throwable) {
+            $this->logControlFailure('noting a tenant\'s queue hint', $throwable);
         }
     }
 

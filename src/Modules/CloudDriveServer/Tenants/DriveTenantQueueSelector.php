@@ -16,13 +16,14 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  *    this one still cover the reserved shares the other tenants with work do not use (Σ reserved ≤ consumers − 1 is
  *    checked when the file is loaded).
  *
- * Pure: the caller passes the registry, the states and the time.
+ * Pure: the caller passes the registry, the states, the time and the live consumers. Running counts include the
+ * admissions of fetches in progress, so two consumers never both take a tenant's last burst slot.
  */
 #[Exclude]
 class DriveTenantQueueSelector
 {
     /**
-     * @param string[] $openBreakerTenantIds
+     * @param string[] $openBreakerTenantIds tenants not to ask (open breaker, quarantined queue, stalled, tried this round)
      * @return string[] tenant ids in the order to ask
      */
     public static function orderTenantsToAsk(
@@ -31,8 +32,10 @@ class DriveTenantQueueSelector
         string $queueName,
         int $now,
         array $openBreakerTenantIds = [],
+        ?int $consumerCount = null,
     ): array {
-        $consumerCount = $driveTenantRegistry->platform->getConsumersOfQueue($queueName);
+        // the live consumers (their supervisors' heartbeats) when known, else the file's number
+        $consumerCount ??= $driveTenantRegistry->platform->getConsumersOfQueue($queueName);
         $belowReservedTenants = [];
         $burstTenants = [];
         $unusedReservedByTenantId = [];

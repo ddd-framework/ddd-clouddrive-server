@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueSelector;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
@@ -117,7 +120,13 @@ class DriveControlStoreService extends Service
     /** The cap of the doubling of a breaker's probe backoff (2^16 × the first probe exceeds any maximum) */
     public const int MAX_PROBE_BACKOFF_EXPONENT = 16;
 
-    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers'];
+    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions'];
+
+    /** Deaths of a tenant's jobs on one queue within {@see QUEUE_QUARANTINE_SECONDS} that pause the tenant there */
+    public const int QUEUE_QUARANTINE_DEATHS = 3;
+
+    /** The window of {@see QUEUE_QUARANTINE_DEATHS}, and how long the queue stays paused after the last death */
+    public const int QUEUE_QUARANTINE_SECONDS = 1800;
 
     /** Leases one prune statement deletes at most */
     public const int LEASE_PRUNE_BATCH_SIZE = 10000;
@@ -660,6 +669,12 @@ class DriveControlStoreService extends Service
         }
     }
 
+    /** Whether the store has the fetch admissions (multi-tenant; a single-tenant store may predate them) */
+    protected function hasTenantAdmissionsTable(): bool
+    {
+        return (bool)$this->getConnection()->fetchOne('SELECT pg_catalog.to_regclass(?) IS NOT NULL', ['"' . $this->getSchemaName() . '".tenant_admissions']);
+    }
+
     /** @return string[] the tables the store needs in this mode (multi-tenant: also {@see MULTI_TENANT_TABLE_NAMES}) */
     public function getRequiredTableNames(): array
     {
@@ -897,9 +912,20 @@ class DriveControlStoreService extends Service
         try {
             $this->executeControlStatement(
                 // the tenant of a kill is the tenant of its lease (the supervisor serves no tenant)
-                'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, COALESCE((SELECT lease.tenant_id FROM %s.leases lease WHERE lease.lease_id = CAST(? AS uuid)), ?), ?, ?, ?, ?, pg_catalog.to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
-                [$driveQueueControlEvent->eventUuid, $driveQueueControlEvent->consumerId, $driveQueueControlEvent->leaseId, DriveQueueLease::DEFAULT_TENANT_ID, $driveQueueControlEvent->queueName, $driveQueueControlEvent->phase, $driveQueueControlEvent->leaseId, $driveQueueControlEvent->phase . ' deadline passed', $driveQueueControlEvent->occurredAt]
+                // (or of its fetch admission: a kill in FETCH while one tenant was asked)
+                'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, COALESCE((SELECT lease.tenant_id FROM %s.leases lease WHERE lease.lease_id = CAST(? AS uuid)), ' . ($this->hasTenantAdmissionsTable() ? '(SELECT admission.tenant_id FROM %s.tenant_admissions admission WHERE admission.admission_id = CAST(? AS uuid))' : 'CAST(? AS text)') . ', ?), ?, ?, ?, ?, pg_catalog.to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
+                [$driveQueueControlEvent->eventUuid, $driveQueueControlEvent->consumerId, $driveQueueControlEvent->leaseId, $this->hasTenantAdmissionsTable() ? $driveQueueControlEvent->leaseId : null, DriveQueueLease::DEFAULT_TENANT_ID, $driveQueueControlEvent->queueName, $driveQueueControlEvent->phase, $driveQueueControlEvent->leaseId, $driveQueueControlEvent->phase . ' deadline passed', $driveQueueControlEvent->occurredAt]
             );
+            if ($driveQueueControlEvent->phase === DriveQueueConsumerService::PHASE_FETCH && $driveQueueControlEvent->leaseId !== null && $this->hasTenantAdmissionsTable()) {
+                // a fetch killed at its deadline: the tenant it waited on stalled; its breaker opens at once
+                $stalledTenantId = $this->getConnection()->fetchOne(
+                    $this->qualify('DELETE FROM %s.tenant_admissions WHERE admission_id = CAST(? AS uuid) RETURNING tenant_id'),
+                    [$driveQueueControlEvent->leaseId]
+                );
+                if ($stalledTenantId !== false) {
+                    $this->recordTenantBreakerFailure((string)$stalledTenantId, 1, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
+                }
+            }
             if ($driveQueueControlEvent->isAckKill()) {
                 $this->reconcileAckKillOfLease((string)$driveQueueControlEvent->leaseId);
             }
@@ -1425,6 +1451,16 @@ class DriveControlStoreService extends Service
                 open_count integer NOT NULL DEFAULT 0,
                 changed_at timestamptz NOT NULL DEFAULT pg_catalog.now()
             )',
+            // multi-tenant (3.0): the fetch admissions in progress (a consumer asking one tenant), counted as running
+            'CREATE TABLE IF NOT EXISTS %s.tenant_admissions (
+                admission_id uuid PRIMARY KEY,
+                queue text NOT NULL,
+                tenant_id text NOT NULL,
+                consumer_id text NOT NULL,
+                admitted_at timestamptz NOT NULL,
+                deadline timestamptz NOT NULL
+            )',
+            'CREATE INDEX IF NOT EXISTS tenant_admissions_queue ON %s.tenant_admissions (queue, tenant_id)',
             // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
             'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
             'REVOKE ALL ON ALL TABLES IN SCHEMA %s FROM PUBLIC',
@@ -1632,38 +1668,27 @@ class DriveControlStoreService extends Service
         );
     }
 
-    /** Multi-tenant: a job of the active tenant was handed out (its turn among the tenants) */
-    public function noteTenantQueueServed(string $queueName): void
-    {
-        $this->executeControlStatement(
-            'INSERT INTO %s.tenant_queues AS state (queue, tenant_id, hint_seq, last_served_at) VALUES (?, ?, 0, pg_catalog.now())
-             ON CONFLICT (queue, tenant_id) DO UPDATE SET last_served_at = pg_catalog.now()',
-            [$queueName, $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID)]
-        );
-    }
-
     /**
-     * Multi-tenant: the queue state of every tenant of `$queueName` (hints, last service, running jobs). Empty when the
-     * store does not have the table yet (every tenant is asked in file order).
+     * Multi-tenant: the queue state of every tenant of `$queueName` (hints, last service, running jobs and fetches in
+     * progress). Throws when the store cannot be read: nothing is admitted on states nobody can read.
      */
     public function findTenantQueueStates(string $queueName): DriveTenantQueueStates
     {
         $driveTenantQueueStates = new DriveTenantQueueStates();
-        try {
-            $rows = $this->getConnection()->fetchAllAssociative(
-                $this->qualify('SELECT tenants.tenant_id, COALESCE(state.hint_seq, 0) AS hint_seq, state.tenant_id IS NOT NULL AS has_hint,
-                        CASE WHEN state.not_before = \'infinity\' THEN 9223372036 ELSE pg_catalog.date_part(\'epoch\', state.not_before)::bigint END AS not_before,
-                        COALESCE(pg_catalog.date_part(\'epoch\', state.last_served_at)::bigint, 0) AS last_served_at,
-                        COALESCE(running.running_count, 0) AS running_count
-                 FROM (SELECT tenant_id FROM %s.tenant_queues WHERE queue = ? UNION SELECT tenant_id FROM %s.leases WHERE queue = ? AND closed_at IS NULL) tenants
-                 LEFT JOIN %s.tenant_queues state ON state.queue = ? AND state.tenant_id = tenants.tenant_id
-                 LEFT JOIN (SELECT tenant_id, pg_catalog.count(*) AS running_count FROM %s.leases WHERE queue = ? AND closed_at IS NULL AND message_id IS NOT NULL GROUP BY tenant_id) running
-                    ON running.tenant_id = tenants.tenant_id'),
-                [$queueName, $queueName, $queueName, $queueName]
-            );
-        } catch (Throwable) {
-            return $driveTenantQueueStates;
-        }
+        $rows = $this->getConnection()->fetchAllAssociative(
+            $this->qualify('SELECT tenants.tenant_id, COALESCE(state.hint_seq, 0) AS hint_seq, state.tenant_id IS NOT NULL AS has_hint,
+                    CASE WHEN state.not_before = \'infinity\' THEN 9223372036 ELSE pg_catalog.date_part(\'epoch\', state.not_before)::bigint END AS not_before,
+                    COALESCE(pg_catalog.date_part(\'epoch\', state.last_served_at)::bigint, 0) AS last_served_at,
+                    COALESCE(running.running_count, 0) AS running_count
+             FROM (SELECT tenant_id FROM %s.tenant_queues WHERE queue = ? UNION SELECT tenant_id FROM %s.leases WHERE queue = ? AND closed_at IS NULL
+                   UNION SELECT tenant_id FROM %s.tenant_admissions WHERE queue = ?) tenants
+             LEFT JOIN %s.tenant_queues state ON state.queue = ? AND state.tenant_id = tenants.tenant_id
+             LEFT JOIN (SELECT tenant_id, pg_catalog.count(*) AS running_count FROM (
+                    SELECT tenant_id FROM %s.leases WHERE queue = ? AND closed_at IS NULL AND message_id IS NOT NULL
+                    UNION ALL SELECT tenant_id FROM %s.tenant_admissions WHERE queue = ?) live GROUP BY tenant_id) running
+                ON running.tenant_id = tenants.tenant_id'),
+            [$queueName, $queueName, $queueName, $queueName, $queueName, $queueName]
+        );
         foreach ($rows as $row) {
             $driveTenantQueueStates->add(new DriveTenantQueueState(
                 (string)$row['tenant_id'],
@@ -1675,6 +1700,93 @@ class DriveControlStoreService extends Service
             ));
         }
         return $driveTenantQueueStates;
+    }
+
+    /**
+     * Multi-tenant: admits this consumer to fetch from one tenant's `$queueName`, atomically for every consumer of the
+     * queue (one transaction under the queue's advisory lock): fetch admissions whose deadline passed are removed and
+     * answered as stalled (their tenants go to the back; the caller opens their breakers); then the tenant is chosen
+     * from the states as they are now — running jobs and fetches in progress, open breakers, quarantined queues (at
+     * least {@see QUEUE_QUARANTINE_DEATHS} job deaths within {@see QUEUE_QUARANTINE_SECONDS}), the live consumers by
+     * their heartbeats — and its admission is written before the lock is released, so the next consumer counts it.
+     * Null when no tenant may be asked. Throws when the store cannot be read or written: nothing is fetched.
+     *
+     * @param string[] $excludedTenantIds tenants this consumer already asked in this poll
+     */
+    public function admitTenantFetch(DriveTenantRegistry $driveTenantRegistry, string $queueName, string $consumerId, int $fetchDeadlineSeconds, int $heartbeatFreshSeconds, array $excludedTenantIds = []): ?DriveTenantAdmission
+    {
+        $this->requireAvailable('the admission of a fetch from ' . $queueName);
+        $connection = $this->getConnection();
+        $connection->beginTransaction();
+        try {
+            $connection->fetchOne('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(?))', [$this->getSchemaName() . ':admission:' . $queueName]);
+            $stalledTenantIds = array_values(array_unique(array_map('strval', $connection->fetchFirstColumn(
+                $this->qualify('DELETE FROM %s.tenant_admissions WHERE queue = ? AND deadline < pg_catalog.now() RETURNING tenant_id'),
+                [$queueName]
+            ))));
+            foreach ($stalledTenantIds as $stalledTenantId) {
+                $this->noteTenantQueueServedOf($queueName, $stalledTenantId);
+            }
+            $driveTenantQueueStates = $this->findTenantQueueStates($queueName);
+            $notAskedTenantIds = array_values(array_unique(array_merge(
+                $excludedTenantIds,
+                $stalledTenantIds,
+                array_map('strval', $connection->fetchFirstColumn($this->qualify('SELECT tenant_id FROM %s.tenant_breakers WHERE is_open'))),
+                array_map('strval', $connection->fetchFirstColumn(
+                    $this->qualify('SELECT tenant_id FROM %s.deaths WHERE queue = ? AND last_death_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)
+                        GROUP BY tenant_id HAVING pg_catalog.sum(death_count) >= ?'),
+                    [$queueName, self::QUEUE_QUARANTINE_SECONDS, self::QUEUE_QUARANTINE_DEATHS]
+                ))
+            )));
+            $liveConsumerCount = (int)$connection->fetchOne(
+                $this->qualify('SELECT pg_catalog.count(*) FROM %s.heartbeats WHERE queue = ? AND beat_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)'),
+                [$queueName, $heartbeatFreshSeconds]
+            );
+            $orderedTenantIds = DriveTenantQueueSelector::orderTenantsToAsk(
+                $driveTenantRegistry,
+                $driveTenantQueueStates,
+                $queueName,
+                time(),
+                $notAskedTenantIds,
+                $liveConsumerCount > 0 ? $liveConsumerCount : null
+            );
+            $driveTenantAdmission = null;
+            if ($orderedTenantIds !== []) {
+                $admittedAt = time();
+                $driveTenantAdmission = new DriveTenantAdmission(DriveMessageIdentityStamp::generateUuid(), $orderedTenantIds[0], $queueName, $admittedAt + $fetchDeadlineSeconds, $stalledTenantIds, $driveTenantQueueStates->findStateOfTenant($orderedTenantIds[0])->hintSequence);
+                $this->executeControlStatement(
+                    'INSERT INTO %s.tenant_admissions (admission_id, queue, tenant_id, consumer_id, admitted_at, deadline) VALUES (?, ?, ?, ?, pg_catalog.to_timestamp(?), pg_catalog.to_timestamp(?))',
+                    [$driveTenantAdmission->admissionId, $queueName, $driveTenantAdmission->tenantId, $consumerId, $admittedAt, $driveTenantAdmission->deadline]
+                );
+                // its turn: the next consumers prefer the others, whatever this fetch finds
+                $this->noteTenantQueueServedOf($queueName, $driveTenantAdmission->tenantId);
+            }
+            $connection->commit();
+        } catch (Throwable $throwable) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $throwable;
+        }
+        return $driveTenantAdmission ?? ($stalledTenantIds !== [] ? new DriveTenantAdmission('', '', $queueName, 0, $stalledTenantIds) : null);
+    }
+
+    /** Multi-tenant: the fetch of an admission ended (found a job, found none, or failed) */
+    public function closeTenantAdmission(DriveTenantAdmission $driveTenantAdmission): void
+    {
+        if ($driveTenantAdmission->admissionId === '') {
+            return;
+        }
+        $this->executeControlStatement('DELETE FROM %s.tenant_admissions WHERE admission_id = ?', [$driveTenantAdmission->admissionId]);
+    }
+
+    protected function noteTenantQueueServedOf(string $queueName, string $tenantId): void
+    {
+        $this->executeControlStatement(
+            'INSERT INTO %s.tenant_queues AS state (queue, tenant_id, hint_seq, last_served_at) VALUES (?, ?, 0, pg_catalog.now())
+             ON CONFLICT (queue, tenant_id) DO UPDATE SET last_served_at = pg_catalog.now()',
+            [$queueName, $tenantId]
+        );
     }
 
     /**

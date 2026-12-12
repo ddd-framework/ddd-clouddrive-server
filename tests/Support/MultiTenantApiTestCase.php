@@ -67,6 +67,7 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
             $this->tenantFileFixture->entriesById[$tenantId]['hosts'][0]['keys'][] = ['kind' => 'TRANSFER', 'sha256' => hash('sha256', $transferCredential)];
             $this->tenantFileFixture->entriesById[$tenantId]['hosts'][0]['contextPublicKeys'] = [['kid' => ServerTestEnvironment::KEY_ID, 'key' => $publicKey]];
         }
+        $this->adjustTenantFile($this->tenantFileFixture);
         // the tenant databases are prepared: from here on every database access needs a tenant (as in the consumers)
         Config::setStage(self::STAGE);
         $this->tenantFileFixture->installMultiTenantProcess();
@@ -80,6 +81,11 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
             Config::setStage(ServerTestEnvironment::STAGE);
         }
         parent::tearDown();
+    }
+
+    /** A test's own shares, platform numbers, … before the tenant file is written */
+    protected function adjustTenantFile(TenantFileFixture $tenantFileFixture): void
+    {
     }
 
     public static function getHostId(string $tenantId): string

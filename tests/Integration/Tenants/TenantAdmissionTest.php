@@ -1,0 +1,126 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
+
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
+use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
+use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
+use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
+use Doctrine\DBAL\Connection;
+
+/**
+ * The admission of fetches (review findings): atomic for every consumer of a queue, so a tenant's burst holds under
+ * concurrency; the live consumers count, not the file's number; a tenant whose jobs keep dying is paused on that
+ * queue; a fetch that stalled on a tenant opens its breaker and sends it to the back.
+ */
+class TenantAdmissionTest extends MultiTenantApiTestCase
+{
+    protected Connection $controlConnection;
+
+    protected function adjustTenantFile(TenantFileFixture $tenantFileFixture): void
+    {
+        // no consumer number for drive_ingest in the file (its default is 1); burst 2, nothing reserved
+        unset($tenantFileFixture->platform['consumers']['drive_ingest']);
+        foreach (['tenant-a', 'tenant-b'] as $tenantId) {
+            $tenantFileFixture->entriesById[$tenantId]['shares']['drive_ingest'] = ['reserved' => 0, 'burst' => 2];
+        }
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->controlConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
+        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.heartbeats WHERE queue = ?', ['drive_ingest']);
+        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_admissions');
+        // tenant-b has no work on drive_ingest: only tenant-a is a candidate
+        $this->controlConnection->executeStatement(
+            'INSERT INTO ' . static::$controlSchemaName . '.tenant_queues (queue, tenant_id, hint_seq, not_before) VALUES (?, ?, 0, \'infinity\')',
+            ['drive_ingest', 'tenant-b']
+        );
+    }
+
+    protected function tearDown(): void
+    {
+        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.heartbeats WHERE queue = ?', ['drive_ingest']);
+        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_admissions');
+        $this->controlConnection->close();
+        parent::tearDown();
+    }
+
+    public function testTheBurstHoldsForConsumersAdmittedAtTheSameTime(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        $this->assertSame('tenant-a', $this->admit('consumer-1')?->tenantId);
+        $this->assertSame('tenant-a', $this->admit('consumer-2')?->tenantId);
+        $this->assertNull($this->admit('consumer-3'), 'two fetches in progress are tenant-a\'s burst: a third consumer does not ask it');
+    }
+
+    public function testTheLiveConsumersCountNotTheFilesNumber(): void
+    {
+        $this->assertSame('tenant-a', $this->admit('consumer-1')?->tenantId);
+        $this->assertNull($this->admit('consumer-2'), 'without heartbeats the file\'s number (default 1) holds');
+        $this->writeFreshHeartbeats(3);
+        $this->assertSame('tenant-a', $this->admit('consumer-2')?->tenantId, 'three live consumers: the burst may use a second one');
+    }
+
+    public function testATenantWhoseJobsKeepDyingIsPausedOnThatQueue(): void
+    {
+        $this->controlConnection->executeStatement(
+            'INSERT INTO ' . static::$controlSchemaName . '.deaths (tenant_id, queue, origin_uuid, death_count, last_death_at) VALUES (?, ?, ?, 1, pg_catalog.now()), (?, ?, ?, 2, pg_catalog.now())',
+            ['tenant-a', 'drive_ingest', '00000000-0000-4000-8000-000000000001', 'tenant-a', 'drive_ingest', '00000000-0000-4000-8000-000000000002']
+        );
+        $this->assertNull($this->admit('consumer-1'), 'three deaths of different jobs within the window pause the tenant on the queue');
+        $this->controlConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.deaths SET last_death_at = pg_catalog.now() - interval \'31 minutes\' WHERE tenant_id = ?', ['tenant-a']);
+        $this->assertSame('tenant-a', $this->admit('consumer-1')?->tenantId, 'after the window the queue runs again');
+    }
+
+    public function testAStalledFetchOpensTheTenantsBreaker(): void
+    {
+        $this->controlConnection->executeStatement(
+            'INSERT INTO ' . static::$controlSchemaName . '.tenant_admissions (admission_id, queue, tenant_id, consumer_id, admitted_at, deadline)
+             VALUES (?, ?, ?, ?, pg_catalog.now() - interval \'1 minute\', pg_catalog.now() - interval \'30 seconds\')',
+            ['00000000-0000-4000-8000-0000000000aa', 'drive_ingest', 'tenant-a', 'consumer-gone']
+        );
+        // a consumer of this process polls (built like the container's transport, no tenant active)
+        $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_ingest', [], new DriveQueueSerializer());
+        $this->assertSame([], [...$driveDoctrineTransport->get()]);
+        $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen, 'the stalled tenant\'s breaker is open');
+        $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_admissions'));
+    }
+
+    public function testASupervisorKillInFetchIsTheTenantsAndOpensItsBreaker(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        $driveTenantAdmission = $this->admit('consumer-1');
+        $this->assertSame('tenant-a', $driveTenantAdmission?->tenantId);
+        // the child waited on tenant-a past its fetch deadline; the supervisor's kill names the admission it reported
+        $this->getTenantControlStoreService()->applyControlEvent(DriveQueueControlEvent::createKill('consumer-1', 'drive_ingest', DriveQueueConsumerService::PHASE_FETCH, $driveTenantAdmission->admissionId));
+        $this->assertSame('tenant-a', $this->controlConnection->fetchOne('SELECT tenant_id FROM ' . static::$controlSchemaName . '.kills WHERE lease_id = ?', [$driveTenantAdmission->admissionId]), 'the kill is the tenant\'s, not default');
+        $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen);
+        $this->assertNull($this->admit('consumer-2'), 'no consumer waits on it again');
+    }
+
+    protected function admit(string $consumerId): ?DriveTenantAdmission
+    {
+        $driveTenantAdmission = $this->getTenantControlStoreService()->admitTenantFetch(DriveTenantContextService::instance()->getRegistry(), 'drive_ingest', $consumerId, 30, 30);
+        return $driveTenantAdmission?->tenantId === '' ? null : $driveTenantAdmission;
+    }
+
+    protected function writeFreshHeartbeats(int $consumerCount): void
+    {
+        for ($consumer = 1; $consumer <= $consumerCount; $consumer++) {
+            $this->controlConnection->executeStatement(
+                'INSERT INTO ' . static::$controlSchemaName . '.heartbeats (consumer_id, queue, child_pid, phase, beat_at) VALUES (?, ?, NULL, ?, pg_catalog.now())
+                 ON CONFLICT (consumer_id) DO UPDATE SET beat_at = pg_catalog.now(), queue = EXCLUDED.queue',
+                ['test-consumer-' . $consumer, 'drive_ingest', 'IDLE']
+            );
+        }
+    }
+}

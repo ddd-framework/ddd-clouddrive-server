@@ -129,6 +129,12 @@ class DriveTenantBreakerService extends Service
         return $this->getDriveControlStoreService()->findOpenBreakerTenantIds();
     }
 
+    /** Forgets the in-process mirror (the next read asks the cache or the store) */
+    public function forgetMirroredStates(): void
+    {
+        $this->statesByTenantId = [];
+    }
+
     public static function buildMirrorKey(string $tenantId): string
     {
         return self::KEY_PREFIX . $tenantId;
