@@ -53,6 +53,9 @@ class DriveTenantContextService extends Service
     /** The secret files of the active tenant's generation, read and verified once per entry (memory only, never a cache) */
     protected ?DriveTenantSecretFiles $activeTenantSecretFiles = null;
 
+    /** The database scope key of the tenant entered last (checked for an open transaction at the next enter) */
+    protected ?string $lastEnteredScopeKey = null;
+
     /** @var string[] `<tenant>@<generation>` whose database identity this process verified */
     protected array $verifiedDatabaseIdentityTenantKeys = [];
 
@@ -186,7 +189,9 @@ class DriveTenantContextService extends Service
         if ($configurationError !== null) {
             throw DriveTenantIsolationException::withMessage('This process cannot serve tenants: ' . $configurationError . '.');
         }
-        $this->assertNoOpenTransaction();
+        // nothing of the previous tenant may still be open: its transaction, its work waiting for a commit
+        $this->assertNoOpenTransaction($this->lastEnteredScopeKey);
+        $this->assertNoPendingAfterCommitWork();
         if (EntityManagerFactory::getScopeConnectionProvider() === null) {
             EntityManagerFactory::setScopeConnectionProvider(new DriveTenantDatabaseConnectionProvider());
         }
@@ -195,13 +200,17 @@ class DriveTenantContextService extends Service
         try {
             if ($this->lastEnteredTenantKey !== null && $this->lastEnteredTenantKey !== $tenantKey) {
                 // a long-lived process (consumer, command loop) served another tenant or generation before: fail closed
-                $this->workerStateReset?->resetForScopeChange();
+                if ($this->workerStateReset === null) {
+                    throw DriveTenantIsolationException::withMessage('Another tenant is entered, but no worker state reset is available.');
+                }
+                $this->workerStateReset->resetForScopeChange();
             }
         } catch (\Throwable $throwable) {
             EntityManagerFactory::setActiveScope(null);
             throw $throwable;
         }
         $this->lastEnteredTenantKey = $tenantKey;
+        $this->lastEnteredScopeKey = EntityManagerFactory::getActiveScopeKey();
         $this->activeTenant = $driveTenant;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, $driveTenant->id);
@@ -270,7 +279,8 @@ class DriveTenantContextService extends Service
         if ($this->activeTenant === null) {
             return;
         }
-        $this->assertNoOpenTransaction();
+        $this->assertNoOpenTransaction(EntityManagerFactory::getActiveScopeKey());
+        $this->assertNoPendingAfterCommitWork();
         $this->activeTenant = null;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, null);
@@ -296,6 +306,10 @@ class DriveTenantContextService extends Service
         } catch (\Throwable) {
             // the connection is gone: nothing is open on it
         }
+        // rolled back: the work that waited for a commit is dropped with it (it never runs under another tenant)
+        /** @var DriveAfterCommitService $driveAfterCommitService */
+        $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
+        $driveAfterCommitService->discardPending();
         $this->activeTenant = null;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, null);
@@ -364,13 +378,26 @@ class DriveTenantContextService extends Service
         return tempnam($this->getTemporaryDirectory(), $prefix);
     }
 
-    protected function assertNoOpenTransaction(): void
+    /**
+     * No work of the tenant waits for its commit (a store delete of its objects): it would run, or be dropped, under
+     * another tenant. An isolation failure, never silently discarded.
+     */
+    protected function assertNoPendingAfterCommitWork(): void
     {
-        $activeScopeKey = EntityManagerFactory::getActiveScopeKey();
-        if ($activeScopeKey === null) {
+        /** @var DriveAfterCommitService $driveAfterCommitService */
+        $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
+        if ($driveAfterCommitService->hasPending()) {
+            throw DriveTenantIsolationException::withMessage('Work of a tenant still waits for its commit while the tenant changes.');
+        }
+    }
+
+    /** No transaction open on the database of `$scopeKey` (the active tenant's, or the one entered last) */
+    protected function assertNoOpenTransaction(?string $scopeKey): void
+    {
+        if ($scopeKey === null) {
             return;
         }
-        $entityManager = EntityManagerFactory::getExistingInstanceForCleanup($activeScopeKey);
+        $entityManager = EntityManagerFactory::getExistingInstanceForCleanup($scopeKey);
         if ($entityManager !== null && $entityManager->getConnection()->isTransactionActive()) {
             throw DriveTenantIsolationException::withMessage('A transaction of the active tenant is still open.');
         }

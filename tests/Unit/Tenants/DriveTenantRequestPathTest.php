@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Unit\Tenants;
 
+use DDD\Domain\CloudDrive\Entities\Server\Transactions\DriveAfterCommitWork;
+use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveDeliveryToken;
@@ -91,6 +93,27 @@ class DriveTenantRequestPathTest extends TestCase
 
         $this->expectException(DriveTenantIsolationException::class);
         DriveRequestSubscriber::assertCredentialOfActiveTenant(DriveServiceCredentials::verifyAuthorizationHeader('Bearer ' . $credentialA));
+    }
+
+    public function testWorkWaitingForACommitIsAnIsolationFailureWhenTheTenantChanges(): void
+    {
+        // review finding: pending after-commit work was dropped silently at the next tenant's reset
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $driveTenantContextService->enterTenant($driveTenantContextService->getRegistry()->findServedTenant('tenant-a'));
+        /** @var DriveAfterCommitService $driveAfterCommitService */
+        $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
+        (new \ReflectionProperty(DriveAfterCommitService::class, 'pendingWork'))->setValue($driveAfterCommitService, [DriveAfterCommitWork::create(static fn () => null, [])]);
+        try {
+            $driveTenantContextService->leaveTenant();
+            $this->fail('the tenant was left with work waiting for its commit');
+        } catch (DriveTenantIsolationException) {
+            $this->assertSame('tenant-a', $driveTenantContextService->getActiveTenant()?->id);
+        }
+        $driveTenantContextService->abandonTenant();
+        $this->assertFalse($driveAfterCommitService->hasPending(), 'abandoning (a rollback) drops the work');
+        $this->assertNull($driveTenantContextService->getActiveTenant());
     }
 
     public function testEnteringATenantSetsItsScopeAndRefusesNesting(): void
