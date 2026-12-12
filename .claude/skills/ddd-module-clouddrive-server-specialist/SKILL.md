@@ -117,7 +117,9 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
   identified server-side on first use, on the pooled and the direct host (control store `tenant_databases`).
 - **Queue:** jobs in each tenant's own `messenger_messages` table; shared consumers admitted per tenant by
   `DriveControlStoreService::admitTenantFetch()` (shares, breaker, quarantine, live consumers; `tenant_admissions`);
-  a stalled admission opens the breaker. `DriveTenantBreakerService` + `app:drive:tenants:probe` (one per
+  a supervisor kill on the tenant's database (FETCH, ACK; never the platform's time on the control store,
+  `DriveQueuePhaseReport::$isPlatformTime`, `DriveQueueControlEvent::$isPlatformTime`) counts once per admission
+  (`tenant_admission_ends`) for the breaker. `DriveTenantBreakerService` + `app:drive:tenants:probe` (one per
   deployment). Upgrade: `app:drive:control-store:apply`, then `app:drive:schema:apply --all-tenants`.
 - **Scans** only in ingest consumers (`DriveMalwareScannersService::isIngestConsumerProcess()`; K11 / D3 queue
   `DriveIngestBlobMessage` / the ingest, answer `PENDING`); verdicts are outcome only, the scanner's words go to the

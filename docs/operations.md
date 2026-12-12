@@ -1198,10 +1198,14 @@ their `burst`; a tenant whose breaker is open, whose queue is paused, or that al
 The live consumers are measured: the consumers with a fresh supervisor heartbeat plus the asking one, never the
 file's number. When heartbeats stop, burst work stops before reserved work.
 
-- **Fetch deadline:** the deadline is on the database's clock. An admission that is not closed within it is a stall,
-  a failure of the tenant for its breaker; so is a supervisor kill while the fetch ran on the tenant's database
-  (FETCH) or deleted the handled row (ACK). The time the fetch spends on the control store is the platform's: a slow
-  control store is never counted against a tenant.
+- **Fetch deadline:** the deadline is on the database's clock. An admission that is not closed within it expires
+  (`tenant_admission_ends`, one row per admission): its tenant is not asked again in that round. A failure of the
+  tenant for its breaker is the supervisor's kill while the fetch ran on the tenant's database (FETCH) or deleted the
+  handled row (ACK), counted once per admission or lease, also when the kill event arrives after the expiry. The
+  consumer tells the supervisor whose time it spends: the time on the control store (the lease, the queue checks,
+  the hint, the job's outcome) is the platform's, a kill there counts for no tenant — a slow control store is never
+  counted against a tenant. An expiry alone charges nobody (without a supervisor, stalls do not reach the breaker;
+  the tenant's own database errors still do).
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
   10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); the
   deaths that caused a pause do not count towards the next. Other tenants are not affected.

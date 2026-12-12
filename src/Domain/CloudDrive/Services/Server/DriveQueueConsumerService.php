@@ -70,16 +70,17 @@ class DriveQueueConsumerService extends Service
     }
 
     /**
-     * Tells the supervisor the phase and its deadline: one line `<phase> <queue> <leaseId|-> <deadline unix seconds>`.
+     * Tells the supervisor the phase and its deadline: one line `<phase> <queue> <leaseId|-> <deadline unix seconds>`,
+     * `P` appended when the time is the platform's ({@see DriveQueuePhaseReport}).
      * Without a supervisor nothing happens; a broken pipe is ignored (the supervisor is gone, the child ends anyway).
      */
-    public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds): void
+    public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds, bool $isPlatformTime = false): void
     {
         $phaseStream = $this->getPhaseStream();
         if ($phaseStream === null) {
             return;
         }
-        $line = DriveQueuePhaseReport::create($phase, $queueName !== '' ? $queueName : null, $leaseId, time() + max(1, $deadlineSeconds))->toLine();
+        $line = DriveQueuePhaseReport::create($phase, $queueName !== '' ? $queueName : null, $leaseId, time() + max(1, $deadlineSeconds), $isPlatformTime)->toLine();
         try {
             @fwrite($phaseStream, $line);
             @fflush($phaseStream);

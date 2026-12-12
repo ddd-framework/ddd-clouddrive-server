@@ -141,10 +141,6 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $this->logControlFailure('admitting a fetch; no tenant was asked', $throwable);
                 return [];
             }
-            foreach ($driveTenantAdmission?->stalledTenantIds ?? [] as $stalledTenantId) {
-                // a fetch of that tenant took its whole deadline (its consumer died or was killed waiting on it)
-                $driveTenantBreakerService->recordStall($stalledTenantId);
-            }
             if ($driveTenantAdmission === null || $driveTenantAdmission->tenantId === '') {
                 return [];
             }
@@ -156,7 +152,7 @@ class DriveDoctrineTransport extends DoctrineTransport
             }
             // the fetch deadline per tenant: the supervisor kills a fetch that waits on one tenant (its kill names the
             // admission, so it counts for the tenant's breaker), never one that asked many tenants in turn
-            $this->attributeFetchTo($driveTenantAdmission);
+            $this->attributeFetchTo($driveTenantAdmission, false);
             try {
                 $driveTenantContextService->enterTenant($driveTenant);
                 $this->driveDoctrineConnection->bindToActiveScope();
@@ -181,7 +177,7 @@ class DriveDoctrineTransport extends DoctrineTransport
             // the admission stays until the last statement on the tenant's database of this fetch (the next due time,
             // the leave): a kill at the fetch deadline while one of them hangs is still the tenant's (its breaker);
             // the control store's statements in between are the platform's
-            $this->attributeFetchTo($driveTenantAdmission);
+            $this->attributeFetchTo($driveTenantAdmission, false);
             $nextAvailableAt = null;
             $isNextAvailableAtRead = false;
             try {
@@ -191,7 +187,7 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $this->logControlFailure('reading the next due time of tenant ' . $driveTenant->id . '; its hint stays', $throwable);
             }
             $driveTenantContextService->leaveTenant();
-            $this->attributeFetchTo(null);
+            $this->attributeFetchTo($driveTenantAdmission, true);
             if ($isNextAvailableAtRead) {
                 $this->noteTenantQueueQuietly(
                     fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $driveTenantAdmission->tenantId, $driveTenantAdmission->hintSequence, $nextAvailableAt),
@@ -229,18 +225,20 @@ class DriveDoctrineTransport extends DoctrineTransport
     }
 
     /**
-     * Multi-tenant: tells the supervisor whose time the fetch spends now — the admission's tenant while statements run
-     * on its database (a kill at the deadline names the admission and counts for that tenant's breaker), the platform
-     * (`null`, no lease named) while they run on the control store, so a slow control store is never blamed on a
-     * tenant. Each report starts the fetch deadline anew.
+     * Multi-tenant: tells the supervisor whose time the fetch spends now. The admission is always named; while
+     * statements run on its tenant's database the time is the tenant's (a kill at the deadline counts once for that
+     * tenant's breaker), while they run on the control store it is the platform's (`$isPlatformTime`: the kill counts
+     * for nobody, also when the admission expired meanwhile), so a slow control store is never blamed on a tenant.
+     * Each report starts the fetch deadline anew.
      */
-    protected function attributeFetchTo(?DriveTenantAdmission $driveTenantAdmission): void
+    protected function attributeFetchTo(DriveTenantAdmission $driveTenantAdmission, bool $isPlatformTime): void
     {
         $this->getDriveQueueConsumerService()->reportPhase(
             DriveQueueConsumerService::PHASE_FETCH,
             $this->driveDoctrineConnection->getQueueName(),
-            $driveTenantAdmission?->admissionId,
-            $this->getDriveQueueSettings()->fetchDeadlineSeconds
+            $driveTenantAdmission->admissionId,
+            $this->getDriveQueueSettings()->fetchDeadlineSeconds,
+            $isPlatformTime
         );
     }
 
@@ -326,7 +324,7 @@ class DriveDoctrineTransport extends DoctrineTransport
         $driveQueueSettings = $this->getDriveQueueSettings();
         $driveQueueConsumerService = $this->getDriveQueueConsumerService();
         if ($driveTenantAdmission !== null) {
-            $this->attributeFetchTo(null);
+            $this->attributeFetchTo($driveTenantAdmission, true);
         }
         $driveQueueLease = $isFailedQueue ? null : $this->claimLease($driveQueueConsumerService, $queueName, $driveQueueSettings);
         if (!$isFailedQueue && $driveQueueLease === null) {
@@ -336,13 +334,13 @@ class DriveDoctrineTransport extends DoctrineTransport
         }
         $driveQueueConsumerService->setCurrentLeaseId(null);
         if ($driveTenantAdmission !== null) {
-            $this->attributeFetchTo($driveTenantAdmission);
+            $this->attributeFetchTo($driveTenantAdmission, false);
         }
         try {
             $doctrineEnvelope = $this->driveDoctrineConnection->get($driveQueueSettings->maxRowBytes);
             if ($driveTenantAdmission !== null) {
                 // the queue control's checks run on the control store: the platform's time
-                $this->attributeFetchTo(null);
+                $this->attributeFetchTo($driveTenantAdmission, true);
             }
         } catch (RetryableException) {
             $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
@@ -607,7 +605,9 @@ class DriveDoctrineTransport extends DoctrineTransport
     public function ack(Envelope $envelope): void
     {
         $this->runUnderReceiptTenant($envelope, function () use ($envelope): void {
+            $this->attributeSettlementTo($envelope, true);
             $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_ACKED);
+            $this->attributeSettlementTo($envelope, false);
             $this->deleteHandledRow($envelope, true);
         });
     }
@@ -626,7 +626,9 @@ class DriveDoctrineTransport extends DoctrineTransport
             throw DriveFailedQueueCommandRefusedException::forCommand('messenger:failed:remove', DriveQueueDiscardFailed::COMMAND_NAME);
         }
         $this->runUnderReceiptTenant($envelope, function () use ($envelope): void {
+            $this->attributeSettlementTo($envelope, true);
             $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_REJECTED);
+            $this->attributeSettlementTo($envelope, false);
             $this->deleteHandledRow($envelope, false);
         });
     }
@@ -775,6 +777,27 @@ class DriveDoctrineTransport extends DoctrineTransport
             throw $throwable;
         }
         $this->getDriveQueueConsumerService()->setCurrentLeaseId(null);
+    }
+
+    /**
+     * Tells the supervisor whose time the ack or reject spends now (the lease is named either way): the outcome on the
+     * control store is the platform's (`$isPlatformTime`: a kill there closes the lease ACK_KILLED and counts for no
+     * tenant), the delete of the row in the tenant's database the tenant's (a kill counts for its breaker). Each report
+     * starts the ack deadline anew.
+     */
+    protected function attributeSettlementTo(Envelope $envelope, bool $isPlatformTime): void
+    {
+        $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
+        if (!$driveQueueReceiptStamp instanceof DriveQueueReceiptStamp || $driveQueueReceiptStamp->leaseId === null) {
+            return;
+        }
+        $this->getDriveQueueConsumerService()->reportPhase(
+            DriveQueueConsumerService::PHASE_ACK,
+            $driveQueueReceiptStamp->queueName,
+            $driveQueueReceiptStamp->leaseId,
+            $this->getDriveQueueSettings()->ackDeadlineSeconds,
+            $isPlatformTime
+        );
     }
 
     /** Deletes the handled row (Symfony's ack / reject), after {@see recordTerminalOutcome()} */

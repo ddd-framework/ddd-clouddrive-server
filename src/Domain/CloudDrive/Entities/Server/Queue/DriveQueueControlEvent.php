@@ -30,7 +30,13 @@ class DriveQueueControlEvent extends ValueObject
     /** Unix seconds of the kill */
     public int $occurredAt = 0;
 
-    public static function createKill(string $consumerId, string $queueName, string $phase, ?string $leaseId): static
+    /**
+     * The killed child spent the platform's time (the control store) for the named lease or admission: the kill counts
+     * for no tenant's breaker (an ACK kill still is no death of the job). Absent in an older line: the tenant's time.
+     */
+    public bool $isPlatformTime = false;
+
+    public static function createKill(string $consumerId, string $queueName, string $phase, ?string $leaseId, bool $isPlatformTime = false): static
     {
         $driveQueueControlEvent = new static();
         $driveQueueControlEvent->eventUuid = DriveMessageIdentityStamp::generateUuid();
@@ -39,6 +45,7 @@ class DriveQueueControlEvent extends ValueObject
         $driveQueueControlEvent->phase = $phase;
         $driveQueueControlEvent->leaseId = $leaseId;
         $driveQueueControlEvent->occurredAt = time();
+        $driveQueueControlEvent->isPlatformTime = $isPlatformTime;
         return $driveQueueControlEvent;
     }
 
@@ -58,6 +65,7 @@ class DriveQueueControlEvent extends ValueObject
             'phase' => $this->phase,
             'leaseId' => $this->leaseId,
             'occurredAt' => $this->occurredAt,
+            'isPlatformTime' => $this->isPlatformTime,
         ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
     }
 
@@ -70,7 +78,8 @@ class DriveQueueControlEvent extends ValueObject
             || !is_string($values['queueName'] ?? null) || preg_match('/^[a-z0-9_]{1,64}$/', $values['queueName']) !== 1
             || !in_array($values['phase'] ?? null, DriveQueueConsumerService::PHASES, true)
             || !is_int($values['occurredAt'] ?? null)
-            || (($values['leaseId'] ?? null) !== null && !DriveMessageIdentityStamp::isUuid($values['leaseId']))) {
+            || (($values['leaseId'] ?? null) !== null && !DriveMessageIdentityStamp::isUuid($values['leaseId']))
+            || !is_bool($values['isPlatformTime'] ?? false)) {
             return null;
         }
         $driveQueueControlEvent = new static();
@@ -80,6 +89,7 @@ class DriveQueueControlEvent extends ValueObject
         $driveQueueControlEvent->phase = $values['phase'];
         $driveQueueControlEvent->leaseId = $values['leaseId'] ?? null;
         $driveQueueControlEvent->occurredAt = $values['occurredAt'];
+        $driveQueueControlEvent->isPlatformTime = $values['isPlatformTime'] ?? false;
         return $driveQueueControlEvent;
     }
 

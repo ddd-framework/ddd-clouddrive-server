@@ -7,6 +7,7 @@ namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 use DDD\Presentation\Api\Server\CloudDrive\DriveMetricsController;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
@@ -19,6 +20,7 @@ use DDD\Tests\CloudDriveServer\Support\HookedDriveDoctrineTransport;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
 use Doctrine\DBAL\Connection;
+use Symfony\Component\Messenger\Envelope;
 
 /**
  * The admission of fetches (review findings): atomic for every consumer of a queue, so a tenant's burst holds under
@@ -210,6 +212,64 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertFalse($this->isBreakerOpen('tenant-b'));
     }
 
+    public function testAnAckKilledOnTheControlStoreIsNoFailureOfTheTenant(): void
+    {
+        foreach ([1, 2, 3] as $killNumber) {
+            $leaseId = '00000000-0000-4000-8000-0000000000c' . $killNumber;
+            $this->controlConnection->executeStatement(
+                'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+                 VALUES (?, ?, ?, ?, ?, gen_random_uuid(), gen_random_uuid(), pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
+                [$leaseId, 'consumer-1', 'tenant-a', 'drive_ingest', '8' . $killNumber]
+            );
+            // the outcome on the shared control store hung past the ack deadline (the child reported platform time)
+            $platformKill = DriveQueueControlEvent::createKill('consumer-1', 'drive_ingest', DriveQueueConsumerService::PHASE_ACK, $leaseId, true);
+            $this->getTenantControlStoreService()->applyControlEvent(DriveQueueControlEvent::fromLine($platformKill->toLine()));
+            $this->assertSame('ACK_KILLED', $this->controlConnection->fetchOne('SELECT outcome FROM ' . static::$controlSchemaName . '.leases WHERE lease_id = ?', [$leaseId]), 'still no death of the job');
+        }
+        $this->assertSame(0, $this->findBreakerFailureCount('tenant-a'));
+        $this->assertFalse($this->isBreakerOpen('tenant-a'));
+    }
+
+    public function testAnAckReportsTheControlStoresPartAsThePlatformsAndTheDeleteAsTheTenants(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        $recordingDriveQueueConsumerService = new class () extends DriveQueueConsumerService {
+            /** @var string[] `ACK` reports in order: `platform` or `tenant` */
+            public array $reportedAckAttributions = [];
+
+            public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds, bool $isPlatformTime = false): void
+            {
+                if ($phase === self::PHASE_ACK && $leaseId !== null) {
+                    $this->reportedAckAttributions[] = $isPlatformTime ? 'platform' : 'tenant';
+                }
+            }
+        };
+        $observingDriveControlStoreService = new class ($recordingDriveQueueConsumerService) extends DriveControlStoreService {
+            public ?string $attributionAtCloseLease = null;
+
+            public function __construct(public DriveQueueConsumerService $recordingConsumerService)
+            {
+            }
+
+            public function closeLease(string $leaseId, string $outcome, ?string $messageUuid = null): void
+            {
+                $reported = $this->recordingConsumerService->reportedAckAttributions;
+                $this->attributionAtCloseLease = $reported === [] ? 'none' : end($reported);
+                parent::closeLease($leaseId, $outcome, $messageUuid);
+            }
+        };
+        $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time()));
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $observingDriveControlStoreService;
+        $hookedDriveDoctrineTransport->driveQueueConsumerServiceOverride = $recordingDriveQueueConsumerService;
+        $this->runInTenant('tenant-a', fn () => $hookedDriveDoctrineTransport->send(new Envelope(new DriveIngestBlobMessage(987654, 'file.txt'))));
+        $envelopes = [...$hookedDriveDoctrineTransport->get()];
+        $this->assertCount(1, $envelopes, 'tenant-a\'s job');
+        $hookedDriveDoctrineTransport->ack($envelopes[0]);
+        $this->assertSame('platform', $observingDriveControlStoreService->attributionAtCloseLease, 'the outcome on the control store is the platform\'s time');
+        $this->assertSame(['platform', 'tenant'], $recordingDriveQueueConsumerService->reportedAckAttributions, 'then the delete in the tenant\'s database is the tenant\'s');
+    }
+
     public function testTheFetchAdmissionLastsUntilTheTenantsLastStatementOfTheFetch(): void
     {
         $this->writeFreshHeartbeats(3);
@@ -263,20 +323,50 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         return $driveTenantAdmission?->tenantId;
     }
 
-    public function testStalledFetchesCountForTheTenantsBreaker(): void
+    public function testEveryExpiredAdmissionIsChargedOnceByItsOwnKill(): void
     {
-        // a consumer of this process polls (built like the container's transport, no tenant active)
+        // three fetches of tenant-a hung on its database; their admissions expire before the supervisor's kill events
+        // arrive (the store was busy): each kill still counts for its own admission, exactly once
         $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_ingest', [], new DriveQueueSerializer());
+        $admissionIds = [];
         foreach ([1, 2, 3] as $stallNumber) {
+            $admissionIds[] = $admissionId = '00000000-0000-4000-8000-0000000000a' . $stallNumber;
             $this->controlConnection->executeStatement(
                 'INSERT INTO ' . static::$controlSchemaName . '.tenant_admissions (admission_id, queue, tenant_id, consumer_id, admitted_at, deadline)
                  VALUES (?, ?, ?, ?, pg_catalog.now() - interval \'1 minute\', pg_catalog.now() - interval \'30 seconds\')',
-                ['00000000-0000-4000-8000-0000000000a' . $stallNumber, 'drive_ingest', 'tenant-a', 'consumer-gone']
+                [$admissionId, 'drive_ingest', 'tenant-a', 'consumer-gone-' . $stallNumber]
             );
-            $this->assertSame([], [...$driveDoctrineTransport->get()]);
-            $this->assertSame($stallNumber >= 3, $this->isBreakerOpen('tenant-a'), 'one stall is a failure; three within the window open the breaker (§3.3.1b)');
         }
-        $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_admissions'));
+        $this->assertSame([], [...$driveDoctrineTransport->get()]);
+        $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_admissions'), 'expired');
+        $this->assertSame(0, $this->findBreakerFailureCount('tenant-a'), 'an expiry alone charges nobody: whose time ran out only the kill knows');
+        foreach ($admissionIds as $index => $admissionId) {
+            $driveQueueControlEvent = DriveQueueControlEvent::createKill('consumer-gone-' . ($index + 1), 'drive_ingest', DriveQueueConsumerService::PHASE_FETCH, $admissionId);
+            $this->getTenantControlStoreService()->applyControlEvent($driveQueueControlEvent);
+            $this->getTenantControlStoreService()->applyControlEvent(DriveQueueControlEvent::fromLine($driveQueueControlEvent->toLine()));
+            $this->assertSame($index + 1, $this->findBreakerFailureCount('tenant-a'), 'one failure per expired admission, never deduplicated by tenant');
+        }
+        $this->assertTrue($this->isBreakerOpen('tenant-a'), 'three stalls within the window open the breaker');
+    }
+
+    public function testAPlatformKillOfAFetchChargesNoTenantAlsoAfterItsAdmissionExpired(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        foreach ([1, 2, 3] as $stallNumber) {
+            $driveTenantAdmission = $this->admit('consumer-' . $stallNumber);
+            $this->assertSame('tenant-a', $driveTenantAdmission?->tenantId);
+            if ($stallNumber === 2) {
+                // the control store stalled long enough for the admission to expire before the kill was applied
+                $this->controlConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_admissions SET deadline = pg_catalog.now() - interval \'1 second\' WHERE admission_id = ?', [$driveTenantAdmission->admissionId]);
+                $this->admitAndRelease('consumer-expiring');
+            }
+            // the child was killed while it worked on the control store for this admission (reported as platform time)
+            $platformKill = DriveQueueControlEvent::createKill('consumer-' . $stallNumber, 'drive_ingest', DriveQueueConsumerService::PHASE_FETCH, $driveTenantAdmission->admissionId, true);
+            $this->getTenantControlStoreService()->applyControlEvent(DriveQueueControlEvent::fromLine($platformKill->toLine()));
+            $this->assertSame(0, $this->findBreakerFailureCount('tenant-a'), 'the platform\'s time is no failure of tenant-a');
+        }
+        $this->assertFalse($this->isBreakerOpen('tenant-a'));
+        $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_admissions'), 'every killed admission ended');
     }
 
     public function testSupervisorKillsInFetchAreTheTenantsAndCountForItsBreaker(): void
@@ -364,13 +454,13 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
     {
         $this->writeFreshHeartbeats(3);
         $recordingDriveQueueConsumerService = new class () extends DriveQueueConsumerService {
-            /** @var array<int, string|null> the lease (admission) id of every FETCH report, in order */
+            /** @var array<int, string|null> the lease (admission) id of every FETCH report, in order, `platform:` prefixed for the platform's time */
             public array $reportedFetchAttributions = [];
 
-            public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds): void
+            public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds, bool $isPlatformTime = false): void
             {
                 if ($phase === self::PHASE_FETCH) {
-                    $this->reportedFetchAttributions[] = $leaseId;
+                    $this->reportedFetchAttributions[] = ($isPlatformTime ? 'platform:' : '') . $leaseId;
                 }
             }
         };
@@ -404,10 +494,12 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $observingDriveControlStoreService;
         $hookedDriveDoctrineTransport->driveQueueConsumerServiceOverride = $recordingDriveQueueConsumerService;
         $this->assertSame([], [...$hookedDriveDoctrineTransport->get()], 'tenant-a has no job');
-        $admissionIds = array_values(array_filter($recordingDriveQueueConsumerService->reportedFetchAttributions));
-        $this->assertNotSame([], $admissionIds, 'the statements on tenant-a\'s database run under its admission');
-        $this->assertCount(1, array_unique($admissionIds));
-        $this->assertSame(['claimLease' => null, 'noteTenantQueueEmpty' => null], $observingDriveControlStoreService->attributionsAtControlStatements, 'the control store\'s statements are the platform\'s');
+        $reportedAttributions = $recordingDriveQueueConsumerService->reportedFetchAttributions;
+        $tenantAdmissionIds = array_values(array_filter($reportedAttributions, static fn (string $attribution): bool => !str_starts_with($attribution, 'platform:')));
+        $this->assertNotSame([], $tenantAdmissionIds, 'the statements on tenant-a\'s database run under its admission');
+        $this->assertCount(1, array_unique($tenantAdmissionIds));
+        $platformAttribution = 'platform:' . $tenantAdmissionIds[0];
+        $this->assertSame(['claimLease' => $platformAttribution, 'noteTenantQueueEmpty' => $platformAttribution], $observingDriveControlStoreService->attributionsAtControlStatements, 'the control store\'s statements are the platform\'s, the admission named (a kill there charges nobody, also after it expired)');
     }
 
     public function testAnEmptyFetchLowersTheTenantsHintAfterLeavingIt(): void

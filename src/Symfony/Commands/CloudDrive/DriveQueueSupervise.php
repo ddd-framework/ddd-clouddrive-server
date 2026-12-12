@@ -186,6 +186,7 @@ class DriveQueueSupervise extends Command
         $childProcessId = (int)(proc_get_status($childProcess)['pid'] ?? 0);
         $phase = DriveQueueConsumerService::PHASE_FETCH;
         $leaseId = null;
+        $isPlatformTime = false;
         $phaseDeadline = time() + $driveQueueSettings->fetchDeadlineSeconds + 30;
         $lastHeartbeatAt = 0;
         $lastControlAgentCheckAt = time();
@@ -202,6 +203,7 @@ class DriveQueueSupervise extends Command
                     if ($driveQueuePhaseReport !== null) {
                         $phase = $driveQueuePhaseReport->phase;
                         $leaseId = $driveQueuePhaseReport->leaseId;
+                        $isPlatformTime = $driveQueuePhaseReport->isPlatformTime;
                         $phaseDeadline = $driveQueuePhaseReport->deadline;
                     }
                 }
@@ -227,7 +229,7 @@ class DriveQueueSupervise extends Command
                 $this->restartControlAgentWhenStalled(time());
             }
             if (!$this->isStopRequested && time() > $phaseDeadline) {
-                $this->killChildAtDeadline($output, $childProcess, $childProcessId, $consumerId, $transportName, $phase, $leaseId);
+                $this->killChildAtDeadline($output, $childProcess, $childProcessId, $consumerId, $transportName, $phase, $leaseId, $isPlatformTime);
                 $exitCode = -1;
                 break;
             }
@@ -278,7 +280,7 @@ class DriveQueueSupervise extends Command
     /**
      * @param resource $childProcess
      */
-    protected function killChildAtDeadline(OutputInterface $output, mixed $childProcess, int $childProcessId, string $consumerId, string $transportName, string $phase, ?string $leaseId): void
+    protected function killChildAtDeadline(OutputInterface $output, mixed $childProcess, int $childProcessId, string $consumerId, string $transportName, string $phase, ?string $leaseId, bool $isPlatformTime = false): void
     {
         $output->writeln(sprintf('<error>consumer %s: %s deadline passed; the child %d is killed</error>', $consumerId, $phase, $childProcessId));
         @posix_kill($childProcessId, SIGTERM);
@@ -293,7 +295,7 @@ class DriveQueueSupervise extends Command
             }
         }
         // the event file first (local, synchronous): the agent or the next child applies it, nothing is lost
-        $driveQueueControlEvent = DriveQueueControlEvent::createKill($consumerId, $transportName, $phase, $leaseId);
+        $driveQueueControlEvent = DriveQueueControlEvent::createKill($consumerId, $transportName, $phase, $leaseId, $isPlatformTime);
         if ($this->driveQueueControlEventFile === null || !$this->driveQueueControlEventFile->append($driveQueueControlEvent)) {
             $output->writeln('<error>consumer ' . $consumerId . ': the kill could not be written to the control event file</error>');
         }

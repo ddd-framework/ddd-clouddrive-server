@@ -122,7 +122,10 @@ class DriveControlStoreService extends Service
     /** The cap of the doubling of a breaker's probe backoff (2^16 × the first probe exceeds any maximum) */
     public const int MAX_PROBE_BACKOFF_EXPONENT = 16;
 
-    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions', 'tenant_queue_deaths', 'tenant_queue_pauses', 'tenant_bookkeeping_failures'];
+    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions', 'tenant_queue_deaths', 'tenant_queue_pauses', 'tenant_bookkeeping_failures', 'tenant_admission_ends'];
+
+    /** How long an ended admission stays known for a late kill event ({@see tenant_admission_ends}) */
+    public const int ADMISSION_END_RETENTION_SECONDS = 86400;
 
     /** Bookkeeping operations counted by {@see recordBookkeepingFailure()} */
     public const string BOOKKEEPING_HINT_EMPTY = 'hint_empty';
@@ -951,19 +954,19 @@ class DriveControlStoreService extends Service
                 [$driveQueueControlEvent->eventUuid, $driveQueueControlEvent->consumerId, $driveQueueControlEvent->leaseId, $this->hasTenantAdmissionsTable() ? $driveQueueControlEvent->leaseId : null, DriveQueueLease::DEFAULT_TENANT_ID, $driveQueueControlEvent->queueName, $driveQueueControlEvent->phase, $driveQueueControlEvent->leaseId, $driveQueueControlEvent->phase . ' deadline passed', $driveQueueControlEvent->occurredAt]
             );
             if ($driveQueueControlEvent->phase === DriveQueueConsumerService::PHASE_FETCH && $driveQueueControlEvent->leaseId !== null && $this->hasTenantAdmissionsTable()) {
-                // a fetch killed at its deadline: the tenant it waited on stalled; its breaker opens at once
-                $stalledTenantId = $this->getConnection()->fetchOne(
-                    $this->qualify('DELETE FROM %s.tenant_admissions WHERE admission_id = CAST(? AS uuid) RETURNING tenant_id'),
-                    [$driveQueueControlEvent->leaseId]
-                );
-                if ($stalledTenantId !== false) {
+                // a fetch killed at its deadline, its admission named: the tenant's time (its database stalled) counts
+                // once per admission for its breaker, also when the admission already expired; the platform's time
+                // (the control store) for no tenant
+                $chargedTenantId = $this->endTenantAdmission($driveQueueControlEvent->leaseId, !$driveQueueControlEvent->isPlatformTime);
+                if ($chargedTenantId !== null) {
                     // a failure of the tenant: three within the window open its breaker (§3.3.1b)
-                    $this->recordTenantBreakerFailure((string)$stalledTenantId, DriveTenantBreakerService::FAILURE_THRESHOLD, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
+                    $this->recordTenantBreakerFailure($chargedTenantId, DriveTenantBreakerService::FAILURE_THRESHOLD, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
                 }
             }
             if ($driveQueueControlEvent->isAckKill()) {
                 $ackKilledTenantId = $this->reconcileAckKillOfLease((string)$driveQueueControlEvent->leaseId);
-                if ($insertedKillCount > 0 && $ackKilledTenantId !== null && $this->hasTenantAdmissionsTable()) {
+                // the platform's part of the ack (the outcome on the control store) is no failure of the tenant
+                if ($insertedKillCount > 0 && $ackKilledTenantId !== null && !$driveQueueControlEvent->isPlatformTime && $this->hasTenantAdmissionsTable()) {
                     // the ack (the delete in the tenant's database) hung past its deadline: a failure of the tenant's
                     // own database, counted as for a stalled fetch (an event applied twice counts once)
                     $this->recordTenantBreakerFailure($ackKilledTenantId, DriveTenantBreakerService::FAILURE_THRESHOLD, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
@@ -1607,6 +1610,16 @@ class DriveControlStoreService extends Service
                 paused_until timestamptz NOT NULL,
                 PRIMARY KEY (queue, tenant_id)
             )',
+            // multi-tenant (3.0): admissions that expired or were killed, one row each, so a kill event counts its
+            // admission once for the tenant's breaker whenever it arrives (`charged`), and never a platform kill
+            'CREATE TABLE IF NOT EXISTS %s.tenant_admission_ends (
+                admission_id uuid PRIMARY KEY,
+                tenant_id text NOT NULL,
+                queue text NOT NULL,
+                ended_at timestamptz NOT NULL,
+                charged boolean NOT NULL DEFAULT false
+            )',
+            'CREATE INDEX IF NOT EXISTS tenant_admission_ends_ended ON %s.tenant_admission_ends (ended_at)',
             // multi-tenant (3.0): failed bookkeeping steps of a tenant's queue (hints), counted for the metrics
             'CREATE TABLE IF NOT EXISTS %s.tenant_bookkeeping_failures (
                 tenant_id text NOT NULL,
@@ -1906,13 +1919,20 @@ class DriveControlStoreService extends Service
         $connection->beginTransaction();
         try {
             $connection->fetchOne('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(?))', [$this->getSchemaName() . ':admission:' . $queueName]);
-            $stalledTenantIds = array_values(array_unique(array_map('strval', $connection->fetchFirstColumn(
-                $this->qualify('DELETE FROM %s.tenant_admissions WHERE queue = ? AND deadline < pg_catalog.now() RETURNING tenant_id'),
+            // expired admissions end, each kept on its own: whose time ran out (the tenant's database or the control
+            // store) only the supervisor's kill event of that fetch knows — it charges the tenant once per admission,
+            // before or after this ({@see endTenantAdmission()}); an expiry alone charges nobody
+            $expiredAdmissionRows = $connection->fetchAllAssociative(
+                $this->qualify('WITH expired AS (DELETE FROM %s.tenant_admissions WHERE queue = ? AND deadline < pg_catalog.now() RETURNING admission_id, tenant_id, queue)
+                    INSERT INTO %s.tenant_admission_ends (admission_id, tenant_id, queue, ended_at) SELECT admission_id, tenant_id, queue, pg_catalog.now() FROM expired
+                    ON CONFLICT (admission_id) DO NOTHING RETURNING tenant_id'),
                 [$queueName]
-            ))));
+            );
+            $stalledTenantIds = array_values(array_unique(array_map(static fn (array $expiredAdmissionRow): string => (string)$expiredAdmissionRow['tenant_id'], $expiredAdmissionRows)));
             foreach ($stalledTenantIds as $stalledTenantId) {
                 $this->noteTenantQueueServedOf($queueName, $stalledTenantId);
             }
+            $this->executeControlStatement('DELETE FROM %s.tenant_admission_ends WHERE ended_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [self::ADMISSION_END_RETENTION_SECONDS]);
             $driveTenantQueueStates = $this->findTenantQueueStates($queueName);
             $notAskedTenantIds = array_values(array_unique(array_merge(
                 $excludedTenantIds,
@@ -1971,6 +1991,34 @@ class DriveControlStoreService extends Service
     }
 
     /** Multi-tenant: the fetch of an admission ended (found a job, found none, or failed) */
+    /**
+     * Multi-tenant, inside the caller's transaction: ends an admission (deleted from the open ones, kept in
+     * `tenant_admission_ends`) and, with `$isChargedToTenant`, charges it to its tenant once. Answers the tenant to
+     * count a failure for — null when the admission is unknown, the time was the platform's or it was charged before.
+     */
+    protected function endTenantAdmission(string $admissionId, bool $isChargedToTenant): ?string
+    {
+        $connection = $this->getConnection();
+        $openAdmission = $connection->fetchAssociative(
+            $this->qualify('DELETE FROM %s.tenant_admissions WHERE admission_id = CAST(? AS uuid) RETURNING tenant_id, queue'),
+            [$admissionId]
+        );
+        if ($openAdmission !== false) {
+            $this->executeControlStatement(
+                'INSERT INTO %s.tenant_admission_ends (admission_id, tenant_id, queue, ended_at) VALUES (CAST(? AS uuid), ?, ?, pg_catalog.now()) ON CONFLICT (admission_id) DO NOTHING',
+                [$admissionId, $openAdmission['tenant_id'], $openAdmission['queue']]
+            );
+        }
+        if (!$isChargedToTenant) {
+            return null;
+        }
+        $chargedTenantId = $connection->fetchOne(
+            $this->qualify('UPDATE %s.tenant_admission_ends SET charged = true WHERE admission_id = CAST(? AS uuid) AND NOT charged RETURNING tenant_id'),
+            [$admissionId]
+        );
+        return $chargedTenantId !== false ? (string)$chargedTenantId : null;
+    }
+
     public function closeTenantAdmission(DriveTenantAdmission $driveTenantAdmission): void
     {
         if ($driveTenantAdmission->admissionId === '') {

@@ -37,7 +37,8 @@ docs/api.md › 1.8.
   with its own key; shared consumers admitted per tenant atomically by the control store (`tenant_admissions`;
   reserved shares first, then least recently served within burst; live consumers by heartbeat); quarantine of a
   tenant on a queue after 3 job deaths in 30 minutes; a breaker per tenant in the control store (3 failures in 60 s,
-  stalled and killed fetches and killed acks count as failures; the control store's time is the platform's) and the prober loop
+  supervisor kills of a fetch or an ack on the tenant's database count, once per admission or lease; the phase pipe
+  and the control event mark the control store's time as the platform's, a kill there counts for nobody) and the prober loop
   `app:drive:tenants:probe`.
 - feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
   `limits.maxFileBytes`, scratch reserved before it is written.
@@ -97,7 +98,7 @@ Moving to multi-tenant mode (docs/operations.md › Tenants):
    `CLOUDDRIVE_SERVER_API_KEYS`, `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`, `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` from the
    deployment, set `Base.Database.requireActiveScope` and leave `Common.Workers.enabled` off.
 3. `app:drive:control-store:apply` (the tenant tables of the control store, `tenant_queue_deaths`,
-   `tenant_queue_pauses` and `tenant_bookkeeping_failures` included), then
+   `tenant_queue_pauses`, `tenant_bookkeeping_failures` and `tenant_admission_ends` included), then
    `app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`.
 4. Size consumers to Σ reserved + 1 per queue, `webSlots` to `pm.max_children` − 2; one prober
    (`app:drive:tenants:probe`) per deployment beside the maintenance loop (`app:drive:maintain --all-tenants`).

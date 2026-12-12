@@ -19,7 +19,10 @@ class DriveTenantAdmission
         public readonly string $tenantId,
         public readonly string $queueName,
         public readonly int $deadline,
-        /** @var string[] tenants whose earlier admissions this one found expired (stalled fetches) */
+        /**
+         * @var string[] tenants whose earlier admissions this one found expired (not asked in this round; whether the
+         * tenant or the platform spent the time, and so whether its breaker counts it, the fetch's kill event decides)
+         */
         public readonly array $stalledTenantIds = [],
         /** The tenant's hint sequence when it was admitted (an empty fetch lowers the hint only if no send raised it since) */
         public readonly int $hintSequence = 0,
