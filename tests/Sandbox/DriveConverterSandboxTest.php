@@ -187,6 +187,41 @@ class DriveConverterSandboxTest extends TestCase
         $this->assertStringEndsWith("0\n", $output, 'no SysV object exists');
     }
 
+    /** The probe requires an explicit refusal: without the program, or without the tool that asks, it fails */
+    public function testTheSeccompProbeAcceptsOnlyAnExplicitRefusal(): void
+    {
+        $this->enterTenant('tenant-a');
+        $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+        $cases = [
+            'with the program' => [DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH, ''],
+            'without the program' => ['', ''],
+            'without ipcmk' => [DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH, 'ipcmk() { return 127; }; '],
+            'without perl' => [DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH, 'perl() { return 127; }; '],
+        ];
+        $exitCodesByCase = [];
+        foreach ($cases as $case => [$seccompProgramPath, $scriptPrefix]) {
+            $jobWorkingDirectory = $driveConverterIsolationService->createJobWorkingDirectory('sandbox-probe');
+            try {
+                $exitCodesByCase[$case] = $driveConverterIsolationService->runConverterInSandbox(
+                    DriveOfficeRenditionSettings::fromArray(['isolation' => DriveOfficeRenditionSettings::ISOLATION_SANDBOX, 'sandboxSeccompProgramPath' => $seccompProgramPath]),
+                    $jobWorkingDirectory,
+                    'sh',
+                    ['-c', $scriptPrefix . DriveConverterIsolationService::SANDBOX_PROBE_SECCOMP_SCRIPT],
+                    30,
+                    false,
+                    DriveConverterSandboxRequest::create(1024 * 1024, 1024)
+                )->exitCode;
+            } catch (DriveOfficeRenditionFailedException $driveOfficeRenditionFailedException) {
+                $this->assertStringContainsString('the seccomp program does not refuse', $driveOfficeRenditionFailedException->getMessage(), $case);
+                $exitCodesByCase[$case] = 'refused by the probe';
+            }
+        }
+        $this->assertSame(
+            ['with the program' => 0, 'without the program' => 'refused by the probe', 'without ipcmk' => 'refused by the probe', 'without perl' => 'refused by the probe'],
+            $exitCodesByCase
+        );
+    }
+
     public function testAJobEndsAtItsTimeLimit(): void
     {
         $this->enterTenant('tenant-a');

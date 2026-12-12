@@ -607,8 +607,9 @@ tenants' jobs, the sandbox does not. Per job:
   space and no RSS, and the OOM killer then ends other processes of the pod first); a system call of another ABI ends
   the process. LibreOffice, git and the sandbox script need none of them. Multi-tenant mode refuses a sandbox without
   the program (renditions and merges off, `converterSandboxProblem` names it), and the runtime probe runs its job under
-  the program and requires SysV shared memory to be refused
-  (`DriveConverterIsolationService::SANDBOX_PROBE_SECCOMP_SCRIPT`). Single-tenant deployments may set it empty
+  the program and requires SysV shared memory (`ipcmk`) and `memfd_create` (`perl`) to answer "Operation not
+  permitted" (`DriveConverterIsolationService::SANDBOX_PROBE_SECCOMP_SCRIPT`); a missing tool or another answer fails
+  the probe. Single-tenant deployments may set it empty
   (`null`: no filter).
 - **No memory limit per job.** The address space is a limit per process (`RLIMIT_AS`); with SysV IPC and memfd
   refused, a job's memory is at most its processes (`maxProcesses`; 16 for a merge) times `addressSpaceBytes`, plus

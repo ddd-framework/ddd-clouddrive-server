@@ -88,14 +88,15 @@ class ServerTestEnvironment
         }
     }
 
-    /**
-     * The settings of the suite on top of the stage files, in this process only (a console the suite starts reads the
-     * stage files): the suite's own scanner (CLEAN, the limit recorded like clamd's:
-     * LimitReportingTestDriveMalwareScanner; clamd is an integration of the image)
-     */
     /** Stands in for the image's seccomp program of the sandbox on a host without it (unit tests remember the probe) */
     public const string PLACEHOLDER_SECCOMP_PROGRAM_PATH = __DIR__ . '/placeholder-seccomp-program.bpf';
 
+    /**
+     * The settings of the suite on top of the stage files, in this process only (a console the suite starts reads the
+     * stage files): the suite's own scanner (CLEAN, the limit recorded like clamd's:
+     * LimitReportingTestDriveMalwareScanner; clamd is an integration of the image), and on a host without the image's
+     * seccomp program {@see PLACEHOLDER_SECCOMP_PROGRAM_PATH}
+     */
     public static function overrideSettings(): void
     {
         Config::overrideSettingForTest('CloudDrive.Server.settings.malwareScanner', LimitReportingTestDriveMalwareScanner::SCANNER_NAME);

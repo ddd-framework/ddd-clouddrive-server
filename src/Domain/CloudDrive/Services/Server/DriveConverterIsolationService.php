@@ -83,8 +83,23 @@ class DriveConverterIsolationService extends Service
     /** How long the sandbox's runtime probe may take */
     public const int SANDBOX_PROBE_TIMEOUT_SECONDS = 20;
 
-    /** The probe job under a seccomp program: SysV shared memory must be refused (`ipcmk`, util-linux) */
-    public const string SANDBOX_PROBE_SECCOMP_SCRIPT = 'if ipcmk -M 4096 >/dev/null 2>&1; then echo "clouddrive-sandbox: the seccomp program allows SysV shared memory" >&2; exit 1; fi';
+    /**
+     * The probe job under a seccomp program: SysV shared memory (`ipcmk`, util-linux) and memfd_create (`perl`'s
+     * syscall, the numbers of x86_64 and aarch64) must answer "Operation not permitted". Anything else (allowed, a
+     * missing tool, another error, an architecture without a number here) fails the probe: no sandbox.
+     */
+    public const string SANDBOX_PROBE_SECCOMP_SCRIPT = <<<'SCRIPT'
+        shared_memory=$(ipcmk -M 4096 2>&1)
+        case "$shared_memory" in
+            *"Operation not permitted"*) ;;
+            *) echo "clouddrive-sandbox: the seccomp program does not refuse SysV shared memory: $shared_memory" >&2; exit 1 ;;
+        esac
+        memfd=$(perl -MPOSIX -e 'my $name = "probe"; my $number = {x86_64 => 319, aarch64 => 279}->{(POSIX::uname())[4]}; if (!defined $number) { print "no memfd_create number for this architecture"; exit; } my $descriptor = syscall($number, $name, 0); print $descriptor < 0 ? "refused: $!" : "allowed";' 2>&1)
+        if [ "$memfd" != "refused: Operation not permitted" ]; then
+            echo "clouddrive-sandbox: the seccomp program does not refuse memfd_create: $memfd" >&2
+            exit 1
+        fi
+        SCRIPT;
 
     /** Waits between two reads of a sandboxed converter's output */
     public const int SANDBOX_OUTPUT_POLL_MICROSECONDS = 10000;
@@ -151,13 +166,13 @@ class DriveConverterIsolationService extends Service
     public const string SANDBOX_TMPFS_PATH = '/tmp';
 
     /** bubblewrap options that bind a host path writable (`<option> <source> <destination>`) */
-    public const array BUBBLEWRAP_WRITABLE_BIND_OPTIONS = ['--bind', '--dev-bind', '--bind-try', '--dev-bind-try'];
+    public const array BUBBLEWRAP_WRITABLE_BIND_OPTIONS = ['--bind', '--dev-bind', '--bind-try', '--dev-bind-try', '--bind-fd', '--overlay', '--tmp-overlay'];
 
     /** bubblewrap options that bind a host path read-only (`<option> <source> <destination>`) */
-    public const array BUBBLEWRAP_READ_ONLY_BIND_OPTIONS = ['--ro-bind', '--ro-bind-try'];
+    public const array BUBBLEWRAP_READ_ONLY_BIND_OPTIONS = ['--ro-bind', '--ro-bind-try', '--ro-bind-fd'];
 
     /** bubblewrap options that mount something (the remounts must come after the last of them) */
-    public const array BUBBLEWRAP_MOUNT_OPTIONS = ['--bind', '--ro-bind', '--dev-bind', '--bind-try', '--ro-bind-try', '--dev-bind-try', '--tmpfs', '--dev', '--proc', '--mqueue', '--symlink', '--dir', '--file', '--bind-data', '--ro-bind-data', '--overlay', '--tmp-overlay', '--ro-overlay'];
+    public const array BUBBLEWRAP_MOUNT_OPTIONS = ['--bind', '--ro-bind', '--dev-bind', '--bind-try', '--ro-bind-try', '--dev-bind-try', '--tmpfs', '--dev', '--proc', '--mqueue', '--symlink', '--dir', '--file', '--bind-data', '--ro-bind-data', '--bind-fd', '--ro-bind-fd', '--overlay', '--tmp-overlay', '--ro-overlay'];
 
     /** @var bool Whether {@see $sandboxRuntimeProblem} holds the probe of this process */
     protected static bool $isSandboxRuntimeProbed = false;
@@ -276,7 +291,13 @@ class DriveConverterIsolationService extends Service
                 $remountIndexesByPath[$bubblewrapArguments[$argumentIndex + 1]] = $argumentIndex;
             }
             if (in_array($argument, static::BUBBLEWRAP_WRITABLE_BIND_OPTIONS, true)) {
-                $writableBindIndexesByPath[rtrim((string)($bubblewrapArguments[$argumentIndex + 2] ?? ''), '/')] = $argumentIndex;
+                // the destination: `--overlay <rwsrc> <workdir> <dest>`, `--tmp-overlay <dest>`, else `<src> <dest>`
+                $destinationOffset = match ($argument) {
+                    '--overlay' => 3,
+                    '--tmp-overlay' => 1,
+                    default => 2,
+                };
+                $writableBindIndexesByPath[rtrim((string)($bubblewrapArguments[$argumentIndex + $destinationOffset] ?? ''), '/')] = $argumentIndex;
             }
             if (in_array($argument, static::BUBBLEWRAP_READ_ONLY_BIND_OPTIONS, true)) {
                 $readOnlyBindIndexesByPath[rtrim((string)($bubblewrapArguments[$argumentIndex + 2] ?? ''), '/')] = $argumentIndex;

@@ -200,6 +200,9 @@ class DriveConverterSandboxSettingsTest extends TestCase
         $this->assertNotNull(DriveConverterIsolationService::findWritableMountProblem(['--ro-bind', '/job', '/job', ...array_slice($mounts, 0, -3), ...$remounts], 4096), 'a read-only bind before the writable one does not cover it');
         $this->assertNotNull(DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--dev-bind', '/dev/sda', '/dev/sda', ...$remounts], 4096));
         $this->assertNull(DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--bind', '/var/out/', '/var/out/', ...$remounts], 4096, ['/var/out']), 'an allowed destination');
+        $this->assertStringContainsString('bind /var/fd writable', (string)DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--bind-fd', '5', '/var/fd', ...$remounts], 4096));
+        $this->assertStringContainsString('bind /usr writable', (string)DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--overlay-src', '/usr', '--overlay', '/var/rw', '/var/work', '/usr', ...$remounts], 4096));
+        $this->assertStringContainsString('bind /opt writable', (string)DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--overlay-src', '/opt', '--tmp-overlay', '/opt', ...$remounts], 4096));
     }
 
     public function testTheInstalledCoreRemountsTheSandboxReadOnly(): void
