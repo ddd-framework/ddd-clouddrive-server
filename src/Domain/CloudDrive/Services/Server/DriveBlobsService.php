@@ -424,7 +424,7 @@ class DriveBlobsService extends EntitiesService
         }
         // multi-tenant: the bytes are reserved against the pod's scratch before they are written (every consumer of
         // the pod together), and the write stops at the size that was checked
-        if (!$driveTenantContextService->reserveScratchBytes($neededScratchBytes, $this->findPodScratchBytes() ?? PHP_INT_MAX)) {
+        if (!$driveTenantContextService->reserveScratchBytes($neededScratchBytes, $this->findConfiguredScratchBytes() ?? PHP_INT_MAX)) {
             $driveBlob->state = DriveBlob::STATE_SCAN_FAILED;
             $driveBlob->stateReason = mb_substr(sprintf('%s: not enough local room to check the file now (needs %d bytes); checked again by the maintenance', DriveBlob::STATE_REASON_SCAN_FAILED_PREFIX, $neededScratchBytes), 0, 1000);
             $driveBlob->stateReasonCode = DriveBlob::STATE_REASON_CODE_SCAN_NO_LOCAL_ROOM;
@@ -619,7 +619,7 @@ class DriveBlobsService extends EntitiesService
             if ($storedBytes <= static::PICTURE_AI_MARK_MAX_BYTES) {
                 // the copy is reserved against the pod's scratch and stops at the checked size; no room, or bytes that
                 // differ from the checked size, leave the facts null (they never stop a release)
-                if (!$driveTenantContextService->reserveScratchBytes($storedBytes, $this->findPodScratchBytes() ?? PHP_INT_MAX)) {
+                if (!$driveTenantContextService->reserveScratchBytes($storedBytes, $this->findConfiguredScratchBytes() ?? PHP_INT_MAX)) {
                     return;
                 }
                 if (static::copyObjectToFileUpTo($this->getObjectStorage(), (string)$driveBlob->storageKey, $pictureFilePath, $storedBytes) !== $storedBytes) {
@@ -794,21 +794,15 @@ class DriveBlobsService extends EntitiesService
     }
 
     /**
-     * The pod's local room for every tenant together, in bytes: the smaller of
-     * `CloudDrive.Server.settings.ingest.localScratchBytes` (the worker's ephemeral storage minus what else lives there;
-     * a size such as `1024M`) and the free space of the temporary directory. Null when neither is known.
+     * The pod's local room for every tenant together, in bytes: the smaller of {@see findConfiguredScratchBytes()} and
+     * the free space of the temporary directory. Null when neither is known.
      */
     public function findPodScratchBytes(): ?int
     {
         $limits = [];
-        $configuredScratch = DriveServerSettings::get('settings.ingest.localScratchBytes');
-        if (is_int($configuredScratch)) {
-            $limits[] = $configuredScratch;
-        } elseif (is_string($configuredScratch) && trim($configuredScratch) !== '') {
-            $configuredScratchBytes = ClamdDriveMalwareScannerService::parseSizeBytes($configuredScratch);
-            if ($configuredScratchBytes !== null) {
-                $limits[] = $configuredScratchBytes;
-            }
+        $configuredScratchBytes = $this->findConfiguredScratchBytes();
+        if ($configuredScratchBytes !== null) {
+            $limits[] = $configuredScratchBytes;
         }
         $freeBytes = @disk_free_space(DriveTenantContextService::instance()->getTemporaryDirectory());
         if ($freeBytes !== false) {
@@ -913,6 +907,23 @@ class DriveBlobsService extends EntitiesService
             throw new InternalErrorException('The scratch file does not hold the bytes written.');
         }
         return $writtenBytes;
+    }
+
+    /**
+     * `CloudDrive.Server.settings.ingest.localScratchBytes` (the worker's ephemeral storage minus what else lives there;
+     * a size such as `1024M`): the limit of a scratch reservation, which checks the free space itself
+     * ({@see DriveTenantContextService::reserveScratchBytes()}). Null when it is not set.
+     */
+    public function findConfiguredScratchBytes(): ?int
+    {
+        $configuredScratch = DriveServerSettings::get('settings.ingest.localScratchBytes');
+        if (is_int($configuredScratch)) {
+            return $configuredScratch;
+        }
+        if (is_string($configuredScratch) && trim($configuredScratch) !== '') {
+            return ClamdDriveMalwareScannerService::parseSizeBytes($configuredScratch);
+        }
+        return null;
     }
 
     public function getDriveMalwareScannersService(): DriveMalwareScannersService

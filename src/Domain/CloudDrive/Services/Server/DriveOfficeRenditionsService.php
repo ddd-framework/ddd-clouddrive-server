@@ -576,7 +576,7 @@ class DriveOfficeRenditionsService extends Service
             }
             // multi-tenant: the source and the PDF are reserved against the pod's scratch before anything is written
             $neededScratchBytes = (int)$driveBlob->sizeBytes + self::MAX_RENDITION_BYTES;
-            if (!DriveTenantContextService::instance()->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findPodScratchBytes() ?? PHP_INT_MAX)) {
+            if (!DriveTenantContextService::instance()->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findConfiguredScratchBytes() ?? PHP_INT_MAX)) {
                 throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, sprintf('not enough local room for the conversion now (needs %d bytes)', $neededScratchBytes));
             }
             $isScratchReserved = true;

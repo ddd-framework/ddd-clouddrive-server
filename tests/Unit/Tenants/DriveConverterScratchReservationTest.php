@@ -19,6 +19,7 @@ use DDD\Tests\CloudDriveServer\Support\ScratchTestDriveBlobsService;
 use DDD\Tests\CloudDriveServer\Support\ScratchTestDriveOfficeRenditionsService;
 use DDD\Tests\CloudDriveServer\Support\ScratchTestDriveTextMergeService;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
+use DDD\Tests\CloudDriveServer\Support\VanishingDirectoryDriveTenantContextService;
 use DDD\Tests\CloudDriveServer\Support\WebProcessDriveTenantContextService;
 use PHPUnit\Framework\TestCase;
 use ZipArchive;
@@ -75,6 +76,71 @@ class DriveConverterScratchReservationTest extends TestCase
         $this->assertTrue($webProcessDriveTenantContextService->reserveScratchBytes(3000, 1024 * 1024 * 1024), 'a reservation of a release before 3.1.0 names no tenant: pod only');
         $webProcessDriveTenantContextService->releaseScratchBytes();
         $webProcessDriveTenantContextService->abandonTenant();
+    }
+
+    public function testBytesWrittenUnderAReservationCountOnce(): void
+    {
+        $webProcessDriveTenantContextService = $this->enterTenantAsWebProcess();
+        // tenant-a's other process reserved 3000 bytes and has written 2000 of them
+        file_put_contents($this->reservationsDirectory . '/' . posix_getppid(), '3000 tenant-a');
+        $otherProcessDirectory = $webProcessDriveTenantContextService->getTenantTemporaryDirectory('tenant-a') . '/' . posix_getppid();
+        @mkdir($otherProcessDirectory, 0700, true);
+        file_put_contents($otherProcessDirectory . '/written', str_repeat('x', 2000));
+        try {
+            $this->assertTrue($webProcessDriveTenantContextService->reserveScratchBytes(1000, 1024 * 1024 * 1024), 'max(3000 reserved, 2000 written) + 1000 fit 4096 (counted twice: 5000)');
+            $this->assertFalse($webProcessDriveTenantContextService->reserveScratchBytes(1200, 1024 * 1024 * 1024), '3000 + 1200 do not');
+            $this->assertTrue($webProcessDriveTenantContextService->reserveScratchBytes(1000, 4000), 'the configured pod room counts the same way');
+            $this->assertFalse($webProcessDriveTenantContextService->reserveScratchBytes(1001, 4000));
+            file_put_contents($otherProcessDirectory . '/written', str_repeat('x', 3500));
+            $this->assertFalse($webProcessDriveTenantContextService->reserveScratchBytes(1000, 1024 * 1024 * 1024), 'written beyond its reservation: the written bytes count');
+        } finally {
+            DriveTenantContextService::deleteDirectory($otherProcessDirectory);
+            $webProcessDriveTenantContextService->releaseScratchBytes();
+            $webProcessDriveTenantContextService->abandonTenant();
+        }
+    }
+
+    public function testADirectoryRemovedWhileItIsMeasuredIsNoError(): void
+    {
+        $vanishingDirectoryDriveTenantContextService = new VanishingDirectoryDriveTenantContextService();
+        $driveTenant = $vanishingDirectoryDriveTenantContextService->getRegistry()->findServedTenant('tenant-a');
+        $vanishingDirectoryDriveTenantContextService->assumeDatabaseIdentitiesVerified([$driveTenant->id . '@' . $driveTenant->generation]);
+        $vanishingDirectoryDriveTenantContextService->enterTenant($driveTenant);
+        // another process's job directory, removed between its listing and the measurement of its entries
+        $otherJobDirectory = $vanishingDirectoryDriveTenantContextService->getTenantTemporaryDirectory('tenant-a') . '/' . posix_getppid() . '/ddd-drive-merge-ended';
+        @mkdir($otherJobDirectory . '/nested', 0700, true);
+        file_put_contents($otherJobDirectory . '/nested/mine', str_repeat('x', 100));
+        file_put_contents($otherJobDirectory . '/base', str_repeat('x', 100));
+        VanishingDirectoryDriveTenantContextService::$directoryRemovedAfterListing = $otherJobDirectory;
+        try {
+            $this->assertTrue($vanishingDirectoryDriveTenantContextService->reserveScratchBytes(1000, 1024 * 1024 * 1024));
+            $this->assertNull(VanishingDirectoryDriveTenantContextService::$directoryRemovedAfterListing, 'the seam removed the directory during the measurement');
+            $this->assertDirectoryDoesNotExist($otherJobDirectory);
+            $this->assertSame(0, VanishingDirectoryDriveTenantContextService::measureDirectoryBytes($otherJobDirectory), 'a directory that is gone holds nothing');
+        } finally {
+            VanishingDirectoryDriveTenantContextService::$directoryRemovedAfterListing = null;
+            DriveTenantContextService::deleteDirectory(dirname($otherJobDirectory));
+            $vanishingDirectoryDriveTenantContextService->releaseScratchBytes();
+            $vanishingDirectoryDriveTenantContextService->abandonTenant();
+        }
+    }
+
+    public function testAReservationThatThrowsIsNoMergeNotAnError(): void
+    {
+        $this->enterTenant();
+        $throwingDriveTenantContextService = new class () extends DriveTenantContextService {
+            public function reserveScratchBytes(int $bytes, int $configuredLimitBytes): bool
+            {
+                throw new \RuntimeException('the scratch cannot be measured');
+            }
+        };
+        $driveTextMergeService = new ScratchTestDriveTextMergeService(
+            new ScratchTestDriveBlobsService(new FilesystemObjectStorage($this->directory . '/store'), null),
+            $this->reservationsDirectory,
+            $throwingDriveTenantContextService
+        );
+        $this->assertSame(DriveTextMergeResult::OUTCOME_NOT_MERGEABLE, $driveTextMergeService->mergeTexts("a\n", "b\n", "c\n")->outcome);
+        $this->assertSame([], $driveTextMergeService->reservationHeldByRun, 'git never ran');
     }
 
     public function testARefusedReservationNeverReachesTheConverterAndHoldsNothing(): void

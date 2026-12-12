@@ -734,54 +734,97 @@ class DriveTenantContextService extends Service
 
     /**
      * Multi-tenant: reserves `$bytes` of the scratch for this process before it writes them, under a lock shared by
-     * every process of the pod (`<temp>/drive/.reservations`, one file per process: `<bytes> <tenant>`). Two budgets,
-     * checked apart:
-     * - the pod: the reservations of every live process (every tenant) and this one stay within `$podLimitBytes` (the
-     *   pod's own room, {@see DriveBlobsService::findPodScratchBytes()}; never a tenant's allowance);
-     * - the tenant (web pods with `limits.webScratchBytes`): the reservations of the tenant's other live processes and
-     *   this one stay within its room ({@see findTenantScratchRoomBytes()}; another tenant's reservations never count
-     *   there).
-     * A dead process's reservation is dropped. Single-tenant: always granted (unchanged). Released with
+     * every process of the pod (`<temp>/drive/.reservations`, one file per process: `<bytes> <tenant>`). Every byte is
+     * counted once: a process holds the larger of its reservation and what its temp directories hold now (bytes written
+     * under a reservation are part of it, not added to it); this process adds its new reservation to what it holds.
+     * Three checks, apart:
+     * - the pod's configured room `$configuredLimitBytes` (`ingest.localScratchBytes`,
+     *   {@see DriveBlobsService::findConfiguredScratchBytes()}; every tenant's processes count);
+     * - the free space of the temp file system: only what is reserved and not written yet counts against it (the
+     *   written bytes are no longer free);
+     * - the tenant's `webScratchBytes` in a web pod: only the tenant's own processes and files count, never another
+     *   tenant's.
+     * A dead process's reservation is dropped. A directory that disappears while it is measured (a job of another
+     * process that ended) counts as what was found of it. Single-tenant: always granted (unchanged). Released with
      * {@see releaseScratchBytes()}.
      */
-    public function reserveScratchBytes(int $bytes, int $podLimitBytes): bool
+    public function reserveScratchBytes(int $bytes, int $configuredLimitBytes): bool
     {
         if (!$this->isMultiTenantMode()) {
             return true;
         }
         $tenantId = $this->requireActiveTenant()->id;
-        $tenantScratchRoomBytes = $this->findTenantScratchRoomBytes();
+        $tenantWebScratchBytes = $this->isWebProcess() ? $this->requireActiveTenant()->limits->webScratchBytes : null;
         $reservationsDirectory = $this->getScratchReservationsDirectory();
         $lockHandle = @fopen($reservationsDirectory . '.lock', 'c');
         if ($lockHandle === false || !flock($lockHandle, LOCK_EX)) {
             return false;
         }
         try {
-            $podReservedBytes = 0;
-            $tenantReservedBytes = 0;
-            foreach (glob($reservationsDirectory . '/*') ?: [] as $reservationFile) {
-                $processId = (int)basename($reservationFile);
-                if ($processId === getmypid()) {
+            $ownProcessId = getmypid();
+            $reservedBytesByProcessId = [];
+            $reservedTenantByProcessId = [];
+            foreach (static::listDirectoryEntryNames($reservationsDirectory) as $reservationFileName) {
+                $processId = (int)$reservationFileName;
+                if ($processId === $ownProcessId) {
                     continue;
                 }
                 if ($processId <= 0 || !static::isProcessAlive($processId)) {
-                    @unlink($reservationFile);
+                    @unlink($reservationsDirectory . '/' . $reservationFileName);
                     continue;
                 }
-                $reservation = explode(' ', trim((string)@file_get_contents($reservationFile)), 2);
-                $reservedBytes = max(0, (int)$reservation[0]);
-                $podReservedBytes += $reservedBytes;
-                if (($reservation[1] ?? null) === $tenantId) {
-                    $tenantReservedBytes += $reservedBytes;
+                $reservation = explode(' ', trim((string)@file_get_contents($reservationsDirectory . '/' . $reservationFileName)), 2);
+                $reservedBytesByProcessId[$processId] = max(0, (int)$reservation[0]);
+                $reservedTenantByProcessId[$processId] = $reservation[1] ?? null;
+            }
+            // what the temp directories hold now, per process (`<temp>/drive/<tenant>/<pid>`), all tenants and per tenant
+            $writtenBytesByProcessId = [];
+            $tenantWrittenBytesByProcessId = [];
+            $driveTemporaryRoot = dirname($reservationsDirectory);
+            foreach (static::listDirectoryEntryNames($driveTemporaryRoot) as $tenantDirectoryName) {
+                if (str_starts_with($tenantDirectoryName, '.')) {
+                    continue;
+                }
+                foreach (static::listDirectoryEntryNames($driveTemporaryRoot . '/' . $tenantDirectoryName) as $processDirectoryName) {
+                    if (!ctype_digit($processDirectoryName)) {
+                        continue;
+                    }
+                    $processId = (int)$processDirectoryName;
+                    $writtenBytes = static::measureDirectoryBytes($driveTemporaryRoot . '/' . $tenantDirectoryName . '/' . $processDirectoryName);
+                    $writtenBytesByProcessId[$processId] = ($writtenBytesByProcessId[$processId] ?? 0) + $writtenBytes;
+                    if ($tenantDirectoryName === $tenantId) {
+                        $tenantWrittenBytesByProcessId[$processId] = $writtenBytes;
+                    }
                 }
             }
-            if ($podReservedBytes + $bytes > $podLimitBytes) {
+            $podHeldBytes = $writtenBytesByProcessId[$ownProcessId] ?? 0;
+            $outstandingBytes = 0;
+            $tenantHeldBytes = $tenantWrittenBytesByProcessId[$ownProcessId] ?? 0;
+            foreach (array_unique([...array_keys($reservedBytesByProcessId), ...array_keys($writtenBytesByProcessId)]) as $processId) {
+                if ($processId === $ownProcessId) {
+                    continue;
+                }
+                $reservedBytes = $reservedBytesByProcessId[$processId] ?? 0;
+                $writtenBytes = $writtenBytesByProcessId[$processId] ?? 0;
+                $podHeldBytes += max($reservedBytes, $writtenBytes);
+                $outstandingBytes += max(0, $reservedBytes - $writtenBytes);
+                $tenantReservedBytes = ($reservedTenantByProcessId[$processId] ?? null) === $tenantId ? $reservedBytes : 0;
+                $tenantHeldBytes += max($tenantReservedBytes, $tenantWrittenBytesByProcessId[$processId] ?? 0);
+            }
+            if ($podHeldBytes + $bytes > $configuredLimitBytes) {
                 return false;
             }
-            if ($tenantScratchRoomBytes !== null && $tenantReservedBytes + $bytes > $tenantScratchRoomBytes) {
+            $freeBytes = @disk_free_space($driveTemporaryRoot);
+            if ($freeBytes !== false && $outstandingBytes + $bytes > (int)$freeBytes) {
                 return false;
             }
-            return @file_put_contents($reservationsDirectory . '/' . getmypid(), $bytes . ' ' . $tenantId) !== false;
+            if ($tenantWebScratchBytes !== null && $tenantHeldBytes + $bytes > $tenantWebScratchBytes) {
+                return false;
+            }
+            return @file_put_contents($reservationsDirectory . '/' . $ownProcessId, $bytes . ' ' . $tenantId) !== false;
+        } catch (\Throwable) {
+            // nothing measured for sure: no room
+            return false;
         } finally {
             flock($lockHandle, LOCK_UN);
             fclose($lockHandle);
@@ -814,17 +857,34 @@ class DriveTenantContextService extends Service
     /** The bytes of the files below a directory (0 when it does not exist) */
     public static function measureDirectoryBytes(string $directory): int
     {
-        if (!is_dir($directory)) {
-            return 0;
-        }
         $bytes = 0;
-        $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS));
-        foreach ($iterator as $fileInfo) {
-            if ($fileInfo->isFile()) {
-                $bytes += (int)$fileInfo->getSize();
+        foreach (static::listDirectoryEntryNames($directory) as $entryName) {
+            $entryPath = $directory . '/' . $entryName;
+            // lstat: a link is not followed; an entry removed since the listing (another process's job ended) is gone
+            $entryStat = @lstat($entryPath);
+            if ($entryStat === false) {
+                continue;
+            }
+            $entryType = $entryStat['mode'] & 0170000;
+            if ($entryType === 0040000) {
+                $bytes += static::measureDirectoryBytes($entryPath);
+            } elseif ($entryType === 0100000) {
+                $bytes += (int)$entryStat['size'];
             }
         }
         return $bytes;
+    }
+
+    /**
+     * The entry names of a directory (without `.` and `..`); none when it does not exist (any more) or cannot be read:
+     * the temp directories of other processes change while they are measured
+     *
+     * @return string[]
+     */
+    protected static function listDirectoryEntryNames(string $directory): array
+    {
+        $entryNames = @scandir($directory);
+        return $entryNames === false ? [] : array_values(array_diff($entryNames, ['.', '..']));
     }
 
     /** Deletes the `<pid>` directories of processes that no longer run (their bytes first, then their room is free) */

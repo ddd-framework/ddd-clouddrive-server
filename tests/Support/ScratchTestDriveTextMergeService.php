@@ -7,6 +7,7 @@ namespace DDD\Tests\CloudDriveServer\Support;
 use DDD\Domain\CloudDrive\Entities\Merges\DriveCommandOutput;
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTextMergeService;
 
 /**
@@ -18,8 +19,16 @@ class ScratchTestDriveTextMergeService extends DriveTextMergeService
     /** @var bool[] Per run: whether the reservation file of this process existed */
     public array $reservationHeldByRun = [];
 
-    public function __construct(public ScratchTestDriveBlobsService $scratchTestDriveBlobsService, public string $reservationsDirectory)
+    public function __construct(
+        public ScratchTestDriveBlobsService $scratchTestDriveBlobsService,
+        public string $reservationsDirectory,
+        public ?DriveTenantContextService $testDriveTenantContextService = null
+    ) {
+    }
+
+    protected function getDriveTenantContextService(): DriveTenantContextService
     {
+        return $this->testDriveTenantContextService ?? parent::getDriveTenantContextService();
     }
 
     protected function runMergeCommand(string $workingDirectory, ?DriveOfficeRenditionSettings $driveOfficeRenditionSettings = null): DriveCommandOutput

@@ -69,16 +69,18 @@ class DriveTextMergeService extends Service
             $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
             return $driveTextMergeResult;
         }
-        // multi-tenant: the three texts and the result are reserved before they are written, against the pod's room
-        // and, apart, a web process's tenant budget
-        $driveTenantContextService = DriveTenantContextService::instance();
+        // multi-tenant: the three texts and the result are reserved before they are written (the pod's room, the free
+        // space and a web process's tenant budget); a reservation or a write that fails is no merge, never an error
+        $driveTenantContextService = $this->getDriveTenantContextService();
         $neededScratchBytes = strlen($baseText) + strlen($mineText) + strlen($theirsText) + static::MAX_MERGE_OUTPUT_BYTES;
-        if (!$driveTenantContextService->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findPodScratchBytes() ?? PHP_INT_MAX)) {
-            $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
-            return $driveTextMergeResult;
-        }
+        $isScratchReserved = false;
         $temporaryDirectory = null;
         try {
+            $isScratchReserved = $driveTenantContextService->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findConfiguredScratchBytes() ?? PHP_INT_MAX);
+            if (!$isScratchReserved) {
+                $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
+                return $driveTextMergeResult;
+            }
             $temporaryDirectory = $driveConverterIsolationService->createJobWorkingDirectory('drive-merge');
             file_put_contents($temporaryDirectory . '/mine', $mineText);
             file_put_contents($temporaryDirectory . '/base', $baseText);
@@ -97,11 +99,17 @@ class DriveTextMergeService extends Service
                 $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
             }
             return $driveTextMergeResult;
+        } catch (Throwable $throwable) {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] text merge not run', ['reason' => $throwable::class . ': ' . mb_substr($throwable->getMessage(), 0, 500)]);
+            $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
+            return $driveTextMergeResult;
         } finally {
             if ($temporaryDirectory !== null) {
                 IsolatedProcess::removeWorkingDirectory($temporaryDirectory);
             }
-            $driveTenantContextService->releaseScratchBytes();
+            if ($isScratchReserved) {
+                $driveTenantContextService->releaseScratchBytes();
+            }
         }
     }
 
@@ -151,6 +159,11 @@ class DriveTextMergeService extends Service
             $mergeSettings->maxProcesses = min($mergeSettings->maxProcesses, static::MERGE_SANDBOX_MAX_PROCESSES);
         }
         return $mergeSettings;
+    }
+
+    protected function getDriveTenantContextService(): DriveTenantContextService
+    {
+        return DriveTenantContextService::instance();
     }
 
     protected function getDriveBlobsService(): DriveBlobsService
