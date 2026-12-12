@@ -19,4 +19,10 @@ return [
         'reason' => 'the platform\'s own tenant file (a mounted config map, never input of a request or a tenant), parsed '
             . 'with PARSE_EXCEPTION_ON_INVALID_TYPE only: no PHP objects, no custom tags, no constants',
     ],
+    [
+        'file' => 'src/Symfony/Commands/CloudDrive/DriveTenantCommandSubscriber.php',
+        'sink' => 'process',
+        'reason' => 'a command run with --all-tenants starts this console again per tenant as an argument array (no shell): '
+            . 'the operator\'s own arguments and --tenant=<id> of a tenant id the registry validated',
+    ],
 ];
