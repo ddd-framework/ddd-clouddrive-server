@@ -76,15 +76,15 @@ mutations=(
         ) {|DriveTenantRegistryLoader::isMultiTenantMode() && false
         ) {|unit"
     "U4|a Core without the remount keeps the sandbox off|$isolation|            if ((\$remountIndexesByPath[\$readOnlyPath] ?? -1) < \$lastMountIndex) {|            if (false) {|unit"
-    "U5|a tenant's budget counts only its own reservations|$tenants|                if ((\$reservation[1] ?? null) === \$tenantId) {|                if (true) {|unit"
-    "U6|the tenant's budget is checked|$tenants|            if (\$tenantScratchRoomBytes !== null && \$tenantReservedBytes + \$bytes > \$tenantScratchRoomBytes) {|            if (false) {|unit"
+    "U5|a tenant's budget counts only its own reservations|$tenants|                \$tenantReservedBytes = (\$reservedTenantByProcessId[\$processId] ?? null) === \$tenantId ? \$reservedBytes : 0;|                \$tenantReservedBytes = \$reservedBytes;|unit"
+    "U6|the tenant's budget is checked|$tenants|            if (\$tenantWebScratchBytes !== null && \$tenantHeldBytes + \$bytes > \$tenantWebScratchBytes) {|            if (false) {|unit"
     "U7|a refused reservation never reaches the converter|$renditions|            if (!DriveTenantContextService::instance()->reserveScratchBytes(|            if (false && !DriveTenantContextService::instance()->reserveScratchBytes(|unit"
     "U8|the reservation is given back|$renditions|            if (\$isScratchReserved) {
                 DriveTenantContextService::instance()->releaseScratchBytes();|            if (\$isScratchReserved) {
                 // not released|unit"
     "U9|the source is read up to its recorded size|$renditions|copyObjectToFileUpTo(\$objectStorage, \$storageKey, \$sourceFilePath, \$recordedBytes)|copyObjectToFileUpTo(\$objectStorage, \$storageKey, \$sourceFilePath, PHP_INT_MAX - 1)|unit"
     "U10|a size that differs from the record is refused|$renditions|        if (\$sourceBytes !== \$recordedBytes) {|        if (false) {|unit"
-    "U11|a merge runs only with its reservation|$merges|        if (!\$driveTenantContextService->reserveScratchBytes(|        if (false && !\$driveTenantContextService->reserveScratchBytes(|unit"
+    "U11|a merge runs only with its reservation|$merges|            \$isScratchReserved = \$driveTenantContextService->reserveScratchBytes(|            \$isScratchReserved = true or \$driveTenantContextService->reserveScratchBytes(|unit"
     "U12|merges get their own address space and process cap|$merges|        \$mergeSettings->addressSpaceBytes = static::MERGE_ADDRESS_SPACE_BYTES;|        // no merge cap|unit"
     "U13|multi-tenant mode refuses the sandbox without its seccomp program|$isolation|        if (\$sandboxSeccompProgramPath === null && DriveTenantRegistryLoader::isMultiTenantMode()) {|        if (false) {|unit"
     "U14|bytes written under a reservation count once|$tenants|                \$podHeldBytes += max(\$reservedBytes, \$writtenBytes);|                \$podHeldBytes += \$reservedBytes + \$writtenBytes;|unit"
