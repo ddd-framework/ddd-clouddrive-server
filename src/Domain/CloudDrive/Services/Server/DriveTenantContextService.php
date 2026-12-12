@@ -341,6 +341,7 @@ class DriveTenantContextService extends Service
         }
         $this->assertNoOpenTransaction(EntityManagerFactory::getActiveScopeKey());
         $this->assertNoPendingAfterCommitWork();
+        $this->deleteOwnTemporaryDirectory();
         $this->activeTenant = null;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, null);
@@ -370,6 +371,7 @@ class DriveTenantContextService extends Service
         /** @var DriveAfterCommitService $driveAfterCommitService */
         $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
         $driveAfterCommitService->discardPending();
+        $this->deleteOwnTemporaryDirectory();
         $this->activeTenant = null;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, null);
@@ -422,14 +424,98 @@ class DriveTenantContextService extends Service
         if (!$this->isMultiTenantMode()) {
             return sys_get_temp_dir();
         }
-        $temporaryDirectory = rtrim(sys_get_temp_dir(), '/') . '/' . self::TEMPORARY_DIRECTORY_NAME . '/' . $this->requireActiveTenant()->id;
-        if (PHP_SAPI !== 'cli') {
-            $temporaryDirectory .= '/' . getmypid();
-        }
-        if (!is_dir($temporaryDirectory) && !@mkdir($temporaryDirectory, 0700, true) && !is_dir($temporaryDirectory)) {
-            throw DriveTenantIsolationException::withMessage('The temp directory of the tenant cannot be created.');
+        $tenantTemporaryDirectory = $this->getTenantTemporaryDirectory($this->requireActiveTenant()->id);
+        $temporaryDirectory = $tenantTemporaryDirectory . '/' . getmypid();
+        if (!is_dir($temporaryDirectory)) {
+            // a process that died (a killed FPM child, a consumer) left its directory: deleted before anything counts
+            $this->deleteTemporaryDirectoriesOfDeadProcesses($tenantTemporaryDirectory);
+            if (!@mkdir($temporaryDirectory, 0700, true) && !is_dir($temporaryDirectory)) {
+                throw DriveTenantIsolationException::withMessage('The temp directory of the tenant cannot be created.');
+            }
         }
         return $temporaryDirectory;
+    }
+
+    /** `<temp>/drive/<tenant>`: one subdirectory per process (`<pid>`), emptied when the process leaves the tenant */
+    public function getTenantTemporaryDirectory(string $tenantId): string
+    {
+        return rtrim(sys_get_temp_dir(), '/') . '/' . self::TEMPORARY_DIRECTORY_NAME . '/' . $tenantId;
+    }
+
+    /**
+     * The room left for the active tenant's temp files in this pod (docs/operations.md › Tenants › Scratch): in web pods
+     * `limits.webScratchBytes` minus what every process of the tenant holds in its directory now; null = no tenant
+     * budget (single-tenant, a consumer pod: its own scratch volume is the bound).
+     */
+    public function findTenantScratchRoomBytes(): ?int
+    {
+        $driveTenant = $this->getActiveTenantIfMultiTenant();
+        if ($driveTenant === null || !$this->isWebProcess() || $driveTenant->limits->webScratchBytes === null) {
+            return null;
+        }
+        return max(0, $driveTenant->limits->webScratchBytes - static::measureDirectoryBytes($this->getTenantTemporaryDirectory($driveTenant->id)));
+    }
+
+    /** Whether this process serves web requests (its pod's scratch is shared by the FPM children) */
+    protected function isWebProcess(): bool
+    {
+        return PHP_SAPI !== 'cli';
+    }
+
+    /** The bytes of the files below a directory (0 when it does not exist) */
+    public static function measureDirectoryBytes(string $directory): int
+    {
+        if (!is_dir($directory)) {
+            return 0;
+        }
+        $bytes = 0;
+        $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS));
+        foreach ($iterator as $fileInfo) {
+            if ($fileInfo->isFile()) {
+                $bytes += (int)$fileInfo->getSize();
+            }
+        }
+        return $bytes;
+    }
+
+    /** Deletes the `<pid>` directories of processes that no longer run (their bytes first, then their room is free) */
+    protected function deleteTemporaryDirectoriesOfDeadProcesses(string $tenantTemporaryDirectory): void
+    {
+        foreach ((array)@scandir($tenantTemporaryDirectory) as $entryName) {
+            if (!is_string($entryName) || !ctype_digit($entryName) || (int)$entryName === getmypid() || static::isProcessAlive((int)$entryName)) {
+                continue;
+            }
+            static::deleteDirectory($tenantTemporaryDirectory . '/' . $entryName);
+        }
+    }
+
+    public static function isProcessAlive(int $processId): bool
+    {
+        if (function_exists('posix_kill')) {
+            return @posix_kill($processId, 0) || posix_get_last_error() === 1;
+        }
+        return is_dir('/proc/' . $processId);
+    }
+
+    /** Empties this process's temp directory of the active tenant (when it leaves the tenant: after every job and request) */
+    protected function deleteOwnTemporaryDirectory(): void
+    {
+        if ($this->activeTenant === null) {
+            return;
+        }
+        static::deleteDirectory($this->getTenantTemporaryDirectory($this->activeTenant->id) . '/' . getmypid());
+    }
+
+    public static function deleteDirectory(string $directory): void
+    {
+        if (!is_dir($directory) || is_link($directory)) {
+            return;
+        }
+        $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST);
+        foreach ($iterator as $fileInfo) {
+            $fileInfo->isDir() && !$fileInfo->isLink() ? @rmdir($fileInfo->getPathname()) : @unlink($fileInfo->getPathname());
+        }
+        @rmdir($directory);
     }
 
     /** A tenant-scoped temp file (`tempnam` in {@see getTemporaryDirectory()}) */

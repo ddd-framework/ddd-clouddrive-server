@@ -20,6 +20,7 @@ use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionTenantShares;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionUnavailableException;
+use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveTenantRequestRate;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
@@ -63,6 +64,14 @@ try {
     exit;
 } catch (Throwable) {
     http_response_code(401);
+    exit;
+}
+if ($driveTenantRegistry !== null && !DriveTenantRequestRate::countAndCheck(
+    (string)$driveTenantCredentialMatch->tenantId,
+    $driveTenantRegistry->findServedTenant((string)$driveTenantCredentialMatch->tenantId)?->limits->requestsPerMinute
+)) {
+    http_response_code(403);
+    header('X-Drive-Refusal: 429');
     exit;
 }
 try {

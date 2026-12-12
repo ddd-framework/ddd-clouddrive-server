@@ -355,6 +355,12 @@ class DriveBlobsService extends EntitiesService
             return $driveBlob;
         }
         $storedBytes = (int)($storedObject->size ?? $driveBlob->sizeBytes ?? 0);
+        $tenantMaxFileBytes = DriveTenantContextService::instance()->getActiveTenantIfMultiTenant()?->limits->maxFileBytes;
+        if ($tenantMaxFileBytes !== null && $storedBytes > $tenantMaxFileBytes) {
+            // the upload was refused above the tenant's limit: a larger object is not what was announced
+            $this->markFailedWithCode($driveBlob, sprintf('the stored object is larger than the deployment\'s largest file (%d bytes)', $tenantMaxFileBytes), DriveBlob::STATE_REASON_CODE_CONTENT_MISMATCH);
+            return $driveBlob;
+        }
         $driveMalwareScannersService = $this->getDriveMalwareScannersService();
         if ($isScanned) {
             // above the scanner's limit the scan cannot check it: hashed from the store, never fetched
@@ -386,6 +392,11 @@ class DriveBlobsService extends EntitiesService
         try {
             if (!$this->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $temporaryFilePath)) {
                 $this->markFailedWithCode($driveBlob, 'the object is missing in the store', DriveBlob::STATE_REASON_CODE_STORE_OBJECT_MISSING);
+                return $driveBlob;
+            }
+            if ((int)@filesize($temporaryFilePath) > $storedBytes) {
+                // the object changed between its head and the read: no more bytes than were checked stay on the disk
+                $this->markFailedWithCode($driveBlob, 'the stored object changed while it was read', DriveBlob::STATE_REASON_CODE_CONTENT_MISMATCH);
                 return $driveBlob;
             }
             $sha256 = (string)hash_file('sha256', $temporaryFilePath);
@@ -722,9 +733,15 @@ class DriveBlobsService extends EntitiesService
                 $limits[] = $configuredScratchBytes;
             }
         }
-        $freeBytes = @disk_free_space(DriveTenantContextService::instance()->getTemporaryDirectory());
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $freeBytes = @disk_free_space($driveTenantContextService->getTemporaryDirectory());
         if ($freeBytes !== false) {
             $limits[] = (int)$freeBytes;
+        }
+        // multi-tenant web pods: the tenant's own scratch budget (all its processes of this pod together)
+        $tenantScratchRoomBytes = $driveTenantContextService->findTenantScratchRoomBytes();
+        if ($tenantScratchRoomBytes !== null) {
+            $limits[] = $tenantScratchRoomBytes;
         }
         return $limits === [] ? null : min($limits);
     }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Entities\Server\Renditions;
 
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Domain\CloudDrive\Entities\Renditions\DriveOfficeRenditionSettings as ClientDriveOfficeRenditionSettings;
 use DDD\Infrastructure\Libs\Config;
 
@@ -46,7 +47,13 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
     public static function fromConfig(): static
     {
         $renditionsConfig = DriveServerSettings::get('settings.officeRenditions');
-        return static::fromArray(is_array($renditionsConfig) ? $renditionsConfig : []);
+        $driveOfficeRenditionSettings = static::fromArray(is_array($renditionsConfig) ? $renditionsConfig : []);
+        if (DriveTenantRegistryLoader::isMultiTenantMode()) {
+            // multi-tenant: converters of tenant bytes run only in a per-job sandbox (plan §3.3.15), which this release
+            // does not wire yet: renditions are off whatever the configuration says
+            $driveOfficeRenditionSettings->enabled = false;
+        }
+        return $driveOfficeRenditionSettings;
     }
 
     /**

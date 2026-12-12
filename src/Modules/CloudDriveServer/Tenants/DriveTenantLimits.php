@@ -7,8 +7,15 @@ namespace DDD\Modules\CloudDriveServer\Tenants;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
 /**
- * Per-tenant ceilings (`limits` of the entry); null = the platform's own limit only. `maxFileBytes` stops an ingest or
- * import stream, `requestsPerMinute` is a per-pod web limit of the gateway.
+ * Per-tenant ceilings (`limits` of the entry); null = the platform's own limit only (docs/operations.md › Tenants ›
+ * Limits):
+ * - `maxFileBytes` caps every space's largest file (uploads are refused above it) and an ingest refuses a stored
+ *   object above it;
+ * - `webScratchBytes` is the room of the tenant's temp files in one web pod (all its FPM children together), checked
+ *   before a download into scratch;
+ * - `requestsPerMinute` is counted per pod at the gateway's admission (429 above it);
+ * - `renditionScratchBytes` is the size of a converter sandbox's tmpfs; renditions are off in multi-tenant mode until
+ *   the per-job sandbox is wired, so it is read by nothing yet.
  */
 #[Exclude]
 class DriveTenantLimits

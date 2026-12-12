@@ -40,6 +40,11 @@ class DriveTextMergeService extends Service
             $driveTextMergeResult->mergedText = $mineText;
             return $driveTextMergeResult;
         }
+        if (DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // multi-tenant: the merge tool runs only in a per-job sandbox (plan §3.3.15), not wired in this release
+            $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
+            return $driveTextMergeResult;
+        }
         $temporaryDirectory = IsolatedProcess::createWorkingDirectory('drive-merge');
         try {
             file_put_contents($temporaryDirectory . '/mine', $mineText);

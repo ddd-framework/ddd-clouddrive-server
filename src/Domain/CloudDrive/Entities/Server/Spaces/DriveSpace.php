@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Entities\Server\Spaces;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Server\DriveServerEntityTrait;
 use DDD\Infrastructure\Services\DDDService;
@@ -63,6 +64,14 @@ class DriveSpace extends ClientDriveSpace
     public ?string $scratchKey = null;
 
     /** One setting of the space's kind, read from the service's `CloudDrive.Server.spaceKinds` */
+    /** The space's largest file, capped by the deployment's `limits.maxFileBytes` in multi-tenant mode */
+    public function getEffectiveMaxFileSizeBytes(): int
+    {
+        $maxFileSizeBytes = parent::getEffectiveMaxFileSizeBytes();
+        $tenantMaxFileBytes = DriveTenantContextService::instance()->getActiveTenantIfMultiTenant()?->limits->maxFileBytes;
+        return $tenantMaxFileBytes === null ? $maxFileSizeBytes : min($maxFileSizeBytes, $tenantMaxFileBytes);
+    }
+
     public function getSpaceKindSetting(string $settingName, mixed $defaultValue = null): mixed
     {
         $spaceKinds = DriveServerSettings::get('spaceKinds');
