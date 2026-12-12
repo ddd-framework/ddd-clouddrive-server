@@ -34,6 +34,7 @@ use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueState;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueStates;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Closure;
 use Psr\Log\LogLevel;
 use Throwable;
 
@@ -546,28 +547,35 @@ class DriveControlStoreService extends Service
      * write on the store, exactly as an application role in single-tenant mode ({@see findTrustBoundaryViolation()}).
      * The store needs a role of its own here (shared credentials are refused in every stage).
      *
+     * @param Closure(bool): void|null $controlStoreTimeReporter told, query by query, whether the check asks the store
+     * (`true`, the platform's time) or the tenant's connection (`false`, the tenant's); it ends on the store's side
      * @throws DriveControlStoreUnavailableException the boundary cannot be verified (REASON_TRUST_BOUNDARY_UNVERIFIED)
      */
-    public function findTenantTrustBoundaryViolation(string $tenantId, Connection $tenantConnection, string $loginRoleName): ?string
+    public function findTenantTrustBoundaryViolation(string $tenantId, Connection $tenantConnection, string $loginRoleName, ?Closure $controlStoreTimeReporter = null): ?string
     {
         if (!$this->hasOwnCredentials()) {
             return 'no role of its own (set ' . self::ENV_PREFIX . 'USER and ' . self::ENV_PREFIX . 'PASSWORD): multi-tenant mode refuses shared credentials';
         }
+        $controlStoreTimeReporter?->__invoke(true);
         $connection = $this->getConnection();
+        $controlRoleName = (string)$connection->fetchOne('SELECT current_user');
+        $controlServerIdentity = $this->findServerIdentity($connection);
         return $this->findConnectionTrustBoundaryViolation(
             $tenantConnection,
             'of tenant ' . $tenantId,
             $loginRoleName,
-            (string)$connection->fetchOne('SELECT current_user'),
-            $this->findServerIdentity($connection),
-            Config::get(self::SEPARATE_SERVER_ASSERTION_SETTING) === true
+            $controlRoleName,
+            $controlServerIdentity,
+            Config::get(self::SEPARATE_SERVER_ASSERTION_SETTING) === true,
+            $controlStoreTimeReporter
         );
     }
 
     /**
      * The trust boundary of one application connection (left open; its caller closes it): its `session_user` and
      * `current_user`, and the login role when a role of that name exists on the store's server, each with every role
-     * it can act as. Fails closed as {@see findTrustBoundaryViolation()} describes.
+     * it can act as. Fails closed as {@see findTrustBoundaryViolation()} describes. A reporter is told `false` while the
+     * application connection is asked and `true` while the store is.
      *
      * @throws DriveControlStoreUnavailableException REASON_TRUST_BOUNDARY_UNVERIFIED
      */
@@ -577,11 +585,14 @@ class DriveControlStoreService extends Service
         string $loginRoleName,
         string $controlRoleName,
         ?string $controlServerIdentity,
-        bool $isSeparateServerAsserted
+        bool $isSeparateServerAsserted,
+        ?Closure $controlStoreTimeReporter = null
     ): ?string {
         try {
+            $controlStoreTimeReporter?->__invoke(false);
             $sessionRoles = $applicationConnection->fetchAssociative('SELECT session_user AS session_role, current_user AS current_role');
             $applicationServerIdentity = $this->findServerIdentity($applicationConnection);
+            $controlStoreTimeReporter?->__invoke(true);
         } catch (Throwable $throwable) {
             $driveControlStoreUnavailableException = DriveControlStoreUnavailableException::withReason(
                 DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,

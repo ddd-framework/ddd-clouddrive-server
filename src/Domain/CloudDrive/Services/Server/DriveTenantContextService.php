@@ -425,13 +425,17 @@ class DriveTenantContextService extends Service
             throw DriveTenantUnavailableException::forCaller();
         }
         try {
-            // the tenant's statements in it run bounded on its connection; the store's under the store's timeout
+            // the tenant's statements in it run bounded on its connection; the store's under the store's timeout, each
+            // reported as the side it waits on (a stall of the store is never the tenant's)
             $trustBoundaryViolation = $this->runBoundedOnTenantConnection(fn(Connection $tenantConnection) => $driveControlStoreService->findTenantTrustBoundaryViolation(
                 $driveTenant->id,
                 $tenantConnection,
-                $loginRoleName
+                $loginRoleName,
+                fn(bool $isControlStoreTime) => $this->reportControlStoreTime($isControlStoreTime)
             ));
+            $this->reportControlStoreTime(false);
         } catch (\Throwable $throwable) {
+            $this->reportControlStoreTime(false);
             $isTenantCause = $throwable instanceof DriveControlStoreUnavailableException && $throwable->isApplicationConnectionFailure;
             $this->getIssuesLogService()?->logThrowable(
                 DriveTenantIsolationException::withMessage(sprintf('CONTROL_STORE_TRUST_BOUNDARY: tenant %s cannot be verified now: %s', $driveTenant->id, $throwable->getMessage())),

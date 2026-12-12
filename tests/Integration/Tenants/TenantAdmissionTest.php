@@ -677,6 +677,62 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertSame(['tenant', 'platform', 'tenant'], array_slice($recordingDriveQueueConsumerService->reportedFetchAttributions, 0, 3), 'the identity question before it and the tenant\'s statements after it are the tenant\'s');
     }
 
+    public function testTheTrustCheckChargesEachQueryToTheSideItAsks(): void
+    {
+        // review finding: after the identity claim the whole trust check was the tenant's time, its questions to the
+        // control store too: a store stalling on the role check was killed as the tenant's and counted for its breaker
+        $this->writeFreshHeartbeats(3);
+        $recordingDriveQueueConsumerService = new class () extends DriveQueueConsumerService {
+            public string $currentAttribution = 'none';
+
+            public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds, bool $isPlatformTime = false): void
+            {
+                if ($phase === self::PHASE_FETCH && $leaseId !== null) {
+                    $this->currentAttribution = $isPlatformTime ? 'platform' : 'tenant';
+                }
+            }
+        };
+        $observingDriveControlStoreService = new class ($recordingDriveQueueConsumerService) extends DriveControlStoreService {
+            /** @var string[] `<side asked>:<attribution reported>` per question of the trust check */
+            public array $observedQuestions = [];
+
+            public function __construct(public DriveQueueConsumerService $recordingConsumerService)
+            {
+            }
+
+            public function findServerIdentity(Connection $connection): ?string
+            {
+                $this->observedQuestions[] = ($connection === $this->getConnection() ? 'store' : 'tenant') . ':' . $this->recordingConsumerService->currentAttribution;
+                return parent::findServerIdentity($connection);
+            }
+
+            protected function isRoleOfServer(string $roleName): bool
+            {
+                $this->observedQuestions[] = 'store:' . $this->recordingConsumerService->currentAttribution;
+                return parent::isRoleOfServer($roleName);
+            }
+        };
+        $freshDriveTenantContextService = new class ($observingDriveControlStoreService) extends DriveTenantContextService {
+            public function __construct(protected DriveControlStoreService $observingDriveControlStoreService)
+            {
+                parent::__construct();
+            }
+
+            protected function getDriveControlStoreService(): DriveControlStoreService
+            {
+                return $this->observingDriveControlStoreService;
+            }
+        };
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveQueueConsumerServiceOverride = $recordingDriveQueueConsumerService;
+        $hookedDriveDoctrineTransport->driveTenantContextServiceOverride = $freshDriveTenantContextService;
+        $this->assertSame([], [...$hookedDriveDoctrineTransport->get()]);
+        $observedQuestions = array_values(array_unique($observingDriveControlStoreService->observedQuestions));
+        $this->assertContains('store:platform', $observedQuestions, 'the trust check asked the store');
+        $this->assertContains('tenant:tenant', $observedQuestions, 'and the tenant\'s connection');
+        $this->assertSame([], array_values(array_diff($observedQuestions, ['store:platform', 'tenant:tenant'])), 'each question is charged to the side it asks');
+    }
+
     public function testADatabaseSilentAfterTheHandshakeOpensItsBreakerOnFreshConsumers(): void
     {
         // review finding: the whole enter was the platform's time, so a tenant database that hung on the identity

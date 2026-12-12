@@ -1206,8 +1206,9 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   tenant for its breaker is the supervisor's kill while the fetch ran on the tenant's database (FETCH, entering the
   tenant included: its identity question, its roles, its direct host) or deleted the handled row (ACK), counted once
   per admission or lease, also when the kill event arrives after the expiry. The consumer tells the supervisor whose
-  time it spends: the time on the control store (the identity claim, the lease, the queue checks, the hint, the job's
-  outcome) is the platform's, a kill there counts for no tenant — a slow control store is never counted against a
+  time it spends, query by query: the time on the control store (the identity claim, the trust check's questions to
+  the store — its role, its server, the roles and rights of the tenant's roles there —, the lease, the queue checks,
+  the hint, the job's outcome) is the platform's, a kill there counts for no tenant — a slow control store is never counted against a
   tenant. The enter's statements on the tenant's database run under a 3 s statement timeout, so a database silent
   after the handshake fails there and counts for its breaker, also on a freshly started consumer. An expiry alone charges nobody; the consumer also adds up the time its fetch spent on the
   tenant's database and closes the admission as a stall when that alone reached the fetch deadline (phases each under
