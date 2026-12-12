@@ -78,6 +78,24 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.2.1** (no schema change, `app:drive:schema:apply` is a no-op; an image step only): the image runs ImageMagick
+under the allow-list `docker/imagemagick-policy.xml` (installed as `/etc/ImageMagick-6/policy.xml`) instead of
+Debian's default, which refused PostScript, EPS, PDF and XPS only: MVG was decoded, an unpinned read of MSL crashed the
+PHP process (segmentation fault) and TEXT aborted it. The service reads pictures pinned to their raster coder (Core's
+`RasterImageDecoder`); the policy is the second fence for any other read. What an operator changes:
+1. **Image** 3.2.1 for every role, in the binding order above (the schema apply is a no-op).
+2. **Check:** `php app/bin/console app:untrusted-input:check-runtime` with the new image exits 0 (the image build
+   already ran it and fails otherwise): every `imagemagick-reads-*` interpreter line SAFE (refused), the raster lines
+   SAFE, no `gs` on the PATH. `svg-rasterizer`, `inherited-descriptor-closing` and `process-sandbox` may answer
+   UNAVAILABLE; that is no failure.
+3. **A policy of your own** (a ConfigMap or volume mounted over `/etc/ImageMagick-6/policy.xml`, or a kernel of your
+   own outside the image): start from `docker/imagemagick-policy.xml`. It must deny every coder (`domain="coder"
+   pattern="*"`) and every module except JPEG, PNG, GIF, WebP and HEIC / HEIF — PS, EPS, PDF, XPS, SVG, MVG, MSL, TEXT
+   and the pseudo-formats stay closed —, every delegate (`domain="delegate" pattern="*"`), every filter, `@` file
+   lists (`domain="path" pattern="@*"`), and keep resource ceilings. With mgamadeus/ddd below 4.3.3 an open MSL or
+   TEXT coder ends the check with exit 139 and no output; from 4.3.3 the check reports it UNSAFE
+   (`crashed while reading MSL (signal 11)`) and exits 1.
+
 **3.2.0** (no schema change, `app:drive:schema:apply` is a no-op; an image step, optional tenant steps): a key prefix
 per tenant (Tenants › Secrets layout › Key prefix), the sandbox's seccomp program also refuses new user namespaces,
 mgamadeus/ddd 4.3.2 creates the sandbox's network namespace with `unshare` (Converter isolation › Sandbox). What an

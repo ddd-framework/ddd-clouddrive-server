@@ -96,7 +96,9 @@ kernel of your own routes it to `drive_ingest`); multi-tenant mode runs `app:dri
 the apply with `--all-tenants`. 3.1.0 changes no table: renditions and merges in multi-tenant mode need the sandbox runtime on the web and
 `drive_render` pods, and new tenant entries start disabled. 3.2.0 changes no table: a program of your own at
 `officeRenditions.sandboxSeccompProgramPath` is rebuilt (it must refuse new user namespaces), and a tenant prefix added
-to an existing bucket needs its objects copied first (operations › Rollout / Upgrade › 3.2.0). [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue, › Tenants.
+to an existing bucket needs its objects copied first (operations › Rollout / Upgrade › 3.2.0). 3.2.1 changes no
+table: an image step only (ImageMagick under an allow-list policy, `app:untrusted-input:check-runtime` in the build; a
+policy mounted over the image's: operations › Rollout / Upgrade › 3.2.1). [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue, › Tenants.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and

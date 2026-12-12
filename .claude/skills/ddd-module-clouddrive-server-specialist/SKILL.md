@@ -19,8 +19,9 @@ code rules, [references/code-map.md](references/code-map.md) the classes.
 ## Installation
 
 **As an image (the normal way).** The release workflow builds `ghcr.io/ddd-framework/ddd-clouddrive-server:<version>`
-(tag = package version, `APP_RELEASE` = version) from `Dockerfile`: the reference kernel `app/`, PHP 8.3 with Imagick,
-nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-fpm`, `nginx`, `web` for a local run,
+(tag = package version, `APP_RELEASE` = version) from `Dockerfile`: the reference kernel `app/`, PHP 8.3 with Imagick
+under the allow-list ImageMagick policy `docker/imagemagick-policy.xml` (raster coders only; the build runs
+`app:untrusted-input:check-runtime`, from 3.2.1), nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-fpm`, `nginx`, `web` for a local run,
 `php app/bin/console …` for workers and jobs).
 
 1. Create an own PostgreSQL database (15 or later, built with ICU: `NULLS NOT DISTINCT` on the `DriveNodes` name
@@ -210,6 +211,7 @@ platform's `token-signing-keys`, claim `tn` (`docs/api.md` 1.8).
 
 | Symptom | Cause |
 |---|---|
+| `app:untrusted-input:check-runtime` crashes in the drive image or a kernel of your own (exit 139, segmentation fault, no output) or reports `imagemagick-reads-msl` / `-mvg` / `-text` UNSAFE | ImageMagick runs under Debian's default policy (an image below 3.2.1, or a policy of your own mounted over `/etc/ImageMagick-6/policy.xml`): MVG decodes, MSL and TEXT crash. Use the image 3.2.1 or install `docker/imagemagick-policy.xml` (operations › Rollout / Upgrade › 3.2.1); mgamadeus/ddd 4.3.3 reports the crash as UNSAFE instead of dying |
 | every list (C1, C3) answers 500 right after a rollout, `collation "drive_natural" … does not exist` in the log | the deployments switched before `app:drive:schema:apply` of 0.2.0 or later ran: run the apply with the new image now (the lists answer again once it has run); next time the schema first (operations sheet › Rollout / Upgrade) |
 | E5 / K18 answer 400 `ARCHIVE_LIMIT_EXCEEDED` | the selection holds more than `archives.maxSelection` nodes, or more files / bytes than `maxFiles` / `maxTotalBytes` (settings `archives.*`) |
 | E5 / K18 answer 400 `ARCHIVE_EMPTY` | none of the selected files has released content (still scanning, blocked, not found) |
