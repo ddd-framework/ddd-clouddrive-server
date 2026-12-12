@@ -319,14 +319,26 @@ class DriveTenantContextService extends Service
      * {@see TENANT_STATEMENT_TIMEOUT_MILLISECONDS} (`SET LOCAL`: it holds on a pooled connection in transaction mode and
      * ends with the transaction), rolled back after (they only read)
      *
+     * @throws DriveTenantUnavailableException the tenant's connection failed before the work (its cause)
      * @throws \Throwable the work's failure, or a statement past the timeout
      */
     protected function runBoundedOnTenantConnection(Closure $work): mixed
     {
         $tenantConnection = EntityManagerFactory::getInstance()->getConnection();
-        $tenantConnection->beginTransaction();
         try {
+            $tenantConnection->beginTransaction();
             $tenantConnection->executeStatement('SET LOCAL statement_timeout = ' . self::TENANT_STATEMENT_TIMEOUT_MILLISECONDS);
+        } catch (\Throwable) {
+            // the tenant's own connection failed: its cause, never a failure of the store
+            if ($tenantConnection->isTransactionActive()) {
+                try {
+                    $tenantConnection->rollBack();
+                } catch (\Throwable) {
+                }
+            }
+            throw DriveTenantUnavailableException::forCaller();
+        }
+        try {
             return $work($tenantConnection);
         } finally {
             if ($tenantConnection->isTransactionActive()) {
@@ -437,7 +449,8 @@ class DriveTenantContextService extends Service
         } catch (\Throwable $throwable) {
             // the time stays with the side that failed: the tenant's connection was asked as the tenant's time, the
             // store as the platform's (what follows for a store failure is the store's too)
-            $isTenantCause = $throwable instanceof DriveControlStoreUnavailableException && $throwable->isApplicationConnectionFailure;
+            $isTenantCause = $throwable instanceof DriveControlStoreUnavailableException && $throwable->isApplicationConnectionFailure
+                || $throwable instanceof DriveTenantUnavailableException && !$throwable->isPlatformCause;
             $this->getIssuesLogService()?->logThrowable(
                 DriveTenantIsolationException::withMessage(sprintf('CONTROL_STORE_TRUST_BOUNDARY: tenant %s cannot be verified now: %s', $driveTenant->id, $throwable->getMessage())),
                 LogLevel::WARNING

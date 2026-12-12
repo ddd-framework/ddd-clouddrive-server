@@ -128,7 +128,7 @@ class TenantControlStoreBoundaryTest extends MultiTenantApiTestCase
                 {
                 }
 
-                public function findTenantTrustBoundaryViolation(string $tenantId, Connection $tenantConnection, string $loginRoleName): ?string
+                public function findTenantTrustBoundaryViolation(string $tenantId, Connection $tenantConnection, string $loginRoleName, ?\Closure $controlStoreTimeReporter = null): ?string
                 {
                     throw $this->trustCheckFailure;
                 }
@@ -153,6 +153,61 @@ class TenantControlStoreBoundaryTest extends MultiTenantApiTestCase
         } finally {
             Cache::instance()->delete($memoKey);
         }
+    }
+
+    public function testATenantConnectionFailingAtTheTrustChecksBeginIsTheTenantsCause(): void
+    {
+        // review finding: the tenant's connection failing at BEGIN / SET LOCAL of the bounded trust check was classed
+        // as a store failure (the platform's cause) and armed the store's failure memo
+        $driveTenant = DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a');
+        $memoKey = DriveTenantContextService::buildDatabaseIdentityMemoKey($driveTenant->id . '@' . $driveTenant->generation);
+        Cache::instance()->delete($memoKey);
+        $recordingDriveControlStoreService = new class () extends DriveControlStoreService {
+            public bool $isReadFailureRememberedByCheck = false;
+
+            public function __construct()
+            {
+            }
+
+            public function rememberReadFailure(): void
+            {
+                $this->isReadFailureRememberedByCheck = true;
+            }
+        };
+        $connectionFailingDriveTenantContextService = new class () extends PoolMemoDriveTenantContextService {
+            public ?Connection $failedTenantConnection = null;
+
+            protected function findDirectHostDatabaseIdentity(\DDD\Modules\CloudDriveServer\Tenants\DriveTenantSecretFiles $driveTenantSecretFiles): ?array
+            {
+                $directIdentity = parent::findDirectHostDatabaseIdentity($driveTenantSecretFiles);
+                // the tenant's connection is left unusable right before the trust check (an aborted transaction: its
+                // BEGIN fails)
+                $tenantConnection = EntityManagerFactory::getInstance()->getConnection();
+                $this->failedTenantConnection = $tenantConnection;
+                $tenantConnection->beginTransaction();
+                try {
+                    $tenantConnection->executeQuery('SELECT 1 / 0');
+                } catch (Throwable) {
+                }
+                return $directIdentity;
+            }
+        };
+        $connectionFailingDriveTenantContextService->driveControlStoreServiceOverride = $recordingDriveControlStoreService;
+        try {
+            $connectionFailingDriveTenantContextService->enterTenant($driveTenant);
+            $connectionFailingDriveTenantContextService->leaveTenant();
+            $this->fail('the trust check could not run: not served');
+        } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
+            $this->assertFalse($driveTenantUnavailableException->isPlatformCause, 'its own connection: the tenant\'s cause, counted');
+        } finally {
+            Cache::instance()->delete($memoKey);
+            $failedTenantConnection = $connectionFailingDriveTenantContextService->failedTenantConnection;
+            while ($failedTenantConnection?->isTransactionActive()) {
+                $failedTenantConnection->rollBack();
+            }
+            $connectionFailingDriveTenantContextService->abandonTenant();
+        }
+        $this->assertFalse($recordingDriveControlStoreService->isReadFailureRememberedByCheck, 'the store\'s failure memo stays unarmed');
     }
 
     public function testAVerifiedIdentityIsServedStaleWhileTheStoreCannotConfirmIt(): void
