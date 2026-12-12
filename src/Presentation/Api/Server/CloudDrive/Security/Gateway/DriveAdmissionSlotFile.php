@@ -237,11 +237,11 @@ class DriveAdmissionSlotFile
      *
      * @throws DriveAdmissionUnavailableException
      */
-    public function bind(string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID, int $declaredBodyLength = 0): bool
+    public function bind(string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID, int $declaredBodyLength = 0, ?DriveAdmissionTenantShares $driveAdmissionTenantShares = null): bool
     {
         $checkpointBytes = $declaredBodyLength > 0 ? ($this->readProcessReadBytes($processId) ?? 0) : 0;
         $processStartTime = $this->readProcessStartTime($processId) ?? 0;
-        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId, $tenantId, $declaredBodyLength, $checkpointBytes, $processStartTime): bool {
+        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId, $tenantId, $declaredBodyLength, $checkpointBytes, $processStartTime, $driveAdmissionTenantShares): bool {
             foreach ($records->getElements() as $record) {
                 if (static::isHeldByChild($record) && $record->processId === $processId && $record->admissionId !== $admissionId) {
                     $records->replace($record->slotIndex, DriveAdmissionSlotRecord::free($record->slotIndex));
@@ -254,9 +254,13 @@ class DriveAdmissionSlotFile
             }
             if ($admittedRecord === null || ($admittedRecord->state === self::STATE_ADMITTED && $admittedRecord->since < time() - self::ADMISSION_TTL_SECONDS)) {
                 $this->reconcile($records);
-                $admittedRecord = $records->findByAdmissionId($admissionId) ?? $records->findFirstInState(self::STATE_FREE);
+                $admittedRecord = $records->findByAdmissionId($admissionId);
                 if ($admittedRecord === null) {
-                    return false;
+                    // a fresh slot (the admission expired or is gone): only within the tenant's share, as an admission
+                    $admittedRecord = $records->findFirstInState(self::STATE_FREE);
+                    if ($admittedRecord === null || !static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares)) {
+                        return false;
+                    }
                 }
             }
             $boundRecord = DriveAdmissionSlotRecord::create($declaredBodyLength > 0 ? self::STATE_READING_BODY : self::STATE_BOUND, $processId, time(), $admissionId, $tenantId);

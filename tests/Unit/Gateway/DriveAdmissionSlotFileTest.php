@@ -6,6 +6,8 @@ namespace DDD\Tests\CloudDriveServer\Unit\Gateway;
 
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotRecord;
+use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionTenantShares;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantShare;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionUnavailableException;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveGatewaySubscriber;
 use DDD\Tests\CloudDriveServer\Support\FailingWriteDriveAdmissionSlotFile;
@@ -59,6 +61,24 @@ class DriveAdmissionSlotFileTest extends TestCase
         $this->assertNotNull($slotFile->admit(), 'the expired admission was freed');
         $this->addMainPoolChild(102);
         $this->assertFalse($slotFile->bind($admissionId, 102), 'the late bind finds no free slot: 429 at once');
+    }
+
+    public function testALateBindOnAFreshSlotKeepsTheTenantsShare(): void
+    {
+        // review finding: a bind after the admission expired took any free slot, past the tenant's burst
+        $driveAdmissionTenantShares = new DriveAdmissionTenantShares();
+        $driveAdmissionTenantShares->setShareOfTenant('tenant-a', new DriveTenantShare(DriveTenantShare::POOL_WEB, 0, 1));
+        $driveAdmissionTenantShares->setShareOfTenant('tenant-b', new DriveTenantShare(DriveTenantShare::POOL_WEB, 1, 2));
+        $slotFile = $this->createSlotFile(3);
+        $slotFile->initialize();
+        $lateAdmissionId = (string)$slotFile->admit('tenant-a', $driveAdmissionTenantShares);
+        $this->rewriteRecord(0, DriveAdmissionSlotRecord::create(DriveAdmissionSlotFile::STATE_ADMITTED, 0, time() - 11, $lateAdmissionId, 'tenant-a'));
+        $secondAdmissionId = (string)$slotFile->admit('tenant-a', $driveAdmissionTenantShares);
+        $this->addMainPoolChild(130);
+        $this->assertTrue($slotFile->bind($secondAdmissionId, 130, 'tenant-a', 0, $driveAdmissionTenantShares));
+        $this->addMainPoolChild(131);
+        $this->assertFalse($slotFile->bind($lateAdmissionId, 131, 'tenant-a', 0, $driveAdmissionTenantShares), 'tenant-a is at its burst');
+        $this->assertSame(1, $slotFile->readRecords()->countHeldByTenant()['tenant-a'] ?? 0);
     }
 
     public function testABindOfTheSamePidReleasesItsPredecessor(): void

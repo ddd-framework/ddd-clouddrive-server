@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive\Security\Gateway;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveTenantRequestSubscriber;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
@@ -87,7 +88,9 @@ class DriveGatewaySubscriber implements EventSubscriberInterface
         try {
             // multi-tenant: the tenant of the credential (DriveTenantRequestSubscriber resolved it before this listener)
             $tenantId = (string)($request->attributes->get(DriveTenantRequestSubscriber::ATTRIBUTE_TENANT_ID) ?? DriveAdmissionSlotFile::DEFAULT_TENANT_ID);
-            $isBound = $driveAdmissionSlotFile->bind($admissionId, (int)getmypid(), $tenantId, max(0, (int)$request->server->get('CONTENT_LENGTH', 0)));
+            $driveTenantContextService = DriveTenantContextService::instance();
+            $driveAdmissionTenantShares = $driveTenantContextService->isMultiTenantMode() ? DriveAdmissionTenantShares::fromRegistry($driveTenantContextService->getRegistry()) : null;
+            $isBound = $driveAdmissionSlotFile->bind($admissionId, (int)getmypid(), $tenantId, max(0, (int)$request->server->get('CONTENT_LENGTH', 0)), $driveAdmissionTenantShares);
         } catch (DriveAdmissionUnavailableException) {
             return static::buildRefusalResponse(Response::HTTP_SERVICE_UNAVAILABLE, self::REASON_GATEWAY_UNAVAILABLE, 'The admission of the service is not available.');
         }
