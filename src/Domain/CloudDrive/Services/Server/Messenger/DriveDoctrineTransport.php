@@ -104,6 +104,7 @@ class DriveDoctrineTransport extends DoctrineTransport
     {
         $driveTenantContextService = DriveTenantContextService::instance();
         if (!$driveTenantContextService->isMultiTenantMode()) {
+            $this->driveDoctrineConnection->bindToActiveScope();
             return $this->getFromActiveScope();
         }
         if ($driveTenantContextService->getActiveTenant() !== null) {
@@ -207,8 +208,10 @@ class DriveDoctrineTransport extends DoctrineTransport
         $driveTenantContextService = DriveTenantContextService::instance();
         if ($driveTenantContextService->isMultiTenantMode()) {
             $driveTenantContextService->requireActiveTenant();
-            $this->driveDoctrineConnection->bindToActiveScope();
         }
+        // single-tenant the active scope is the DEFAULT one: the same connection (a process that served tenants
+        // before, a test suite, never keeps a tenant's)
+        $this->driveDoctrineConnection->bindToActiveScope();
     }
 
     /**

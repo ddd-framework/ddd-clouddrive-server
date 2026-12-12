@@ -203,6 +203,8 @@ class TenantFileFixture
         $this->setAsideEnvironmentValues = [];
         $this->setAsideProcessEnvironmentValues = [];
         Config::resetSettingOverridesForTest();
+        // the suite's own settings stay (its scanner)
+        ServerTestEnvironment::overrideSettings();
         putenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME);
         unset($_ENV[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME], $_SERVER[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME]);
         DriveTenantRegistryLoader::forgetCurrentRegistry();
