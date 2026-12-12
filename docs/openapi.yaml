@@ -4188,7 +4188,7 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     Forbidden:
-      description: '403: no right (WRITE/MANAGE), SHARED write lock, SYSTEM_ONLY, READ_ONLY_CREDENTIAL, invalid token'
+      description: '403: no right (WRITE/MANAGE), SHARED write lock, SYSTEM_ONLY, READ_ONLY_CREDENTIAL, TRANSFER_CREDENTIAL (a TRANSFER credential outside the working-copy byte routes), invalid token'
       content:
         application/json:
           schema:
@@ -4211,11 +4211,16 @@ components:
             type: integer
           description: With OPERATION_IN_PROGRESS
     Unavailable:
-      description: '503: database or scanner unreachable'
+      description: '503: database or scanner unreachable; multi-tenant TENANT_UNAVAILABLE (the tenant''s breaker is open or its secrets do not match its entry yet), with Retry-After (docs/api.md 1.8)'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: With TENANT_UNAVAILABLE
   schemas:
     Error:
       type: object

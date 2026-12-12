@@ -42,7 +42,7 @@ prose here wins on any difference. Operation of the image: [`operations.md`](ope
 | Routes | every JSON route and every byte route `/drive-content/*`. A byte call without a valid credential answers 401 even with a valid token; a READ_ONLY credential reads bytes (E4, I19) and writes none (F3, F4, I16–I18 answer 403 `READ_ONLY_CREDENTIAL`) |
 | `TRANSFER` | the credential of a transfer proxy: reaches only the working-copy byte routes `/drive-content/workingCopies/*`; every other route answers 403 `TRANSFER_CREDENTIAL` (it lists nothing and mints no token) |
 | Missing or unknown | 401 |
-| Storage | a secret of the host; the service holds a SHA-256 hash per credential in its environment (`CLOUDDRIVE_SERVER_API_KEYS`, operations.md) |
+| Storage | a secret of the host; the service holds a SHA-256 hash per credential in its environment (`CLOUDDRIVE_SERVER_API_KEYS`, operations.md), in multi-tenant mode in the tenant file (1.8) |
 
 ### 1.3 Call context (`X-Drive-Context`)
 
@@ -94,7 +94,8 @@ takes both modes; in SYSTEM the space rights are not applied, the audience rules
 ### 1.5 Token kinds of the service
 
 All three are the service's HMAC-SHA256 over a JSON payload (`<base64url payload>.<base64url mac>`) with a key only the
-service holds (`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`). Every token names the **host it was issued to** (the credential's host
+service holds (`CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`; in multi-tenant mode a key per tenant and the claim `tn`, 1.8).
+Every token names the **host it was issued to** (the credential's host
 of the issuing call): it is valid only together with that host's credential on an internal byte route; with another
 host's credential it answers 403 `TOKEN_INVALID` like a forged one.
 

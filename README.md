@@ -32,7 +32,7 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 
 ## Requirements
 
-- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 4.0 (the `PLATFORM_*` env names, settings
+- PHP 8.3 with `ext-pdo_pgsql`, `ext-sodium`, Imagick; `mgamadeus/ddd` 4.1 (the `PLATFORM_*` env names, settings
   from config only), `mgamadeus/ddd-clouddrive` 1.0 (its entity classes)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
   superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported
@@ -81,8 +81,10 @@ Secret changes. 2.0.2 changes no table: the control store's trust check reads th
 application's connections as (a store on another server needs `controlStore.applicationCredentialsCannotReachControlServer`,
 else `CONTROL_STORE_TRUST_BOUNDARY_UNVERIFIED`), a job whose lease was taken over is fenced, and
 `app:drive:queue:discard-failed` keeps rows it cannot authenticate; switch the consumers together (a 2.0.1 consumer is
-not fenced). [docs/operations.md](docs/operations.md) ›
-Rollout / Upgrade, › Job queue.
+not fenced). 2.1.0 changes no table. 3.0.0 adds the partial index `drive_messenger_delivered` and switches the
+consumers **before** web and the maintenance loop (a 2.1.0 consumer refuses the new job `DriveIngestBlobMessage`; a
+kernel of your own routes it to `drive_ingest`); multi-tenant mode runs `app:drive:control-store:apply` first, then
+the apply with `--all-tenants`. [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue, › Tenants.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and

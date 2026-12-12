@@ -238,7 +238,8 @@ file shows is touched: a file's blob always has a version.
 | `PLATFORM_DB_DRIVE_CONTROL_HOST`, `_PORT`, `_DATABASE` | no | another server or database for the control store; default the direct host and database of `PLATFORM_DB_DEFAULT_*` |
 | `APP_DRIVE_QUEUE_CONSUMER_ID`, `APP_DRIVE_QUEUE_PHASE_FD`, `APP_DRIVE_QUEUE_SCRATCH_DIR` | never set by hand | set by `app:drive:queue:supervise` for its child (consumer id, phase pipe, scratch directory) |
 | `PLATFORM_STORAGE_CLOUDDRIVE_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}` | yes | the drive bucket; only this service holds its keys |
-| `CLOUDDRIVE_SERVER_API_KEYS` | yes | comma list `<hostId>:<NORMAL\|READ_ONLY>:<sha256 hex>` of the hosts' API keys (below; a host sends its key as `CLOUDDRIVE_SERVER_API_KEY`) |
+| `CLOUDDRIVE_SERVER_API_KEYS` | yes | comma list `<hostId>:<NORMAL\|READ_ONLY\|TRANSFER>:<sha256 hex>` of the hosts' API keys (below; a host sends its key as `CLOUDDRIVE_SERVER_API_KEY`; `TRANSFER` reaches only the working-copy byte routes, docs/api.md 1.2) |
+| `CLOUDDRIVE_SERVER_TENANTS_FILE` | no | path of the tenant file: set, the service runs multi-tenant (Tenants, below) and refuses `PLATFORM_DB_DEFAULT_*`, `CLOUDDRIVE_SERVER_API_KEYS`, `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` and `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`: the "yes" of those rows holds for single-tenant mode only |
 | `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` | yes | comma list `<hostId>:<kid>:<public key>` (below; a host signs with `CLOUDDRIVE_CONTEXT_PRIVATE_KEY`) |
 | `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` | yes | HMAC key of delivery, upload and working-copy tokens: at least 32 bytes, raw or base64 (32 random bytes base64 recommended); no fallback (missing = every token refused). A comma list during a rotation (below): the first entry signs, every entry verifies |
 | `APP_RELEASE` | no (`dev`) | the release every answer names in `X-App-Release`; the image sets it from its build argument `APP_RELEASE` |
@@ -937,7 +938,7 @@ From 2.0.0 the web pod reads no body byte of a call it has not admitted (`docker
 5. **Release:** the child's last shutdown function frees the slot once PHP has handed the last byte of the answer to
    nginx (a download larger than nginx's buffers, about 8 MiB, holds its slot while the reader is slow).
 
-**Slot file** (`/tmp/clouddrive-gateway/slots`, written fresh by the entrypoint before FPM starts, **after** the spool
+**Slot file** (`/tmp/clouddrive-gateway/slots`, records of 121 bytes from 3.0.0 (a tenant id of up to 40 characters), written fresh by the entrypoint before FPM starts, **after** the spool
 is emptied and checked: `admit.php --init <slot file> <slots> <spool>`; a spool that cannot be emptied stops the
 container's start, exit 1; records under `flock`): a missing, short or corrupt record counts as occupied until reconciled. Before every admission, records of
 admissions never bound within 10 s are freed, and a record whose pid is no live main-pool child is freed **after** every
@@ -1308,8 +1309,23 @@ SIGKILL 5 s later; the others keep their own deadlines meanwhile. For the other 
 
 The order of an upgrade in multi-tenant mode: `app:drive:control-store:apply` with the control store's role (the
 platform tables, the tenant tables included; the bootstrap the consumers' trust check needs), then
-`app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`, then the deployments (web, consumers, the
-maintenance loop per tenant, the prober).
+`app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`, then the deployments: the consumers first,
+then web, the maintenance loop (`app:drive:maintain --all-tenants`) and the prober (Rollout / Upgrade › 3.0.0: a newer
+web or maintenance may send a job an older consumer does not know).
+
+### Moving a single-tenant deployment in
+
+Its database and bucket become the tenant's (secret directory, fingerprints, `app:drive:schema:apply --tenant=<id>`
+as in Onboarding). Two things do not carry over by themselves:
+
+- **Open tokens:** set `legacyTokenKeysUntil` on the entry (at most 31 days ahead; tokens live minutes, a restore
+  grant `transfer.tokenLifetimeSeconds`) and keep the deployment's former `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`
+  secret in the platform's `token-signing-keys` (a comma list: the legacy keys are derived from its secrets the
+  single-tenant way, and only read, never used to sign). Only one entry may carry `legacyTokenKeysUntil`; with two or
+  more, none reads legacy tokens.
+- **Queued jobs:** the tenant's job rows are verified with its `queue/signingKey` derived per tenant, never with the
+  single-tenant queue key: drain the queues (consumers on the old configuration until every `drive_*` count is 0)
+  before the switch; a row left behind is refused into `drive_failed` (`DECODE_REFUSED`).
 
 ### Shares
 
@@ -1394,6 +1410,7 @@ generic text. The signature name and clamd's reply go to the platform log only.
 | `app:drive:queue:check-control-store` | the consumers' readiness probe: the control store with the pod's credentials (login, schema, trust boundary); `CONTROL_STORE_AVAILABLE` exit 0, else `<reasonCode>: <detail>` exit 1; no issues log (Job queue › Control store alerts) |
 | `app:drive:queue:discard-failed --id <id>… \| --all [--deleteUnverified] [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted; a row whose identity cannot be authenticated is kept (exit 1) unless `--deleteUnverified` (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
+| `app:drive:control-store:apply [--dryRun]`, `app:drive:tenants:probe`, `app:drive:tenants:fingerprint <id>`, `app:drive:tenants:breaker-reset <id>`, `app:drive:tenants:queue-unpause <id> <queue>` | multi-tenant platform commands (Tenants › Commands, Breaker and prober, Job queue); every tenant command takes `--tenant=<id>` or `--all-tenants [--parallel=<n>]` there |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
 | `app:drive:backfill-content-types` | one-off type detection of older blobs |
 

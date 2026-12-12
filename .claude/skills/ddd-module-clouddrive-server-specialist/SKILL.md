@@ -1,9 +1,9 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server: image, clamd, converter limits, signed job queue, control store role, queue supervisor, web gateway, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply first, workers, app:drive:maintain, reconcile, store-probe, feed:new-epoch, import-0.9, import-objects, probes, /metrics, PgBouncer, EdDSA contexts, operation keys, tokens, transfers, scanners, file origins, system folders, ZIP, node names, version trash, canEmptyTrash. Use when deploying, upgrading, lists 500 after a rollout, rotating a secret, adding a route or scanner, a 401 CONTEXT_*/CREDENTIAL_*, a 403 TOKEN_*, a 408, 411, 413, 415, 429 or 502 before the body, a 409 NODE_LOCKED_BY_TRANSFER or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, NAME_UNSAFE_CHARACTERS, a 404 CONTENT_OBJECT_MISSING, rows in drive_failed, a consumer killed, consumers fetch nothing (CONTROL_STORE_*), or serving several hosts (multi-tenant tenant file, a 503 TENANT_UNAVAILABLE)."
+description: "Installs, runs, extends mgamadeus/ddd-clouddrive-server, single- or multi-tenant: image, clamd, converter, signed job queue, control store role, queue supervisor, web gateway, CLOUDDRIVE_SERVER_* env, excludedTables, app:drive:schema:apply first, workers, app:drive:maintain, reconcile, store-probe, import-0.9, import-objects, probes, /metrics, pooler, EdDSA contexts, tokens, transfers, scanners, system folders, ZIP, version trash. Use when deploying, upgrading, lists 500 after a rollout, rotating a secret, adding a route or scanner, a 401 CONTEXT_*/CREDENTIAL_*, a 403 TOKEN_*, a 408/411/413/415/429/502 before the body, a 409 NODE_LOCKED_BY_TRANSFER or CURSOR_FROM_OTHER_EPOCH, a 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, NAME_UNSAFE_CHARACTERS, a 404 CONTENT_OBJECT_MISSING, rows in drive_failed, a consumer killed, consumers fetch nothing (CONTROL_STORE_*), or serving several hosts (tenant file, onboarding a tenant, breaker reset, queue quarantine/unpause, 503 TENANT_UNAVAILABLE, 403 TRANSFER_CREDENTIAL)."
 metadata:
   author: mgamadeus
-  version: 2.1.0
+  version: 3.0.0
   framework: mgamadeus/ddd-clouddrive-server >= 0.1.0
 ---
 
@@ -12,7 +12,7 @@ metadata:
 The drive as its own HTTP service: metadata in its own PostgreSQL database, bytes in its own S3-compatible bucket,
 malware scan, Office renditions, SVG sanitising, ingest and maintenance. Hosts reach it through the client
 `mgamadeus/ddd-clouddrive` (skill `ddd-module-clouddrive-specialist`; hosts on 0.15.0 or later from service 0.5.0,
-this package requires 0.11.3 for the shared classes). `docs/api.md` is the API (routes, access,
+this package requires client 1.0 for the shared classes and Core 4.1). `docs/api.md` is the API (routes, access,
 tokens, data shapes, semantics; twin `docs/openapi.yaml`), `docs/operations.md` the operations sheet, `AGENTS.md` the
 code rules, [references/code-map.md](references/code-map.md) the classes.
 
@@ -31,7 +31,9 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
    (pooled and direct host), `PLATFORM_STORAGE_CLOUDDRIVE_*`, `CLOUDDRIVE_SERVER_API_KEYS` (SHA-256 hashes),
    `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` (Ed25519 public keys), `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`,
    `CLOUDDRIVE_SERVER_CLAMD_URL` (`ClamdDriveMalwareScannerService::ADDRESS_ENV_NAME`),
-   `CLOUDDRIVE_SERVER_TRUSTED_PROXIES`. Settings (store driver and prefix, scanner, async ingest and transfer, ZIP
+   `CLOUDDRIVE_SERVER_TRUSTED_PROXIES`; credentials of kind `TRANSFER` reach only the working-copy byte routes
+   (403 `TRANSFER_CREDENTIAL` elsewhere). Several hosts on one deployment: multi-tenant mode below (the tenant file
+   replaces the database, key and token variables). Settings (store driver and prefix, scanner, async ingest and transfer, ZIP
    download limits `archives.maxFiles` / `maxTotalBytes`, default 5000 files / 10 GiB) are config only, never env. Formats: operations sheet › Keys and credentials.
    Names of 1.0.0; no name from before is read beside them (`renames.json`, kind `envVar`; Core's renames of the
    `PLATFORM_*` names in Core's map). The stages `test` / `test-async-ingest` of `app/config/app/@stages/` are the
@@ -52,8 +54,8 @@ nginx + php-fpm on 8080, LibreOffice and fonts. One image for every role (`php-f
 8. Host configuration files (`settings.php`, `spaceKinds.php`, `typePolicies.php`) are mounted read-only into
    `app/config/app/CloudDrive/Server/`; a mounted file replaces the package file of the same name whole.
 
-**As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client 0.11.3 and Core
-3.58.0). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
+**As a module in a kernel of your own.** `composer require mgamadeus/ddd-clouddrive-server` (pulls the client 1.0 and Core
+4.1). Extend `CloudDriveServerKernel` or copy what it does: register `CloudDriveModule` and `CloudDriveServerModule`,
 import the package's `config/services.yaml` (client class → server class map; without it `newInstance()` builds the
 client class). Copy from `app/config/`: `app/Base/Repo/database.php` (the whole `excludedTables` list: a module cannot
 bring it), `app/Common/Workers.php` (`definitionFile`), the Messenger transports (`drive-doctrine://`, `use_notify`
@@ -120,7 +122,16 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
   a supervisor kill on the tenant's database (FETCH, ACK; never the platform's time on the control store,
   `DriveQueuePhaseReport::$isPlatformTime`, the line's `DriveQueuePhaseReport::PLATFORM_TIME_MARK`, `DriveQueueControlEvent::$isPlatformTime`) counts once per admission
   (`tenant_admission_ends`) for the breaker. `DriveTenantBreakerService` + `app:drive:tenants:probe` (one per
-  deployment). Upgrade: `app:drive:control-store:apply`, then `app:drive:schema:apply --all-tenants`.
+  deployment). Quarantine: 3 job deaths of a tenant on a queue within 3 × (handle deadline + 120 s) + 10 min pause it
+  there for 30 min (`drive_queue_paused`), `app:drive:tenants:queue-unpause <id> <queue>` lifts it; breaker: 3
+  failures in 60 s, 503 `TENANT_UNAVAILABLE`, probe backoff 30 s to 30 min, `app:drive:tenants:breaker-reset <id>`
+  after the fix. Rollout: `app:drive:control-store:apply`, then `app:drive:schema:apply --all-tenants`, then the
+  consumers before web and the maintenance (a 2.1.0 consumer refuses `DriveIngestBlobMessage`; a kernel of your own
+  routes it to `drive_ingest`).
+- **Onboarding:** database and role (shared cluster: operations › PostgreSQL between tenant databases), bucket,
+  secret directory, `app:drive:tenants:fingerprint <id>`, the entry, `app:drive:schema:apply --tenant=<id>`, only then
+  the host's credential. A single-tenant deployment moved in: `legacyTokenKeysUntil` with its old token secret in the
+  platform's `token-signing-keys`, queues drained first (operations › Tenants › Moving a single-tenant deployment in).
 - **Scans** only in ingest consumers (`DriveMalwareScannersService::isIngestConsumerProcess()`; K11 / D3 queue
   `DriveIngestBlobMessage` / the ingest, answer `PENDING`); verdicts are outcome only, the scanner's words go to the
   platform log. Office renditions and text merges are off.
@@ -131,9 +142,9 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
 
 ## Relationship to the client
 
-The client `mgamadeus/ddd-clouddrive` 0.11 holds the entity classes and every host-side part (service client, call
+The client `mgamadeus/ddd-clouddrive` (1.0) holds the entity classes and every host-side part (service client, call
 context provider, outbox, feed consumer, mirror tables of connected drives, screens, agent part). This package requires
-0.11.3 or later: the client entity's validation is the service's, and only from 0.10.1 it checks `importSourceName` /
+client 1.0 (from 0.11.3 on): the client entity's validation is the service's, and only from 0.10.1 it checks `importSourceName` /
 `importProvider` by their form (`DriveFileVersion::IMPORT_NAME_PATTERN`), so a write naming any host file source or
 connection provider passes; from 0.11.3 `DriveFileVersion` carries `trashedAt` / `trashedByPrincipalKey` (the version
 trash). This package derives
@@ -174,7 +185,8 @@ the host's credential (401 without it, even with a valid token; READ_ONLY reads 
 no context. Delivery tokens in `?token=` (60 s, then 403 `TOKEN_EXPIRED`; the host gets a fresh one per request),
 upload and working-copy tokens in `X-Drive-Token`; every token is bound to the issuing host; HMAC with
 `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` (no fallback). Callers: the host's PHP (`stream` mode, uploads), the host's nginx
-(`x-accel` mode) and the sandbox transfer proxy (both set the credential).
+(`x-accel` mode) and the sandbox transfer proxy (both set the credential). Multi-tenant: a key per tenant from the
+platform's `token-signing-keys`, claim `tn` (`docs/api.md` 1.8).
 
 ## Extending
 
@@ -250,4 +262,9 @@ upload and working-copy tokens in `X-Drive-Token`; every token is bound to the i
 | a picture's node has `imageWidth` / `aiImageKind` null | written before the service measured pictures (no backfill; a new version or a copy into another space is measured), not a raster picture, a header the decoder refuses, no AI mark in its XMP, or (`aiImageKind`) larger than 25 MB |
 | PENDING blobs without a version pile up, days old, with their bytes still counted in the space's quota | completed uploads or copies whose write answered a conflict or broke off (F5, F7, G6, K15, transfers; K11 of an EXTERNAL space): a service below 0.5.2 never swept them. From 0.5.2 `app:drive:maintain` removes them after `unfinishedUploadExpiryHours` without activity (`--dryRun` lists them); a client sending F5 or K11 for such a blob later gets 404 or 409 `BLOB_PURGED` and reserves again |
 | C8, C10, F5, F7, I10 or C17 answer 400 `NAME_UNSAFE_CHARACTERS`, or a G6 item is skipped with it | the new name holds a control, text-direction or invisible character (the message shows it as `<U+202E>`); a stored name with one still works, only a new or changed name (a copy's too) is refused: rename it to a clean name (`docs/api.md` 4.14) |
+| 503 `TENANT_UNAVAILABLE` (multi-tenant) | the tenant's breaker is open (its database or bucket failed 3 times in 60 s; `drive_tenant_breaker_open`), or its secrets do not match its entry yet: fix the cause, the prober closes it at its next half-open probe, or `app:drive:tenants:breaker-reset <id>` at once (operations › Tenants › Breaker and prober) |
+| a tenant's jobs on one queue stop, `drive_queue_paused` 1 (multi-tenant) | quarantine after 3 job deaths: 30 min, or `app:drive:tenants:queue-unpause <id> <queue>` once the cause is fixed |
+| a tenant answers 401 although its credential is in the tenant file | the entry was skipped (`drive_tenants_skipped`, the log names the reason: `SHARED_RESOURCE`, `SETTING_NOT_ALLOWED`, `RESERVED_EXCEEDS_CONSUMERS`, …) or is disabled (`enabled: false`); a process that still sees a single-tenant variable enters no tenant at all (operations › Tenants › Start checks) |
+| 403 `TRANSFER_CREDENTIAL` | a credential of kind `TRANSFER` called a route other than `/drive-content/workingCopies/*` |
+| `DriveIngestBlobMessage` rows in `drive_failed` after the update to 3.0.0 | a 2.1.0 consumer met the new job: web or the maintenance ran 3.0.0 before the consumers; the maintenance sends the blob's ingest again after `ingestLostMessageHours` |
 | `app:workers:check` reports `DEFINITION_FILE_MISSING` | an own kernel without `app/Common/Workers.php` `definitionFile` |

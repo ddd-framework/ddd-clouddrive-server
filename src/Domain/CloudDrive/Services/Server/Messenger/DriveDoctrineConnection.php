@@ -62,8 +62,9 @@ class DriveDoctrineConnection extends Connection
      * @throws Throwable
      */
     /**
-     * Multi-tenant: the connection of the active tenant's database (Core's active scope); a transport created before
-     * any tenant was entered holds no usable connection until then (fail closed).
+     * The connection of the active database scope (multi-tenant: the active tenant's database), bound before every
+     * send, fetch and ack in both modes; a transport created before any tenant was entered holds no usable connection
+     * until then (fail closed).
      */
     public function bindToActiveScope(): void
     {
