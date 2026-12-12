@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveUploadObject;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
@@ -39,6 +40,7 @@ use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\ObjectStorage\ObjectStorage;
+use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageUploadedPart;
 use DDD\Infrastructure\ObjectStorage\StreamingObjectStorage;
 use DDD\Infrastructure\Services\DDDService;
@@ -63,6 +65,11 @@ use Throwable;
  */
 class DriveBlobsService extends EntitiesService
 {
+    /** Multi-tenant: the store of the tenant generation {@see $tenantObjectStorageKey} (`<tenant>@<generation>`) */
+    protected ?ObjectStorage $tenantObjectStorage = null;
+
+    protected ?string $tenantObjectStorageKey = null;
+
     /** A working copy's runner (presigned, server side) sends uploads from this size in parts */
     public const int RUNNER_MULTIPART_THRESHOLD_BYTES = 64 * 1024 * 1024;
 
@@ -177,14 +184,14 @@ class DriveBlobsService extends EntitiesService
         $driveBlob->sha256 = $driveUploadRequest->sha256;
         $driveBlob->idempotencyKey = $driveUploadRequest->idempotencyKey;
         $driveBlob->storageKey = 'pending/' . bin2hex(random_bytes(16));
-        $driveBlob->expiresAt = DateTime::fromTimestamp(time() + 3600 * (int)Config::get('CloudDrive.Server.settings.unfinishedUploadExpiryHours'));
+        $driveBlob->expiresAt = DateTime::fromTimestamp(time() + 3600 * (int)DriveServerSettings::get('settings.unfinishedUploadExpiryHours'));
         try {
             /** @var DriveBlob $driveBlob */
             $driveBlob = $driveBlob->update();
             $driveBlob->storageKey = static::buildStorageKey((int)$driveSpace->id, (int)$driveBlob->id);
             // a client sends parts above singlePartMaxBytes; the runner keeps its presigned threshold (protocol unchanged)
             $multipartAboveBytes = $withPresignedRequests
-                ? (int)(Config::get('CloudDrive.Server.settings.multipartThresholdBytes') ?: self::RUNNER_MULTIPART_THRESHOLD_BYTES) - 1
+                ? (int)(DriveServerSettings::get('settings.multipartThresholdBytes') ?: self::RUNNER_MULTIPART_THRESHOLD_BYTES) - 1
                 : DriveTransferSettings::fromConfig()->singlePartMaxBytes;
             if ($sizeBytes > $multipartAboveBytes) {
                 $driveBlob->multipartUploadId = $this->getObjectStorage()->createMultipartUpload($driveBlob->storageKey, $driveBlob->contentType);
@@ -218,7 +225,7 @@ class DriveBlobsService extends EntitiesService
             // a staged blob is uploaded through the working copy's routes (I16-I18); here only its facts
             return $driveUploadReservation;
         }
-        $lifetimeSeconds = max(60, (int)(Config::get('CloudDrive.Server.settings.uploadUrlLifetimeSeconds') ?: 3600));
+        $lifetimeSeconds = max(60, (int)(DriveServerSettings::get('settings.uploadUrlLifetimeSeconds') ?: 3600));
         $partCount = 0;
         if ($driveBlob->multipartUploadId !== null) {
             $partSizeBytes = $this->findPartSizeBytes((int)$driveBlob->sizeBytes);
@@ -375,7 +382,7 @@ class DriveBlobsService extends EntitiesService
             $driveBlob->updatePartialIgnoringRights('state', 'stateReason', 'stateReasonCode');
             return $driveBlob;
         }
-        $temporaryFilePath = tempnam(sys_get_temp_dir(), 'drive-ingest-');
+        $temporaryFilePath = DriveTenantContextService::instance()->createTemporaryFile('drive-ingest-');
         try {
             if (!$this->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $temporaryFilePath)) {
                 $this->markFailedWithCode($driveBlob, 'the object is missing in the store', DriveBlob::STATE_REASON_CODE_STORE_OBJECT_MISSING);
@@ -545,7 +552,7 @@ class DriveBlobsService extends EntitiesService
         if (RasterImageDecoder::detectMimeType($headBytes) === null) {
             return;
         }
-        $pictureFilePath = tempnam(sys_get_temp_dir(), 'drive-picture-');
+        $pictureFilePath = DriveTenantContextService::instance()->createTemporaryFile('drive-picture-');
         try {
             if ($storedBytes <= static::PICTURE_AI_MARK_MAX_BYTES) {
                 if (!$this->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $pictureFilePath)) {
@@ -625,7 +632,7 @@ class DriveBlobsService extends EntitiesService
      */
     protected function findContentTypeAndRefusalOfHead(string $headBytes, ?string $announcedContentType, ?DriveTypePolicy $driveTypePolicy, ?string $fileName): DriveHeadTypeCheck
     {
-        $headFilePath = tempnam(sys_get_temp_dir(), 'drive-ingest-head-');
+        $headFilePath = DriveTenantContextService::instance()->createTemporaryFile('drive-ingest-head-');
         try {
             file_put_contents($headFilePath, $headBytes);
             $contentType = static::detectContentTypeOfFile($headFilePath, $announcedContentType, $fileName);
@@ -706,7 +713,7 @@ class DriveBlobsService extends EntitiesService
     public function findLocalScratchBytes(): ?int
     {
         $limits = [];
-        $configuredScratch = Config::get('CloudDrive.Server.settings.ingest.localScratchBytes');
+        $configuredScratch = DriveServerSettings::get('settings.ingest.localScratchBytes');
         if (is_int($configuredScratch)) {
             $limits[] = $configuredScratch;
         } elseif (is_string($configuredScratch) && trim($configuredScratch) !== '') {
@@ -715,7 +722,7 @@ class DriveBlobsService extends EntitiesService
                 $limits[] = $configuredScratchBytes;
             }
         }
-        $freeBytes = @disk_free_space(sys_get_temp_dir());
+        $freeBytes = @disk_free_space(DriveTenantContextService::instance()->getTemporaryDirectory());
         if ($freeBytes !== false) {
             $limits[] = (int)$freeBytes;
         }
@@ -1191,7 +1198,7 @@ class DriveBlobsService extends EntitiesService
     /** `CloudDrive.Server.settings.ingestLostMessageHours`: after this long an unhandled ingest message counts as lost (default 6) */
     public static function findIngestLostMessageHours(): int
     {
-        return max(1, (int)(Config::get('CloudDrive.Server.settings.ingestLostMessageHours') ?? 6));
+        return max(1, (int)(DriveServerSettings::get('settings.ingestLostMessageHours') ?? 6));
     }
 
     /**
@@ -1803,7 +1810,7 @@ class DriveBlobsService extends EntitiesService
     /** Hours an unfinished upload is kept (`unfinishedUploadExpiryHours`, 24); also the age of a sweepable attempt */
     public function getUnfinishedUploadExpiryHours(): int
     {
-        return max(1, (int)(Config::get('CloudDrive.Server.settings.unfinishedUploadExpiryHours') ?: 24));
+        return max(1, (int)(DriveServerSettings::get('settings.unfinishedUploadExpiryHours') ?: 24));
     }
 
     /** The part size: the configured one, raised so that no upload needs more than 10,000 parts */
@@ -1816,22 +1823,76 @@ class DriveBlobsService extends EntitiesService
     /** The name of the object store of the file bytes (`CloudDrive.Server.settings.objectStorageName`, default `clouddrive`) */
     public function getObjectStorageName(): string
     {
-        return (string)(Config::get('CloudDrive.Server.settings.objectStorageName') ?: self::DEFAULT_OBJECT_STORAGE_NAME);
+        return (string)(DriveServerSettings::get('settings.objectStorageName') ?: self::DEFAULT_OBJECT_STORAGE_NAME);
     }
 
     /**
+     * The store of the file bytes. Single-tenant: the named store of `Common.ObjectStorage` (`PLATFORM_STORAGE_<NAME>_*`).
+     * Multi-tenant: the active tenant's own bucket, built from its verified secret files (`storage/…`) with the named
+     * store's committed options (timeouts, retries, HTTP version), once per tenant generation; no other tenant's
+     * store is ever answered (I3).
+     *
      * @throws InternalErrorException
      */
     public function getObjectStorage(): ObjectStorage
     {
-        $storeName = $this->getObjectStorageName();
         /** @var ObjectStorageService $objectStorageService */
         $objectStorageService = DDDService::instance()->getService(ObjectStorageService::class);
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if ($driveTenantContextService->isMultiTenantMode()) {
+            $driveTenant = $driveTenantContextService->requireActiveTenant();
+            $tenantStoreKey = $driveTenant->id . '@' . $driveTenant->generation;
+            if ($this->tenantObjectStorage === null || $this->tenantObjectStorageKey !== $tenantStoreKey) {
+                $this->tenantObjectStorage = null;
+                $objectStorage = $objectStorageService->createObjectStorageFromSettings($this->getObjectStorageSettings());
+                if (!$objectStorage instanceof ObjectStorage) {
+                    throw new InternalErrorException('The store driver of the drive implements only BasicObjectStorage.');
+                }
+                $this->tenantObjectStorage = $objectStorage;
+                $this->tenantObjectStorageKey = $tenantStoreKey;
+            }
+            return $this->tenantObjectStorage;
+        }
+        $storeName = $this->getObjectStorageName();
         $objectStorage = $objectStorageService->getObjectStorage($storeName);
         if ($objectStorage === null) {
             throw new InternalErrorException(sprintf('The cloud drive needs the object store "%s" (Common.ObjectStorage, PLATFORM_STORAGE_%s_*).', $storeName, strtoupper($storeName)));
         }
         return $objectStorage;
+    }
+
+    /**
+     * The settings of the store of the file bytes: single-tenant those of the named store; multi-tenant the active
+     * tenant's bucket and keys (its secret files) with the named store's committed options.
+     *
+     * @throws InternalErrorException
+     */
+    public function getObjectStorageSettings(): ObjectStorageSettings
+    {
+        /** @var ObjectStorageService $objectStorageService */
+        $objectStorageService = DDDService::instance()->getService(ObjectStorageService::class);
+        $platformSettings = $objectStorageService->getObjectStorageSettings($this->getObjectStorageName());
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if (!$driveTenantContextService->isMultiTenantMode()) {
+            return $platformSettings;
+        }
+        $driveTenant = $driveTenantContextService->requireActiveTenant();
+        return new ObjectStorageSettings(
+            name: $platformSettings->name . '-' . $driveTenant->id,
+            driver: ObjectStorageSettings::DRIVER_S3,
+            endpoint: $driveTenantContextService->findTenantSecretValue('storage/url'),
+            region: $driveTenantContextService->findTenantSecretValue('storage/region') ?: ObjectStorageSettings::DEFAULT_REGION,
+            bucket: $driveTenantContextService->findTenantSecretValue('storage/bucket'),
+            accessKey: $driveTenantContextService->findTenantSecretValue('storage/accessKeyId'),
+            secretKey: $driveTenantContextService->findTenantSecretValue('storage/secretAccessKey'),
+            pathStyle: in_array(strtolower((string)$driveTenantContextService->findTenantSecretValue('storage/pathStyle')), ['1', 'true', 'yes'], true),
+            prefix: '',
+            timeoutSeconds: $platformSettings->timeoutSeconds,
+            maxDurationSeconds: $platformSettings->maxDurationSeconds,
+            maxRetries: $platformSettings->maxRetries,
+            httpVersion: $platformSettings->httpVersion,
+            conditionalWrites: $platformSettings->conditionalWrites,
+        );
     }
 
     /** Points every version of the duplicate blob at the released one */

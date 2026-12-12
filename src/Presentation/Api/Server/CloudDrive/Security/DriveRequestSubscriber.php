@@ -21,6 +21,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceForbiddenException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnavailableException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantCredentialMatch;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeGetResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\DriveServerResponses;
@@ -69,6 +70,9 @@ class DriveRequestSubscriber implements EventSubscriberInterface
     public const string ATTRIBUTE_PREVIOUS_CLAIMS = '_drive_previous_claims';
 
     public const string ATTRIBUTE_RETRY_AFTER = '_drive_retry_after';
+
+    /** Request attribute: the request ends 503 TENANT_UNAVAILABLE (answered with a Retry-After) */
+    public const string ATTRIBUTE_TENANT_UNAVAILABLE = '_drive_tenant_unavailable';
 
     /** The only paths a TRANSFER credential reaches (the transfer proxy's working-copy bytes) */
     public const string TRANSFER_CREDENTIAL_PATH_PREFIX = '/drive-content/workingCopies/';
@@ -220,6 +224,9 @@ class DriveRequestSubscriber implements EventSubscriberInterface
         if ($request->attributes->get(self::ATTRIBUTE_RETRY_AFTER)) {
             $event->getResponse()->headers->set('Retry-After', '1');
         }
+        if ($request->attributes->get(self::ATTRIBUTE_TENANT_UNAVAILABLE)) {
+            $event->getResponse()->headers->set('Retry-After', (string)DriveTenantUnavailableException::RETRY_AFTER_SECONDS);
+        }
         $driveRunningOperation = $request->attributes->get(self::ATTRIBUTE_OPERATION);
         if (!$driveRunningOperation instanceof DriveRunningOperation) {
             return;
@@ -282,6 +289,9 @@ class DriveRequestSubscriber implements EventSubscriberInterface
             $this->rollBackAndRelease($driveRunningOperation);
         }
         $throwable = $event->getThrowable();
+        if ($throwable instanceof DriveTenantUnavailableException) {
+            $request->attributes->set(self::ATTRIBUTE_TENANT_UNAVAILABLE, true);
+        }
         // an unknown route or a method the route does not take, on any path of the service (its API, its byte routes,
         // `/healthz`, `/metrics`, anything else): JSON in the error format of docs/api.md, never the HTML error page of
         // the framework
@@ -298,6 +308,14 @@ class DriveRequestSubscriber implements EventSubscriberInterface
             return;
         }
         if ($throwable instanceof ConnectionException || ($throwable instanceof DriverException && $throwable->getPrevious() instanceof \PDOException && str_contains($throwable->getMessage(), 'SQLSTATE[08'))) {
+            $driveTenantContextService = DriveTenantContextService::instance();
+            if ($driveTenantContextService->isMultiTenantMode()) {
+                // multi-tenant: the tenant's own database; its breaker counts it, the caller learns nothing else
+                $driveTenantContextService->recordFailureOfActiveTenant();
+                $request->attributes->set(self::ATTRIBUTE_TENANT_UNAVAILABLE, true);
+                $event->setThrowable(DriveTenantUnavailableException::forCaller());
+                return;
+            }
             $event->setThrowable(new DriveServiceUnavailableException('The database of the drive service is not reachable.', 503, $throwable));
         }
     }

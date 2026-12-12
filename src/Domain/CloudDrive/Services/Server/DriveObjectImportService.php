@@ -320,6 +320,11 @@ class DriveObjectImportService extends Service
         if (strtolower($sourceStoreName) === strtolower($driveBlobsService->getObjectStorageName())) {
             throw new InternalErrorException(sprintf('The source store "%s" is the drive\'s own store: name the store of the old bucket.', $sourceStoreName));
         }
+        $activeTenant = DriveTenantContextService::instance()->getActiveTenantIfMultiTenant();
+        if ($activeTenant !== null && !in_array($sourceStoreName, $activeTenant->sourceStores, true)) {
+            // multi-tenant: only a store the tenant's entry lists as its own source (sourceStores)
+            throw new InternalErrorException(sprintf('The source store "%s" is not a source store of this tenant (sourceStores).', $sourceStoreName));
+        }
         /** @var ObjectStorageService $objectStorageService */
         $objectStorageService = DDDService::instance()->getService(ObjectStorageService::class);
         $sourceObjectStorage = $objectStorageService->getObjectStorage($sourceStoreName);
@@ -327,7 +332,7 @@ class DriveObjectImportService extends Service
             throw new InternalErrorException((string)($objectStorageService->getObjectStorageNotConfiguredReason($sourceStoreName) ?? sprintf('The source store "%s" is not configured.', $sourceStoreName)));
         }
         $sourceSettings = $objectStorageService->getObjectStorageSettings($sourceStoreName);
-        $targetSettings = $objectStorageService->getObjectStorageSettings($driveBlobsService->getObjectStorageName());
+        $targetSettings = $driveBlobsService->getObjectStorageSettings();
         if ($sourceSettings->driver === $targetSettings->driver
             && $sourceSettings->endpoint === $targetSettings->endpoint
             && $sourceSettings->bucket === $targetSettings->bucket
@@ -340,7 +345,7 @@ class DriveObjectImportService extends Service
 
     protected function createTemporaryFilePath(): string
     {
-        $temporaryFilePath = tempnam(sys_get_temp_dir(), 'drive-import-');
+        $temporaryFilePath = DriveTenantContextService::instance()->createTemporaryFile('drive-import-');
         if ($temporaryFilePath === false) {
             throw new InternalErrorException('No temporary file for the object copy.');
         }

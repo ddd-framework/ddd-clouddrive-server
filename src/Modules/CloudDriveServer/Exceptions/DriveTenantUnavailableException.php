@@ -13,6 +13,9 @@ class DriveTenantUnavailableException extends DriveServiceUnavailableException
 {
     public ?string $reasonCode = DriveReasonCodes::TENANT_UNAVAILABLE;
 
+    /** The `Retry-After` of the answer: about one probe interval of the breaker */
+    public const int RETRY_AFTER_SECONDS = 10;
+
     public static function forCaller(): static
     {
         return new static('The drive service cannot serve this deployment right now; retry later.');

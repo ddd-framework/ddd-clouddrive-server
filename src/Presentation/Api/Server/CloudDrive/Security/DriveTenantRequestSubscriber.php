@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive\Security;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
@@ -78,7 +80,14 @@ class DriveTenantRequestSubscriber implements EventSubscriberInterface
         if (!$driveTenantContextService->isTenantServable($driveTenant)) {
             throw DriveTenantUnavailableException::forCaller();
         }
-        $driveTenantContextService->enterTenant($driveTenant);
+        try {
+            $driveTenantContextService->enterTenant($driveTenant);
+        } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
+            /** @var DriveTenantBreakerService $driveTenantBreakerService */
+            $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+            $driveTenantBreakerService->recordFailure($driveTenant);
+            throw $driveTenantUnavailableException;
+        }
     }
 
     public function onTerminateLeaveTenant(TerminateEvent $terminateEvent): void

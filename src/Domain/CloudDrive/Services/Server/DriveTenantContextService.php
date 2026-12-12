@@ -250,7 +250,20 @@ class DriveTenantContextService extends Service
      */
     public function isTenantServable(DriveTenant $driveTenant): bool
     {
-        return true;
+        /** @var DriveTenantBreakerService $driveTenantBreakerService */
+        $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+        return !$driveTenantBreakerService->isOpen($driveTenant);
+    }
+
+    /** A failure of the active tenant's own resources (its database, its secrets, its store): counted by its breaker */
+    public function recordFailureOfActiveTenant(): void
+    {
+        if ($this->activeTenant === null) {
+            return;
+        }
+        /** @var DriveTenantBreakerService $driveTenantBreakerService */
+        $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+        $driveTenantBreakerService->recordFailure($this->activeTenant);
     }
 
     /**

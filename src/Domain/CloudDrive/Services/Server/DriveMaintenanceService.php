@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEventPayload;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
@@ -197,7 +198,7 @@ class DriveMaintenanceService extends Service
     {
         /** @var DriveTransfersService $driveTransfersService */
         $driveTransfersService = DDDService::instance()->getService(DriveTransfersService::class);
-        $warningMinutes = (int)(Config::get('CloudDrive.Server.settings.preparedTransferWarningMinutes') ?? 60);
+        $warningMinutes = (int)(DriveServerSettings::get('settings.preparedTransferWarningMinutes') ?? 60);
         $resultLines = [];
         foreach ($driveTransfersService->findTransfersPreparedLongerThan($warningMinutes)->getElements() as $driveTransfer) {
             $resultLines[] = sprintf('transfer %d: PREPARED for more than %d minutes, its source nodes stay locked until the host finalizes it', (int)$driveTransfer->id, $warningMinutes);
@@ -220,7 +221,7 @@ class DriveMaintenanceService extends Service
     /** The configured retention of access events in days; null = unlimited */
     public function getAccessEventRetentionDays(): ?int
     {
-        return static::resolveAccessEventRetentionDays(Config::get('CloudDrive.Server.settings.accessEventRetentionDays'));
+        return static::resolveAccessEventRetentionDays(DriveServerSettings::get('settings.accessEventRetentionDays'));
     }
 
     /**
@@ -702,7 +703,7 @@ class DriveMaintenanceService extends Service
      */
     public function reingestStaleVersions(bool $isDryRun): array
     {
-        $staleMinutes = max(1, (int)(Config::get('CloudDrive.Server.settings.staleIngestMinutes') ?? 15));
+        $staleMinutes = max(1, (int)(DriveServerSettings::get('settings.staleIngestMinutes') ?? 15));
         $repoClass = new DBDriveFileVersions();
         $queryBuilder = $repoClass::createQueryBuilder(true);
         $alias = $repoClass::getBaseModelAlias();
@@ -738,7 +739,7 @@ class DriveMaintenanceService extends Service
      */
     public function dispatchIngestOfVersions(DriveFileVersions $driveFileVersions, string $reason, bool $isDryRun): array
     {
-        $lockSeconds = 60 * max(1, (int)(Config::get('CloudDrive.Server.settings.ingestDispatchLockMinutes') ?? 60));
+        $lockSeconds = 60 * max(1, (int)(DriveServerSettings::get('settings.ingestDispatchLockMinutes') ?? 60));
         $resultLines = [];
         $dispatchedCount = 0;
         $alreadyQueuedCount = 0;
@@ -839,6 +840,10 @@ class DriveMaintenanceService extends Service
     public static function buildScopeKeyPart(): string
     {
         $activeScopeCacheKeyPrefix = EntityManagerFactory::getActiveScopeCacheKeyPrefix();
+        if ($activeScopeCacheKeyPrefix === '' && DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // multi-tenant: a key without a tenant would be shared by every tenant (fail closed, I5)
+            DriveTenantContextService::instance()->requireActiveTenant();
+        }
         return $activeScopeCacheKeyPrefix === '' ? '' : substr(sha1($activeScopeCacheKeyPrefix), 0, 16) . '_';
     }
 

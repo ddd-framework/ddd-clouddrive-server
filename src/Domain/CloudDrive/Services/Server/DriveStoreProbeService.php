@@ -51,7 +51,7 @@ class DriveStoreProbeService extends Service
         $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
         /** @var ObjectStorageService $objectStorageService */
         $objectStorageService = DDDService::instance()->getService(ObjectStorageService::class);
-        $objectStorageSettings = $objectStorageService->getObjectStorageSettings($driveBlobsService->getObjectStorageName());
+        $objectStorageSettings = $driveBlobsService->getObjectStorageSettings();
         $s3Client = $objectStorageSettings->driver === ObjectStorageSettings::DRIVER_S3 ? static::createS3Client($objectStorageSettings) : null;
         return $this->probeStore($driveBlobsService->getObjectStorage(), $s3Client, $objectStorageSettings);
     }
