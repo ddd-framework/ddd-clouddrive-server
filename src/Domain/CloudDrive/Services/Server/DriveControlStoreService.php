@@ -2067,8 +2067,9 @@ class DriveControlStoreService extends Service
 
     /**
      * Multi-tenant: admits this consumer to fetch from one tenant's `$queueName`, atomically for every consumer of the
-     * queue (one transaction under the queue's advisory lock): fetch admissions whose deadline passed are removed and
-     * answered as stalled (their tenants go to the back; the caller opens their breakers); then the tenant is chosen
+     * queue (one transaction under the queue's advisory lock): fetch admissions whose deadline passed are moved to
+     * `tenant_admission_ends`, charged to nobody here (a kill event or the consumer's close counts a stall once,
+     * {@see endTenantAdmission()}); their tenants go to the back; then the tenant is chosen
      * from the states as they are now — running jobs and fetches in progress, open breakers, quarantined queues (at
      * least {@see QUEUE_QUARANTINE_DEATHS} job deaths within the queue's window paused it, {@see recordTenantQueueDeath()}), the live consumers by
      * their heartbeats — and its admission is written before the lock is released, so the next consumer counts it.

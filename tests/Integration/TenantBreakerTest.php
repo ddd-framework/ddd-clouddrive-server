@@ -93,7 +93,7 @@ class TenantBreakerTest extends ServerApiTestCase
     {
         $driveTenantBreakerService = new DriveTenantBreakerService();
         for ($stall = 0; $stall < DriveTenantBreakerService::FAILURE_THRESHOLD; $stall++) {
-            $driveTenantBreakerService->recordStall('tenant-a');
+            $driveTenantBreakerService->recordFailure(DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a'));
         }
         $superuserConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
         $superuserConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_breakers SET probe_due_at = pg_catalog.now() - interval \'1 second\' WHERE tenant_id = ?', ['tenant-a']);
@@ -135,7 +135,7 @@ class TenantBreakerTest extends ServerApiTestCase
         // breaker flapped at the first backoff forever
         $driveTenantBreakerService = new DriveTenantBreakerService();
         for ($stall = 0; $stall < DriveTenantBreakerService::FAILURE_THRESHOLD; $stall++) {
-            $driveTenantBreakerService->recordStall('tenant-a');
+            $driveTenantBreakerService->recordFailure(DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a'));
         }
         $superuserConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
         $superuserConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_breakers SET probe_due_at = pg_catalog.now() - interval \'1 second\', open_count = 4 WHERE tenant_id = ?', ['tenant-a']);
@@ -161,7 +161,7 @@ class TenantBreakerTest extends ServerApiTestCase
         $tenantA = DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a');
         $driveTenantBreakerService = new DriveTenantBreakerService();
         for ($stall = 0; $stall < DriveTenantBreakerService::FAILURE_THRESHOLD; $stall++) {
-            $driveTenantBreakerService->recordStall('tenant-a');
+            $driveTenantBreakerService->recordFailure(DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a'));
         }
         // about eleven hours of failed probes
         $superuserConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');

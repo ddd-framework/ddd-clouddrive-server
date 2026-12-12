@@ -117,19 +117,6 @@ class DriveTenantBreakerService extends Service
         }
     }
 
-    /**
-     * A stalled fetch of a tenant (its database took the whole fetch deadline: an admission that expired): a failure
-     * of the tenant like any other, {@see FAILURE_THRESHOLD} of them within {@see FAILURE_WINDOW_SECONDS} open its
-     * breaker (one slow moment, or a slow control store, does not)
-     */
-    public function recordStall(string $tenantId): void
-    {
-        try {
-            $this->rememberState($this->getDriveControlStoreService()->recordTenantBreakerFailure($tenantId, self::FAILURE_THRESHOLD, self::FAILURE_WINDOW_SECONDS, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS));
-        } catch (Throwable $throwable) {
-            $this->logBookkeepingFailure('a stall of tenant ' . $tenantId . ' was not recorded', $throwable);
-        }
-    }
 
     /**
      * The prober's half-open probe of an open breaker (plan 3.3.1b, 3.3.5d): a success closes it, a failure backs off.
