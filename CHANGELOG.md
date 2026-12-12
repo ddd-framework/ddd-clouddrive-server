@@ -53,7 +53,8 @@
   on AppArmor hosts a profile that allows `mount`; Kubernetes: a `Localhost` profile and `procMount: Unmasked`).
   `seccomp=unconfined` / `apparmor=unconfined` only on development machines. Count each job's tmpfs in the pod's
   memory limit (docs/operations.md › Converter isolation › Sandbox, Rollout › 3.1.0). Without it nothing changes.
-- Requires mgamadeus/ddd 4.3.1 for the sandbox (an older Core keeps renditions and merges off in multi-tenant mode).
+- Requires `mgamadeus/ddd` ^4.3.1 (its sandbox root and `/dev` read-only; the drive keeps the sandbox off on a Core
+  that leaves them writable).
 
 ## 3.0.2
 
