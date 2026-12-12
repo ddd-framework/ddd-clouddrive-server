@@ -75,11 +75,13 @@ class DriveTenantBreakerService extends Service
         }
         $driveControlStoreService = $this->getDriveControlStoreService();
         $driveTenantBreakerState = null;
-        // a read that failed a moment ago (this or another worker of the pool) is not tried again: the answer comes
-        // from what is known now, never after another statement timeout
-        if (!$driveControlStoreService->isReadFailureRemembered()) {
+        // a read that failed a moment ago (this or another worker of the pool) is not tried again, and after it one
+        // caller asks while the others wait for nothing: the answer comes from what is known now, never after another
+        // statement timeout
+        if ($driveControlStoreService->beginStoreRead()) {
             try {
                 $driveTenantBreakerState = $driveControlStoreService->findTenantBreakerState($tenantId);
+                $driveControlStoreService->noteStoreReadSucceeded();
             } catch (Throwable) {
                 $driveControlStoreService->rememberReadFailure();
             }

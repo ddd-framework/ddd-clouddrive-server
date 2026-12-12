@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
+use Closure;
+use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use DDD\Infrastructure\Cache\Cache;
 use Psr\Log\LogLevel;
@@ -13,6 +15,7 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Infrastructure\Services\Service;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
@@ -49,6 +52,12 @@ class DriveTenantContextService extends Service
     /** Seconds to connect to a tenant's direct host for its identity check */
     public const int DIRECT_HOST_CONNECT_TIMEOUT_SECONDS = 5;
 
+    /**
+     * The statement timeout of the enter's statements on a tenant's database (its identity, its roles, its direct host):
+     * under the consumers' fetch deadline, so a database silent after the handshake is the tenant's failure, counted
+     */
+    public const int TENANT_STATEMENT_TIMEOUT_MILLISECONDS = 3000;
+
     public const string DATABASE_IDENTITY_MEMO_KEY_PREFIX = 'clouddrive.platform.dbidentity.';
 
     public const int DATABASE_IDENTITY_MEMO_SECONDS = 300;
@@ -58,6 +67,9 @@ class DriveTenantContextService extends Service
     public const string TEMPORARY_DIRECTORY_NAME = 'drive';
 
     protected ?DriveTenant $activeTenant = null;
+
+    /** {@see setControlStoreTimeReporter()} */
+    protected ?Closure $controlStoreTimeReporter = null;
 
     /** @var string|null `<tenant id>@<generation>` the process state last belonged to (a long-lived process) */
     protected ?string $lastEnteredTenantKey = null;
@@ -279,6 +291,53 @@ class DriveTenantContextService extends Service
         $this->markDatabaseIdentityVerifiedInPool($tenantKey);
     }
 
+    /**
+     * Who is told when the enter spends time on the control store (`true`) and back on the tenant's database (`false`):
+     * the consumer's transport reports it to the supervisor, so only the store's claim is the platform's time
+     */
+    public function setControlStoreTimeReporter(?Closure $controlStoreTimeReporter): void
+    {
+        $this->controlStoreTimeReporter = $controlStoreTimeReporter;
+    }
+
+    protected function reportControlStoreTime(bool $isControlStoreTime): void
+    {
+        if ($this->controlStoreTimeReporter !== null) {
+            ($this->controlStoreTimeReporter)($isControlStoreTime);
+        }
+    }
+
+    /** The question for the server identity of the active tenant's database (`system_identifier`, `database_oid`) */
+    protected function buildDatabaseIdentityQuery(): string
+    {
+        return 'SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS system_identifier,
+                       (SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AS database_oid';
+    }
+
+    /**
+     * Runs statements on the active tenant's connection inside a transaction of their own with
+     * {@see TENANT_STATEMENT_TIMEOUT_MILLISECONDS} (`SET LOCAL`: it holds on a pooled connection in transaction mode and
+     * ends with the transaction), rolled back after (they only read)
+     *
+     * @throws \Throwable the work's failure, or a statement past the timeout
+     */
+    protected function runBoundedOnTenantConnection(Closure $work): mixed
+    {
+        $tenantConnection = EntityManagerFactory::getInstance()->getConnection();
+        $tenantConnection->beginTransaction();
+        try {
+            $tenantConnection->executeStatement('SET LOCAL statement_timeout = ' . self::TENANT_STATEMENT_TIMEOUT_MILLISECONDS);
+            return $work($tenantConnection);
+        } finally {
+            if ($tenantConnection->isTransactionActive()) {
+                try {
+                    $tenantConnection->rollBack();
+                } catch (\Throwable) {
+                }
+            }
+        }
+    }
+
     protected function getDriveControlStoreService(): DriveControlStoreService
     {
         /** @var DriveControlStoreService $driveControlStoreService */
@@ -360,18 +419,31 @@ class DriveTenantContextService extends Service
     {
         $driveTenant = $this->requireActiveTenant();
         try {
-            $trustBoundaryViolation = $driveControlStoreService->findTenantTrustBoundaryViolation(
+            // the tenant's secret files: its cause
+            $loginRoleName = (string)(DriveTenantSecretFiles::readVerified($driveTenant->secretDirectory, $driveTenant->getSecretDigests())->findValue('db/user') ?? '');
+        } catch (\Throwable) {
+            throw DriveTenantUnavailableException::forCaller();
+        }
+        try {
+            // the tenant's statements in it run bounded on its connection; the store's under the store's timeout
+            $trustBoundaryViolation = $this->runBoundedOnTenantConnection(fn(Connection $tenantConnection) => $driveControlStoreService->findTenantTrustBoundaryViolation(
                 $driveTenant->id,
-                EntityManagerFactory::getInstance()->getConnection(),
-                (string)(DriveTenantSecretFiles::readVerified($driveTenant->secretDirectory, $driveTenant->getSecretDigests())->findValue('db/user') ?? '')
-            );
+                $tenantConnection,
+                $loginRoleName
+            ));
         } catch (\Throwable $throwable) {
-            // the store (or the question) failed, no violation was found: the platform's cause, served stale like the
-            // identity claim, never the tenant's breaker
+            $isTenantCause = $throwable instanceof DriveControlStoreUnavailableException && $throwable->isApplicationConnectionFailure;
             $this->getIssuesLogService()?->logThrowable(
                 DriveTenantIsolationException::withMessage(sprintf('CONTROL_STORE_TRUST_BOUNDARY: tenant %s cannot be verified now: %s', $driveTenant->id, $throwable->getMessage())),
                 LogLevel::WARNING
             );
+            if ($isTenantCause) {
+                // the tenant's own connection could not be asked: its cause, counted for its breaker
+                throw DriveTenantUnavailableException::forCaller();
+            }
+            // the store failed, no violation was found: the platform's cause, served stale like the identity claim,
+            // never the tenant's breaker; remembered like any failed read of the store
+            $driveControlStoreService->rememberReadFailure();
             throw DriveTenantUnavailableException::forPlatformCause();
         }
         if ($trustBoundaryViolation === null) {
@@ -432,6 +504,8 @@ class DriveTenantContextService extends Service
             PdoPgSqlDriver::PARAM_CONNECT_TIMEOUT_SECONDS => self::DIRECT_HOST_CONNECT_TIMEOUT_SECONDS,
         ]));
         try {
+            // a connection of its own, past the pooler: its session setting ends with it
+            $directConnection->executeStatement('SET statement_timeout = ' . self::TENANT_STATEMENT_TIMEOUT_MILLISECONDS);
             $directIdentity = $directConnection->fetchAssociative(
                 'SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS system_identifier,
                         (SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AS database_oid'
@@ -446,10 +520,10 @@ class DriveTenantContextService extends Service
     {
         $driveTenant = $this->requireActiveTenant();
         try {
-            $databaseIdentity = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
-                'SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS system_identifier,
-                        (SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AS database_oid'
-            );
+            // the tenant's database: its time, bounded by the statement timeout (a database silent after the handshake
+            // fails here, counted for its breaker, instead of holding the caller until a kill)
+            $databaseIdentityQuery = $this->buildDatabaseIdentityQuery();
+            $databaseIdentity = $this->runBoundedOnTenantConnection(static fn(Connection $tenantConnection) => $tenantConnection->fetchAssociative($databaseIdentityQuery));
         } catch (\Throwable $throwable) {
             throw DriveTenantUnavailableException::forCaller();
         }
@@ -457,16 +531,21 @@ class DriveTenantContextService extends Service
             throw DriveTenantUnavailableException::forCaller();
         }
         $driveControlStoreService = $this->getDriveControlStoreService();
-        if ($driveControlStoreService->isReadFailureRemembered()) {
-            // the store failed a moment ago: not asked again (no wait for its timeout); the platform's cause
+        if (!$driveControlStoreService->beginStoreRead()) {
+            // the store failed a moment ago, or another caller asks it now: not asked (no wait for its timeout); the
+            // platform's cause
             throw DriveTenantUnavailableException::forPlatformCause();
         }
+        $this->reportControlStoreTime(true);
         try {
             $holderTenantId = $driveControlStoreService->claimTenantDatabaseIdentity((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid'], $driveTenant->id);
+            $driveControlStoreService->noteStoreReadSucceeded();
         } catch (\Throwable $throwable) {
             // the control store cannot confirm the binding: fail closed, as the platform's cause (no tenant's breaker)
             $driveControlStoreService->rememberReadFailure();
             throw DriveTenantUnavailableException::forPlatformCause();
+        } finally {
+            $this->reportControlStoreTime(false);
         }
         if ($holderTenantId === $driveTenant->id) {
             $this->assertDirectHostReachesTheSameDatabase((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid']);

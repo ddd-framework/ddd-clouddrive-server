@@ -109,7 +109,7 @@ class DriveDoctrineTransport extends DoctrineTransport
      */
     public function get(): iterable
     {
-        $driveTenantContextService = DriveTenantContextService::instance();
+        $driveTenantContextService = $this->getDriveTenantContextService();
         if (!$driveTenantContextService->isMultiTenantMode()) {
             $this->driveDoctrineConnection->bindToActiveScope();
             return $this->getFromActiveScope();
@@ -159,14 +159,18 @@ class DriveDoctrineTransport extends DoctrineTransport
             }
             // the fetch deadline per tenant: the supervisor kills a fetch that waits on one tenant (its kill names the
             // admission, so it counts for the tenant's breaker), never one that asked many tenants in turn. Entering
-            // the tenant claims its database identity on the control store: the platform's time (its connect is
-            // bounded by the connect timeout); the fetch reports the tenant's time for the statements on its database
-            $this->attributeFetchTo($driveTenantAdmission, true);
+            // the tenant runs statements on its database (its time: its identity, its roles, its direct host, each
+            // bounded by a statement timeout) and claims the identity on the control store: only that claim is the
+            // platform's time, reported by the context service while it runs
+            $this->attributeFetchTo($driveTenantAdmission, false);
+            $driveTenantContextService->setControlStoreTimeReporter(fn(bool $isControlStoreTime) => $this->attributeFetchTo($driveTenantAdmission, $isControlStoreTime));
             try {
                 $driveTenantContextService->enterTenant($driveTenant);
+                $driveTenantContextService->setControlStoreTimeReporter(null);
                 $this->driveDoctrineConnection->bindToActiveScope();
                 $envelopes = $this->getFromActiveScope($driveTenantAdmission);
             } catch (DriveTenantUnavailableException|DBALException|TransportException $tenantFailure) {
+                $driveTenantContextService->setControlStoreTimeReporter(null);
                 // the tenant's own database or secrets: its breaker counts it, the other tenants are asked; the
                 // control store failing to confirm it is the platform's cause, counted for nobody
                 if (!$tenantFailure instanceof DriveTenantUnavailableException || !$tenantFailure->isPlatformCause) {
@@ -177,6 +181,7 @@ class DriveDoctrineTransport extends DoctrineTransport
                 $this->logIssue(DriveQueueControlException::withMessage('A tenant could not be asked for a job (' . $tenantFailure::class . ')'), ['queue' => $queueName, 'tenant' => $driveTenant->id]);
                 continue;
             } catch (Throwable $throwable) {
+                $driveTenantContextService->setControlStoreTimeReporter(null);
                 $driveTenantContextService->abandonTenant();
                 $this->closeAdmissionLogged($driveTenantAdmission);
                 throw $throwable;
@@ -272,6 +277,11 @@ class DriveDoctrineTransport extends DoctrineTransport
             $this->measuredTenantSeconds += max(0.0, $now - $this->tenantSpanStartedAt);
         }
         $this->tenantSpanStartedAt = $isPlatformTime ? null : $now;
+    }
+
+    protected function getDriveTenantContextService(): DriveTenantContextService
+    {
+        return DriveTenantContextService::instance();
     }
 
     /** The clock of the tenant-time measure (seconds, fractions) */

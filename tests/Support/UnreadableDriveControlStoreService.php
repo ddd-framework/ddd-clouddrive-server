@@ -31,15 +31,32 @@ class UnreadableDriveControlStoreService extends DriveControlStoreService
         throw new RuntimeException('the control store cannot be reached');
     }
 
-    /** The memo in this object only (no cache shared with other tests) */
+    /** The memo and the recovery in this object only (no cache shared with other tests) */
     public function rememberReadFailure(): void
     {
         $this->readFailureRememberedUntil = time() + self::READ_FAILURE_MEMO_SECONDS;
+        $this->readRecoveryUntil = time() + self::READ_RECOVERY_SECONDS;
     }
 
     public function isReadFailureRemembered(): bool
     {
         return $this->readFailureRememberedUntil > time();
+    }
+
+    public function noteStoreReadSucceeded(): void
+    {
+        $this->readFailureRememberedUntil = 0;
+        $this->readRecoveryUntil = 0;
+    }
+
+    protected function isInReadRecovery(): bool
+    {
+        return $this->readRecoveryUntil > time();
+    }
+
+    protected function extendReadFailureMemo(int $seconds): void
+    {
+        $this->readFailureRememberedUntil = time() + $seconds;
     }
 
     public function claimTenantDatabaseIdentity(string $systemIdentifier, int $databaseOid, string $tenantId): string

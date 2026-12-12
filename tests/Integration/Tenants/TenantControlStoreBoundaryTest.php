@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
+use Throwable;
+use Doctrine\DBAL\Connection;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableException;
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantFingerprints;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
@@ -109,6 +113,46 @@ class TenantControlStoreBoundaryTest extends MultiTenantApiTestCase
         $this->assertNotNull(DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-b'), 'the entry names its direct host: served by the registry');
         $this->assertSame(503, $this->callAs('tenant-b', 'GET', '/api/drive/spaces', null, static::systemClaims())->getStatusCode(), 'its direct host does not answer: fail closed');
         $this->createSpaceAs('tenant-a', 'still-served-direct');
+    }
+
+    public function testATrustCheckFailureIsTheTenantsCauseOnlyWhenItsOwnConnectionFailed(): void
+    {
+        // review finding: every failure of the trust check was the platform's cause, the tenant's own connection too
+        $driveTenant = DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a');
+        $memoKey = DriveTenantContextService::buildDatabaseIdentityMemoKey($driveTenant->id . '@' . $driveTenant->generation);
+        $enterWithTrustCheckFailure = function (Throwable $trustCheckFailure) use ($driveTenant, $memoKey): ?DriveTenantUnavailableException {
+            Cache::instance()->delete($memoKey);
+            $poolMemoDriveTenantContextService = new PoolMemoDriveTenantContextService();
+            $poolMemoDriveTenantContextService->driveControlStoreServiceOverride = new class ($trustCheckFailure) extends DriveControlStoreService {
+                public function __construct(protected Throwable $trustCheckFailure)
+                {
+                }
+
+                public function findTenantTrustBoundaryViolation(string $tenantId, Connection $tenantConnection, string $loginRoleName): ?string
+                {
+                    throw $this->trustCheckFailure;
+                }
+
+                public function rememberReadFailure(): void
+                {
+                }
+            };
+            try {
+                $poolMemoDriveTenantContextService->enterTenant($driveTenant);
+                $poolMemoDriveTenantContextService->leaveTenant();
+                return null;
+            } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
+                return $driveTenantUnavailableException;
+            }
+        };
+        try {
+            $tenantConnectionFailure = DriveControlStoreUnavailableException::withReason(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, 'the tenant connection cannot be asked');
+            $tenantConnectionFailure->isApplicationConnectionFailure = true;
+            $this->assertFalse($enterWithTrustCheckFailure($tenantConnectionFailure)?->isPlatformCause, 'its own connection: the tenant\'s cause, counted');
+            $this->assertTrue($enterWithTrustCheckFailure(new \RuntimeException('the control store cannot be reached'))?->isPlatformCause, 'the store: the platform\'s');
+        } finally {
+            Cache::instance()->delete($memoKey);
+        }
     }
 
     public function testAVerifiedIdentityIsServedStaleWhileTheStoreCannotConfirmIt(): void

@@ -7,6 +7,8 @@ namespace DDD\Tests\CloudDriveServer\Unit\Tenants;
 use DDD\Tests\CloudDriveServer\Support\UnreadableStoreDriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use DDD\Infrastructure\Cache\Cache;
 use PHPUnit\Framework\TestCase;
 use Throwable;
 
@@ -39,6 +41,28 @@ class DriveTenantBreakerFailClosedTest extends TestCase
             $this->assertFalse($unreadableStoreDriveTenantBreakerService->findState($tenantId)->isOpen, 'served stale');
         }
         $this->assertSame(1, $unreadableStoreDriveTenantBreakerService->unreadableDriveControlStoreService->breakerReadCount, 'one read waited, the others answered from the memo');
+    }
+
+    public function testAfterTheMemoRanOutOneRequestAsksTheStoreAndTheOthersAnswerFromTheMemo(): void
+    {
+        // review finding: every request in the seconds after the memo ran out waited for the statement timeout again
+        $askingDriveControlStoreService = new DriveControlStoreService();
+        $otherWorkerDriveControlStoreService = new DriveControlStoreService();
+        $thirdWorkerDriveControlStoreService = new DriveControlStoreService();
+        try {
+            // a failure some seconds ago, its memo run out, the store still in recovery (the pool's cache)
+            Cache::instance()->set(DriveControlStoreService::READ_RECOVERY_KEY, time() + DriveControlStoreService::READ_RECOVERY_SECONDS, DriveControlStoreService::READ_RECOVERY_SECONDS);
+            Cache::instance()->delete(DriveControlStoreService::READ_FAILURE_MEMO_KEY);
+            $this->assertTrue($askingDriveControlStoreService->beginStoreRead(), 'one request asks the store');
+            $this->assertFalse($otherWorkerDriveControlStoreService->beginStoreRead(), 'another worker meanwhile answers from the memo');
+            $this->assertFalse($thirdWorkerDriveControlStoreService->beginStoreRead(), 'and a third');
+            $askingDriveControlStoreService->noteStoreReadSucceeded();
+            $this->assertTrue($otherWorkerDriveControlStoreService->beginStoreRead(), 'the store answered: everyone asks it again');
+            $this->assertTrue($thirdWorkerDriveControlStoreService->beginStoreRead(), 'no single flight once recovered');
+        } finally {
+            Cache::instance()->delete(DriveControlStoreService::READ_RECOVERY_KEY);
+            Cache::instance()->delete(DriveControlStoreService::READ_FAILURE_MEMO_KEY);
+        }
     }
 
     public function testTheOpenTenantsOfAnUnreadableStoreAreNoEmptyList(): void

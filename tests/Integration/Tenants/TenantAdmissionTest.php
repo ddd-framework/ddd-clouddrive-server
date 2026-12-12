@@ -18,6 +18,7 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Tests\CloudDriveServer\Support\HookedDriveDoctrineTransport;
+use DDD\Tests\CloudDriveServer\Support\SilentDatabaseDriveTenantContextService;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
 use Doctrine\DBAL\Connection;
@@ -581,6 +582,69 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $quickDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
         $this->assertSame([], [...$quickDriveDoctrineTransport->get()]);
         $this->assertSame(1, $this->findBreakerFailureCount('tenant-a'), 'a quick fetch is no stall');
+    }
+
+    public function testOnlyTheIdentityClaimOfTheEnterIsThePlatformsTime(): void
+    {
+        // review finding: the whole enter was reported as the platform's time, its statements on the tenant's database too
+        $this->writeFreshHeartbeats(3);
+        $recordingDriveQueueConsumerService = new class () extends DriveQueueConsumerService {
+            /** @var string[] `FETCH` reports of an admission in order: `platform` or `tenant` */
+            public array $reportedFetchAttributions = [];
+
+            public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds, bool $isPlatformTime = false): void
+            {
+                if ($phase === self::PHASE_FETCH && $leaseId !== null) {
+                    $this->reportedFetchAttributions[] = $isPlatformTime ? 'platform' : 'tenant';
+                }
+            }
+        };
+        $observingDriveControlStoreService = new class ($recordingDriveQueueConsumerService) extends DriveControlStoreService {
+            public ?string $attributionAtClaim = null;
+
+            public function __construct(public DriveQueueConsumerService $recordingConsumerService)
+            {
+            }
+
+            public function claimTenantDatabaseIdentity(string $systemIdentifier, int $databaseOid, string $tenantId): string
+            {
+                $reported = $this->recordingConsumerService->reportedFetchAttributions;
+                $this->attributionAtClaim = $reported === [] ? 'none' : end($reported);
+                return parent::claimTenantDatabaseIdentity($systemIdentifier, $databaseOid, $tenantId);
+            }
+        };
+        $freshDriveTenantContextService = new class ($observingDriveControlStoreService) extends DriveTenantContextService {
+            public function __construct(protected DriveControlStoreService $observingDriveControlStoreService)
+            {
+                parent::__construct();
+            }
+
+            protected function getDriveControlStoreService(): DriveControlStoreService
+            {
+                return $this->observingDriveControlStoreService;
+            }
+        };
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveQueueConsumerServiceOverride = $recordingDriveQueueConsumerService;
+        $hookedDriveDoctrineTransport->driveTenantContextServiceOverride = $freshDriveTenantContextService;
+        $this->assertSame([], [...$hookedDriveDoctrineTransport->get()]);
+        $this->assertSame('platform', $observingDriveControlStoreService->attributionAtClaim, 'the claim on the control store is the platform\'s time');
+        $this->assertSame(['tenant', 'platform', 'tenant'], array_slice($recordingDriveQueueConsumerService->reportedFetchAttributions, 0, 3), 'the identity question before it and the tenant\'s statements after it are the tenant\'s');
+    }
+
+    public function testADatabaseSilentAfterTheHandshakeOpensItsBreakerOnFreshConsumers(): void
+    {
+        // review finding: the whole enter was the platform's time, so a tenant database that hung on the identity
+        // question of a freshly started consumer was killed as the platform's and never counted
+        $this->writeFreshHeartbeats(3);
+        for ($freshConsumer = 1; $freshConsumer <= DriveTenantBreakerService::FAILURE_THRESHOLD; $freshConsumer++) {
+            $freshDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+            $freshDriveDoctrineTransport->driveTenantContextServiceOverride = new SilentDatabaseDriveTenantContextService();
+            $startedAt = microtime(true);
+            $this->assertSame([], [...$freshDriveDoctrineTransport->get()]);
+            $this->assertLessThan(8, microtime(true) - $startedAt, 'the silent identity question ends at its statement timeout, under the fetch deadline');
+        }
+        $this->assertTrue($this->isBreakerOpen('tenant-a'), 'three fresh consumers, three counted failures of the tenant');
     }
 
     protected function isBreakerOpen(string $tenantId): bool

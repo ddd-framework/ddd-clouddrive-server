@@ -41,7 +41,8 @@ docs/api.md › 1.8.
   supervisor kills of a fetch or an ack on the tenant's database count, once per admission or lease; the phase pipe
   and the control event mark the control store's time as the platform's, a kill there counts for nobody; a fetch
   whose tenant time adds up past the fetch deadline is a stall at its close; a control store that cannot confirm a
-  tenant's identity costs it nothing) and the prober loop `app:drive:tenants:probe` (only a probe that finds the
+  tenant's identity costs it nothing, while the enter's statements on the tenant's database are its time, under a 3 s
+  statement timeout; after a failed read of the store one request asks it again, the others answer from the memo) and the prober loop `app:drive:tenants:probe` (only a probe that finds the
   database taking writes clears the backoff).
 - feat(tenants): web shares per tenant at the gateway (`shares.web`), `limits.requestsPerMinute` (APCu, per pod),
   `limits.maxFileBytes`, scratch reserved before it is written; every local copy reads at most the reserved bytes

@@ -83,6 +83,17 @@ class DriveControlStoreService extends Service
 
     public const string READ_FAILURE_MEMO_KEY = 'clouddrive.platform.controlstore.readfailure';
 
+    /**
+     * Seconds a failed read keeps the store in recovery after its memo ran out: the next read is a single flight
+     * ({@see beginStoreRead()}): one caller asks the store, the memo extended over its attempt, the others answer from
+     * the memo; a successful read ends the recovery ({@see noteStoreReadSucceeded()})
+     */
+    public const int READ_RECOVERY_SECONDS = 60;
+
+    public const string READ_RECOVERY_KEY = 'clouddrive.platform.controlstore.readrecovery';
+
+    public const string READ_PROBE_LOCK_KEY = 'clouddrive.platform.controlstore.readprobe';
+
     public const int UNAVAILABLE_LOG_INTERVAL_SECONDS = 600;
 
     public const int CONNECT_TIMEOUT_SECONDS = 3;
@@ -196,6 +207,12 @@ class DriveControlStoreService extends Service
     /** Unix seconds until which a failed read of the store is remembered in this process */
     protected int $readFailureRememberedUntil = 0;
 
+    /** Unix seconds until which the store is in recovery for this process ({@see READ_RECOVERY_SECONDS}) */
+    protected int $readRecoveryUntil = 0;
+
+    /** The token of the pool's read-probe lock this process holds ({@see beginStoreRead()}) */
+    protected ?string $readProbeLockToken = null;
+
     protected ?bool $isAvailableMemo = null;
 
     protected int $availabilityCheckedAt = 0;
@@ -217,15 +234,100 @@ class DriveControlStoreService extends Service
     protected bool $isSharedCredentialsWarningLogged = false;
 
     /**
-     * Whether the control store is reachable and has its tables; memoised per process, rechecked after
-     * {@see AVAILABILITY_RECHECK_SECONDS} when it was not.
+     * Remembers a failed read of the store for {@see READ_FAILURE_MEMO_SECONDS} (process and pool cache), and puts the
+     * store in recovery for {@see READ_RECOVERY_SECONDS}
      */
-    /** Remembers a failed read of the store for {@see READ_FAILURE_MEMO_SECONDS} (process and pool cache) */
     public function rememberReadFailure(): void
     {
-        $this->readFailureRememberedUntil = time() + self::READ_FAILURE_MEMO_SECONDS;
+        $this->releaseReadProbeLock();
+        $this->extendReadFailureMemo(self::READ_FAILURE_MEMO_SECONDS);
+        $this->readRecoveryUntil = time() + self::READ_RECOVERY_SECONDS;
         try {
-            Cache::instance()->set(self::READ_FAILURE_MEMO_KEY, $this->readFailureRememberedUntil, self::READ_FAILURE_MEMO_SECONDS);
+            Cache::instance()->set(self::READ_RECOVERY_KEY, $this->readRecoveryUntil, self::READ_RECOVERY_SECONDS);
+        } catch (Throwable) {
+        }
+    }
+
+    /**
+     * Whether this caller reads the store now (false: answer from what is known). False while a failure is remembered;
+     * in recovery after it ran out, true for one caller only (the pool's lock where the cache holds locks, else the
+     * first to extend the memo): the memo is extended over its attempt (the statement timeout), so the others answer
+     * from it meanwhile instead of each waiting for the timeout. Its failure re-arms the memo
+     * ({@see rememberReadFailure()}), its success ends the recovery ({@see noteStoreReadSucceeded()}).
+     */
+    public function beginStoreRead(): bool
+    {
+        if ($this->isReadFailureRemembered()) {
+            return false;
+        }
+        if (!$this->isInReadRecovery()) {
+            return true;
+        }
+        $attemptSeconds = intdiv(self::STATEMENT_TIMEOUT_MILLISECONDS, 1000) + self::CONNECT_TIMEOUT_SECONDS + 1;
+        try {
+            $cache = Cache::instance();
+            if ($cache->canHoldLocks()) {
+                $this->readProbeLockToken = $cache->acquireLock(self::READ_PROBE_LOCK_KEY, $attemptSeconds);
+                if ($this->readProbeLockToken === null) {
+                    // another worker of the pool asks the store now
+                    return false;
+                }
+            }
+        } catch (Throwable) {
+        }
+        $this->extendReadFailureMemo($attemptSeconds);
+        return true;
+    }
+
+    /** A read of the store succeeded: a recovery and its memo end (the pool answers from the store again) */
+    public function noteStoreReadSucceeded(): void
+    {
+        $this->releaseReadProbeLock();
+        if ($this->readRecoveryUntil === 0 && $this->readFailureRememberedUntil === 0 && !$this->isInReadRecovery()) {
+            return;
+        }
+        $this->readRecoveryUntil = 0;
+        $this->readFailureRememberedUntil = 0;
+        try {
+            $cache = Cache::instance();
+            $cache->delete(self::READ_RECOVERY_KEY);
+            $cache->delete(self::READ_FAILURE_MEMO_KEY);
+        } catch (Throwable) {
+        }
+    }
+
+    /** Whether a failed read put the store in recovery within {@see READ_RECOVERY_SECONDS} (process or pool cache) */
+    protected function isInReadRecovery(): bool
+    {
+        $now = time();
+        if ($this->readRecoveryUntil > $now) {
+            return true;
+        }
+        try {
+            $recoveryUntil = Cache::instance()->get(self::READ_RECOVERY_KEY);
+        } catch (Throwable) {
+            return false;
+        }
+        return is_int($recoveryUntil) && $recoveryUntil > $now;
+    }
+
+    protected function releaseReadProbeLock(): void
+    {
+        if ($this->readProbeLockToken === null) {
+            return;
+        }
+        try {
+            Cache::instance()->releaseLock(self::READ_PROBE_LOCK_KEY, $this->readProbeLockToken);
+        } catch (Throwable) {
+        }
+        $this->readProbeLockToken = null;
+    }
+
+    protected function extendReadFailureMemo(int $seconds): void
+    {
+        $this->readFailureRememberedUntil = time() + $seconds;
+        try {
+            Cache::instance()->set(self::READ_FAILURE_MEMO_KEY, $this->readFailureRememberedUntil, $seconds);
         } catch (Throwable) {
         }
     }
@@ -245,13 +347,14 @@ class DriveControlStoreService extends Service
         } catch (Throwable) {
             return false;
         }
-        if (is_int($rememberedUntil) && $rememberedUntil > $now) {
-            $this->readFailureRememberedUntil = $rememberedUntil;
-            return true;
-        }
-        return false;
+        // the pool's memo is read each time, never copied into this process: a recovery another worker saw ends it here too
+        return is_int($rememberedUntil) && $rememberedUntil > $now;
     }
 
+    /**
+     * Whether the control store is reachable and has its tables; memoised per process, rechecked after
+     * {@see AVAILABILITY_RECHECK_SECONDS} when it was not.
+     */
     public function isAvailable(): bool
     {
         $secondsSinceCheck = time() - $this->availabilityCheckedAt;
@@ -480,10 +583,12 @@ class DriveControlStoreService extends Service
             $sessionRoles = $applicationConnection->fetchAssociative('SELECT session_user AS session_role, current_user AS current_role');
             $applicationServerIdentity = $this->findServerIdentity($applicationConnection);
         } catch (Throwable $throwable) {
-            throw DriveControlStoreUnavailableException::withReason(
+            $driveControlStoreUnavailableException = DriveControlStoreUnavailableException::withReason(
                 DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
                 "the application connection {$connectionName} (login {$loginRoleName}) cannot be opened or asked for its roles: " . $throwable::class . ': ' . $throwable->getMessage()
             );
+            $driveControlStoreUnavailableException->isApplicationConnectionFailure = true;
+            throw $driveControlStoreUnavailableException;
         }
         $isSameServer = $controlServerIdentity !== null && $applicationServerIdentity === $controlServerIdentity;
         $effectiveRoleNames = array_values(array_unique(array_filter([(string)($sessionRoles['session_role'] ?? ''), (string)($sessionRoles['current_role'] ?? '')])));

@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Support;
 
 use Closure;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransport;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
@@ -25,6 +26,8 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
     public ?DriveControlStoreService $driveControlStoreServiceOverride = null;
 
     public ?DriveQueueConsumerService $driveQueueConsumerServiceOverride = null;
+
+    public ?DriveTenantContextService $driveTenantContextServiceOverride = null;
 
     /** Seconds the tenant-time clock moves on at each reading (a slow tenant without a slow phase) */
     public float $secondsPerClockReading = 0.0;
@@ -62,6 +65,11 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
     protected function getDriveControlStoreService(): DriveControlStoreService
     {
         return $this->driveControlStoreServiceOverride ?? parent::getDriveControlStoreService();
+    }
+
+    protected function getDriveTenantContextService(): DriveTenantContextService
+    {
+        return $this->driveTenantContextServiceOverride ?? parent::getDriveTenantContextService();
     }
 
     protected function getDriveQueueConsumerService(): DriveQueueConsumerService

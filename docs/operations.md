@@ -1200,11 +1200,13 @@ file's number. When heartbeats stop, burst work stops before reserved work.
 
 - **Fetch deadline:** the deadline is on the database's clock. An admission that is not closed within it expires
   (`tenant_admission_ends`, one row per admission): its tenant is not asked again in that round. A failure of the
-  tenant for its breaker is the supervisor's kill while the fetch ran on the tenant's database (FETCH) or deleted the
-  handled row (ACK), counted once per admission or lease, also when the kill event arrives after the expiry. The
-  consumer tells the supervisor whose time it spends: the time on the control store (the lease, the queue checks,
-  the hint, the job's outcome) is the platform's, a kill there counts for no tenant — a slow control store is never
-  counted against a tenant. An expiry alone charges nobody; the consumer also adds up the time its fetch spent on the
+  tenant for its breaker is the supervisor's kill while the fetch ran on the tenant's database (FETCH, entering the
+  tenant included: its identity question, its roles, its direct host) or deleted the handled row (ACK), counted once
+  per admission or lease, also when the kill event arrives after the expiry. The consumer tells the supervisor whose
+  time it spends: the time on the control store (the identity claim, the lease, the queue checks, the hint, the job's
+  outcome) is the platform's, a kill there counts for no tenant — a slow control store is never counted against a
+  tenant. The enter's statements on the tenant's database run under a 3 s statement timeout, so a database silent
+  after the handshake fails there and counts for its breaker, also on a freshly started consumer. An expiry alone charges nobody; the consumer also adds up the time its fetch spent on the
   tenant's database and closes the admission as a stall when that alone reached the fetch deadline (phases each under
   the supervisor's deadline, together past it), counted once per admission.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
@@ -1226,10 +1228,13 @@ take every tenant down; after that, or when it never read one, every breaker rea
 admit no tenant while the store cannot be read.
 
 A control-store stall or outage never costs a tenant: a tenant's database identity is confirmed on the control store
-(when a process first enters it, on a web pool every 300 s); a store that cannot confirm it is the platform's cause,
-counted for no breaker. A pool keeps serving an identity it verified before for the same stale-serving bound beyond
-its 300 s, and a failed read of the store is remembered for 5 s (in process and in the pool's cache), so requests
-answer from what is known (or 503 at once) instead of each waiting for the statement timeout. **The web pool needs a
+(when a process first enters it, on a web pool every 300 s); a store that cannot confirm it (the claim, the store's
+side of the role check) is the platform's cause, counted for no breaker. The tenant's own side of that check (its
+connection, its secret files) is the tenant's cause. A pool keeps serving an identity it verified before for the same
+stale-serving bound beyond its 300 s. A failed read of the store is remembered for 5 s (in process and in the pool's
+cache), and for 60 s after it the next read is a single flight: one request asks the store (the memo extended over
+its attempt), the others answer from what is known (or 503 at once) instead of each waiting for the statement
+timeout; its success ends it for the pool. **The web pool needs a
 shared cache** (the image's APCu per FPM pool, or Redis) for the breaker mirror, the identity memo and that memory:
 without one, every request reads the store and verifies the identity again, and a control-store outage is a 503 at
 once for every tenant.

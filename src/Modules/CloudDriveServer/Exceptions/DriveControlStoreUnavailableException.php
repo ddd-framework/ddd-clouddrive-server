@@ -65,6 +65,12 @@ class DriveControlStoreUnavailableException extends DriveQueueControlException i
 
     public string $reasonCode = self::REASON_UNREACHABLE;
 
+    /**
+     * The application (or tenant) connection itself could not be opened or asked, not the store: the cause of the
+     * connection's owner ({@see REASON_TRUST_BOUNDARY_UNVERIFIED})
+     */
+    public bool $isApplicationConnectionFailure = false;
+
     /** The detail of {@see $reasonCode} (without the code) */
     public string $reasonDetail = '';
 
