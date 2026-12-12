@@ -4,7 +4,11 @@ declare(strict_types=1);
 
 namespace DDD\Symfony\Commands\CloudDrive;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\ConsoleEvents;
 use Symfony\Component\Console\Event\ConsoleCommandEvent;
@@ -13,6 +17,7 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 
 /**
@@ -35,7 +40,21 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     public const string DRIVE_COMMAND_PREFIX = 'app:drive:';
 
-    public const array PLATFORM_COMMANDS = ['app:drive:queue:supervise', 'app:drive:queue:check-control-store', DriveTenantsProbe::COMMAND_NAME];
+    public const array PLATFORM_COMMANDS = ['app:drive:queue:supervise', 'app:drive:queue:check-control-store', DriveTenantsProbe::COMMAND_NAME, DriveControlStoreApply::COMMAND_NAME];
+
+    /** Options never forwarded to every tenant at once (`--all-tenants`): run them per tenant, deliberately */
+    public const array OPTIONS_REFUSED_FOR_ALL_TENANTS = ['allowDestructive', 'bypassLargeTableGuard', 'apply'];
+
+    /** Seconds one tenant's subprocess of `--all-tenants` may take before it is stopped and the next tenant starts */
+    public const string CHILD_TIMEOUT_SETTING = 'settings.tenants.allTenantsChildTimeoutSeconds';
+
+    public const int DEFAULT_CHILD_TIMEOUT_SECONDS = 3600;
+
+    /** The exit code of a tenant's subprocess stopped at its time budget (as `timeout(1)`) */
+    public const int EXIT_CHILD_TIMED_OUT = 124;
+
+    /** The exit code reported for a tenant skipped because its breaker is open (EX_TEMPFAIL) */
+    public const int EXIT_TENANT_UNAVAILABLE = 75;
 
     public const array ALL_TENANTS_COMMANDS = ['app:drive:maintain', 'app:drive:schema:apply', 'app:drive:store-probe', 'app:drive:reconcile'];
 
@@ -94,9 +113,16 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             return;
         }
         if ($isAllTenants) {
-            if (!in_array($commandName, self::ALL_TENANTS_COMMANDS, true) || ($commandName === 'app:drive:reconcile' && $input->hasOption('apply') && $input->getOption('apply'))) {
+            if (!in_array($commandName, self::ALL_TENANTS_COMMANDS, true)) {
                 $this->refuse($consoleCommandEvent, sprintf('%s runs for one tenant at a time (--tenant=<id>).', $commandName));
                 return;
+            }
+            foreach (self::OPTIONS_REFUSED_FOR_ALL_TENANTS as $refusedOptionName) {
+                if ($input->hasOption($refusedOptionName) && $input->getOption($refusedOptionName)) {
+                    // a destructive or applying run is a decision per tenant, never one for all of them (§3.3.14)
+                    $this->refuse($consoleCommandEvent, sprintf('%s --%s runs for one tenant at a time (--tenant=<id>), never with --all-tenants.', $commandName, $refusedOptionName));
+                    return;
+                }
             }
             $exitCode = $this->runForEveryTenant($consoleCommandEvent->getOutput());
             $command->setCode(static fn (): int => $exitCode);
@@ -140,25 +166,56 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     /**
      * One process per served tenant with the same arguments and `--tenant=<id>`; the worst exit code. A process never
-     * serves two tenants, so nothing of one tenant's run stays in memory for the next.
+     * serves two tenants, so nothing of one tenant's run stays in memory for the next. Each subprocess has a time budget
+     * ({@see CHILD_TIMEOUT_SETTING}, default {@see DEFAULT_CHILD_TIMEOUT_SECONDS}): a tenant that hangs is stopped
+     * ({@see EXIT_CHILD_TIMED_OUT}) and the next one starts. A tenant whose breaker is open is skipped
+     * ({@see EXIT_TENANT_UNAVAILABLE}): its database or store is known to fail.
      */
     protected function runForEveryTenant(OutputInterface $output): int
     {
         $worstExitCode = Command::SUCCESS;
         $arguments = array_values(array_filter((array)($_SERVER['argv'] ?? []), static fn (mixed $argument): bool => $argument !== '--' . self::OPTION_ALL_TENANTS));
+        $childTimeoutSeconds = (int)(DriveServerSettings::get(self::CHILD_TIMEOUT_SETTING) ?? self::DEFAULT_CHILD_TIMEOUT_SECONDS);
         foreach (DriveTenantContextService::instance()->getRegistry()->tenants->getElements() as $driveTenant) {
             if (!$driveTenant->isEnabled) {
                 continue;
             }
+            if ($this->isTenantBreakerOpen($driveTenant)) {
+                $output->writeln(sprintf('<comment>tenant %s skipped: its breaker is open</comment>', $driveTenant->id));
+                $worstExitCode = max($worstExitCode, self::EXIT_TENANT_UNAVAILABLE);
+                continue;
+            }
             $output->writeln(sprintf('<info>tenant %s</info>', $driveTenant->id));
-            $process = new Process([PHP_BINARY, ...$arguments, '--' . self::OPTION_TENANT . '=' . $driveTenant->id]);
-            $process->setTimeout(null);
-            $exitCode = $process->run(static function (string $type, string $buffer) use ($output): void {
-                $output->write($buffer);
-            });
-            $worstExitCode = max($worstExitCode, $exitCode);
+            $worstExitCode = max($worstExitCode, $this->runTenantChild([PHP_BINARY, ...$arguments, '--' . self::OPTION_TENANT . '=' . $driveTenant->id], $childTimeoutSeconds, $output, $driveTenant->id));
         }
         return $worstExitCode;
+    }
+
+    protected function isTenantBreakerOpen(DriveTenant $driveTenant): bool
+    {
+        /** @var DriveTenantBreakerService $driveTenantBreakerService */
+        $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+        return $driveTenantBreakerService->isOpen($driveTenant);
+    }
+
+    /**
+     * One tenant's subprocess within its time budget; its exit code, {@see EXIT_CHILD_TIMED_OUT} when it was stopped
+     *
+     * @param string[] $commandLine
+     */
+    protected function runTenantChild(array $commandLine, int $timeoutSeconds, OutputInterface $output, string $tenantId): int
+    {
+        $process = new Process($commandLine);
+        $process->setTimeout(max(1, $timeoutSeconds));
+        try {
+            return (int)$process->run(static function (string $type, string $buffer) use ($output): void {
+                $output->write($buffer);
+            });
+        } catch (ProcessTimedOutException) {
+            $process->stop(5);
+            $output->writeln(sprintf('<error>tenant %s stopped after %d s (its time budget)</error>', $tenantId, $timeoutSeconds));
+            return self::EXIT_CHILD_TIMED_OUT;
+        }
     }
 
     protected function refuse(ConsoleCommandEvent $consoleCommandEvent, string $message): void

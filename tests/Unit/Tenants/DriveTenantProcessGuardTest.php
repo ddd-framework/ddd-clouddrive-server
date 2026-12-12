@@ -7,12 +7,15 @@ namespace DDD\Tests\CloudDriveServer\Unit\Tenants;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Presentation\Api\Server\CloudDrive\DriveProbesController;
+use DDD\Symfony\Commands\CloudDrive\DriveControlStoreApply;
 use DDD\Symfony\Commands\CloudDrive\DriveTenantCommandSubscriber;
+use DDD\Tests\CloudDriveServer\Support\RecordingDriveTenantCommandSubscriber;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Event\ConsoleCommandEvent;
 use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
@@ -54,6 +57,46 @@ class DriveTenantProcessGuardTest extends TestCase
         Config::overrideSettingForTest(EntityManagerFactory::REQUIRE_ACTIVE_SCOPE_SETTING, false);
         $this->tenantFileFixture->install();
         $this->assertSame(Response::HTTP_SERVICE_UNAVAILABLE, $this->createProbesController()->getReadiness()->getStatusCode());
+    }
+
+    public function testAllTenantsRefusesDestructiveAndApplyingOptions(): void
+    {
+        // review finding: --allowDestructive was forwarded to every tenant
+        $this->tenantFileFixture->installMultiTenantProcess();
+        foreach (['allowDestructive' => 'app:drive:schema:apply', 'apply' => 'app:drive:reconcile'] as $optionName => $commandName) {
+            $command = new Command($commandName);
+            $command->addOption($optionName, null, InputOption::VALUE_NONE);
+            $command->setCode(static fn (): int => Command::SUCCESS);
+            $input = new ArrayInput(['--' . $optionName => true, '--all-tenants' => true]);
+            $output = new BufferedOutput();
+            (new RecordingDriveTenantCommandSubscriber())->onConsoleCommand(new ConsoleCommandEvent($command, $input, $output));
+            $this->assertSame(DriveTenantCommandSubscriber::EXIT_REFUSED, $command->run($input, $output), $commandName . ' --' . $optionName);
+        }
+    }
+
+    public function testAllTenantsSkipsAnOpenBreakerAndStopsAHangingTenant(): void
+    {
+        // review finding: children ran without a time budget, an open breaker was not skipped
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        Config::overrideSettingForTest('CloudDrive.Server.' . DriveTenantCommandSubscriber::CHILD_TIMEOUT_SETTING, 1);
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $recordingDriveTenantCommandSubscriber->openBreakerTenantIds = ['tenant-a'];
+        $recordingDriveTenantCommandSubscriber->commandLinesByTenantId = ['tenant-b' => ['sleep', '12']];
+        $startedAt = microtime(true);
+        $exitCode = $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput());
+        $this->assertLessThan(10, microtime(true) - $startedAt, 'the hanging tenant was stopped at its budget');
+        $this->assertSame(['tenant-b', 'tenant-c'], $recordingDriveTenantCommandSubscriber->startedTenantIds, 'tenant c runs after the hanging tenant b');
+        $this->assertSame(DriveTenantCommandSubscriber::EXIT_CHILD_TIMED_OUT, $exitCode);
+    }
+
+    public function testTheControlStoreIsBootstrappedWithoutATenant(): void
+    {
+        // review finding: schema:apply enters a tenant, which needs the control store table it is to create
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $this->assertSame(Command::SUCCESS, $this->runThroughSubscriber(DriveControlStoreApply::COMMAND_NAME));
+        $this->assertNull(\DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService::instance()->getActiveTenant());
     }
 
     protected function createProbesController(): DriveProbesController
