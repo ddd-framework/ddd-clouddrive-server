@@ -56,4 +56,13 @@ class DriveIngestDispatchStampCompatibilityTest extends TestCase
         $this->expectException(DriveQueueRowRefusedException::class);
         $driveQueueJsonCodec->decode($row);
     }
+
+    public function testAMalformedDispatchValueIsRefusedNotSentWithoutItsStamp(): void
+    {
+        // review finding: a value outside the pattern was dropped silently; the job then completed any dispatch
+        $driveIngestVersionMessage = new DriveIngestVersionMessage(44);
+        $driveIngestVersionMessage->ingestDispatchedAt = '2026-12-12T05:00:01Z';
+        $this->expectException(\LogicException::class);
+        (new DriveQueueJsonCodec())->encode(new Envelope($driveIngestVersionMessage));
+    }
 }

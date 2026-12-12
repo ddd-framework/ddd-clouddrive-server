@@ -96,7 +96,11 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
         // the dispatch of an ingest job travels as a stamp, not a field: a consumer of an earlier release drops it
         $envelope = $envelope->withoutAll(DriveIngestDispatchStamp::class);
         $ingestDispatchedAt = property_exists($message, 'ingestDispatchedAt') ? $message->ingestDispatchedAt : null;
-        if (is_string($ingestDispatchedAt) && preg_match(DriveIngestDispatchStamp::DISPATCHED_AT_PATTERN, $ingestDispatchedAt) === 1) {
+        if ($ingestDispatchedAt !== null) {
+            // a value outside the stamp's shape is refused, never sent without it (its completion would mark any dispatch)
+            if (!is_string($ingestDispatchedAt) || preg_match(DriveIngestDispatchStamp::DISPATCHED_AT_PATTERN, $ingestDispatchedAt) !== 1) {
+                throw new LogicException(sprintf('The dispatch stamp of %s is no Y-m-d H:i:s value.', $message::class));
+            }
             $envelope = $envelope->with(new DriveIngestDispatchStamp($ingestDispatchedAt));
         }
         foreach (self::STAMP_CLASSES as $stampClass) {
