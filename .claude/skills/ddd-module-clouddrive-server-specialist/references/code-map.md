@@ -174,7 +174,7 @@ Tenant parts of other classes:
 | `DriveIngestVersionMessage` → `DriveIngestVersionHandler` | `drive_ingest`; stamped to `drive_ingest_bulk` when `isBulk` |
 | `DriveOfficeRenditionMessage` → `DriveOfficeRenditionHandler` | `drive_render` |
 | `DriveSpaceTransferMessage` → `DriveSpaceTransferHandler` | `drive_transfer` (setting `asyncTransfer`) |
-| `DriveIngestBlobMessage` → `DriveIngestBlobHandler` | `drive_ingest` (3.0.0): the scan of a completed blob of K11 in multi-tenant mode (`DriveBlobsService::ingestCompletedBlobOfJob()`), sent once while one waits by `DriveBlobsService::dispatchIngestOfBlobWithoutVersion()` (K11, and the maintenance for a SCAN_FAILED blob without a version) |
+| `DriveIngestBlobMessage` → `DriveIngestBlobHandler` | `drive_ingest` (3.0.0): the scan of a completed blob of K11 in multi-tenant mode (`DriveBlobsService::ingestCompletedBlobOfJob()`), sent once while one waits by `DriveBlobsService::dispatchIngestOfBlobWithoutVersion()`; every scratch download through `DriveBlobsService::copyObjectToFileUpTo()` (checked writes, one byte past the checked size) (K11, and the maintenance for a SCAN_FAILED blob without a version) |
 
 `DriveJobContextTrait`: a job carries `principalKey`, `onBehalfOfPrincipalKey` and `audience` from the enqueueing call
 and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `drive_failed`.

@@ -1263,8 +1263,12 @@ request ends 429 `TOO_MANY_REQUESTS` before its body is read.
 ### Scratch
 
 A process reserves its bytes in `<temp>/drive/.reservations` (one file under a lock, shared by the pod) before it
-writes them; a dead process's reservation is dropped. `webScratchBytes` bounds a tenant's temp files (archives) on a
-web pod. Blob bytes are copied to scratch for a scan only in ingest consumers.
+writes them; a dead process's reservation is dropped. Every download of an object to scratch (the ingest's copy for
+a scan, the picture facts of a streamed ingest, an import's copy) is reserved first and stops one byte past the size
+that was checked; a write that does not take every byte (a full disk) fails the job instead of leaving a short file.
+Blob bytes are copied to scratch only in ingest consumers and console commands, never in a web process: archives
+stream from the store. `webScratchBytes` (the room of a tenant's temp files in one web pod) is therefore read by
+nothing in this release; it bounds a future web path that writes scratch.
 
 ### Sizing
 

@@ -158,6 +158,7 @@ class LegacyImportTest extends ServerApiTestCase
         $this->assertSame(2, $copyReport->copiedObjects, implode("\n", $copyReport->lines));
         $this->assertSame(1, $copyReport->skippedBlobs, 'the unfinished upload has no object');
         $this->assertSame(1, $copyReport->mismatchedObjects, 'blob 302: the source differs from its sha256');
+        $this->assertNotSame([], array_filter($copyReport->lines, static fn (string $line): bool => str_contains($line, 'blob 302') && str_contains($line, 'source object (17 bytes')), 'read up to one byte past the 16 the blob says, never the whole 22: ' . implode("\n", $copyReport->lines));
         $this->assertSame(1, $copyReport->copiedDerivedObjects);
         $this->assertTrue($copyReport->hasProblems());
         $this->assertStringContainsString(

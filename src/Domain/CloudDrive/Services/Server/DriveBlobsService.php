@@ -426,14 +426,19 @@ class DriveBlobsService extends EntitiesService
         }
         $temporaryFilePath = $driveTenantContextService->createTemporaryFile('drive-ingest-');
         try {
-            if (!$this->saveObjectToFileUpTo((string)$driveBlob->storageKey, $temporaryFilePath, $storedBytes)) {
+            $writtenBytes = $this->saveObjectToFileUpTo((string)$driveBlob->storageKey, $temporaryFilePath, $storedBytes);
+            if ($writtenBytes === null) {
                 $this->markFailedWithCode($driveBlob, 'the object is missing in the store', DriveBlob::STATE_REASON_CODE_STORE_OBJECT_MISSING);
                 return $driveBlob;
             }
-            if ((int)@filesize($temporaryFilePath) > $storedBytes) {
+            if ($writtenBytes > $storedBytes) {
                 // the object changed between its head and the read: no more bytes than were checked stay on the disk
                 $this->markFailedWithCode($driveBlob, 'the stored object changed while it was read', DriveBlob::STATE_REASON_CODE_CONTENT_MISMATCH);
                 return $driveBlob;
+            }
+            if ($writtenBytes < $storedBytes) {
+                // a read cut short: the message is retried, a partial file is never scanned or hashed
+                throw new InternalErrorException(sprintf('Drive blob %d: the store delivered %d of %d bytes.', (int)$driveBlob->id, $writtenBytes, $storedBytes));
             }
             $sha256 = (string)hash_file('sha256', $temporaryFilePath);
             if ($driveBlob->sha256 !== null && $driveBlob->sha256 !== '' && $driveBlob->sha256 !== $sha256) {
@@ -600,10 +605,16 @@ class DriveBlobsService extends EntitiesService
         if (RasterImageDecoder::detectMimeType($headBytes) === null) {
             return;
         }
-        $pictureFilePath = DriveTenantContextService::instance()->createTemporaryFile('drive-picture-');
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $pictureFilePath = $driveTenantContextService->createTemporaryFile('drive-picture-');
         try {
             if ($storedBytes <= static::PICTURE_AI_MARK_MAX_BYTES) {
-                if (!$this->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $pictureFilePath)) {
+                // the copy is reserved against the pod's scratch and stops at the checked size; no room, or bytes that
+                // differ from the checked size, leave the facts null (they never stop a release)
+                if (!$driveTenantContextService->reserveScratchBytes($storedBytes, $this->findLocalScratchBytes() ?? PHP_INT_MAX)) {
+                    return;
+                }
+                if (static::copyObjectToFileUpTo($this->getObjectStorage(), (string)$driveBlob->storageKey, $pictureFilePath, $storedBytes) !== $storedBytes) {
                     return;
                 }
                 static::measurePictureOfFile($driveBlob, $pictureFilePath);
@@ -615,6 +626,7 @@ class DriveBlobsService extends EntitiesService
             static::clearPictureFacts($driveBlob);
         } finally {
             @unlink($pictureFilePath);
+            $driveTenantContextService->releaseScratchBytes();
         }
     }
 
@@ -784,32 +796,85 @@ class DriveBlobsService extends EntitiesService
     }
 
     /**
-     * Writes an object to a file, multi-tenant at most `$maxBytes + 1` bytes (a ranged read: an object that grew after
-     * its head never fills more of the scratch than was reserved; the caller sees the extra byte and refuses it).
-     * Single-tenant the whole object, unchanged. False when the object is missing.
+     * Writes an object of the drive's store to a file, multi-tenant at most `$maxBytes + 1` bytes
+     * ({@see copyObjectToFileUpTo()}); single-tenant the whole object, unchanged. Answers the bytes written (the caller
+     * compares them with the size it checked), null when the object is missing.
+     *
+     * @throws InternalErrorException a write to the file that failed
      */
-    protected function saveObjectToFileUpTo(string $storageKey, string $filePath, int $maxBytes): bool
+    protected function saveObjectToFileUpTo(string $storageKey, string $filePath, int $maxBytes): ?int
     {
         $objectStorage = $this->getObjectStorage();
-        if (!DriveTenantContextService::instance()->isMultiTenantMode() || !$objectStorage instanceof StreamingObjectStorage) {
-            return $objectStorage->saveObjectToFile($storageKey, $filePath);
+        if (!DriveTenantContextService::instance()->isMultiTenantMode()) {
+            if (!$objectStorage->saveObjectToFile($storageKey, $filePath)) {
+                return null;
+            }
+            clearstatcache(true, $filePath);
+            return (int)filesize($filePath);
         }
-        $chunks = $objectStorage->readObjectChunks($storageKey, ObjectStorageByteRange::fromFirstAndLastByte(0, $maxBytes));
+        return static::copyObjectToFileUpTo($objectStorage, $storageKey, $filePath, $maxBytes);
+    }
+
+    /**
+     * Writes an object to a local file, at most `$maxBytes + 1` bytes from a streaming store (a ranged read: an object
+     * that grew after its head never fills more of the scratch than was reserved; the caller sees the extra byte and
+     * refuses it). Every write is checked (a full disk throws, never a silently short file). A store that cannot read
+     * in ranges writes the whole object. Answers the bytes written, null when the object is missing.
+     *
+     * @throws InternalErrorException a write to the file that failed
+     */
+    public static function copyObjectToFileUpTo(ObjectStorage $objectStorage, string $storageKey, string $filePath, int $maxBytes): ?int
+    {
+        if (!$objectStorage instanceof StreamingObjectStorage) {
+            if (!$objectStorage->saveObjectToFile($storageKey, $filePath)) {
+                return null;
+            }
+            clearstatcache(true, $filePath);
+            return (int)filesize($filePath);
+        }
+        $chunks = $objectStorage->readObjectChunks($storageKey, ObjectStorageByteRange::fromFirstAndLastByte(0, max(0, $maxBytes)));
         if ($chunks === null) {
-            return false;
+            return null;
         }
         $fileHandle = fopen($filePath, 'wb');
         if ($fileHandle === false) {
             throw new InternalErrorException('The scratch file cannot be written.');
         }
+        $writtenBytes = 0;
+        $isClosed = false;
         try {
             foreach ($chunks as $chunk) {
-                fwrite($fileHandle, $chunk);
+                $chunkBytes = strlen($chunk);
+                if ($writtenBytes + $chunkBytes > $maxBytes + 1) {
+                    // a store that ignores the range: never more than the one byte that tells the object grew
+                    $chunk = substr($chunk, 0, $maxBytes + 1 - $writtenBytes);
+                    $chunkBytes = strlen($chunk);
+                }
+                if ($chunkBytes > 0 && fwrite($fileHandle, $chunk) !== $chunkBytes) {
+                    throw new InternalErrorException('The scratch file could not be written whole.');
+                }
+                $writtenBytes += $chunkBytes;
+                if ($writtenBytes > $maxBytes) {
+                    break;
+                }
+            }
+            if (!fflush($fileHandle)) {
+                throw new InternalErrorException('The scratch file could not be written whole.');
+            }
+            $isClosed = fclose($fileHandle);
+            if (!$isClosed) {
+                throw new InternalErrorException('The scratch file could not be written whole.');
             }
         } finally {
-            fclose($fileHandle);
+            if (!$isClosed) {
+                @fclose($fileHandle);
+            }
         }
-        return true;
+        clearstatcache(true, $filePath);
+        if ((int)filesize($filePath) !== $writtenBytes) {
+            throw new InternalErrorException('The scratch file does not hold the bytes written.');
+        }
+        return $writtenBytes;
     }
 
     public function getDriveMalwareScannersService(): DriveMalwareScannersService

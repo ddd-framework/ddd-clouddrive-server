@@ -192,7 +192,8 @@ class DriveObjectImportService extends Service
         }
         $temporaryFilePath = $this->createTemporaryFilePath();
         try {
-            if (!$sourceObjectStorage->saveObjectToFile($storageKey, $temporaryFilePath)) {
+            // at most one byte more than the blob says (that byte tells the object differs), reserved against the scratch
+            if ($this->downloadObjectUpTo($sourceObjectStorage, $storageKey, $temporaryFilePath, $expectedSizeBytes) === null) {
                 if ($isObjectRequired) {
                     $driveObjectImportReport->missingObjects++;
                     $driveObjectImportReport->lines[] = sprintf('blob %d (%s): missing in the source store', $driveBlobId, $storageKey);
@@ -247,11 +248,14 @@ class DriveObjectImportService extends Service
         }
         $temporaryFilePath = $this->createTemporaryFilePath();
         try {
-            if (!$sourceObjectStorage->saveObjectToFile($derivedStorageKey, $temporaryFilePath)) {
+            // at most the size its HEAD answered (one byte more tells it changed), reserved against the scratch
+            $derivedSizeBytes = $this->downloadObjectUpTo($sourceObjectStorage, $derivedStorageKey, $temporaryFilePath, (int)$sourceObject->size);
+            if ($derivedSizeBytes === null) {
                 return;
             }
-            clearstatcache(true, $temporaryFilePath);
-            $derivedSizeBytes = (int)filesize($temporaryFilePath);
+            if ($derivedSizeBytes !== (int)$sourceObject->size) {
+                throw new InternalErrorException(sprintf('the source store delivered %d bytes for %s, its HEAD said %d', $derivedSizeBytes, $derivedStorageKey, (int)$sourceObject->size));
+            }
             $this->writeObjectFromFile($targetObjectStorage, $derivedStorageKey, $temporaryFilePath, null, $derivedSizeBytes);
             $driveObjectImportReport->copiedObjects++;
             $driveObjectImportReport->copiedDerivedObjects++;
@@ -357,6 +361,24 @@ class DriveObjectImportService extends Service
         if (is_file($temporaryFilePath)) {
             unlink($temporaryFilePath);
         }
+        DriveTenantContextService::instance()->releaseScratchBytes();
+    }
+
+    /**
+     * Downloads an object to a temporary file: `$maxBytes + 1` bytes reserved against the pod's scratch first (a
+     * refusal throws: nothing is written), then at most that many written, every write checked
+     * ({@see DriveBlobsService::copyObjectToFileUpTo()}). Answers the bytes written, null when the object is missing.
+     * The reservation ends with {@see deleteTemporaryFile()}.
+     *
+     * @throws InternalErrorException
+     */
+    protected function downloadObjectUpTo(ObjectStorage $sourceObjectStorage, string $storageKey, string $temporaryFilePath, int $maxBytes): ?int
+    {
+        $localScratchBytes = $this->getDriveBlobsService()->findLocalScratchBytes();
+        if (!DriveTenantContextService::instance()->reserveScratchBytes($maxBytes + 1, $localScratchBytes ?? PHP_INT_MAX)) {
+            throw new InternalErrorException(sprintf('not enough local room to copy %s now (needs %d bytes)', $storageKey, $maxBytes + 1));
+        }
+        return DriveBlobsService::copyObjectToFileUpTo($sourceObjectStorage, $storageKey, $temporaryFilePath, $maxBytes);
     }
 
     protected function getDriveBlobsService(): DriveBlobsService
