@@ -9,6 +9,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveConverterRun;
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveConverterSandboxRequest;
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
 use DDD\Domain\CloudDrive\Exceptions\DriveOfficeRenditionFailedException;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
@@ -135,6 +136,20 @@ class DriveConverterIsolationService extends Service
     /** The name the sandbox script runs under (`$0`) */
     public const string SANDBOX_SCRIPT_NAME = 'clouddrive-sandbox';
 
+    /**
+     * Mount points bubblewrap creates writable that Core's sandbox must remount read-only after its last mount
+     * (`--remount-ro`): the sandbox's root tmpfs and its `/dev` tmpfs (with `/dev/shm`) have no size cap of their own,
+     * so a job could fill the pod's memory beside its scratch. The only writable mount left is the job's `/tmp` of its
+     * reserved size.
+     */
+    public const array SANDBOX_READ_ONLY_REMOUNTS = ['/', '/dev'];
+
+    /** The only tmpfs a converter sandbox may have: `/tmp`, of the job's reserved size */
+    public const string SANDBOX_TMPFS_PATH = '/tmp';
+
+    /** bubblewrap options that mount something (the remounts must come after the last of them) */
+    public const array BUBBLEWRAP_MOUNT_OPTIONS = ['--bind', '--ro-bind', '--dev-bind', '--bind-try', '--ro-bind-try', '--dev-bind-try', '--tmpfs', '--dev', '--proc', '--mqueue', '--symlink', '--dir', '--file', '--bind-data', '--ro-bind-data', '--overlay', '--tmp-overlay', '--ro-overlay'];
+
     /** @var bool Whether {@see $sandboxRuntimeProblem} holds the probe of this process */
     protected static bool $isSandboxRuntimeProbed = false;
 
@@ -209,7 +224,54 @@ class DriveConverterIsolationService extends Service
         if ($sandboxSeccompProgramPath !== null && (!str_starts_with($sandboxSeccompProgramPath, '/') || !is_file($sandboxSeccompProgramPath) || !is_readable($sandboxSeccompProgramPath))) {
             return 'officeRenditions.sandboxSeccompProgramPath names no readable file (an absolute path to a compiled seccomp BPF program)';
         }
+        $driveConverterSandboxRequest = DriveConverterSandboxRequest::create($this->findSandboxScratchBytes($driveOfficeRenditionSettings), 1);
+        $writableMountProblem = static::findWritableMountProblem(
+            IsolatedProcess::buildBubblewrapArguments('/nonexistent/clouddrive-sandbox-job', $this->buildSandboxSettings($driveOfficeRenditionSettings, '/nonexistent/clouddrive-sandbox-job', $driveConverterSandboxRequest), false),
+            $driveConverterSandboxRequest->scratchBytes
+        );
+        if ($writableMountProblem !== null) {
+            return $writableMountProblem;
+        }
         return $this->findSandboxRuntimeProblem();
+    }
+
+    /**
+     * Why a sandbox with these bubblewrap arguments would leave a job a writable mount beside its `/tmp` of
+     * `$scratchBytes` (null = none): every mount point of {@see SANDBOX_READ_ONLY_REMOUNTS} remounted read-only after the
+     * last mount, and no tmpfs but {@see SANDBOX_TMPFS_PATH} of exactly the job's size. Core releases before the
+     * remount (mgamadeus/ddd below 4.3.1) answer with a problem: the sandbox stays off.
+     *
+     * @param string[] $bubblewrapArguments {@see IsolatedProcess::buildBubblewrapArguments()}
+     */
+    public static function findWritableMountProblem(array $bubblewrapArguments, int $scratchBytes): ?string
+    {
+        $bubblewrapArguments = array_values($bubblewrapArguments);
+        $lastMountIndex = -1;
+        $remountIndexesByPath = [];
+        foreach ($bubblewrapArguments as $argumentIndex => $argument) {
+            if (in_array($argument, static::BUBBLEWRAP_MOUNT_OPTIONS, true)) {
+                $lastMountIndex = $argumentIndex;
+            }
+            if ($argument === '--remount-ro' && isset($bubblewrapArguments[$argumentIndex + 1])) {
+                $remountIndexesByPath[$bubblewrapArguments[$argumentIndex + 1]] = $argumentIndex;
+            }
+            if ($argument === '--tmpfs') {
+                $tmpfsPath = $bubblewrapArguments[$argumentIndex + 1] ?? '';
+                $tmpfsSize = ($bubblewrapArguments[$argumentIndex - 2] ?? '') === '--size' ? (int)($bubblewrapArguments[$argumentIndex - 1] ?? 0) : 0;
+                if ($tmpfsPath !== static::SANDBOX_TMPFS_PATH || $tmpfsSize !== $scratchBytes) {
+                    return sprintf('the converter sandbox would get a tmpfs on %s that is not the job\'s /tmp of %d bytes', $tmpfsPath, $scratchBytes);
+                }
+            }
+        }
+        foreach (static::SANDBOX_READ_ONLY_REMOUNTS as $readOnlyPath) {
+            if (($remountIndexesByPath[$readOnlyPath] ?? -1) < $lastMountIndex) {
+                return sprintf(
+                    'the converter sandbox would leave %s writable without a size cap (Core\'s IsolatedProcess::createSandboxed() remounts it read-only from mgamadeus/ddd 4.3.1 on): renditions and merges stay off',
+                    $readOnlyPath
+                );
+            }
+        }
+        return null;
     }
 
     /**
@@ -476,11 +538,20 @@ class DriveConverterIsolationService extends Service
         $workingDirectory = rtrim($workingDirectory, '/');
         $standardOutputFilePath = $workingDirectory . '/' . static::SANDBOX_STANDARD_OUTPUT_FILE_NAME;
         $sandboxCommand = $this->buildSandboxCommand($driveOfficeRenditionSettings, $binary, $arguments, $driveConverterSandboxRequest);
+        $isolatedSandboxSettings = $this->buildSandboxSettings($driveOfficeRenditionSettings, $workingDirectory, $driveConverterSandboxRequest);
+        // this job's own mounts: no writable mount beside its /tmp, or no job
+        $writableMountProblem = static::findWritableMountProblem(
+            IsolatedProcess::buildBubblewrapArguments($workingDirectory, $isolatedSandboxSettings, $isolatedSandboxSettings->seccompProgramPath !== null),
+            $driveConverterSandboxRequest->scratchBytes
+        );
+        if ($writableMountProblem !== null) {
+            throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, $writableMountProblem);
+        }
         $isolatedSandboxProcess = IsolatedProcess::createSandboxed(
             $sandboxCommand[0],
             array_slice($sandboxCommand, 1),
             $workingDirectory,
-            $this->buildSandboxSettings($driveOfficeRenditionSettings, $workingDirectory, $driveConverterSandboxRequest),
+            $isolatedSandboxSettings,
             $timeoutSeconds ?? $driveOfficeRenditionSettings->timeoutSeconds,
             $isAddressSpaceCapped ? $driveOfficeRenditionSettings->addressSpaceBytes : null
         );
@@ -631,12 +702,27 @@ class DriveConverterIsolationService extends Service
      * of {@see DriveOfficeRenditionSettings::buildRunnerLimitArguments()}) before the host's
      * `commandPrefix` and the resolved binary, or the prefix and the binary alone without a runner.
      *
+     * Never for a sandboxed job: the sandbox level, a sandbox setting and multi-tenant mode throw (the sandboxed command
+     * is {@see buildSandboxCommand()}, run only by {@see runConverter()}); a caller can never get a converter command
+     * that runs outside the sandbox where the sandbox is required.
+     *
      * @param string[] $arguments
      * @return string[] the binary first
      * @throws InternalErrorException a binary that is not installed
+     * @throws DriveOfficeRenditionFailedException the sandbox level, a sandbox setting or multi-tenant mode
      */
     public function buildConverterCommand(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $isolationLevel, string $binary, array $arguments): array
     {
+        if (
+            $isolationLevel === DriveConverterRun::ISOLATION_LEVEL_SANDBOX
+            || $driveOfficeRenditionSettings->isolation === DriveOfficeRenditionSettings::ISOLATION_SANDBOX
+            || DriveTenantRegistryLoader::isMultiTenantMode()
+        ) {
+            throw DriveOfficeRenditionFailedException::forReason(
+                DriveOfficeRenditionsService::FAILURE_UNAVAILABLE,
+                'a converter command outside the sandbox is refused here: sandboxed jobs run through runConverter() only'
+            );
+        }
         $converterWords = $driveOfficeRenditionSettings->commandPrefix !== []
             ? [IsolatedProcess::resolveBinary($driveOfficeRenditionSettings->commandPrefix[0]), ...array_slice($driveOfficeRenditionSettings->commandPrefix, 1), IsolatedProcess::resolveBinary($binary)]
             : [IsolatedProcess::resolveBinary($binary)];

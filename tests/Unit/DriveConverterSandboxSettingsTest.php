@@ -15,6 +15,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTextMergeService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Infrastructure\Untrusted\IsolatedProcess;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
 use PHPUnit\Framework\TestCase;
@@ -142,6 +143,76 @@ class DriveConverterSandboxSettingsTest extends TestCase
         $this->assertSame(['--fsize=4096', '--nofile=64', '--nproc=32', '--'], array_slice($sandboxCommand, 1, 4));
         $this->assertSame(DriveConverterIsolationService::SANDBOX_SCRIPT, $sandboxCommand[7]);
         $this->assertSame(['', ''], array_slice($sandboxCommand, 9, 2), 'no profile, the standard output is the result');
+    }
+
+    public function testAConverterCommandOutsideTheSandboxIsRefusedWhereTheSandboxIsRequired(): void
+    {
+        $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+        $sameUidSettings = DriveOfficeRenditionSettings::fromArray(['isolation' => 'sameUid', 'converterRunnerBinary' => null]);
+        $this->assertStringEndsWith('/sh', $driveConverterIsolationService->buildConverterCommand($sameUidSettings, DriveConverterRun::ISOLATION_LEVEL_SAME_UID, 'sh', [])[0], 'single-tenant without the sandbox: unchanged');
+        $refusedCases = [
+            'the sandbox level' => [$sameUidSettings, DriveConverterRun::ISOLATION_LEVEL_SANDBOX],
+            'the sandbox setting' => [DriveOfficeRenditionSettings::fromArray(['isolation' => 'sandbox']), DriveConverterRun::ISOLATION_LEVEL_SAME_UID],
+        ];
+        foreach ($refusedCases as $case => [$driveOfficeRenditionSettings, $isolationLevel]) {
+            $this->assertConverterCommandRefused($driveOfficeRenditionSettings, $isolationLevel, $case);
+        }
+        $this->tenantFileFixture = new TenantFileFixture();
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $this->assertConverterCommandRefused($sameUidSettings, DriveConverterRun::ISOLATION_LEVEL_SAME_UID, 'multi-tenant mode');
+        try {
+            $this->getDriveOfficeRenditionsService()->createConvertProcess($sameUidSettings, '/tmp', '/tmp/source.docx', 'docx');
+            $this->fail('the deprecated helper builds no converter outside the sandbox in multi-tenant mode');
+        } catch (DriveOfficeRenditionFailedException $driveOfficeRenditionFailedException) {
+            $this->assertSame(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, $driveOfficeRenditionFailedException->reasonCode);
+        }
+    }
+
+    public function testAWritableMountBesideTheJobsTmpIsASandboxProblem(): void
+    {
+        $mounts = ['--ro-bind', '/usr', '/usr', '--proc', '/proc', '--dev', '/dev', '--size', '4096', '--tmpfs', '/tmp', '--bind', '/job', '/job', '--ro-bind', '/job', '/job'];
+        $remounts = ['--remount-ro', '/dev', '--remount-ro', '/'];
+        $this->assertNull(DriveConverterIsolationService::findWritableMountProblem([...$mounts, ...$remounts, '--chdir', '/job'], 4096));
+        $this->assertStringContainsString('leave / writable', (string)DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--chdir', '/job'], 4096), 'a Core without the remount');
+        $this->assertStringContainsString('leave /dev writable', (string)DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--remount-ro', '/', '--chdir', '/job'], 4096));
+        $this->assertNotNull(DriveConverterIsolationService::findWritableMountProblem([...$remounts, ...$mounts], 4096), 'a remount before a later mount does not cover it');
+        $this->assertStringContainsString('/dev/shm', (string)DriveConverterIsolationService::findWritableMountProblem([...$mounts, '--size', '65536', '--tmpfs', '/dev/shm', ...$remounts], 4096), 'no second tmpfs');
+        $this->assertNotNull(DriveConverterIsolationService::findWritableMountProblem([...$mounts, ...$remounts], 8192), 'the /tmp of the job\'s size only');
+    }
+
+    public function testTheInstalledCoreRemountsTheSandboxReadOnly(): void
+    {
+        // the floor of mgamadeus/ddd: a Core whose sandbox leaves / or /dev writable keeps renditions and merges off
+        $driveConverterSandboxRequest = DriveConverterSandboxRequest::create(4194304, 1024);
+        $driveOfficeRenditionSettings = DriveOfficeRenditionSettings::fromArray(['isolation' => 'sandbox']);
+        $bubblewrapArguments = IsolatedProcess::buildBubblewrapArguments(
+            '/tmp/job',
+            $this->getDriveConverterIsolationService()->buildSandboxSettings($driveOfficeRenditionSettings, '/tmp/job', $driveConverterSandboxRequest),
+            false
+        );
+        $this->assertNull(DriveConverterIsolationService::findWritableMountProblem($bubblewrapArguments, 4194304));
+    }
+
+    public function testMergesRunWithTheirOwnAddressSpaceAndProcessCaps(): void
+    {
+        $driveTextMergeService = $this->getDriveTextMergeService();
+        $sandboxMergeSettings = $driveTextMergeService->buildMergeSettings(DriveOfficeRenditionSettings::fromArray(['isolation' => 'sandbox', 'addressSpaceBytes' => null]));
+        $this->assertSame(DriveTextMergeService::MERGE_ADDRESS_SPACE_BYTES, $sandboxMergeSettings->addressSpaceBytes);
+        $this->assertSame(DriveTextMergeService::MERGE_SANDBOX_MAX_PROCESSES, $sandboxMergeSettings->maxProcesses);
+        $runnerMergeSettings = $driveTextMergeService->buildMergeSettings(DriveOfficeRenditionSettings::fromArray(['isolation' => 'auto', 'maxProcesses' => 300]));
+        $this->assertSame(DriveTextMergeService::MERGE_ADDRESS_SPACE_BYTES, $runnerMergeSettings->addressSpaceBytes);
+        $this->assertSame(300, $runnerMergeSettings->maxProcesses, 'the runner counts the converter uid of the node: unchanged');
+    }
+
+    protected function assertConverterCommandRefused(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $isolationLevel, string $case): void
+    {
+        try {
+            $this->getDriveConverterIsolationService()->buildConverterCommand($driveOfficeRenditionSettings, $isolationLevel, 'sh', []);
+            $this->fail('no converter command outside the sandbox with ' . $case);
+        } catch (DriveOfficeRenditionFailedException $driveOfficeRenditionFailedException) {
+            $this->assertSame(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, $driveOfficeRenditionFailedException->reasonCode, $case);
+        }
     }
 
     protected function getDriveOfficeRenditionsService(): DriveOfficeRenditionsService

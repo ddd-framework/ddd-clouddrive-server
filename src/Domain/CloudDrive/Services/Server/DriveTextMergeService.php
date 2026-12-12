@@ -36,6 +36,17 @@ class DriveTextMergeService extends Service
     /** The largest merge result: the three texts and the conflict markers */
     public const int MAX_MERGE_OUTPUT_BYTES = 4 * self::MAX_MERGE_BYTES;
 
+    /**
+     * The address space of every process of a merge (`prlimit --as`). Measured in the image: three texts of
+     * {@see MAX_MERGE_BYTES} with 2 Mi empty lines each (the most lines the size allows, xdiff's worst case) need
+     * 768 MiB, 1 Mi one-character lines 448 MiB, ordinary text a few MiB. A merge above the cap ends with git's "Out of
+     * memory" and answers NOT_MERGEABLE.
+     */
+    public const int MERGE_ADDRESS_SPACE_BYTES = 1024 * 1024 * 1024;
+
+    /** The processes of a merge's sandbox (`prlimit --nproc`, per job: the sandbox's user namespace is its own) */
+    public const int MERGE_SANDBOX_MAX_PROCESSES = 16;
+
     public function mergeTexts(string $baseText, string $mineText, string $theirsText): DriveTextMergeResult
     {
         $driveTextMergeResult = new DriveTextMergeResult();
@@ -58,13 +69,11 @@ class DriveTextMergeService extends Service
             $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
             return $driveTextMergeResult;
         }
-        // multi-tenant: the three texts and the result are reserved against the pod's scratch (and a web process's
-        // tenant room) before they are written
+        // multi-tenant: the three texts and the result are reserved before they are written, against the pod's room
+        // and, apart, a web process's tenant budget
         $driveTenantContextService = DriveTenantContextService::instance();
         $neededScratchBytes = strlen($baseText) + strlen($mineText) + strlen($theirsText) + static::MAX_MERGE_OUTPUT_BYTES;
-        $tenantScratchRoomBytes = $driveTenantContextService->findTenantScratchRoomBytes();
-        if (($tenantScratchRoomBytes !== null && $tenantScratchRoomBytes < $neededScratchBytes)
-            || !$driveTenantContextService->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findLocalScratchBytes() ?? PHP_INT_MAX)) {
+        if (!$driveTenantContextService->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findPodScratchBytes() ?? PHP_INT_MAX)) {
             $driveTextMergeResult->outcome = DriveTextMergeResult::OUTCOME_NOT_MERGEABLE;
             return $driveTextMergeResult;
         }
@@ -99,7 +108,8 @@ class DriveTextMergeService extends Service
     /**
      * `git merge-file -p` on the three files of the working directory, through the converter runner like an Office
      * conversion (docs/operations.md › Converter isolation): as the converter uid where the image allows it, in a
-     * session of its own, with the runner's file, descriptor and process limits; argument array, no shell, stripped
+     * session of its own, with the runner's file, descriptor and process limits and the address space
+     * {@see MERGE_ADDRESS_SPACE_BYTES}; argument array, no shell, stripped
      * environment (no git configuration or credential of the server is read), timeout. Without a runner (development)
      * git runs as an isolated process of the worker's uid. With isolation `sandbox`: in a sandbox of its own, the three
      * files read-only, the result on standard output. The raw standard output and the exit code (124 and above:
@@ -108,14 +118,15 @@ class DriveTextMergeService extends Service
     protected function runMergeCommand(string $workingDirectory, ?DriveOfficeRenditionSettings $driveOfficeRenditionSettings = null): DriveCommandOutput
     {
         $driveCommandOutput = new DriveCommandOutput();
+        $mergeSettings = $this->buildMergeSettings($driveOfficeRenditionSettings ?? DriveOfficeRenditionSettings::fromConfig());
         try {
             $driveConverterRun = $this->getDriveConverterIsolationService()->runConverter(
-                $driveOfficeRenditionSettings ?? DriveOfficeRenditionSettings::fromConfig(),
+                $mergeSettings,
                 $workingDirectory,
                 self::GIT_BINARY,
                 ['merge-file', '-p', '-L', 'mine', '-L', 'base', '-L', 'theirs', $workingDirectory . '/mine', $workingDirectory . '/base', $workingDirectory . '/theirs'],
                 static::MERGE_TIMEOUT_SECONDS,
-                false,
+                true,
                 false,
                 DriveConverterSandboxRequest::create(static::MERGE_SANDBOX_SCRATCH_BYTES, static::MAX_MERGE_OUTPUT_BYTES)
             );
@@ -125,6 +136,21 @@ class DriveTextMergeService extends Service
             $driveCommandOutput->exitCode = 255;
         }
         return $driveCommandOutput;
+    }
+
+    /**
+     * The converter settings of a merge: the address space {@see MERGE_ADDRESS_SPACE_BYTES} at every isolation level;
+     * in the sandbox also {@see MERGE_SANDBOX_MAX_PROCESSES} (the runner's process limit counts every process of the
+     * converter uid on the node, so it stays the setting there).
+     */
+    public function buildMergeSettings(DriveOfficeRenditionSettings $driveOfficeRenditionSettings): DriveOfficeRenditionSettings
+    {
+        $mergeSettings = clone $driveOfficeRenditionSettings;
+        $mergeSettings->addressSpaceBytes = static::MERGE_ADDRESS_SPACE_BYTES;
+        if ($mergeSettings->isolation === DriveOfficeRenditionSettings::ISOLATION_SANDBOX) {
+            $mergeSettings->maxProcesses = min($mergeSettings->maxProcesses, static::MERGE_SANDBOX_MAX_PROCESSES);
+        }
+        return $mergeSettings;
     }
 
     protected function getDriveBlobsService(): DriveBlobsService

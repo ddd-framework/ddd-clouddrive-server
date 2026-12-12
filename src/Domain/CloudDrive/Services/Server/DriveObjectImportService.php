@@ -379,8 +379,7 @@ class DriveObjectImportService extends Service
      */
     protected function downloadObjectUpTo(ObjectStorage $sourceObjectStorage, string $storageKey, string $temporaryFilePath, int $maxBytes): ?int
     {
-        $localScratchBytes = $this->getDriveBlobsService()->findLocalScratchBytes();
-        if (!DriveTenantContextService::instance()->reserveScratchBytes($maxBytes + 1, $localScratchBytes ?? PHP_INT_MAX)) {
+        if (!DriveTenantContextService::instance()->reserveScratchBytes($maxBytes + 1, $this->getDriveBlobsService()->findPodScratchBytes() ?? PHP_INT_MAX)) {
             throw new InternalErrorException(sprintf('not enough local room to copy %s now (needs %d bytes)', $storageKey, $maxBytes + 1));
         }
         return DriveBlobsService::copyObjectToFileUpTo($sourceObjectStorage, $storageKey, $temporaryFilePath, $maxBytes);

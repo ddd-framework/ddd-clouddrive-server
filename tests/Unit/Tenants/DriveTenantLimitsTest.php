@@ -105,10 +105,11 @@ class DriveTenantLimitsTest extends TestCase
     public function testScratchIsReservedForTheWholePodBeforeItIsWritten(): void
     {
         $driveTenantContextService = DriveTenantContextService::instance();
+        $driveTenantContextService->enterTenant($driveTenantContextService->getRegistry()->findServedTenant('tenant-a'));
         $reservationsDirectory = sys_get_temp_dir() . '/' . DriveTenantContextService::TEMPORARY_DIRECTORY_NAME . '/.reservations';
         @mkdir($reservationsDirectory, 0700, true);
         // another live consumer of the pod (this test's parent process) holds 900 bytes; a dead one held 5000
-        file_put_contents($reservationsDirectory . '/' . posix_getppid(), '900');
+        file_put_contents($reservationsDirectory . '/' . posix_getppid(), '900 tenant-b');
         file_put_contents($reservationsDirectory . '/999998', '5000');
         try {
             $this->assertFalse($driveTenantContextService->reserveScratchBytes(200, 1000), 'the reservations of the pod count together');

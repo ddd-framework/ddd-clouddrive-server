@@ -733,23 +733,32 @@ class DriveTenantContextService extends Service
     }
 
     /**
-     * Multi-tenant: reserves `$bytes` of the pod's scratch for this process before it writes them, under a lock shared
-     * by every process of the pod (`<temp>/drive/.reservations`): refused when the reservations of the live processes
-     * and this one would exceed `$limitBytes`. A dead process's reservation is dropped. Single-tenant: always granted
-     * (unchanged). Released with {@see releaseScratchBytes()}.
+     * Multi-tenant: reserves `$bytes` of the scratch for this process before it writes them, under a lock shared by
+     * every process of the pod (`<temp>/drive/.reservations`, one file per process: `<bytes> <tenant>`). Two budgets,
+     * checked apart:
+     * - the pod: the reservations of every live process (every tenant) and this one stay within `$podLimitBytes` (the
+     *   pod's own room, {@see DriveBlobsService::findPodScratchBytes()}; never a tenant's allowance);
+     * - the tenant (web pods with `limits.webScratchBytes`): the reservations of the tenant's other live processes and
+     *   this one stay within its room ({@see findTenantScratchRoomBytes()}; another tenant's reservations never count
+     *   there).
+     * A dead process's reservation is dropped. Single-tenant: always granted (unchanged). Released with
+     * {@see releaseScratchBytes()}.
      */
-    public function reserveScratchBytes(int $bytes, int $limitBytes): bool
+    public function reserveScratchBytes(int $bytes, int $podLimitBytes): bool
     {
         if (!$this->isMultiTenantMode()) {
             return true;
         }
+        $tenantId = $this->requireActiveTenant()->id;
+        $tenantScratchRoomBytes = $this->findTenantScratchRoomBytes();
         $reservationsDirectory = $this->getScratchReservationsDirectory();
         $lockHandle = @fopen($reservationsDirectory . '.lock', 'c');
         if ($lockHandle === false || !flock($lockHandle, LOCK_EX)) {
             return false;
         }
         try {
-            $reservedBytes = 0;
+            $podReservedBytes = 0;
+            $tenantReservedBytes = 0;
             foreach (glob($reservationsDirectory . '/*') ?: [] as $reservationFile) {
                 $processId = (int)basename($reservationFile);
                 if ($processId === getmypid()) {
@@ -759,12 +768,20 @@ class DriveTenantContextService extends Service
                     @unlink($reservationFile);
                     continue;
                 }
-                $reservedBytes += (int)@file_get_contents($reservationFile);
+                $reservation = explode(' ', trim((string)@file_get_contents($reservationFile)), 2);
+                $reservedBytes = max(0, (int)$reservation[0]);
+                $podReservedBytes += $reservedBytes;
+                if (($reservation[1] ?? null) === $tenantId) {
+                    $tenantReservedBytes += $reservedBytes;
+                }
             }
-            if ($reservedBytes + $bytes > $limitBytes) {
+            if ($podReservedBytes + $bytes > $podLimitBytes) {
                 return false;
             }
-            return @file_put_contents($reservationsDirectory . '/' . getmypid(), (string)$bytes) !== false;
+            if ($tenantScratchRoomBytes !== null && $tenantReservedBytes + $bytes > $tenantScratchRoomBytes) {
+                return false;
+            }
+            return @file_put_contents($reservationsDirectory . '/' . getmypid(), $bytes . ' ' . $tenantId) !== false;
         } finally {
             flock($lockHandle, LOCK_UN);
             fclose($lockHandle);

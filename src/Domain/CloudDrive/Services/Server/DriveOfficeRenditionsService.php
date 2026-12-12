@@ -576,12 +576,12 @@ class DriveOfficeRenditionsService extends Service
             }
             // multi-tenant: the source and the PDF are reserved against the pod's scratch before anything is written
             $neededScratchBytes = (int)$driveBlob->sizeBytes + self::MAX_RENDITION_BYTES;
-            if (!DriveTenantContextService::instance()->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findLocalScratchBytes() ?? PHP_INT_MAX)) {
+            if (!DriveTenantContextService::instance()->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findPodScratchBytes() ?? PHP_INT_MAX)) {
                 throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, sprintf('not enough local room for the conversion now (needs %d bytes)', $neededScratchBytes));
             }
             $isScratchReserved = true;
             $workingDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('office-render');
-            $sourceFilePath = $this->downloadSource($objectStorage, $storageKey, $workingDirectory, $extension, $driveOfficeRenditionSettings);
+            $sourceFilePath = $this->downloadSource($objectStorage, $storageKey, $workingDirectory, $extension, $driveOfficeRenditionSettings, (int)$driveBlob->sizeBytes);
             $this->inspectSourceArchive($sourceFilePath, $extension);
             $this->writeProfile($workingDirectory);
             $renditionFilePath = $this->convertToPdf($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension);
@@ -613,24 +613,38 @@ class DriveOfficeRenditionsService extends Service
 
     /**
      * The blob's bytes in a file PHP named (`<working directory>/in/source.<extension>`): the converter never sees a
-     * URL or a name from outside.
+     * URL or a name from outside. The copy stops one byte after the recorded size
+     * ({@see DriveBlobsService::copyObjectToFileUpTo()}, a ranged read), so an object larger than its record never
+     * fills more of the scratch than was reserved for it; a stored size that differs from the record is refused
+     * (UNAVAILABLE: tried again later, the record and the store may still converge).
      *
+     * @param int $recordedBytes the blob's recorded size, reserved against the scratch before
      * @return string the file's path
      * @throws DriveOfficeRenditionFailedException
      */
-    protected function downloadSource(ObjectStorage $objectStorage, string $storageKey, string $workingDirectory, string $extension, DriveOfficeRenditionSettings $driveOfficeRenditionSettings): string
+    protected function downloadSource(ObjectStorage $objectStorage, string $storageKey, string $workingDirectory, string $extension, DriveOfficeRenditionSettings $driveOfficeRenditionSettings, int $recordedBytes): string
     {
         $inputDirectory = $workingDirectory . '/in';
         if (!mkdir($inputDirectory, 0700) && !is_dir($inputDirectory)) {
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, 'the input directory cannot be created');
         }
         $sourceFilePath = $inputDirectory . '/source.' . $extension;
-        if (!$objectStorage->saveObjectToFile($storageKey, $sourceFilePath)) {
+        if ($recordedBytes > $driveOfficeRenditionSettings->maxSourceBytes) {
+            throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_TOO_LARGE, sprintf('%d bytes are more than maxSourceBytes', $recordedBytes));
+        }
+        try {
+            $sourceBytes = DriveBlobsService::copyObjectToFileUpTo($objectStorage, $storageKey, $sourceFilePath, $recordedBytes);
+        } catch (InternalErrorException $internalErrorException) {
+            throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, 'the source cannot be copied: ' . $internalErrorException->getMessage());
+        }
+        if ($sourceBytes === null) {
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, 'the object is missing in the store');
         }
-        $sourceBytes = (int)filesize($sourceFilePath);
-        if ($sourceBytes > $driveOfficeRenditionSettings->maxSourceBytes) {
-            throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_TOO_LARGE, sprintf('%d stored bytes are more than maxSourceBytes', $sourceBytes));
+        if ($sourceBytes !== $recordedBytes) {
+            throw DriveOfficeRenditionFailedException::forReason(
+                self::FAILURE_UNAVAILABLE,
+                sprintf('the stored object differs from its recorded size (%s bytes recorded, %s stored)', $recordedBytes, $sourceBytes > $recordedBytes ? 'more' : (string)$sourceBytes)
+            );
         }
         return $sourceFilePath;
     }
