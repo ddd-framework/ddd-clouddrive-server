@@ -1220,10 +1220,13 @@ class DriveControlStoreService extends Service
      * Multi-tenant, inside the death's transaction: one row of the tenant's death history on the queue, then the
      * queue's quarantine — {@see QUEUE_QUARANTINE_DEATHS} deaths within {@see getQueueQuarantineWindowSeconds()} that
      * came after the tenant's last pause there pause it for {@see QUEUE_QUARANTINE_SECONDS} (`paused_until`, kept in
-     * the store, only ever moved later). Deaths that caused a pause never count towards the next one.
+     * the store, only ever moved later). Deaths that caused a pause never count towards the next one. The insert and
+     * the count run under a transaction lock of the tenant's queue: concurrent deaths are counted one after the other,
+     * so the death that reaches the threshold always sees the others (none of them is counted by nobody).
      */
     protected function recordTenantQueueDeath(string $tenantId, string $queueName, string $leaseId): void
     {
+        $this->getConnection()->fetchOne('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(?, 0))', [$this->getSchemaName() . ':queue-deaths:' . $tenantId . ':' . $queueName]);
         $this->executeControlStatement(
             'INSERT INTO %s.tenant_queue_deaths (tenant_id, queue, lease_id, died_at) VALUES (?, ?, ?, pg_catalog.now()) ON CONFLICT (lease_id) DO NOTHING',
             [$tenantId, $queueName, $leaseId]

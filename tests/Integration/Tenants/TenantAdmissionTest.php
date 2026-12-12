@@ -119,6 +119,50 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertStringContainsString('drive_tenant_up{tenant="tenant-a"} 1', $metrics, 'paused on a queue, still served');
     }
 
+    public function testConcurrentDeathsAreCountedOneAfterTheOther(): void
+    {
+        // one earlier death; two more die at once: each transaction would count before the other one committed
+        $this->insertDeathHistory('tenant-a', [60]);
+        $secondDriveControlStoreService = new DriveControlStoreService();
+        $secondDriveControlStoreService->getConnection()->executeStatement("SET lock_timeout = '1s'");
+        $secondLeaseId = $this->insertLiveLease('tenant-a', 'job-concurrent-b');
+        $firstDriveControlStoreService = new class ($secondDriveControlStoreService, $secondLeaseId) extends DriveControlStoreService {
+            public bool $isSecondDeathBlocked = false;
+
+            public function __construct(public DriveControlStoreService $otherDriveControlStoreService, public string $otherLeaseId)
+            {
+            }
+
+            protected function recordTenantQueueDeath(string $tenantId, string $queueName, string $leaseId): void
+            {
+                parent::recordTenantQueueDeath($tenantId, $queueName, $leaseId);
+                // the other death runs now, while this one has counted but not committed
+                try {
+                    $this->otherDriveControlStoreService->recordDeathOfLease($this->otherLeaseId);
+                } catch (\Throwable) {
+                    $this->isSecondDeathBlocked = true;
+                }
+            }
+        };
+        $firstDriveControlStoreService->recordDeathOfLease($this->insertLiveLease('tenant-a', 'job-concurrent-a'));
+        $this->assertTrue($firstDriveControlStoreService->isSecondDeathBlocked, 'the second death waits for the first one\'s count');
+        $secondDriveControlStoreService->recordDeathOfLease($secondLeaseId);
+        $this->assertSame(1, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ? AND paused_until > pg_catalog.now()', ['tenant-a']), 'three deaths, a pause');
+        $secondDriveControlStoreService->getConnection()->close();
+        $firstDriveControlStoreService->getConnection()->close();
+    }
+
+    protected function insertLiveLease(string $tenantId, string $messageId): string
+    {
+        $leaseId = sprintf('00000000-0000-4000-a000-%012d', random_int(1, 999999999));
+        $this->controlConnection->executeStatement(
+            'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+             VALUES (CAST(? AS uuid), ?, ?, ?, ?, gen_random_uuid(), gen_random_uuid(), pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
+            [$leaseId, 'consumer-dead-' . $messageId, $tenantId, 'drive_ingest', $messageId]
+        );
+        return $leaseId;
+    }
+
     public function testDeathsBeforeTheWindowDoNotCount(): void
     {
         $windowSeconds = $this->getTenantControlStoreService()->getQueueQuarantineWindowSeconds('drive_ingest');
