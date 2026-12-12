@@ -25,7 +25,8 @@ use PHPUnit\Framework\TestCase;
 
 /**
  * What the converter sandbox enforces (docs/operations.md › Converter isolation; plan tests R-D1, R-D2, R-D5, R-D6): a
- * job sees only its own processes and files, has no network and no writable mount but its /tmp, leaves no IPC object
+ * job sees only its own processes and files, has no network and no writable mount but its /tmp, holds no SysV IPC
+ * object or memfd (the seccomp program), leaves no IPC object
  * for the next tenant's job, ends at its time, memory, file size, scratch, process and output limits (a merge at its
  * own address space), a document's macros, linked pictures and linked files are not run or read, and LibreOffice and
  * git work inside it. Needs Linux,
@@ -140,7 +141,17 @@ class DriveConverterSandboxTest extends TestCase
     {
         $this->enterTenant('tenant-a');
         $firstJobDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('office-render');
-        $firstRun = $this->runInSandbox($firstJobDirectory, 'sh', ['-c', 'ipcmk -M 4096 -p 0666 >/dev/null && ipcmk -Q -p 0666 >/dev/null && ipcmk -S 1 -p 0666 >/dev/null && ipcs -a | grep -c "^0x"']);
+        // the namespace alone: this job runs without the seccomp program (which refuses the objects, see below)
+        $unfilteredSettings = DriveOfficeRenditionSettings::fromArray(['isolation' => DriveOfficeRenditionSettings::ISOLATION_SANDBOX, 'sandboxSeccompProgramPath' => '']);
+        $firstRun = $this->getDriveConverterIsolationService()->runConverterInSandbox(
+            $unfilteredSettings,
+            $firstJobDirectory,
+            'sh',
+            ['-c', 'ipcmk -M 4096 -p 0666 >/dev/null && ipcmk -Q -p 0666 >/dev/null && ipcmk -S 1 -p 0666 >/dev/null && ipcs -a | grep -c "^0x"'],
+            30,
+            false,
+            DriveConverterSandboxRequest::create(16 * 1024 * 1024, 1048576)
+        );
         $this->assertSame(0, $firstRun->exitCode, $firstRun->output);
         $this->assertSame('3', trim($firstRun->standardOutput), 'the first job created its objects');
         DriveTenantContextService::instance()->leaveTenant();
@@ -149,6 +160,31 @@ class DriveConverterSandboxTest extends TestCase
         $nextJobDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('office-render');
         $nextRun = $this->runInSandbox($nextJobDirectory, 'sh', ['-c', 'ipcs -a | grep -c "^0x"; cat /proc/sysvipc/shm /proc/sysvipc/msg /proc/sysvipc/sem | grep -vc "key"']);
         $this->assertSame(['0', '0'], preg_split('/\s+/', trim($nextRun->standardOutput)), 'nothing of tenant a\'s job: ' . $nextRun->output);
+    }
+
+    /**
+     * A job holds no memory outside its limits: SysV shared memory, message queues and semaphores (kernel memory that
+     * no address space, RSS or tmpfs counts, still held after the job detached it) and memfd_create are refused by the
+     * sandbox's seccomp program; the probe finds it in force
+     */
+    public function testAJobCannotHoldMemoryThroughSysvIpcOrMemfd(): void
+    {
+        $this->assertFileExists(DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH, 'the image ships the program');
+        $this->assertNull($this->getDriveConverterIsolationService()->findSandboxRuntimeProblem());
+        $this->enterTenant('tenant-a');
+        $jobWorkingDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('office-render');
+        $driveConverterRun = $this->runInSandbox($jobWorkingDirectory, 'sh', ['-c', <<<'SH'
+            for kind in -M -Q -S; do
+                if [ "$kind" = -S ]; then size=1; else size=1073741824; fi
+                if [ "$kind" = -Q ]; then ipcmk -Q 2>&1; else ipcmk "$kind" "$size" 2>&1; fi
+            done
+            perl -MPOSIX -e 'my $name = "job"; my $number = {x86_64 => 319, aarch64 => 279}->{(POSIX::uname())[4]}; my $descriptor = syscall($number, $name, 0); print "memfd_create: ", ($descriptor < 0 ? "refused: $!" : "allowed"), "\n";'
+            ipcs -a | grep -c "^0x" || true
+            SH]);
+        $output = $driveConverterRun->standardOutput;
+        $this->assertSame(3, substr_count($output, 'Operation not permitted') - substr_count($output, 'memfd_create: refused'), 'shared memory, message queue and semaphore set refused: ' . $output);
+        $this->assertStringContainsString('memfd_create: refused: Operation not permitted', $output);
+        $this->assertStringEndsWith("0\n", $output, 'no SysV object exists');
     }
 
     public function testAJobEndsAtItsTimeLimit(): void

@@ -200,8 +200,9 @@ return [
         // isolation 'sandbox': the size of a rendition job's tmpfs, every write of the converter (it counts against the
         // pod's memory); in multi-tenant mode a tenant's limits.renditionScratchBytes replaces it
         'sandboxScratchBytes' => 256 * 1024 * 1024,
-        // isolation 'sandbox': an absolute path to a compiled seccomp BPF program for the converter; null = none
-        'sandboxSeccompProgramPath' => null,
+        // isolation 'sandbox': an absolute path to the compiled seccomp BPF program of every job (the image's refuses SysV
+        // IPC and memfd_create); null = none, which multi-tenant mode refuses (renditions and merges off)
+        'sandboxSeccompProgramPath' => '/usr/local/lib/clouddrive/converter-sandbox.bpf',
     ],
     // system folders of an agent workspace (root folders of a space): hidden from people's lists; `scan` whether their
     // files go through the malware scan (missing: not scanned, except `.agent`); their files expire after `expiryDays`

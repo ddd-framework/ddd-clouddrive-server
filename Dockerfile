@@ -18,6 +18,17 @@ RUN gcc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong -
         -DCONVERTER_UID=${CONVERTER_UID} -DCONVERTER_GID=${CONVERTER_GID} \
         -o /clouddrive-converter-run /src/clouddrive-converter-run.c
 
+# The seccomp program of the converter sandbox (docker/sandbox-seccomp, docs/operations.md › Converter isolation ›
+# Sandbox): built and written on the architecture of the image (amd64, arm64), refuses SysV IPC and memfd_create
+FROM debian:bookworm-slim AS sandbox-seccomp
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev libseccomp-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY docker/sandbox-seccomp/clouddrive-sandbox-seccomp.c /src/clouddrive-sandbox-seccomp.c
+RUN gcc -O2 -Wall -Wextra -Werror -o /clouddrive-sandbox-seccomp /src/clouddrive-sandbox-seccomp.c -lseccomp \
+    && /clouddrive-sandbox-seccomp /converter-sandbox.bpf \
+    && test -s /converter-sandbox.bpf
+
 FROM php:8.3-fpm-bookworm AS base
 
 ENV COMPOSER_ALLOW_SUPERUSER=1 \
@@ -54,6 +65,8 @@ COPY docker/php.ini /usr/local/etc/php/conf.d/zz-clouddrive.ini
 COPY docker/php-fpm.conf /usr/local/etc/php-fpm.d/zzz-clouddrive.conf
 COPY docker/nginx.conf /etc/nginx/nginx.conf
 COPY docker/entrypoint.sh /usr/local/bin/clouddrive-entrypoint
+# officeRenditions.sandboxSeccompProgramPath (its default): without it no multi-tenant conversion and no merge
+COPY --from=sandbox-seccomp /converter-sandbox.bpf /usr/local/lib/clouddrive/converter-sandbox.bpf
 
 WORKDIR /srv/clouddrive
 

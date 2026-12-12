@@ -83,6 +83,9 @@ class DriveConverterIsolationService extends Service
     /** How long the sandbox's runtime probe may take */
     public const int SANDBOX_PROBE_TIMEOUT_SECONDS = 20;
 
+    /** The probe job under a seccomp program: SysV shared memory must be refused (`ipcmk`, util-linux) */
+    public const string SANDBOX_PROBE_SECCOMP_SCRIPT = 'if ipcmk -M 4096 >/dev/null 2>&1; then echo "clouddrive-sandbox: the seccomp program allows SysV shared memory" >&2; exit 1; fi';
+
     /** Waits between two reads of a sandboxed converter's output */
     public const int SANDBOX_OUTPUT_POLL_MICROSECONDS = 10000;
 
@@ -146,6 +149,12 @@ class DriveConverterIsolationService extends Service
 
     /** The only tmpfs a converter sandbox may have: `/tmp`, of the job's reserved size */
     public const string SANDBOX_TMPFS_PATH = '/tmp';
+
+    /** bubblewrap options that bind a host path writable (`<option> <source> <destination>`) */
+    public const array BUBBLEWRAP_WRITABLE_BIND_OPTIONS = ['--bind', '--dev-bind', '--bind-try', '--dev-bind-try'];
+
+    /** bubblewrap options that bind a host path read-only (`<option> <source> <destination>`) */
+    public const array BUBBLEWRAP_READ_ONLY_BIND_OPTIONS = ['--ro-bind', '--ro-bind-try'];
 
     /** bubblewrap options that mount something (the remounts must come after the last of them) */
     public const array BUBBLEWRAP_MOUNT_OPTIONS = ['--bind', '--ro-bind', '--dev-bind', '--bind-try', '--ro-bind-try', '--dev-bind-try', '--tmpfs', '--dev', '--proc', '--mqueue', '--symlink', '--dir', '--file', '--bind-data', '--ro-bind-data', '--overlay', '--tmp-overlay', '--ro-overlay'];
@@ -224,6 +233,9 @@ class DriveConverterIsolationService extends Service
         if ($sandboxSeccompProgramPath !== null && (!str_starts_with($sandboxSeccompProgramPath, '/') || !is_file($sandboxSeccompProgramPath) || !is_readable($sandboxSeccompProgramPath))) {
             return 'officeRenditions.sandboxSeccompProgramPath names no readable file (an absolute path to a compiled seccomp BPF program)';
         }
+        if ($sandboxSeccompProgramPath === null && DriveTenantRegistryLoader::isMultiTenantMode()) {
+            return 'officeRenditions.sandboxSeccompProgramPath is empty: multi-tenant mode runs a converter only under the seccomp program that refuses SysV IPC and memfd_create (the image\'s ' . DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH . ')';
+        }
         $driveConverterSandboxRequest = DriveConverterSandboxRequest::create($this->findSandboxScratchBytes($driveOfficeRenditionSettings), 1);
         $writableMountProblem = static::findWritableMountProblem(
             IsolatedProcess::buildBubblewrapArguments('/nonexistent/clouddrive-sandbox-job', $this->buildSandboxSettings($driveOfficeRenditionSettings, '/nonexistent/clouddrive-sandbox-job', $driveConverterSandboxRequest), false),
@@ -237,17 +249,25 @@ class DriveConverterIsolationService extends Service
 
     /**
      * Why a sandbox with these bubblewrap arguments would leave a job a writable mount beside its `/tmp` of
-     * `$scratchBytes` (null = none): every mount point of {@see SANDBOX_READ_ONLY_REMOUNTS} remounted read-only after the
-     * last mount, and no tmpfs but {@see SANDBOX_TMPFS_PATH} of exactly the job's size. Core releases before the
-     * remount (mgamadeus/ddd below 4.3.1) answer with a problem: the sandbox stays off.
+     * `$scratchBytes` (null = none). Checked:
+     * - every mount point of {@see SANDBOX_READ_ONLY_REMOUNTS} remounted read-only after the last mount (Core releases
+     *   before the remount, mgamadeus/ddd below 4.3.1, answer with a problem: the sandbox stays off);
+     * - no tmpfs but {@see SANDBOX_TMPFS_PATH} of exactly the job's size;
+     * - every writable bind ({@see BUBBLEWRAP_WRITABLE_BIND_OPTIONS}: Core binds the working directory read-write) bound
+     *   again read-only at the same place later ({@see BUBBLEWRAP_READ_ONLY_BIND_OPTIONS}), unless its destination is
+     *   one of `$allowedWritableBindPaths` (the drive allows none).
+     * Not checked: what a mount's source holds, and the system directories Core binds read-only.
      *
      * @param string[] $bubblewrapArguments {@see IsolatedProcess::buildBubblewrapArguments()}
+     * @param string[] $allowedWritableBindPaths destinations a job may write on the host
      */
-    public static function findWritableMountProblem(array $bubblewrapArguments, int $scratchBytes): ?string
+    public static function findWritableMountProblem(array $bubblewrapArguments, int $scratchBytes, array $allowedWritableBindPaths = []): ?string
     {
         $bubblewrapArguments = array_values($bubblewrapArguments);
         $lastMountIndex = -1;
         $remountIndexesByPath = [];
+        $writableBindIndexesByPath = [];
+        $readOnlyBindIndexesByPath = [];
         foreach ($bubblewrapArguments as $argumentIndex => $argument) {
             if (in_array($argument, static::BUBBLEWRAP_MOUNT_OPTIONS, true)) {
                 $lastMountIndex = $argumentIndex;
@@ -255,12 +275,24 @@ class DriveConverterIsolationService extends Service
             if ($argument === '--remount-ro' && isset($bubblewrapArguments[$argumentIndex + 1])) {
                 $remountIndexesByPath[$bubblewrapArguments[$argumentIndex + 1]] = $argumentIndex;
             }
+            if (in_array($argument, static::BUBBLEWRAP_WRITABLE_BIND_OPTIONS, true)) {
+                $writableBindIndexesByPath[rtrim((string)($bubblewrapArguments[$argumentIndex + 2] ?? ''), '/')] = $argumentIndex;
+            }
+            if (in_array($argument, static::BUBBLEWRAP_READ_ONLY_BIND_OPTIONS, true)) {
+                $readOnlyBindIndexesByPath[rtrim((string)($bubblewrapArguments[$argumentIndex + 2] ?? ''), '/')] = $argumentIndex;
+            }
             if ($argument === '--tmpfs') {
                 $tmpfsPath = $bubblewrapArguments[$argumentIndex + 1] ?? '';
                 $tmpfsSize = ($bubblewrapArguments[$argumentIndex - 2] ?? '') === '--size' ? (int)($bubblewrapArguments[$argumentIndex - 1] ?? 0) : 0;
                 if ($tmpfsPath !== static::SANDBOX_TMPFS_PATH || $tmpfsSize !== $scratchBytes) {
                     return sprintf('the converter sandbox would get a tmpfs on %s that is not the job\'s /tmp of %d bytes', $tmpfsPath, $scratchBytes);
                 }
+            }
+        }
+        $allowedWritableBindPaths = array_map(static fn(string $path): string => rtrim($path, '/'), $allowedWritableBindPaths);
+        foreach ($writableBindIndexesByPath as $writableBindPath => $writableBindIndex) {
+            if (!in_array($writableBindPath, $allowedWritableBindPaths, true) && ($readOnlyBindIndexesByPath[$writableBindPath] ?? -1) < $writableBindIndex) {
+                return sprintf('the converter sandbox would bind %s writable: a job writes nothing on the host', $writableBindPath === '' ? '/' : $writableBindPath);
             }
         }
         foreach (static::SANDBOX_READ_ONLY_REMOUNTS as $readOnlyPath) {
@@ -307,12 +339,14 @@ class DriveConverterIsolationService extends Service
         $probeWorkingDirectory = null;
         try {
             $probeWorkingDirectory = IsolatedProcess::createWorkingDirectory('sandbox-probe');
-            $probeSettings = DriveOfficeRenditionSettings::fromArray([]);
+            // the configured seccomp program: with one, the probe job must find SysV shared memory refused (a program
+            // that allows it is no program for this sandbox)
+            $probeSettings = DriveOfficeRenditionSettings::fromConfig();
             $driveConverterRun = $this->runConverterInSandbox(
                 $probeSettings,
                 $probeWorkingDirectory,
-                'true',
-                [],
+                'sh',
+                ['-c', $probeSettings->sandboxSeccompProgramPath !== null ? static::SANDBOX_PROBE_SECCOMP_SCRIPT : 'true'],
                 static::SANDBOX_PROBE_TIMEOUT_SECONDS,
                 false,
                 DriveConverterSandboxRequest::create(1024 * 1024, 1024)

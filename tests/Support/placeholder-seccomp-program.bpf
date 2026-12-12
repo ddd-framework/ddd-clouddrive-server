@@ -1,0 +1,1 @@
+placeholder of the sandbox seccomp program for unit tests on hosts without the image: the tests give the sandbox probe its answer, nothing loads this file

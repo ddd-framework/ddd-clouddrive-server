@@ -63,10 +63,17 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
     public int $sandboxScratchBytes = self::DEFAULT_SANDBOX_SCRATCH_BYTES;
 
     /**
-     * @var string|null A compiled seccomp BPF program for the sandbox (`sandboxSeccompProgramPath`, absolute); null =
-     *     no system-call filter (docs/operations.md › Converter isolation)
+     * The image's seccomp program of the sandbox (docker/sandbox-seccomp, built for the image's architecture): refuses
+     * SysV shared memory, message queues and semaphores and memfd_create, which would hold memory outside a job's limits
      */
-    public ?string $sandboxSeccompProgramPath = null;
+    public const string DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH = '/usr/local/lib/clouddrive/converter-sandbox.bpf';
+
+    /**
+     * @var string|null A compiled seccomp BPF program for the sandbox (`sandboxSeccompProgramPath`, absolute; default the
+     *     image's {@see DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH}); null (an empty setting) = no system-call filter, refused
+     *     in multi-tenant mode (docs/operations.md › Converter isolation)
+     */
+    public ?string $sandboxSeccompProgramPath = self::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH;
 
     /**
      * @var string|null Why renditions are off although they are configured on: the sandbox the isolation requires is
@@ -106,7 +113,7 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
             }
         }
         if (array_key_exists('sandboxSeccompProgramPath', $renditionsConfig)) {
-            $sandboxSeccompProgramPath = trim((string)$renditionsConfig['sandboxSeccompProgramPath']);
+            $sandboxSeccompProgramPath = trim((string)($renditionsConfig['sandboxSeccompProgramPath'] ?? ''));
             $driveOfficeRenditionSettings->sandboxSeccompProgramPath = $sandboxSeccompProgramPath !== '' ? $sandboxSeccompProgramPath : null;
         }
         return $driveOfficeRenditionSettings;

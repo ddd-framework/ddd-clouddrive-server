@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Support;
 
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
 use DDD\Infrastructure\Libs\Config;
 
 /**
@@ -92,9 +93,15 @@ class ServerTestEnvironment
      * stage files): the suite's own scanner (CLEAN, the limit recorded like clamd's:
      * LimitReportingTestDriveMalwareScanner; clamd is an integration of the image)
      */
+    /** Stands in for the image's seccomp program of the sandbox on a host without it (unit tests remember the probe) */
+    public const string PLACEHOLDER_SECCOMP_PROGRAM_PATH = __DIR__ . '/placeholder-seccomp-program.bpf';
+
     public static function overrideSettings(): void
     {
         Config::overrideSettingForTest('CloudDrive.Server.settings.malwareScanner', LimitReportingTestDriveMalwareScanner::SCANNER_NAME);
+        if (!is_readable(DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH)) {
+            Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.sandboxSeccompProgramPath', self::PLACEHOLDER_SECCOMP_PROGRAM_PATH);
+        }
     }
 
     public static function getSigningSecretKey(): string
