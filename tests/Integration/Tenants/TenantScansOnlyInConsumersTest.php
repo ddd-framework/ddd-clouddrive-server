@@ -10,6 +10,8 @@ use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
+use DDD\Tests\CloudDriveServer\Support\RecordingDriveMalwareScannersService;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveScanResult;
 
 /**
  * R-D8 (review finding): in multi-tenant mode every path that scans hands the scan to an ingest consumer of the tenant
@@ -70,6 +72,16 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
             $driveMalwareScannersService->markConsumedTransports([]);
             unlink($filePath);
         }
+    }
+
+    public function testTheScannersWordsGoToThePlatformLogNotTheTenant(): void
+    {
+        $recordingDriveMalwareScannersService = new RecordingDriveMalwareScannersService();
+        $storedDetail = $this->runInTenant('tenant-a', static fn (): ?string => $recordingDriveMalwareScannersService->buildStoredScanDetail(
+            DriveScanResult::create(DriveScanResult::OUTCOME_INFECTED, 'stream: Win.Test.EICAR_HDB-1 FOUND')
+        ));
+        $this->assertSame('blocked by the malware scan', $storedDetail, 'the tenant gets the outcome only');
+        $this->assertSame(['tenant-a: stream: Win.Test.EICAR_HDB-1 FOUND'], $recordingDriveMalwareScannersService->platformLogLines, 'the signature name is in the platform\'s log, with the tenant');
     }
 
     protected function countQueuedRowsOfTenant(string $tenantId, string $queueName): int
