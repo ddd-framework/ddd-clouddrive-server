@@ -43,6 +43,23 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
         return $this->measuredTenantShareOverride ?? parent::findTenantShareOfAdmission($driveTenantAdmission);
     }
 
+    /** Called before each attribution of the fetch (`true`: the platform's time), e.g. to let time pass in a span */
+    public ?Closure $beforeAttribution = null;
+
+    /** Lets the tenant-time clock move on (a phase that took this long) */
+    public function advanceClockSeconds(float $seconds): void
+    {
+        $this->clockOffsetSeconds += $seconds;
+    }
+
+    protected function attributeFetchTo(DriveTenantAdmission $driveTenantAdmission, bool $isPlatformTime): void
+    {
+        if ($this->beforeAttribution !== null) {
+            ($this->beforeAttribution)($isPlatformTime);
+        }
+        parent::attributeFetchTo($driveTenantAdmission, $isPlatformTime);
+    }
+
     protected function findNowSeconds(): float
     {
         $this->clockOffsetSeconds += $this->secondsPerClockReading;

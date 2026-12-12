@@ -23,6 +23,7 @@ use DDD\Tests\CloudDriveServer\Support\HookedDriveDoctrineTransport;
 use DDD\Tests\CloudDriveServer\Support\SilentDatabaseDriveTenantContextService;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
 use Doctrine\DBAL\Connection;
 use Symfony\Component\Messenger\Envelope;
 
@@ -201,6 +202,47 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
             $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time(), 'tenant-a'));
             $this->assertSame([], [...$hookedDriveDoctrineTransport->get()], 'released unrun');
             $this->assertSame($poll, $this->findBreakerFailureCount('tenant-a'), 'each such admission counted once, at its close');
+        }
+    }
+
+    public function testTheAdmissionsOwnTransactionCountsIntoItsPlatformTime(): void
+    {
+        // review finding: the share was measured from the first attribution after the admission returned, so 27 s of
+        // the store's time before it and 4 s of the tenant's made a 98 % tenant share and a stall
+        foreach ([27.0 => 0, 0.0 => 1] as $admissionSeconds => $expectedFailureCount) {
+            $this->writeFreshHeartbeats(3);
+            $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+            $slowAdmissionDriveControlStoreService = new class ($hookedDriveDoctrineTransport, (float)$admissionSeconds) extends DriveControlStoreService {
+                public function __construct(public HookedDriveDoctrineTransport $clockedTransport, public float $admissionSeconds)
+                {
+                }
+
+                public function admitTenantFetch(DriveTenantRegistry $driveTenantRegistry, string $queueName, string $consumerId, int $fetchDeadlineSeconds, int $heartbeatFreshSeconds, array $excludedTenantIds = []): ?DriveTenantAdmission
+                {
+                    $driveTenantAdmission = parent::admitTenantFetch($driveTenantRegistry, $queueName, $consumerId, $fetchDeadlineSeconds, $heartbeatFreshSeconds, $excludedTenantIds);
+                    $this->clockedTransport->advanceClockSeconds($this->admissionSeconds);
+                    return $driveTenantAdmission;
+                }
+
+                public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, ?string $originUuid, int $handleDeadlineSeconds, bool $isFetchAttach = false, ?string $admissionId = null): string
+                {
+                    return self::ATTACH_RESULT_ADMISSION_EXPIRED;
+                }
+            };
+            $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $slowAdmissionDriveControlStoreService;
+            // the tenant's first span (its enter up to the claim) takes 4 s
+            $isFirstPlatformAttribution = true;
+            $hookedDriveDoctrineTransport->beforeAttribution = function (bool $isPlatformTime) use ($hookedDriveDoctrineTransport, &$isFirstPlatformAttribution): void {
+                if ($isPlatformTime && $isFirstPlatformAttribution) {
+                    $isFirstPlatformAttribution = false;
+                    $hookedDriveDoctrineTransport->advanceClockSeconds(4.0);
+                }
+            };
+            $this->runInTenant('tenant-a', fn () => $hookedDriveDoctrineTransport->send(new Envelope(new DriveIngestBlobMessage(987657, 'file.txt'))));
+            $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time(), 'tenant-a'));
+            $this->assertSame([], [...$hookedDriveDoctrineTransport->get()], 'released unrun');
+            $this->assertSame($expectedFailureCount, $this->findBreakerFailureCount('tenant-a'), $admissionSeconds . ' s in the admission, 4 s on the tenant');
+            $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_breakers');
         }
     }
 

@@ -1217,7 +1217,8 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   tenant's database and closes the admission as a stall when that alone reached the fetch deadline (phases each under
   the supervisor's deadline, together past it), counted once per admission. A fetch of a tenant that finds the admission
   expired before it attached the row (the row goes back unrun) closes that admission as one stall of the tenant when
-  the tenant's own measured time was the larger share of the admission's time; an expiry the platform's time mostly
+  the tenant's own measured time was the larger share of the admission's whole time (from the request that admitted
+  it, the store's admission transaction included); an expiry the platform's time mostly
   caused counts for nobody, however often it repeats.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
   10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); only

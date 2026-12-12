@@ -150,6 +150,9 @@ class DriveDoctrineTransport extends DoctrineTransport
         foreach ($driveTenantRegistry->tenants->getIds() as $ignored) {
             // one tenant per admission, admitted atomically for every consumer of the queue (shares, breakers,
             // quarantine, live consumers); a state nobody can read admits nothing
+            // the admission's deadline runs from inside this call (the store's transaction time): its time so far is
+            // the platform's and counts into the admission's whole lifetime
+            $admissionRequestedAt = $this->findNowSeconds();
             try {
                 $driveTenantAdmission = $driveControlStoreService->admitTenantFetch(
                     $driveTenantRegistry,
@@ -167,6 +170,7 @@ class DriveDoctrineTransport extends DoctrineTransport
                 return [];
             }
             $askedTenantIds[] = $driveTenantAdmission->tenantId;
+            $this->startMeasureOfAdmission($driveTenantAdmission, $admissionRequestedAt);
             $driveTenant = $driveTenantRegistry->findServedTenant($driveTenantAdmission->tenantId);
             if ($driveTenant === null) {
                 $this->closeAdmissionLogged($driveTenantAdmission);
@@ -279,6 +283,18 @@ class DriveDoctrineTransport extends DoctrineTransport
     }
 
     /**
+     * Starts the measure of an admission at the moment it was asked for (before the store's transaction that starts its
+     * deadline): the time up to its first attribution is the platform's
+     */
+    protected function startMeasureOfAdmission(DriveTenantAdmission $driveTenantAdmission, float $admissionRequestedAt): void
+    {
+        $this->measuredAdmissionId = $driveTenantAdmission->admissionId;
+        $this->measuredAdmissionStartedAt = $admissionRequestedAt;
+        $this->measuredTenantSeconds = 0.0;
+        $this->tenantSpanStartedAt = null;
+    }
+
+    /**
      * Adds up the time a fetch spends on its admission's tenant (the spans reported as the tenant's, never the
      * platform's), so its close can tell a stall the supervisor never sees: every phase under its deadline, all of
      * them together past it
@@ -319,7 +335,10 @@ class DriveDoctrineTransport extends DoctrineTransport
         }
     }
 
-    /** The tenant's share (0 to 1) of the time an admission has run so far, by the tenant-time measure */
+    /**
+     * The tenant's share (0 to 1) of the time an admission has run so far (from the request that admitted it, its
+     * admission transaction included), by the tenant-time measure
+     */
     protected function findTenantShareOfAdmission(DriveTenantAdmission $driveTenantAdmission): float
     {
         if ($this->measuredAdmissionId !== $driveTenantAdmission->admissionId) {
