@@ -21,7 +21,9 @@ class DriveQueueReceiptStamp implements NonSendableStampInterface
         public readonly string $messageId,
         public readonly ?string $leaseId,
         public readonly string $messageUuid,
-        public readonly string $originUuid
+        public readonly string $originUuid,
+        /** Multi-tenant: the tenant whose database the row came from (ack and reject only under that tenant) */
+        public readonly ?string $tenantId = null,
     ) {
     }
 }

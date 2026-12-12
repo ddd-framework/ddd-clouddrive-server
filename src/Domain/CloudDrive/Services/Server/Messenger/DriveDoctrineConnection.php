@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DateTimeImmutable;
 use Doctrine\DBAL\Types\Types;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
@@ -43,6 +44,25 @@ class DriveDoctrineConnection extends Connection
      * @return array<string, mixed>|null
      * @throws Throwable
      */
+    /**
+     * Multi-tenant: the connection of the active tenant's database (Core's active scope); a transport created before
+     * any tenant was entered holds no usable connection until then (fail closed).
+     */
+    public function bindToActiveScope(): void
+    {
+        $this->driverConnection = EntityManagerFactory::getInstance()->getConnection();
+    }
+
+    /** The time of the earliest row of the queue that is not delivered (null: none), for the tenant's queue hint */
+    public function findNextAvailableAt(): ?int
+    {
+        $nextAvailableAt = $this->driverConnection->fetchOne(
+            sprintf('SELECT pg_catalog.date_part(\'epoch\', MIN(available_at))::bigint FROM %s WHERE queue_name = ? AND delivered_at IS NULL', $this->configuration['table_name']),
+            [$this->configuration['queue_name']]
+        );
+        return $nextAvailableAt === false || $nextAvailableAt === null ? null : (int)$nextAvailableAt;
+    }
+
     public function get(int $maxRowBytes = DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES): ?array
     {
         $tableName = $this->configuration['table_name'];

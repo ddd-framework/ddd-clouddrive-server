@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueSelector;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueFailure;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
@@ -85,10 +90,118 @@ class DriveDoctrineTransport extends DoctrineTransport
     }
 
     /**
+     * The next job. Single-tenant: from the one database. Multi-tenant (docs/operations.md › Tenants › Job queue): the
+     * tenants are asked in the order of {@see DriveTenantQueueSelector} — each one entered, its own queue table read,
+     * left again when it has no due job; a job is handed out with its tenant still active and the receipt names that
+     * tenant. Ack and reject run under it and leave it ({@see ack()}, {@see reject()}).
+     *
      * @return Envelope[]
      * @throws Throwable
      */
     public function get(): iterable
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if (!$driveTenantContextService->isMultiTenantMode()) {
+            return $this->getFromActiveScope();
+        }
+        if ($driveTenantContextService->getActiveTenant() !== null) {
+            // a job is still in hand (its ack or reject has not left the tenant): an isolation failure, never a second job
+            throw DriveTenantIsolationException::withMessage('A job is fetched while a tenant is active.');
+        }
+        $queueName = $this->driveDoctrineConnection->getQueueName();
+        if ($queueName === $this->failedQueueName) {
+            return $this->getFromActiveScope();
+        }
+        $driveTenantRegistry = $driveTenantContextService->getRegistry();
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        /** @var DriveTenantBreakerService $driveTenantBreakerService */
+        $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+        $openBreakerTenantIds = [];
+        foreach ($driveTenantRegistry->tenants->getElements() as $driveTenant) {
+            if ($driveTenantBreakerService->isOpen($driveTenant)) {
+                $openBreakerTenantIds[] = $driveTenant->id;
+            }
+        }
+        $driveTenantQueueStates = $driveControlStoreService->findTenantQueueStates($queueName);
+        foreach (DriveTenantQueueSelector::orderTenantsToAsk($driveTenantRegistry, $driveTenantQueueStates, $queueName, time(), $openBreakerTenantIds) as $tenantId) {
+            $driveTenant = $driveTenantRegistry->findServedTenant($tenantId);
+            if ($driveTenant === null) {
+                continue;
+            }
+            try {
+                $driveTenantContextService->enterTenant($driveTenant);
+                $this->driveDoctrineConnection->bindToActiveScope();
+                $envelopes = $this->getFromActiveScope();
+            } catch (DriveTenantUnavailableException|DBALException|TransportException $tenantFailure) {
+                // the tenant's own database or secrets: its breaker counts it, the other tenants are asked
+                $driveTenantBreakerService->recordFailure($driveTenant);
+                $driveTenantContextService->abandonTenant();
+                $this->logIssue(DriveQueueControlException::withMessage('A tenant could not be asked for a job (' . $tenantFailure::class . ')'), ['queue' => $queueName, 'tenant' => $driveTenant->id]);
+                continue;
+            } catch (Throwable $throwable) {
+                $driveTenantContextService->abandonTenant();
+                throw $throwable;
+            }
+            if ($envelopes !== []) {
+                $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueServed($queueName));
+                return $envelopes;
+            }
+            $seenHintSequence = $driveTenantQueueStates->findStateOfTenant($driveTenant->id)->hintSequence;
+            $this->noteTenantQueueQuietly(fn () => $driveControlStoreService->noteTenantQueueEmpty($queueName, $seenHintSequence, $this->driveDoctrineConnection->findNextAvailableAt()));
+            $driveTenantContextService->leaveTenant();
+        }
+        return [];
+    }
+
+    /** A hint or turn of the fairness bookkeeping; its failure costs an extra fetch, never a job */
+    protected function noteTenantQueueQuietly(callable $note): void
+    {
+        try {
+            $note();
+        } catch (Throwable) {
+        }
+    }
+
+    /**
+     * Multi-tenant: the operation runs on the active tenant's database; without a tenant it fails closed.
+     */
+    protected function bindToActiveTenant(): void
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if ($driveTenantContextService->isMultiTenantMode()) {
+            $driveTenantContextService->requireActiveTenant();
+            $this->driveDoctrineConnection->bindToActiveScope();
+        }
+    }
+
+    /**
+     * Multi-tenant: ack and reject only under the tenant the receipt names (I2), and the tenant is left afterwards
+     * (also when they fail: the consumer then ends).
+     */
+    protected function runUnderReceiptTenant(Envelope $envelope, callable $work): void
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if (!$driveTenantContextService->isMultiTenantMode()) {
+            $work();
+            return;
+        }
+        try {
+            $driveQueueReceiptStamp = $envelope->last(DriveQueueReceiptStamp::class);
+            if ($driveQueueReceiptStamp instanceof DriveQueueReceiptStamp && $driveQueueReceiptStamp->tenantId !== $driveTenantContextService->requireActiveTenant()->id) {
+                throw DriveTenantIsolationException::withMessage('A job is settled under another tenant than the one it came from.');
+            }
+            $this->bindToActiveTenant();
+            $work();
+        } finally {
+            $driveTenantContextService->abandonTenant();
+        }
+    }
+
+    /**
+     * @return Envelope[]
+     * @throws Throwable
+     */
+    protected function getFromActiveScope(): iterable
     {
         $queueName = $this->driveDoctrineConnection->getQueueName();
         $isFailedQueue = $queueName === $this->failedQueueName;
@@ -239,7 +352,8 @@ class DriveDoctrineTransport extends DoctrineTransport
                     $messageId,
                     $driveQueueLease?->leaseId,
                     $identity?->uuid ?? '',
-                    $identity?->originUuid ?? ''
+                    $identity?->originUuid ?? '',
+                    DriveTenantContextService::instance()->getActiveTenant()?->id
                 )
             )];
     }
@@ -257,6 +371,18 @@ class DriveDoctrineTransport extends DoctrineTransport
      * @throws Throwable the control store did not record the failure, or the job's lease is no longer live
      */
     public function send(Envelope $envelope): Envelope
+    {
+        $this->bindToActiveTenant();
+        $sentEnvelope = $this->sendToActiveScope($envelope);
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if ($driveTenantContextService->isMultiTenantMode() && $this->driveDoctrineConnection->getQueueName() !== $this->failedQueueName) {
+            $delayMilliseconds = $envelope->last(DelayStamp::class)?->getDelay() ?? 0;
+            $this->noteTenantQueueQuietly(fn () => $this->getDriveControlStoreService()->noteTenantQueueWork($this->driveDoctrineConnection->getQueueName(), time() + intdiv(max(0, $delayMilliseconds), 1000)));
+        }
+        return $sentEnvelope;
+    }
+
+    protected function sendToActiveScope(Envelope $envelope): Envelope
     {
         // lease fencing: while a job is in hand, every send (a follow-up job, Symfony's retry, the failure transport's
         // copy) needs the job's lease still live; a superseded job sends nothing (a no-op outside a job)
@@ -334,8 +460,10 @@ class DriveDoctrineTransport extends DoctrineTransport
      */
     public function ack(Envelope $envelope): void
     {
-        $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_ACKED);
-        $this->deleteHandledRow($envelope, true);
+        $this->runUnderReceiptTenant($envelope, function () use ($envelope): void {
+            $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_ACKED);
+            $this->deleteHandledRow($envelope, true);
+        });
     }
 
     /**
@@ -351,8 +479,10 @@ class DriveDoctrineTransport extends DoctrineTransport
             // still run): app:drive:queue:discard-failed writes it first
             throw DriveFailedQueueCommandRefusedException::forCommand('messenger:failed:remove', DriveQueueDiscardFailed::COMMAND_NAME);
         }
-        $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_REJECTED);
-        $this->deleteHandledRow($envelope, false);
+        $this->runUnderReceiptTenant($envelope, function () use ($envelope): void {
+            $this->recordTerminalOutcome($envelope, DriveQueueLease::OUTCOME_REJECTED);
+            $this->deleteHandledRow($envelope, false);
+        });
     }
 
     /**
@@ -363,6 +493,7 @@ class DriveDoctrineTransport extends DoctrineTransport
      */
     public function all(?int $limit = null): iterable
     {
+        $this->bindToActiveTenant();
         foreach ($this->driveDoctrineConnection->findRawRows($limit) as $row) {
             $envelope = $this->decodeListedRow($row);
             if ($envelope !== null) {
@@ -376,6 +507,7 @@ class DriveDoctrineTransport extends DoctrineTransport
         if (!is_int($id) && !(is_string($id) && ctype_digit($id))) {
             return null;
         }
+        $this->bindToActiveTenant();
         $rows = $this->driveDoctrineConnection->findRawRows(1, (string)$id);
         return $rows !== [] ? $this->decodeListedRow($rows[0]) : null;
     }

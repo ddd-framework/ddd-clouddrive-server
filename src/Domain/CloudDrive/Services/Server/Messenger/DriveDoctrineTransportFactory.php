@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
+use Doctrine\DBAL\DriverManager;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Infrastructure\Libs\Config;
 use Symfony\Component\Messenger\Exception\InvalidArgumentException;
@@ -31,6 +33,9 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
     public const string DSN_SCHEME = 'drive-doctrine://';
 
     public const string TABLE_NAME = 'messenger_messages';
+
+    /** Multi-tenant: the host of the placeholder connection of a transport no tenant was entered for (never resolves) */
+    public const string UNBOUND_HOST = 'unbound.invalid';
 
     /** The failure transport's queue (`failure_transport` of messenger.yaml) */
     public const string FAILED_QUEUE_NAME = 'drive_failed';
@@ -87,6 +92,10 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
             'queue_name' => $queueName,
             'redeliver_timeout' => (int)($options['redeliver_timeout'] ?? $query['redeliver_timeout'] ?? 3600),
             'auto_setup' => false,
-        ], EntityManagerFactory::getInstance()->getConnection());
+        ], DriveTenantRegistryLoader::isMultiTenantMode()
+            // multi-tenant: no connection before a tenant is entered (the transport binds the tenant's at every use);
+            // a placeholder that cannot connect anywhere, so a use without a tenant fails
+            ? DriverManager::getConnection(['driver' => 'pdo_pgsql', 'host' => self::UNBOUND_HOST])
+            : EntityManagerFactory::getInstance()->getConnection());
     }
 }

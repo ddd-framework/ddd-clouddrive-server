@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueFailure;
@@ -21,6 +22,8 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use Doctrine\DBAL\Connection;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueState;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueStates;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Psr\Log\LogLevel;
@@ -564,7 +567,7 @@ class DriveControlStoreService extends Service
         if ($stage === null || str_starts_with(strtolower($stage), 'prod')) {
             return false;
         }
-        $sharedCredentialsStages = Config::get('CloudDrive.Server.settings.controlStore.sharedCredentialsStages');
+        $sharedCredentialsStages = DriveServerSettings::get('settings.controlStore.sharedCredentialsStages');
         foreach (is_array($sharedCredentialsStages) ? $sharedCredentialsStages : self::DEFAULT_SHARED_CREDENTIALS_STAGES as $sharedCredentialsStage) {
             if (is_string($sharedCredentialsStage) && $sharedCredentialsStage !== '' && ($stage === $sharedCredentialsStage || str_starts_with($stage, $sharedCredentialsStage . '-'))) {
                 return true;
@@ -609,7 +612,9 @@ class DriveControlStoreService extends Service
             return null;
         }
         $now = time();
-        return DriveQueueLease::create(DriveMessageIdentityStamp::generateUuid(), $consumerId, $queueName, $now, $now + $deadlineSeconds);
+        $driveQueueLease = DriveQueueLease::create(DriveMessageIdentityStamp::generateUuid(), $consumerId, $queueName, $now, $now + $deadlineSeconds);
+        $driveQueueLease->tenantId = $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID);
+        return $driveQueueLease;
     }
 
     /**
@@ -718,7 +723,7 @@ class DriveControlStoreService extends Service
             }
             if ($isWritingLedger) {
                 $this->recordInReplayLedger($messageUuid, $outcome);
-                $this->executeControlStatement('UPDATE %s.failures SET completed_at = pg_catalog.now() WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL', [DriveQueueLease::DEFAULT_TENANT_ID, $messageUuid]);
+                $this->executeControlStatement('UPDATE %s.failures SET completed_at = pg_catalog.now() WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL', [$this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID), $messageUuid]);
             }
             $connection->commit();
         } catch (Throwable $throwable) {
@@ -761,12 +766,14 @@ class DriveControlStoreService extends Service
     /** A transaction lock per message uuid (attach and close of one uuid never interleave) */
     protected function lockMessageUuid(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         $this->getConnection()->fetchOne('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(?, 0))', ['clouddrive-queue-message:' . $tenantId . ':' . $messageUuid]);
     }
 
     /** Writes a uuid into the replay ledger: it completed and any copy of it is refused as REPLAYED */
     public function recordInReplayLedger(string $messageUuid, string $outcome, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         $this->executeControlStatement(
             'INSERT INTO %s.replay_ledger (tenant_id, message_uuid, outcome, recorded_at) VALUES (?, ?, ?, pg_catalog.now()) ON CONFLICT DO NOTHING',
             [$tenantId, $messageUuid, $outcome]
@@ -778,6 +785,7 @@ class DriveControlStoreService extends Service
      */
     public function isReplayed(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): bool
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         $this->requireAvailable('the replay of ' . $messageUuid);
         return (bool)$this->getConnection()->fetchOne(
             $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.replay_ledger WHERE tenant_id = ? AND message_uuid = ?)'),
@@ -793,6 +801,7 @@ class DriveControlStoreService extends Service
      */
     public function isRowOfCompletedLease(string $messageId, string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): bool
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         $this->requireAvailable('the completion of ' . $messageUuid);
         return (bool)$this->getConnection()->fetchOne(
             $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.leases lease JOIN %s.replay_ledger ledger ON ledger.tenant_id = lease.tenant_id AND ledger.message_uuid = lease.message_uuid
@@ -814,8 +823,9 @@ class DriveControlStoreService extends Service
         $connection->beginTransaction();
         try {
             $this->executeControlStatement(
-                'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, ?, ?, ?, ?, ?, pg_catalog.to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
-                [$driveQueueControlEvent->eventUuid, $driveQueueControlEvent->consumerId, DriveQueueLease::DEFAULT_TENANT_ID, $driveQueueControlEvent->queueName, $driveQueueControlEvent->phase, $driveQueueControlEvent->leaseId, $driveQueueControlEvent->phase . ' deadline passed', $driveQueueControlEvent->occurredAt]
+                // the tenant of a kill is the tenant of its lease (the supervisor serves no tenant)
+                'INSERT INTO %s.kills (event_id, consumer_id, tenant_id, queue, phase, lease_id, reason, killed_at) VALUES (?, ?, COALESCE((SELECT lease.tenant_id FROM %s.leases lease WHERE lease.lease_id = CAST(? AS uuid)), ?), ?, ?, ?, ?, pg_catalog.to_timestamp(?)) ON CONFLICT (event_id) DO NOTHING',
+                [$driveQueueControlEvent->eventUuid, $driveQueueControlEvent->consumerId, $driveQueueControlEvent->leaseId, DriveQueueLease::DEFAULT_TENANT_ID, $driveQueueControlEvent->queueName, $driveQueueControlEvent->phase, $driveQueueControlEvent->leaseId, $driveQueueControlEvent->phase . ' deadline passed', $driveQueueControlEvent->occurredAt]
             );
             if ($driveQueueControlEvent->isAckKill()) {
                 $this->reconcileAckKillOfLease((string)$driveQueueControlEvent->leaseId);
@@ -893,6 +903,7 @@ class DriveControlStoreService extends Service
      */
     public function forgetDeathsOfJob(string $queueName, string $originUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         if (!$this->isAvailable()) {
             throw DriveQueueControlException::withMessage('The control store is not available: the deaths of ' . $originUuid . ' cannot be forgotten');
         }
@@ -909,6 +920,7 @@ class DriveControlStoreService extends Service
      */
     public function recordFailure(DriveQueueFailure $driveQueueFailure, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         if (!$this->isAvailable()) {
             throw DriveQueueControlException::withMessage('The control store is not available: the failure of ' . $driveQueueFailure->failedUuid . ' cannot be recorded (the row is never retried)');
         }
@@ -927,6 +939,7 @@ class DriveControlStoreService extends Service
      */
     public function findRetryableFailure(string $failedUuid, bool $isNamed, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): ?DriveQueueFailure
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         if (!$this->isAvailable()) {
             throw DriveQueueControlException::withMessage('The control store is not available: no failed job can be retried');
         }
@@ -947,6 +960,7 @@ class DriveControlStoreService extends Service
      */
     public function useRetryAuthorization(string $failedUuid, bool $isNamed, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): ?DriveQueueFailure
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         if (!$this->isAvailable()) {
             throw DriveQueueControlException::withMessage('The control store is not available: no failed job can be retried');
         }
@@ -968,6 +982,7 @@ class DriveControlStoreService extends Service
      */
     public function hasAgeExemption(string $messageUuid, int $windowSeconds, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): bool
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         $this->requireAvailable('the age exemption of ' . $messageUuid);
         return (bool)$this->getConnection()->fetchOne(
             $this->qualify('SELECT EXISTS (SELECT 1 FROM %s.failures WHERE tenant_id = ? AND failed_uuid = ? AND completed_at IS NULL
@@ -983,6 +998,7 @@ class DriveControlStoreService extends Service
      */
     public function discardFailedJob(string $messageUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): void
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         if (!$this->isAvailable()) {
             throw DriveQueueControlException::withMessage('The control store is not available: ' . $messageUuid . ' cannot be discarded');
         }
@@ -1008,6 +1024,7 @@ class DriveControlStoreService extends Service
      */
     public function countDeaths(string $queueName, string $originUuid, string $tenantId = DriveQueueLease::DEFAULT_TENANT_ID): int
     {
+        $tenantId = $this->resolveTenantId($tenantId);
         $this->requireAvailable('the deaths of ' . $originUuid);
         return (int)$this->getConnection()->fetchOne(
             $this->qualify('SELECT death_count FROM %s.deaths WHERE tenant_id = ? AND queue = ? AND origin_uuid = ?'),
@@ -1305,6 +1322,16 @@ class DriveControlStoreService extends Service
                 phase text NOT NULL,
                 beat_at timestamptz NOT NULL
             )',
+            // multi-tenant fairness (3.0): the hint and the last service of each tenant's queue; a store without it
+            // selects every tenant in file order
+            'CREATE TABLE IF NOT EXISTS %s.tenant_queues (
+                queue text NOT NULL,
+                tenant_id text NOT NULL,
+                hint_seq bigint NOT NULL DEFAULT 0,
+                not_before timestamptz NULL,
+                last_served_at timestamptz NULL,
+                PRIMARY KEY (queue, tenant_id)
+            )',
             // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
             'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
             'REVOKE ALL ON ALL TABLES IN SCHEMA %s FROM PUBLIC',
@@ -1340,7 +1367,7 @@ class DriveControlStoreService extends Service
     /** `controlStore.schema` of the settings, default {@see DEFAULT_SCHEMA}; letters, digits and `_` only */
     public function getSchemaName(): string
     {
-        $schemaName = Config::get('CloudDrive.Server.settings.controlStore.schema');
+        $schemaName = DriveServerSettings::get('settings.controlStore.schema');
         return is_string($schemaName) && preg_match('/^[a-z_][a-z0-9_]{0,62}$/', $schemaName) === 1 ? $schemaName : self::DEFAULT_SCHEMA;
     }
 
@@ -1470,5 +1497,90 @@ class DriveControlStoreService extends Service
             );
         } catch (Throwable) {
         }
+    }
+
+    /**
+     * The tenant of a control-store row: the given one, or for the default (`default`) in multi-tenant mode the active
+     * tenant — fail closed without one. Single-tenant every row stays `default` (the 2.x rows).
+     */
+    protected function resolveTenantId(string $tenantId): string
+    {
+        if ($tenantId !== DriveQueueLease::DEFAULT_TENANT_ID) {
+            return $tenantId;
+        }
+        $driveTenantContextService = DriveTenantContextService::instance();
+        return $driveTenantContextService->isMultiTenantMode() ? $driveTenantContextService->requireActiveTenant()->id : $tenantId;
+    }
+
+    /**
+     * Multi-tenant: a row was written to `$queueName` of the active tenant, due at `$availableAt` — its hint is raised
+     * and its earliest due time lowered, so the consumers ask that tenant again.
+     */
+    public function noteTenantQueueWork(string $queueName, int $availableAt): void
+    {
+        $this->executeControlStatement(
+            'INSERT INTO %s.tenant_queues AS state (queue, tenant_id, hint_seq, not_before) VALUES (?, ?, 1, pg_catalog.to_timestamp(?))
+             ON CONFLICT (queue, tenant_id) DO UPDATE SET hint_seq = state.hint_seq + 1,
+                not_before = LEAST(COALESCE(state.not_before, EXCLUDED.not_before), EXCLUDED.not_before)',
+            [$queueName, $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID), $availableAt]
+        );
+    }
+
+    /**
+     * Multi-tenant: a fetch of the active tenant found no due row — its hint goes down to the next row's time (none:
+     * no hint) unless a send raised it meanwhile (`$seenHintSequence` is no longer the store's).
+     */
+    public function noteTenantQueueEmpty(string $queueName, int $seenHintSequence, ?int $nextAvailableAt): void
+    {
+        $this->executeControlStatement(
+            'INSERT INTO %s.tenant_queues AS state (queue, tenant_id, hint_seq, not_before) VALUES (?, ?, 0, CAST(? AS timestamptz))
+             ON CONFLICT (queue, tenant_id) DO UPDATE SET not_before = EXCLUDED.not_before WHERE state.hint_seq = ?',
+            [$queueName, $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID), $nextAvailableAt === null ? 'infinity' : gmdate('Y-m-d H:i:sP', $nextAvailableAt), $seenHintSequence]
+        );
+    }
+
+    /** Multi-tenant: a job of the active tenant was handed out (its turn among the tenants) */
+    public function noteTenantQueueServed(string $queueName): void
+    {
+        $this->executeControlStatement(
+            'INSERT INTO %s.tenant_queues AS state (queue, tenant_id, hint_seq, last_served_at) VALUES (?, ?, 0, pg_catalog.now())
+             ON CONFLICT (queue, tenant_id) DO UPDATE SET last_served_at = pg_catalog.now()',
+            [$queueName, $this->resolveTenantId(DriveQueueLease::DEFAULT_TENANT_ID)]
+        );
+    }
+
+    /**
+     * Multi-tenant: the queue state of every tenant of `$queueName` (hints, last service, running jobs). Empty when the
+     * store does not have the table yet (every tenant is asked in file order).
+     */
+    public function findTenantQueueStates(string $queueName): DriveTenantQueueStates
+    {
+        $driveTenantQueueStates = new DriveTenantQueueStates();
+        try {
+            $rows = $this->getConnection()->fetchAllAssociative(
+                $this->qualify('SELECT tenants.tenant_id, COALESCE(state.hint_seq, 0) AS hint_seq, state.tenant_id IS NOT NULL AS has_hint,
+                        CASE WHEN state.not_before = \'infinity\' THEN 9223372036 ELSE pg_catalog.date_part(\'epoch\', state.not_before)::bigint END AS not_before,
+                        COALESCE(pg_catalog.date_part(\'epoch\', state.last_served_at)::bigint, 0) AS last_served_at,
+                        COALESCE(running.running_count, 0) AS running_count
+                 FROM (SELECT tenant_id FROM %s.tenant_queues WHERE queue = ? UNION SELECT tenant_id FROM %s.leases WHERE queue = ? AND closed_at IS NULL) tenants
+                 LEFT JOIN %s.tenant_queues state ON state.queue = ? AND state.tenant_id = tenants.tenant_id
+                 LEFT JOIN (SELECT tenant_id, pg_catalog.count(*) AS running_count FROM %s.leases WHERE queue = ? AND closed_at IS NULL AND message_id IS NOT NULL GROUP BY tenant_id) running
+                    ON running.tenant_id = tenants.tenant_id'),
+                [$queueName, $queueName, $queueName, $queueName]
+            );
+        } catch (Throwable) {
+            return $driveTenantQueueStates;
+        }
+        foreach ($rows as $row) {
+            $driveTenantQueueStates->add(new DriveTenantQueueState(
+                (string)$row['tenant_id'],
+                (int)$row['hint_seq'],
+                $row['not_before'] === null ? null : (int)$row['not_before'],
+                (int)$row['last_served_at'],
+                (int)$row['running_count'],
+                (bool)$row['has_hint']
+            ));
+        }
+        return $driveTenantQueueStates;
     }
 }
