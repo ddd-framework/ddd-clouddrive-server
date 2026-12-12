@@ -1661,7 +1661,7 @@ One clamd serves every tenant. Before the first tenant goes live, and after ever
       consumer. A rescan from the web is queued (docs/api.md D3), and a scan attempted in a web process is refused and
       recorded as FAILED.
 - [ ] clamd has no egress except its signature mirror. The signature CDN has no fixed addresses: run an in-namespace
-      mirror (freshclam with `ScriptedUpdates no` + a read-only HTTP server; clamd `PrivateMirror`) as the only pod with
+      mirror (freshclam with `ScriptedUpdates no` + a read-only HTTP server; clamd's PrivateMirror setting) as the only pod with
       internet egress, or an egress proxy limited to the mirror hostnames (`docs/examples/kubernetes-multi-tenant.yaml`).
 - [ ] Σ live ingest consumers (`drive_ingest` + `drive_ingest_bulk`) ≤ clamd `MaxThreads` − 1, so a scan never waits
       for a thread.
