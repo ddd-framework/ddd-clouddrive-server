@@ -37,6 +37,8 @@ return [
         'DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService::$converterIdentitiesByRunnerBinary' => 'the uid/gid of the converter runner of the image',
         'DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService::$isWeakIsolationLogged' => 'a log-once switch of the process',
+        'DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService::$isSandboxRuntimeProbed' => 'whether this container can run the converter sandbox was probed (a property of the image and the pod)',
+        'DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService::$sandboxRuntimeProblem' => 'why this container cannot run the converter sandbox (the image and the pod, no tenant data)',
         'DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService::$isRenditionRoutingProblemLogged' => 'a log-once switch of the process',
         'DDD\Domain\CloudDrive\Services\Server\DriveTransactionsService::$savepointCount' => 'a counter for savepoint names; a tenant switch refuses an open transaction',
         'DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnavailableException::$defaultCode' => 'the HTTP status of the exception class: code',

@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveConverterIdentity;
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveConverterRun;
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveConverterSandboxRequest;
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
 use DDD\Domain\CloudDrive\Exceptions\DriveOfficeRenditionFailedException;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
@@ -13,8 +14,11 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
+use DDD\Infrastructure\Untrusted\IsolatedSandboxProcess;
+use DDD\Infrastructure\Untrusted\IsolatedSandboxSettings;
 use Psr\Log\LogLevel;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\ExecutableFinder;
 
 /**
  * Runs a converter on foreign bytes (LibreOffice of the Office renditions) away from the worker
@@ -35,8 +39,19 @@ use Symfony\Component\Process\Exception\ProcessTimedOutException;
  * - SAME_UID: no runner (a kernel of its own without the image): the converter is started directly; afterwards every
  *   process of the worker's uid whose working directory or HOME / TMPDIR lies in the job directory is killed.
  *
- * `isolation` `auto` takes the strongest level available and logs a warning once per process below CONVERTER_UID;
- * `converterUid` refuses to convert without it; `sameUid` never switches.
+ * - SANDBOX (isolation `sandbox`, forced in multi-tenant mode): a bubblewrap sandbox of its own per job (Core's
+ *   {@see IsolatedProcess::createSandboxed()}): fresh user, pid, ipc, mount, uts, net and cgroup namespaces (no network
+ *   but loopback, so no socket to clamd, a database or the store), no capability, the image's system directories and
+ *   the job's working directory read-only, nothing else of the host; every write lands in the sandbox's tmpfs of
+ *   `sandboxScratchBytes` (a tenant's `limits.renditionScratchBytes`); file size, descriptors and processes are capped
+ *   by `prlimit` inside it, time and address space outside it. The result leaves on standard output only, into a file
+ *   of the job's working directory, at most {@see DriveConverterSandboxRequest::$maxOutputBytes}. Every process of the
+ *   job ends with the sandbox's PID namespace. Without the sandbox in this container ({@see findSandboxProblem()})
+ *   nothing runs: renditions are off and text merges answer NOT_MERGEABLE.
+ *
+ * `isolation` `auto` takes the strongest level available below SANDBOX and logs a warning once per process below
+ * CONVERTER_UID; `converterUid` refuses to convert without it; `sameUid` never switches; `sandbox` refuses to convert
+ * without the sandbox.
  */
 class DriveConverterIsolationService extends Service
 {
@@ -60,6 +75,71 @@ class DriveConverterIsolationService extends Service
 
     /** How long the leftover sweep waits for killed processes to be gone */
     public const int LEFTOVER_SWEEP_WAIT_MILLISECONDS = 1000;
+
+    /** The file of the job's working directory that receives a sandboxed converter's standard output */
+    public const string SANDBOX_STANDARD_OUTPUT_FILE_NAME = '.sandbox-standard-output';
+
+    /** How long the sandbox's runtime probe may take */
+    public const int SANDBOX_PROBE_TIMEOUT_SECONDS = 20;
+
+    /** Waits between two reads of a sandboxed converter's output */
+    public const int SANDBOX_OUTPUT_POLL_MICROSECONDS = 10000;
+
+    /** The exit code of the sandbox's own script when the job's setup inside the sandbox failed */
+    public const int SANDBOX_EXIT_SETUP_FAILED = 125;
+
+    /** The prefix of the sandbox script's own error lines */
+    public const string SANDBOX_ERROR_PREFIX = 'clouddrive-sandbox:';
+
+    /**
+     * Error prefixes of the tools that build the sandbox (bubblewrap, prlimit, the script): a run that ends with one of
+     * them never ran the converter, so the conversion is UNAVAILABLE, not refused
+     */
+    public const array SANDBOX_SETUP_ERROR_PREFIXES = ['bwrap:', 'prlimit:', self::SANDBOX_ERROR_PREFIX];
+
+    /**
+     * System paths bound read-only into every converter sandbox beside Core's own: LibreOffice's configuration of the
+     * image (Debian keeps `sofficerc` and its registry there); a path missing in the image is left out
+     */
+    public const array SANDBOX_EXTRA_READ_ONLY_PATHS = ['/etc/libreoffice'];
+
+    /**
+     * The sandbox's script (`sh -c`, every value a positional argument, never a string built from one): `$1` the
+     * profile directory to copy to /tmp/profile (empty: none), `$2` the output file inside the sandbox (empty: the
+     * converter's own standard output is the result), then the converter and its arguments. HOME is the tmpfs. With an
+     * output file the converter's standard output goes to standard error, and only the file's content to standard
+     * output, after a successful run.
+     */
+    public const string SANDBOX_SCRIPT = <<<'SCRIPT'
+        set -u
+        profile_source=$1
+        output_file=$2
+        shift 2
+        HOME=/tmp
+        export HOME
+        if [ -n "$profile_source" ]; then
+            cp -R -- "$profile_source" /tmp/profile || { echo "clouddrive-sandbox: the profile cannot be copied" >&2; exit 125; }
+        fi
+        mkdir -p /tmp/out || { echo "clouddrive-sandbox: the output directory cannot be created" >&2; exit 125; }
+        if [ -z "$output_file" ]; then
+            exec "$@"
+        fi
+        "$@" >&2
+        converter_status=$?
+        if [ "$converter_status" -ne 0 ]; then
+            exit "$converter_status"
+        fi
+        exec cat -- "$output_file"
+        SCRIPT;
+
+    /** The name the sandbox script runs under (`$0`) */
+    public const string SANDBOX_SCRIPT_NAME = 'clouddrive-sandbox';
+
+    /** @var bool Whether {@see $sandboxRuntimeProblem} holds the probe of this process */
+    protected static bool $isSandboxRuntimeProbed = false;
+
+    /** @var string|null Why the sandbox cannot run in this container (the probe, once per process); null = it runs */
+    protected static ?string $sandboxRuntimeProblem = null;
 
     /** @var array<string, DriveConverterIdentity|false> The runner's `probe` by runner path, once per process */
     protected static array $converterIdentitiesByRunnerBinary = [];
@@ -101,6 +181,122 @@ class DriveConverterIsolationService extends Service
     {
         static::$converterIdentitiesByRunnerBinary = [];
         static::$isWeakIsolationLogged = false;
+        static::$isSandboxRuntimeProbed = false;
+        static::$sandboxRuntimeProblem = null;
+    }
+
+    /**
+     * Takes an answer of the sandbox probe for this process instead of probing (tests; a start check that probed
+     * already). null = the sandbox runs here.
+     */
+    public static function rememberSandboxRuntimeProblem(?string $sandboxRuntimeProblem): void
+    {
+        static::$isSandboxRuntimeProbed = true;
+        static::$sandboxRuntimeProblem = $sandboxRuntimeProblem;
+    }
+
+    /**
+     * Why a conversion with isolation `sandbox` cannot run here, as a sentence for the status and the log; null when it
+     * can: a `commandPrefix` (it would run outside the sandbox's rules), an unreadable seccomp program, or a container
+     * that cannot run the sandbox ({@see findSandboxRuntimeProblem()}).
+     */
+    public function findSandboxProblem(DriveOfficeRenditionSettings $driveOfficeRenditionSettings): ?string
+    {
+        if ($driveOfficeRenditionSettings->commandPrefix !== []) {
+            return 'officeRenditions.commandPrefix is set, which the converter sandbox does not run (isolation sandbox, forced in multi-tenant mode): remove it';
+        }
+        $sandboxSeccompProgramPath = $driveOfficeRenditionSettings->sandboxSeccompProgramPath;
+        if ($sandboxSeccompProgramPath !== null && (!str_starts_with($sandboxSeccompProgramPath, '/') || !is_file($sandboxSeccompProgramPath) || !is_readable($sandboxSeccompProgramPath))) {
+            return 'officeRenditions.sandboxSeccompProgramPath names no readable file (an absolute path to a compiled seccomp BPF program)';
+        }
+        return $this->findSandboxRuntimeProblem();
+    }
+
+    /**
+     * Why this container cannot run the converter sandbox (once per process); null when it can. The probe runs the
+     * sandbox as a job does (bubblewrap, `prlimit` and the script inside it), so a container without bubblewrap,
+     * without user namespaces (Docker's default seccomp and AppArmor profiles) or with a masked `/proc` (Docker's
+     * default; `systempaths=unconfined`, Kubernetes `procMount: Unmasked` or gVisor) answers with a problem.
+     */
+    public function findSandboxRuntimeProblem(): ?string
+    {
+        if (!static::$isSandboxRuntimeProbed) {
+            static::$sandboxRuntimeProblem = $this->probeSandboxRuntime();
+            static::$isSandboxRuntimeProbed = true;
+        }
+        return static::$sandboxRuntimeProblem;
+    }
+
+    protected function probeSandboxRuntime(): ?string
+    {
+        $unavailableText = 'the converter sandbox cannot run in this container (docs/operations.md › Converter isolation): ';
+        if (PHP_OS_FAMILY !== 'Linux') {
+            return $unavailableText . 'it needs Linux';
+        }
+        if ((new ExecutableFinder())->find('bwrap') === null) {
+            return $unavailableText . 'bubblewrap (bwrap) is not installed';
+        }
+        if ((new ExecutableFinder())->find('prlimit') === null) {
+            return $unavailableText . 'prlimit (util-linux) is not installed';
+        }
+        if (!IsolatedProcess::isSandboxAvailable()) {
+            return $unavailableText . 'bubblewrap cannot create its namespaces (user namespaces refused, or /proc masked)';
+        }
+        $probeWorkingDirectory = null;
+        try {
+            $probeWorkingDirectory = IsolatedProcess::createWorkingDirectory('sandbox-probe');
+            $probeSettings = DriveOfficeRenditionSettings::fromArray([]);
+            $driveConverterRun = $this->runConverterInSandbox(
+                $probeSettings,
+                $probeWorkingDirectory,
+                'true',
+                [],
+                static::SANDBOX_PROBE_TIMEOUT_SECONDS,
+                false,
+                DriveConverterSandboxRequest::create(1024 * 1024, 1024)
+            );
+            return $driveConverterRun->exitCode === 0 ? null : $unavailableText . 'the probe job failed: ' . $driveConverterRun->output;
+        } catch (\Throwable $throwable) {
+            return $unavailableText . 'the probe job failed: ' . mb_substr($throwable->getMessage(), 0, static::MAX_OUTPUT_CHARACTERS);
+        } finally {
+            if ($probeWorkingDirectory !== null) {
+                IsolatedProcess::removeWorkingDirectory($probeWorkingDirectory);
+            }
+        }
+    }
+
+    /**
+     * A fresh private working directory (0700) for one converter job: below the active tenant's temp directory in
+     * multi-tenant mode (`<temp>/drive/<tenant>/<pid>/`, emptied when the process leaves the tenant), else below the
+     * system's temp directory. Removed with {@see IsolatedProcess::removeWorkingDirectory()}.
+     *
+     * @throws InternalErrorException
+     */
+    public function createJobWorkingDirectory(string $purpose): string
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if (!$driveTenantContextService->isMultiTenantMode()) {
+            return IsolatedProcess::createWorkingDirectory($purpose);
+        }
+        $workingDirectory = rtrim($driveTenantContextService->getTemporaryDirectory(), '/') . '/ddd-'
+            . preg_replace('/[^a-z0-9-]/', '', strtolower($purpose)) . '-' . bin2hex(random_bytes(8));
+        if (!mkdir($workingDirectory, 0700) && !is_dir($workingDirectory)) {
+            throw new InternalErrorException('The working directory of the converter job cannot be created.');
+        }
+        return $workingDirectory;
+    }
+
+    /**
+     * The sandbox's tmpfs size for a job of the active tenant: its `limits.renditionScratchBytes` in multi-tenant mode
+     * when the tenant file sets it, else `sandboxScratchBytes`.
+     */
+    public function findSandboxScratchBytes(DriveOfficeRenditionSettings $driveOfficeRenditionSettings): int
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $tenantScratchBytes = $driveTenantContextService->isMultiTenantMode()
+            ? $driveTenantContextService->getActiveTenant()?->limits->renditionScratchBytes
+            : null;
+        return $tenantScratchBytes !== null && $tenantScratchBytes > 0 ? $tenantScratchBytes : $driveOfficeRenditionSettings->sandboxScratchBytes;
     }
 
     protected function probeConverterIdentity(string $converterRunnerBinary): ?DriveConverterIdentity
@@ -131,6 +327,13 @@ class DriveConverterIsolationService extends Service
                 sprintf('officeRenditions.isolation "%s" is none of %s', $isolation, implode(', ', DriveOfficeRenditionSettings::ISOLATIONS))
             );
         }
+        if ($isolation === DriveOfficeRenditionSettings::ISOLATION_SANDBOX) {
+            $sandboxProblem = $this->findSandboxProblem($driveOfficeRenditionSettings);
+            if ($sandboxProblem !== null) {
+                throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, $sandboxProblem);
+            }
+            return DriveConverterRun::ISOLATION_LEVEL_SANDBOX;
+        }
         $hasRunner = $this->findRunnerBinary($driveOfficeRenditionSettings) !== null;
         // a commandPrefix is the host's own wrapper (it may switch the uid itself): the runner never switches around it
         $isConverterUidPossible = $isolation !== DriveOfficeRenditionSettings::ISOLATION_SAME_UID
@@ -157,17 +360,41 @@ class DriveConverterIsolationService extends Service
      * @param string $workingDirectory server-generated (IsolatedProcess::createWorkingDirectory())
      * @param string $binary the converter: a plain name on the safe PATH or an absolute path
      * @param string[] $arguments server-generated words
+     * @param DriveConverterSandboxRequest|null $driveConverterSandboxRequest the job's sandbox (isolation SANDBOX);
+     *     null = the converter's standard output is the result, the tmpfs of {@see findSandboxScratchBytes()}
      * @throws DriveOfficeRenditionFailedException no isolation as configured, the runner failed, survivors
      * @throws InternalErrorException a binary that is not installed
      * @throws ProcessTimedOutException the backstop timeout of the process (the leftovers are killed first)
      */
-    public function runConverter(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $workingDirectory, string $binary, array $arguments, ?int $timeoutSeconds = null, bool $isAddressSpaceCapped = true, bool $appliesCommandPrefix = true): DriveConverterRun
-    {
+    public function runConverter(
+        DriveOfficeRenditionSettings $driveOfficeRenditionSettings,
+        string $workingDirectory,
+        string $binary,
+        array $arguments,
+        ?int $timeoutSeconds = null,
+        bool $isAddressSpaceCapped = true,
+        bool $appliesCommandPrefix = true,
+        ?DriveConverterSandboxRequest $driveConverterSandboxRequest = null
+    ): DriveConverterRun {
         if (!$appliesCommandPrefix) {
             $driveOfficeRenditionSettings = clone $driveOfficeRenditionSettings;
             $driveOfficeRenditionSettings->commandPrefix = [];
         }
         $isolationLevel = $this->findIsolationLevel($driveOfficeRenditionSettings);
+        if ($isolationLevel === DriveConverterRun::ISOLATION_LEVEL_SANDBOX) {
+            return $this->runConverterInSandbox(
+                $driveOfficeRenditionSettings,
+                $workingDirectory,
+                $binary,
+                $arguments,
+                $timeoutSeconds,
+                $isAddressSpaceCapped,
+                $driveConverterSandboxRequest ?? DriveConverterSandboxRequest::create(
+                    $this->findSandboxScratchBytes($driveOfficeRenditionSettings),
+                    DriveOfficeRenditionsService::MAX_RENDITION_BYTES
+                )
+            );
+        }
         if ($isolationLevel !== DriveConverterRun::ISOLATION_LEVEL_CONVERTER_UID && $driveOfficeRenditionSettings->isolation === DriveOfficeRenditionSettings::ISOLATION_AUTO) {
             $this->logWeakIsolationOnce($isolationLevel);
         }
@@ -222,6 +449,181 @@ class DriveConverterIsolationService extends Service
         );
         $driveConverterRun->standardOutput = $converterProcess->getOutput();
         return $driveConverterRun;
+    }
+
+    /**
+     * Runs one converter job in a bubblewrap sandbox of its own (class docblock, SANDBOX): the working directory is
+     * bound read-only, so nothing of the host is written; the result is the job's standard output, streamed into
+     * {@see SANDBOX_STANDARD_OUTPUT_FILE_NAME} of the working directory (by this process, outside the sandbox) and
+     * stopped above {@see DriveConverterSandboxRequest::$maxOutputBytes}. The sandbox's processes are killed by their
+     * PID namespace afterwards, also after a timeout or a refused output.
+     *
+     * @param string[] $arguments server-generated words
+     * @throws DriveOfficeRenditionFailedException the sandbox could not be built (UNAVAILABLE), the output exceeded
+     *     its cap (TOO_LARGE)
+     * @throws InternalErrorException a binary that is not installed, or bubblewrap missing
+     * @throws ProcessTimedOutException the backstop timeout of the process
+     */
+    public function runConverterInSandbox(
+        DriveOfficeRenditionSettings $driveOfficeRenditionSettings,
+        string $workingDirectory,
+        string $binary,
+        array $arguments,
+        ?int $timeoutSeconds,
+        bool $isAddressSpaceCapped,
+        DriveConverterSandboxRequest $driveConverterSandboxRequest
+    ): DriveConverterRun {
+        $workingDirectory = rtrim($workingDirectory, '/');
+        $standardOutputFilePath = $workingDirectory . '/' . static::SANDBOX_STANDARD_OUTPUT_FILE_NAME;
+        $sandboxCommand = $this->buildSandboxCommand($driveOfficeRenditionSettings, $binary, $arguments, $driveConverterSandboxRequest);
+        $isolatedSandboxProcess = IsolatedProcess::createSandboxed(
+            $sandboxCommand[0],
+            array_slice($sandboxCommand, 1),
+            $workingDirectory,
+            $this->buildSandboxSettings($driveOfficeRenditionSettings, $workingDirectory, $driveConverterSandboxRequest),
+            $timeoutSeconds ?? $driveOfficeRenditionSettings->timeoutSeconds,
+            $isAddressSpaceCapped ? $driveOfficeRenditionSettings->addressSpaceBytes : null
+        );
+        $standardOutputHandle = @fopen($standardOutputFilePath, 'xb');
+        if ($standardOutputHandle === false) {
+            $isolatedSandboxProcess->removeSandboxInfoFile();
+            throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, 'the output file of the sandbox cannot be created');
+        }
+        $killedProcessIds = [];
+        try {
+            $errorOutput = $this->streamSandboxOutput($isolatedSandboxProcess, $standardOutputHandle, $driveConverterSandboxRequest->maxOutputBytes);
+        } finally {
+            fclose($standardOutputHandle);
+            if ($isolatedSandboxProcess->process->isRunning()) {
+                $isolatedSandboxProcess->process->stop(0);
+            }
+            // the PID namespace ends with its init; whatever is still in it (a process that escaped the session) is killed
+            $killedProcessIds = $isolatedSandboxProcess->killSurvivingProcesses();
+            $isolatedSandboxProcess->removeSandboxInfoFile();
+        }
+        $exitCode = $isolatedSandboxProcess->process->getExitCode();
+        $trimmedErrorOutput = trim($errorOutput);
+        if ($exitCode !== 0 && $this->isSandboxSetupFailure($trimmedErrorOutput)) {
+            throw DriveOfficeRenditionFailedException::forReason(
+                DriveOfficeRenditionsService::FAILURE_UNAVAILABLE,
+                'the converter sandbox could not be built: ' . mb_substr($trimmedErrorOutput, 0, static::MAX_OUTPUT_CHARACTERS)
+            );
+        }
+        $driveConverterRun = DriveConverterRun::create(
+            $exitCode,
+            mb_substr($trimmedErrorOutput, 0, static::MAX_OUTPUT_CHARACTERS),
+            DriveConverterRun::ISOLATION_LEVEL_SANDBOX,
+            count($killedProcessIds)
+        );
+        $driveConverterRun->standardOutputFilePath = $standardOutputFilePath;
+        if ($driveConverterSandboxRequest->outputFilePath === null) {
+            // the converter's own output is the result (a text merge, at most maxOutputBytes)
+            $driveConverterRun->standardOutput = (string)file_get_contents($standardOutputFilePath);
+        }
+        return $driveConverterRun;
+    }
+
+    /**
+     * Reads the sandbox's standard output into the file while it runs (Symfony's buffers are emptied after every read,
+     * so nothing of it piles up in this process) and keeps the first part of its standard error.
+     *
+     * @param resource $standardOutputHandle
+     * @return string the first part of the standard error
+     * @throws DriveOfficeRenditionFailedException the output exceeded `$maxOutputBytes` (TOO_LARGE; the process is
+     *     stopped) or cannot be written
+     * @throws ProcessTimedOutException
+     */
+    protected function streamSandboxOutput(IsolatedSandboxProcess $isolatedSandboxProcess, $standardOutputHandle, int $maxOutputBytes): string
+    {
+        $process = $isolatedSandboxProcess->process;
+        $process->start();
+        $writtenBytes = 0;
+        $errorOutput = '';
+        while (true) {
+            $isRunning = $process->isRunning();
+            $outputChunk = $process->getIncrementalOutput();
+            $process->clearOutput();
+            $errorChunk = $process->getIncrementalErrorOutput();
+            $process->clearErrorOutput();
+            if ($errorChunk !== '' && strlen($errorOutput) < static::MAX_OUTPUT_CHARACTERS * 4) {
+                $errorOutput .= substr($errorChunk, 0, static::MAX_OUTPUT_CHARACTERS * 4 - strlen($errorOutput));
+            }
+            if ($outputChunk !== '') {
+                if ($writtenBytes + strlen($outputChunk) > $maxOutputBytes) {
+                    $process->stop(0);
+                    throw DriveOfficeRenditionFailedException::forReason(
+                        DriveOfficeRenditionsService::FAILURE_TOO_LARGE,
+                        sprintf('the converter\'s output exceeded %d bytes', $maxOutputBytes)
+                    );
+                }
+                if (fwrite($standardOutputHandle, $outputChunk) !== strlen($outputChunk)) {
+                    $process->stop(0);
+                    throw DriveOfficeRenditionFailedException::forReason(DriveOfficeRenditionsService::FAILURE_UNAVAILABLE, 'the output of the sandbox cannot be written');
+                }
+                $writtenBytes += strlen($outputChunk);
+            }
+            if (!$isRunning) {
+                return $errorOutput;
+            }
+            $process->checkTimeout();
+            usleep(static::SANDBOX_OUTPUT_POLL_MICROSECONDS);
+        }
+    }
+
+    /** Whether a sandboxed run ended in building the sandbox, not in the converter (its standard error starts so) */
+    protected function isSandboxSetupFailure(string $trimmedErrorOutput): bool
+    {
+        foreach (static::SANDBOX_SETUP_ERROR_PREFIXES as $setupErrorPrefix) {
+            if (str_starts_with($trimmedErrorOutput, $setupErrorPrefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The command run inside the sandbox: `prlimit` with the job's file size, descriptor and process limits around the
+     * sandbox script ({@see SANDBOX_SCRIPT}) and the resolved converter.
+     *
+     * @param string[] $arguments server-generated words
+     * @return string[] the binary first
+     * @throws InternalErrorException a binary that is not installed
+     */
+    public function buildSandboxCommand(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $binary, array $arguments, DriveConverterSandboxRequest $driveConverterSandboxRequest): array
+    {
+        return [
+            IsolatedProcess::resolveBinary('prlimit'),
+            ...$driveOfficeRenditionSettings->buildSandboxLimitArguments(),
+            '--',
+            IsolatedProcess::resolveBinary('sh'),
+            '-c',
+            static::SANDBOX_SCRIPT,
+            static::SANDBOX_SCRIPT_NAME,
+            (string)$driveConverterSandboxRequest->profileSourceDirectory,
+            (string)$driveConverterSandboxRequest->outputFilePath,
+            IsolatedProcess::resolveBinary($binary),
+            ...array_map('strval', array_values($arguments)),
+        ];
+    }
+
+    /**
+     * The sandbox of one job: Core's defaults (namespaces, read-only system directories, no environment), the working
+     * directory bound again read-only over Core's writable bind (so the converter writes only into its tmpfs), the
+     * paths of {@see SANDBOX_EXTRA_READ_ONLY_PATHS}, the tmpfs of the job's scratch bytes, the seccomp program when one
+     * is configured.
+     */
+    public function buildSandboxSettings(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $workingDirectory, DriveConverterSandboxRequest $driveConverterSandboxRequest): IsolatedSandboxSettings
+    {
+        $isolatedSandboxSettings = new IsolatedSandboxSettings();
+        $isolatedSandboxSettings->readOnlyBindPaths = [rtrim($workingDirectory, '/')];
+        foreach (static::SANDBOX_EXTRA_READ_ONLY_PATHS as $extraReadOnlyPath) {
+            if (file_exists($extraReadOnlyPath)) {
+                $isolatedSandboxSettings->readOnlyBindPaths[] = $extraReadOnlyPath;
+            }
+        }
+        $isolatedSandboxSettings->tmpfsSizeBytes = $driveConverterSandboxRequest->scratchBytes;
+        $isolatedSandboxSettings->seccompProgramPath = $driveOfficeRenditionSettings->sandboxSeccompProgramPath;
+        return $isolatedSandboxSettings;
     }
 
     /**

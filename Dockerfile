@@ -28,11 +28,13 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 # apcu: Core's default cache (class lists, reflection, the process-local cache),
 # imagick: Core's PhotoUtils and RasterImageDecoder use Imagick; the drive's own type detection reads magic bytes and needs neither);
 # LibreOffice (writer, calc, impress, no Java) and fonts for the PDF renditions; prlimit (util-linux) caps the
-# converter's address space; setcap (libcap2-bin) gives the converter runner its capabilities; file/libmagic for
-# content sniffing; bash for the `web` entrypoint
+# converter's address space; setcap (libcap2-bin) gives the converter runner its capabilities; bubblewrap runs every
+# conversion and text merge in a sandbox of its own (isolation `sandbox`, always in multi-tenant mode; the container
+# needs user namespaces and an unmasked /proc for it, docs/operations.md › Converter isolation › Sandbox); file/libmagic
+# for content sniffing; bash for the `web` entrypoint (and the descriptor closing of isolated processes)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin \
+        nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin bubblewrap \
         libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
         libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
         fonts-dejavu fonts-liberation2 fonts-noto-core fonts-crosextra-carlito fonts-crosextra-caladea \

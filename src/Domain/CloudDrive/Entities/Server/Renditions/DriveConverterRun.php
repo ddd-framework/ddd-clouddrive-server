@@ -21,7 +21,13 @@ class DriveConverterRun extends ValueObject
     /** No runner: the converter ran as the worker's uid, its leftovers found by their job directory */
     public const string ISOLATION_LEVEL_SAME_UID = 'SAME_UID';
 
-    public const array ISOLATION_LEVELS = [self::ISOLATION_LEVEL_CONVERTER_UID, self::ISOLATION_LEVEL_SAME_UID_RUNNER, self::ISOLATION_LEVEL_SAME_UID];
+    /**
+     * The converter ran in a bubblewrap sandbox of its own (fresh user, pid, ipc, mount, uts, net and cgroup
+     * namespaces, no network, the job read-only, its writes in a sized tmpfs); its processes ended with the sandbox
+     */
+    public const string ISOLATION_LEVEL_SANDBOX = 'SANDBOX';
+
+    public const array ISOLATION_LEVELS = [self::ISOLATION_LEVEL_CONVERTER_UID, self::ISOLATION_LEVEL_SAME_UID_RUNNER, self::ISOLATION_LEVEL_SAME_UID, self::ISOLATION_LEVEL_SANDBOX];
 
     /** @var int|null The exit code (null when the process did not end normally) */
     public ?int $exitCode = null;
@@ -31,6 +37,12 @@ class DriveConverterRun extends ValueObject
 
     /** @var string The full standard output (a text merge reads its result there; never shown to a reader) */
     public string $standardOutput = '';
+
+    /**
+     * @var string|null The file holding the full standard output (isolation SANDBOX: the job's result, inside its
+     *     working directory, removed with it); null for the other levels
+     */
+    public ?string $standardOutputFilePath = null;
 
     /** @var string One of {@see ISOLATION_LEVELS} */
     public string $isolationLevel = self::ISOLATION_LEVEL_SAME_UID;

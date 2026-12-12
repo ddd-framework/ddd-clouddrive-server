@@ -11,7 +11,8 @@ use DDD\Infrastructure\Libs\Config;
 
 /**
  * {@see ClientDriveOfficeRenditionSettings} read from the service's `CloudDrive.Server.settings.officeRenditions`,
- * with the converter's isolation (`isolation`, `converterRunnerBinary`; docs/operations.md › Converter isolation).
+ * with the converter's isolation (`isolation`, `converterRunnerBinary`, the sandbox's `sandboxScratchBytes` and
+ * `sandboxSeccompProgramPath`; docs/operations.md › Converter isolation).
  */
 class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
 {
@@ -24,7 +25,18 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
     /** The converter runs as the worker's uid, inside the runner when there is one (never switches) */
     public const string ISOLATION_SAME_UID = 'sameUid';
 
-    public const array ISOLATIONS = [self::ISOLATION_AUTO, self::ISOLATION_CONVERTER_UID, self::ISOLATION_SAME_UID];
+    /**
+     * The converter runs in a bubblewrap sandbox of its own per job (Core's `IsolatedProcess::createSandboxed()`): fresh
+     * user, pid, ipc, mount, uts, net and cgroup namespaces, no network, the image read-only, the job's files read-only,
+     * its writes in a tmpfs of `sandboxScratchBytes`; without the sandbox in this container, renditions and text merges
+     * are off. Forced in multi-tenant mode.
+     */
+    public const string ISOLATION_SANDBOX = 'sandbox';
+
+    public const array ISOLATIONS = [self::ISOLATION_AUTO, self::ISOLATION_CONVERTER_UID, self::ISOLATION_SAME_UID, self::ISOLATION_SANDBOX];
+
+    /** The default size of a sandbox's tmpfs (`sandboxScratchBytes`): the profile, LibreOffice's temp files, the PDF */
+    public const int DEFAULT_SANDBOX_SCRATCH_BYTES = 256 * 1024 * 1024;
 
     /** Where the image installs the runner (docker/converter-runner) */
     public const string DEFAULT_CONVERTER_RUNNER_BINARY = '/usr/local/libexec/clouddrive/clouddrive-converter-run';
@@ -44,14 +56,33 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
     /** @var int Processes of the converter's uid (RLIMIT_NPROC through the runner; `maxProcesses`) */
     public int $maxProcesses = 256;
 
+    /**
+     * @var int The size of the sandbox's tmpfs in bytes (`sandboxScratchBytes`; isolation `sandbox`): every write of
+     *     the converter; in multi-tenant mode a tenant's `limits.renditionScratchBytes` replaces it
+     */
+    public int $sandboxScratchBytes = self::DEFAULT_SANDBOX_SCRATCH_BYTES;
+
+    /**
+     * @var string|null A compiled seccomp BPF program for the sandbox (`sandboxSeccompProgramPath`, absolute); null =
+     *     no system-call filter (docs/operations.md › Converter isolation)
+     */
+    public ?string $sandboxSeccompProgramPath = null;
+
+    /**
+     * @var string|null Why renditions are off although they are configured on: the sandbox the isolation requires is
+     *     not available in this process (set by DriveOfficeRenditionsService::getSettings()); null otherwise
+     */
+    public ?string $converterSandboxProblem = null;
+
     public static function fromConfig(): static
     {
         $renditionsConfig = DriveServerSettings::get('settings.officeRenditions');
         $driveOfficeRenditionSettings = static::fromArray(is_array($renditionsConfig) ? $renditionsConfig : []);
         if (DriveTenantRegistryLoader::isMultiTenantMode()) {
-            // multi-tenant: converters of tenant bytes run only in a per-job sandbox (plan §3.3.15), which this release
-            // does not wire yet: renditions are off whatever the configuration says
-            $driveOfficeRenditionSettings->enabled = false;
+            // multi-tenant: converters of tenant bytes run only in a sandbox of their own per job, whatever the
+            // configuration says; without the sandbox here renditions and merges are off
+            // (DriveConverterIsolationService::findSandboxProblem())
+            $driveOfficeRenditionSettings->isolation = self::ISOLATION_SANDBOX;
         }
         return $driveOfficeRenditionSettings;
     }
@@ -69,10 +100,14 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
             $converterRunnerBinary = trim((string)$renditionsConfig['converterRunnerBinary']);
             $driveOfficeRenditionSettings->converterRunnerBinary = $converterRunnerBinary !== '' ? $converterRunnerBinary : null;
         }
-        foreach (['maxFileBytes', 'maxOpenFiles', 'maxProcesses'] as $limitName) {
+        foreach (['maxFileBytes', 'maxOpenFiles', 'maxProcesses', 'sandboxScratchBytes'] as $limitName) {
             if (is_numeric($renditionsConfig[$limitName] ?? null) && (int)$renditionsConfig[$limitName] > 0) {
                 $driveOfficeRenditionSettings->{$limitName} = (int)$renditionsConfig[$limitName];
             }
+        }
+        if (array_key_exists('sandboxSeccompProgramPath', $renditionsConfig)) {
+            $sandboxSeccompProgramPath = trim((string)$renditionsConfig['sandboxSeccompProgramPath']);
+            $driveOfficeRenditionSettings->sandboxSeccompProgramPath = $sandboxSeccompProgramPath !== '' ? $sandboxSeccompProgramPath : null;
         }
         return $driveOfficeRenditionSettings;
     }
@@ -85,5 +120,15 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
     public function buildRunnerLimitArguments(): array
     {
         return ['--max-file-bytes', (string)$this->maxFileBytes, '--max-open-files', (string)$this->maxOpenFiles, '--max-processes', (string)$this->maxProcesses];
+    }
+
+    /**
+     * The same limits as `prlimit` options for the sandbox (set inside it, on the converter's own process)
+     *
+     * @return string[]
+     */
+    public function buildSandboxLimitArguments(): array
+    {
+        return ['--fsize=' . $this->maxFileBytes, '--nofile=' . $this->maxOpenFiles, '--nproc=' . $this->maxProcesses];
     }
 }
