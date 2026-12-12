@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use LogicException;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DateTimeImmutable;
 use Doctrine\DBAL\Connection as DBALConnection;
@@ -25,6 +26,9 @@ class DriveDoctrineConnection extends Connection
 {
     /** The partial index of delivered rows that keeps the next-due query of an idle queue at one row */
     public const string DELIVERED_INDEX_NAME = 'drive_messenger_delivered';
+
+    /** The longest wait of the delivered index's concurrent build for older transactions ({@see ensureDeliveredIndex()}) */
+    public const int DELIVERED_INDEX_LOCK_TIMEOUT_SECONDS = 10;
 
     public const string DELIVERY_COUNT_HEADER = 'X-Drive-Delivery-Count';
 
@@ -90,11 +94,52 @@ class DriveDoctrineConnection extends Connection
     }
 
     /**
-     * The DDL of the partial index of delivered rows (`app:drive:schema:apply`; the queries work without it, slower)
+     * The DDL of the partial index of delivered rows (`app:drive:schema:apply`; the queries work without it, slower),
+     * built CONCURRENTLY: sends and fetches go on while it is built
      */
     public static function buildDeliveredIndexStatement(string $tableName): string
     {
-        return sprintf('CREATE INDEX IF NOT EXISTS %s ON %s (queue_name, delivered_at) WHERE delivered_at IS NOT NULL', self::DELIVERED_INDEX_NAME, $tableName);
+        return sprintf('CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s (queue_name, delivered_at) WHERE delivered_at IS NOT NULL', self::DELIVERED_INDEX_NAME, $tableName);
+    }
+
+    /**
+     * Creates the index of {@see buildDeliveredIndexStatement()} outside any transaction (CONCURRENTLY cannot run in
+     * one); an invalid index a failed earlier build left (IF NOT EXISTS would keep it) is dropped first. A concurrent
+     * build waits for every older open transaction of the database: it waits at most `$lockTimeoutSeconds` and answers
+     * false (the queries work without it). Its unfinished index is dropped when that can be done without waiting as
+     * well; else it stays invalid (not used, kept up to date by writes) until the next apply rebuilds it. True: the index
+     * is there and valid.
+     *
+     * @throws LogicException inside a transaction
+     */
+    public static function ensureDeliveredIndex(DBALConnection $connection, string $tableName, int $lockTimeoutSeconds = self::DELIVERED_INDEX_LOCK_TIMEOUT_SECONDS): bool
+    {
+        if ($connection->isTransactionActive()) {
+            throw new LogicException('The delivered index is built CONCURRENTLY: never inside a transaction.');
+        }
+        // 1 valid, 0 invalid, no row: none
+        $validity = $connection->fetchOne('SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [self::DELIVERED_INDEX_NAME]);
+        if ($validity !== false && (int)$validity === 1) {
+            return true;
+        }
+        $previousLockTimeout = (string)$connection->fetchOne('SHOW lock_timeout');
+        $connection->executeStatement('SELECT pg_catalog.set_config(\'lock_timeout\', ?, false)', [max(1, $lockTimeoutSeconds) . 's']);
+        try {
+            if ($validity !== false) {
+                $connection->executeStatement('DROP INDEX CONCURRENTLY IF EXISTS ' . self::DELIVERED_INDEX_NAME);
+            }
+            $connection->executeStatement(static::buildDeliveredIndexStatement($tableName));
+            return true;
+        } catch (\Doctrine\DBAL\Exception $exception) {
+            // an older transaction kept the build waiting: the unfinished index goes again if it can at once
+            try {
+                $connection->executeStatement('DROP INDEX CONCURRENTLY IF EXISTS ' . self::DELIVERED_INDEX_NAME);
+            } catch (\Doctrine\DBAL\Exception) {
+            }
+            return false;
+        } finally {
+            $connection->executeStatement('SELECT pg_catalog.set_config(\'lock_timeout\', ?, false)', [$previousLockTimeout]);
+        }
     }
 
     public function get(int $maxRowBytes = DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES): ?array

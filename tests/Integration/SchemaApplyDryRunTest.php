@@ -54,6 +54,7 @@ class SchemaApplyDryRunTest extends TestCase
                 $this->assertStringContainsString('-- ' . $tableName . ': CREATE_TABLE', $output);
             }
             $this->assertStringNotContainsString('-- Crons:', $output, 'an excluded Core table is not proposed');
+            $this->assertStringContainsString('CREATE INDEX CONCURRENTLY IF NOT EXISTS drive_messenger_delivered', $output, 'the dry run shows the index');
             $this->assertStringContainsString('Dry run done.', $output);
 
             $dryRunDatabaseConnection = $this->createDirectConnection(self::DATABASE_NAME);
