@@ -151,7 +151,10 @@ Tenant parts of other classes:
   enter), `DriveControlStoreService::claimTenantDatabaseIdentity()` / `DriveControlStoreService::TENANT_DATABASE_MOVED_SUFFIX`,
   `DriveControlStoreService::findTenantQueueStates()`, `DriveControlStoreService::closeTenantAdmission()`,
   `DriveControlStoreService::noteTenantQueueWork()` / `DriveControlStoreService::noteTenantQueueEmpty()` (work hints),
-  `DriveControlStoreService::QUEUE_QUARANTINE_DEATHS` / `DriveControlStoreService::QUEUE_QUARANTINE_SECONDS`, breakers
+  `DriveControlStoreService::QUEUE_QUARANTINE_DEATHS` within `DriveControlStoreService::getQueueQuarantineWindowSeconds()`
+  (3 × (handle deadline + `DriveControlStoreService::QUEUE_QUARANTINE_DEATH_MARGIN_SECONDS`) + `DriveControlStoreService::QUEUE_QUARANTINE_WINDOW_EXTRA_SECONDS`) pause a
+  tenant's queue for `DriveControlStoreService::QUEUE_QUARANTINE_SECONDS` (tables `tenant_queue_deaths`,
+  `tenant_queue_pauses`), breakers
   `DriveControlStoreService::findTenantBreakerState()`, `DriveControlStoreService::findOpenBreakerTenantIds()`,
   `DriveControlStoreService::recordTenantBreakerFailure()`, `DriveControlStoreService::recordTenantBreakerProbe()`,
   `DriveControlStoreService::buildProbeBackoffExpression()` (exponent capped at `DriveControlStoreService::MAX_PROBE_BACKOFF_EXPONENT`);

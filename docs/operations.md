@@ -1186,8 +1186,9 @@ The live consumers are counted from the supervisors' heartbeats.
 
 - **Fetch deadline:** an admission that is not closed within the fetch deadline is a stall: the tenant's breaker opens
   at once, so a silent tenant database holds one consumer for one deadline, not the queue.
-- **Quarantine:** 3 job deaths of a tenant on one queue within 30 minutes pause that tenant on that queue for 30
-  minutes; other tenants are not affected.
+- **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
+  10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); the
+  deaths that caused a pause do not count towards the next. Other tenants are not affected.
 - **Work hints:** a sender raises its tenant's hint after its commit; the prober raises the hints of every waiting or
   redelivered job, so a lost hint costs at most one prober round.
 

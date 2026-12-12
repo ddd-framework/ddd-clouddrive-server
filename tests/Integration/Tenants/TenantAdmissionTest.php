@@ -72,15 +72,75 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertSame('tenant-a', $this->admit('consumer-2')?->tenantId, 'three live consumers: the burst may use a second one');
     }
 
-    public function testATenantWhoseJobsKeepDyingIsPausedOnThatQueue(): void
+    public function testThreeDeathsWithinTheQueuesWindowPauseTheTenantThere(): void
     {
+        $windowSeconds = $this->getTenantControlStoreService()->getQueueQuarantineWindowSeconds('drive_ingest');
+        $this->assertGreaterThan(1800, $windowSeconds, 'precondition: the window is derived from the handle deadline, not a fixed half hour');
+        // two deaths of different jobs early in the window, the third now: three slow deaths fit in the window
+        $this->insertDeathHistory('tenant-a', [$windowSeconds - 30, $windowSeconds - 60]);
+        $this->assertSame('tenant-a', $this->admitAndRelease('consumer-1'), 'two deaths do not pause');
+        $this->recordDeath('tenant-a', 'a');
+        $this->assertNull($this->admit('consumer-1'), 'the third death within the window pauses tenant-a on the queue');
+        $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ?', ['tenant-b']), 'only the tenant whose jobs died');
+    }
+
+    public function testDeathsBeforeTheWindowDoNotCount(): void
+    {
+        $windowSeconds = $this->getTenantControlStoreService()->getQueueQuarantineWindowSeconds('drive_ingest');
+        $this->insertDeathHistory('tenant-a', [$windowSeconds + 60, $windowSeconds + 120]);
+        $this->recordDeath('tenant-a', 'b');
+        $this->assertSame('tenant-a', $this->admitAndRelease('consumer-1'), 'one death in the window');
+    }
+
+    public function testAPauseLastsItsTimeAndItsDeathsNeverCountTwice(): void
+    {
+        $this->insertDeathHistory('tenant-a', [20, 10]);
+        $this->recordDeath('tenant-a', 'c');
+        $this->assertNull($this->admit('consumer-1'), 'precondition: paused');
+        // the deaths leave the window (or are pruned): the pause is the store's, not derived from them
+        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_queue_deaths WHERE tenant_id = ?', ['tenant-a']);
+        $this->assertNull($this->admit('consumer-1'), 'the pause does not end early');
+        $this->controlConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_queue_pauses SET paused_until = pg_catalog.now() - interval \'1 second\' WHERE tenant_id = ?', ['tenant-a']);
+        $this->assertSame('tenant-a', $this->admitAndRelease('consumer-1'), 'after its time the queue runs again');
+
+        // the deaths that caused the pause are history: one more death does not pause again
+        $this->controlConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_queue_pauses SET paused_at = pg_catalog.now() - interval \'5 seconds\' WHERE tenant_id = ?', ['tenant-a']);
+        $this->insertDeathHistory('tenant-a', [30, 20]);
+        $this->recordDeath('tenant-a', 'd');
+        $this->assertSame('tenant-a', $this->admitAndRelease('consumer-1'), 'deaths before the pause are not counted again');
+    }
+
+    /** @param int[] $secondsAgo one death of a different job per entry */
+    protected function insertDeathHistory(string $tenantId, array $secondsAgo): void
+    {
+        foreach ($secondsAgo as $index => $seconds) {
+            $this->controlConnection->executeStatement(
+                'INSERT INTO ' . static::$controlSchemaName . '.tenant_queue_deaths (lease_id, tenant_id, queue, died_at) VALUES (CAST(? AS uuid), ?, ?, pg_catalog.now() - pg_catalog.make_interval(secs => ?))',
+                [sprintf('00000000-0000-4000-9000-%012d', random_int(1, 999999999) * 10 + $index), $tenantId, 'drive_ingest', $seconds]
+            );
+        }
+    }
+
+    /** A job of `$tenantId` dies: its live lease with a message recorded as a death (as a restarted consumer does) */
+    protected function recordDeath(string $tenantId, string $jobLetter): void
+    {
+        $leaseId = sprintf('00000000-0000-4000-a000-%012d', random_int(1, 999999999));
         $this->controlConnection->executeStatement(
-            'INSERT INTO ' . static::$controlSchemaName . '.deaths (tenant_id, queue, origin_uuid, death_count, last_death_at) VALUES (?, ?, ?, 1, pg_catalog.now()), (?, ?, ?, 2, pg_catalog.now())',
-            ['tenant-a', 'drive_ingest', '00000000-0000-4000-8000-000000000001', 'tenant-a', 'drive_ingest', '00000000-0000-4000-8000-000000000002']
+            'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+             VALUES (CAST(? AS uuid), ?, ?, ?, ?, gen_random_uuid(), gen_random_uuid(), pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
+            [$leaseId, 'consumer-dead-' . $jobLetter, $tenantId, 'drive_ingest', 'job-' . $jobLetter]
         );
-        $this->assertNull($this->admit('consumer-1'), 'three deaths of different jobs within the window pause the tenant on the queue');
-        $this->controlConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.deaths SET last_death_at = pg_catalog.now() - interval \'31 minutes\' WHERE tenant_id = ?', ['tenant-a']);
-        $this->assertSame('tenant-a', $this->admit('consumer-1')?->tenantId, 'after the window the queue runs again');
+        $this->assertSame(1, $this->getTenantControlStoreService()->recordDeathOfLease($leaseId));
+    }
+
+    /** Admits a consumer and closes the admission again (the next check starts from the same running count) */
+    protected function admitAndRelease(string $consumerId): ?string
+    {
+        $driveTenantAdmission = $this->admit($consumerId);
+        if ($driveTenantAdmission !== null) {
+            $this->getTenantControlStoreService()->closeTenantAdmission($driveTenantAdmission);
+        }
+        return $driveTenantAdmission?->tenantId;
     }
 
     public function testAStalledFetchOpensTheTenantsBreaker(): void

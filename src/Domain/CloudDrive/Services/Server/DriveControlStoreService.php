@@ -120,13 +120,22 @@ class DriveControlStoreService extends Service
     /** The cap of the doubling of a breaker's probe backoff (2^16 × the first probe exceeds any maximum) */
     public const int MAX_PROBE_BACKOFF_EXPONENT = 16;
 
-    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions'];
+    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions', 'tenant_queue_deaths', 'tenant_queue_pauses'];
 
-    /** Deaths of a tenant's jobs on one queue within {@see QUEUE_QUARANTINE_SECONDS} that pause the tenant there */
+    /**
+     * Deaths of a tenant's jobs on one queue within the queue's window ({@see getQueueQuarantineWindowSeconds()}) that
+     * pause the tenant there for {@see QUEUE_QUARANTINE_SECONDS}
+     */
     public const int QUEUE_QUARANTINE_DEATHS = 3;
 
-    /** The window of {@see QUEUE_QUARANTINE_DEATHS}, and how long the queue stays paused after the last death */
+    /** How long a tenant's queue stays paused once its deaths reached {@see QUEUE_QUARANTINE_DEATHS} (persisted, never shortened) */
     public const int QUEUE_QUARANTINE_SECONDS = 1800;
+
+    /** The window's margin per death over the queue's handle deadline (a death is recorded up to this late) */
+    public const int QUEUE_QUARANTINE_DEATH_MARGIN_SECONDS = 120;
+
+    /** The window's extra seconds beyond three deaths at the handle deadline */
+    public const int QUEUE_QUARANTINE_WINDOW_EXTRA_SECONDS = 600;
 
     /** Leases one prune statement deletes at most */
     public const int LEASE_PRUNE_BATCH_SIZE = 10000;
@@ -986,6 +995,10 @@ class DriveControlStoreService extends Service
                 [$leaseRow['tenant_id'], $leaseRow['queue'], $leaseRow['origin_uuid']]
             );
         }
+        if (DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // no death of the tenant's history either (a pause it caused stays: it was decided on what was known)
+            $this->executeControlStatement('DELETE FROM %s.tenant_queue_deaths WHERE lease_id = ?', [$leaseId]);
+        }
     }
 
     /**
@@ -1181,6 +1194,9 @@ class DriveControlStoreService extends Service
                     RETURNING death_count'),
                 [$leaseRow['tenant_id'], $leaseRow['queue'], $leaseRow['origin_uuid']]
             );
+            if (DriveTenantContextService::instance()->isMultiTenantMode()) {
+                $this->recordTenantQueueDeath((string)$leaseRow['tenant_id'], (string)$leaseRow['queue'], $leaseId);
+            }
             $connection->commit();
             return $deathCount;
         } catch (Throwable $throwable) {
@@ -1189,6 +1205,40 @@ class DriveControlStoreService extends Service
             }
             throw $throwable;
         }
+    }
+
+    /**
+     * Multi-tenant, inside the death's transaction: one row of the tenant's death history on the queue, then the
+     * queue's quarantine — {@see QUEUE_QUARANTINE_DEATHS} deaths within {@see getQueueQuarantineWindowSeconds()} that
+     * came after the tenant's last pause there pause it for {@see QUEUE_QUARANTINE_SECONDS} (`paused_until`, kept in
+     * the store, only ever moved later). Deaths that caused a pause never count towards the next one.
+     */
+    protected function recordTenantQueueDeath(string $tenantId, string $queueName, string $leaseId): void
+    {
+        $this->executeControlStatement(
+            'INSERT INTO %s.tenant_queue_deaths (tenant_id, queue, lease_id, died_at) VALUES (?, ?, ?, pg_catalog.now()) ON CONFLICT (lease_id) DO NOTHING',
+            [$tenantId, $queueName, $leaseId]
+        );
+        $this->executeControlStatement(
+            'INSERT INTO %s.tenant_queue_pauses AS pause (queue, tenant_id, paused_at, paused_until)
+                SELECT ?, ?, pg_catalog.now(), pg_catalog.now() + pg_catalog.make_interval(secs => ?)
+                WHERE (SELECT pg_catalog.count(*) FROM %s.tenant_queue_deaths death
+                       WHERE death.tenant_id = ? AND death.queue = ? AND death.died_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)
+                         AND death.died_at > COALESCE((SELECT previous.paused_at FROM %s.tenant_queue_pauses previous WHERE previous.queue = ? AND previous.tenant_id = ?), \'-infinity\')) >= ?
+             ON CONFLICT (queue, tenant_id) DO UPDATE SET paused_at = EXCLUDED.paused_at, paused_until = GREATEST(pause.paused_until, EXCLUDED.paused_until)',
+            [$queueName, $tenantId, self::QUEUE_QUARANTINE_SECONDS, $tenantId, $queueName, $this->getQueueQuarantineWindowSeconds($queueName), $queueName, $tenantId, self::QUEUE_QUARANTINE_DEATHS]
+        );
+    }
+
+    /**
+     * The window in which {@see QUEUE_QUARANTINE_DEATHS} deaths of one tenant on `$queueName` pause it:
+     * 3 × (the queue's handle deadline + {@see QUEUE_QUARANTINE_DEATH_MARGIN_SECONDS}) + {@see QUEUE_QUARANTINE_WINDOW_EXTRA_SECONDS},
+     * so three deaths of the slowest jobs of the queue fit in it
+     */
+    public function getQueueQuarantineWindowSeconds(string $queueName): int
+    {
+        return self::QUEUE_QUARANTINE_DEATHS * (DriveQueueSettings::fromConfig()->getHandleDeadlineSeconds($queueName) + self::QUEUE_QUARANTINE_DEATH_MARGIN_SECONDS)
+            + self::QUEUE_QUARANTINE_WINDOW_EXTRA_SECONDS;
     }
 
     /**
@@ -1277,6 +1327,11 @@ class DriveControlStoreService extends Service
         // a retry whose job did not complete within its exemption window: the entry goes (a copy is too old from then on)
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.failures WHERE completed_at IS NULL AND retried_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$retryWindowSeconds]);
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.kills WHERE killed_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        if (DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // the quarantine's history and its pauses, long past any window and pause
+            $deletedRows += $this->executeControlStatement('DELETE FROM %s.tenant_queue_deaths WHERE died_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+            $deletedRows += $this->executeControlStatement('DELETE FROM %s.tenant_queue_pauses WHERE paused_until < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
+        }
         // a consumer id of a pod gone long ago (the reaper reads a missing heartbeat as a stale one)
         $deletedRows += $this->executeControlStatement('DELETE FROM %s.heartbeats WHERE beat_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?)', [$maxAgeSeconds]);
         // last, and never failing the run: no index covers it, so on a very large table a batch may reach the statement
@@ -1479,6 +1534,22 @@ class DriveControlStoreService extends Service
                 deadline timestamptz NOT NULL
             )',
             'CREATE INDEX IF NOT EXISTS tenant_admissions_queue ON %s.tenant_admissions (queue, tenant_id)',
+            // multi-tenant (3.0): every death of a tenant's job per queue (the quarantine's window), one row per lease
+            'CREATE TABLE IF NOT EXISTS %s.tenant_queue_deaths (
+                lease_id uuid PRIMARY KEY,
+                tenant_id text NOT NULL,
+                queue text NOT NULL,
+                died_at timestamptz NOT NULL
+            )',
+            'CREATE INDEX IF NOT EXISTS tenant_queue_deaths_window ON %s.tenant_queue_deaths (queue, tenant_id, died_at)',
+            // multi-tenant (3.0): the quarantine of a tenant's queue, until `paused_until`
+            'CREATE TABLE IF NOT EXISTS %s.tenant_queue_pauses (
+                queue text NOT NULL,
+                tenant_id text NOT NULL,
+                paused_at timestamptz NOT NULL,
+                paused_until timestamptz NOT NULL,
+                PRIMARY KEY (queue, tenant_id)
+            )',
             // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
             'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
             'REVOKE ALL ON ALL TABLES IN SCHEMA %s FROM PUBLIC',
@@ -1725,7 +1796,7 @@ class DriveControlStoreService extends Service
      * queue (one transaction under the queue's advisory lock): fetch admissions whose deadline passed are removed and
      * answered as stalled (their tenants go to the back; the caller opens their breakers); then the tenant is chosen
      * from the states as they are now — running jobs and fetches in progress, open breakers, quarantined queues (at
-     * least {@see QUEUE_QUARANTINE_DEATHS} job deaths within {@see QUEUE_QUARANTINE_SECONDS}), the live consumers by
+     * least {@see QUEUE_QUARANTINE_DEATHS} job deaths within the queue's window paused it, {@see recordTenantQueueDeath()}), the live consumers by
      * their heartbeats — and its admission is written before the lock is released, so the next consumer counts it.
      * Null when no tenant may be asked. Throws when the store cannot be read or written: nothing is fetched.
      *
@@ -1751,9 +1822,8 @@ class DriveControlStoreService extends Service
                 $stalledTenantIds,
                 array_map('strval', $connection->fetchFirstColumn($this->qualify('SELECT tenant_id FROM %s.tenant_breakers WHERE is_open'))),
                 array_map('strval', $connection->fetchFirstColumn(
-                    $this->qualify('SELECT tenant_id FROM %s.deaths WHERE queue = ? AND last_death_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)
-                        GROUP BY tenant_id HAVING pg_catalog.sum(death_count) >= ?'),
-                    [$queueName, self::QUEUE_QUARANTINE_SECONDS, self::QUEUE_QUARANTINE_DEATHS]
+                    $this->qualify('SELECT tenant_id FROM %s.tenant_queue_pauses WHERE queue = ? AND paused_until > pg_catalog.now()'),
+                    [$queueName]
                 ))
             )));
             $liveConsumerCount = (int)$connection->fetchOne(
