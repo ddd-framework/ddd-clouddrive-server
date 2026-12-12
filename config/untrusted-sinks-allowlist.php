@@ -13,4 +13,10 @@ return [
         'reason' => 'the queue supervisor starts this console\'s own messenger:consume as an argument array (no shell); '
             . 'the only values are the transport name (checked against the drive queues) and numeric options',
     ],
+    [
+        'file' => 'src/Modules/CloudDriveServer/Tenants/DriveTenantRegistryLoader.php',
+        'sink' => 'yaml-parse',
+        'reason' => 'the platform\'s own tenant file (a mounted config map, never input of a request or a tenant), parsed '
+            . 'with PARSE_EXCEPTION_ON_INVALID_TYPE only: no PHP objects, no custom tags, no constants',
+    ],
 ];

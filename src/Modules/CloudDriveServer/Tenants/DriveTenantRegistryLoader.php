@@ -1,0 +1,550 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Modules\CloudDriveServer\Tenants;
+
+use DateTimeImmutable;
+use Symfony\Component\DependencyInjection\Attribute\Exclude;
+use Symfony\Component\Yaml\Yaml;
+use Throwable;
+
+/**
+ * Loads the tenant file (`CLOUDDRIVE_SERVER_TENANTS_FILE`, JSON or YAML; docs/operations.md › Tenants) into a
+ * {@see DriveTenantRegistry}. Without that variable the service runs single-tenant and nothing here is read.
+ *
+ * Plain PHP: no kernel, no container, no settings — the gateway's `admit` pool runs it too.
+ *
+ * - **Per entry** (decision 5): every entry is checked on its own; an invalid one is skipped with a reason, the others
+ *   are served. A strict schema (unknown fields skip the entry), the id rule, reserved and retired ids, credential
+ *   hashes, context keys, shares, limits and the settings allowlist ({@see DriveTenantSettingsAllowlist}).
+ * - **Secrets bound to the entry.** The secret directory is always `<secretsRoot>/<id>/` (no free path); its
+ *   `tenant-id` file must equal the id; the database and bucket the secrets point at must match the entry's
+ *   `resourceFingerprints` under the platform fingerprint key; a secret equal to one of the entry's
+ *   `retiredCredentialFingerprints` skips it (`CREDENTIAL_RETIRED`). Any mismatch: `SECRET_BINDING_MISMATCH`.
+ * - **Across entries.** A credential hash in two entries is dropped from both; a hostId in two entries leaves both; a
+ *   duplicate id disables every entry with it; two entries on one database or bucket fingerprint are both skipped;
+ *   per queue Σ reserved ≤ consumers − 1 and burst ≤ consumers − 1 (consumers > 1), on the web Σ reserved ≤ webSlots
+ *   and burst ≤ webSlots — the entries that overflow are skipped in file order.
+ * - **Reload.** {@see getCurrentRegistry()} compares a digest of the file and of every secret directory each
+ *   `reloadIntervalSeconds` (and at once after {@see forgetCurrentRegistry()}); a changed digest loads again. A file
+ *   that cannot be read or parsed keeps the last good registry, or, at the first load, an empty one (zero tenants).
+ */
+#[Exclude]
+class DriveTenantRegistryLoader
+{
+    public const string TENANTS_FILE_ENV_NAME = 'CLOUDDRIVE_SERVER_TENANTS_FILE';
+
+    public const string API_VERSION = 'clouddrive.tenants/v1';
+
+    public const int MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+    /** The queues a share may name (app/config/symfony/default/packages/messenger.yaml, without drive_failed) */
+    public const array QUEUE_POOLS = ['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer'];
+
+    public const array ENTRY_FIELD_NAMES = [
+        'id', 'enabled', 'hosts', 'shares', 'limits', 'settings', 'resourceFingerprints', 'retiredCredentialFingerprints',
+        'legacyTokenKeysUntil', 'sourceStores',
+    ];
+
+    public const string REASON_INVALID_ENTRY = 'INVALID_ENTRY';
+    public const string REASON_INVALID_ID = 'INVALID_ID';
+    public const string REASON_RESERVED_ID = 'RESERVED_ID';
+    public const string REASON_RETIRED_ID = 'RETIRED_ID';
+    public const string REASON_DUPLICATE_ID = 'DUPLICATE_ID';
+    public const string REASON_SETTING_NOT_ALLOWED = 'SETTING_NOT_ALLOWED';
+    public const string REASON_SECRET_BINDING_MISMATCH = 'SECRET_BINDING_MISMATCH';
+    public const string REASON_CREDENTIAL_RETIRED = 'CREDENTIAL_RETIRED';
+    public const string REASON_SHARED_RESOURCE = 'SHARED_RESOURCE';
+    public const string REASON_RESERVED_EXCEEDS_CONSUMERS = 'RESERVED_EXCEEDS_CONSUMERS';
+    public const string REASON_BURST_EXCEEDS_CONSUMERS = 'BURST_EXCEEDS_CONSUMERS';
+    public const string REASON_RESERVED_EXCEEDS_WEB_SLOTS = 'RESERVED_EXCEEDS_WEB_SLOTS';
+    public const string REASON_NO_HOST = 'NO_HOST';
+
+    protected static ?DriveTenantRegistry $currentRegistry = null;
+
+    protected static ?string $currentSourceDigest = null;
+
+    protected static int $currentCheckedAt = 0;
+
+    /** Whether the process runs multi-tenant (the tenant file variable is set) */
+    public static function isMultiTenantMode(): bool
+    {
+        return static::findTenantsFilePath() !== null;
+    }
+
+    public static function findTenantsFilePath(): ?string
+    {
+        $path = getenv(self::TENANTS_FILE_ENV_NAME);
+        if (!is_string($path) || $path === '') {
+            $path = $_ENV[self::TENANTS_FILE_ENV_NAME] ?? $_SERVER[self::TENANTS_FILE_ENV_NAME] ?? null;
+        }
+        return is_string($path) && $path !== '' ? $path : null;
+    }
+
+    /**
+     * The registry of this process, reloaded when the file or a secret changed (at most every
+     * `reloadIntervalSeconds`). An empty registry without a tenant file.
+     */
+    public static function getCurrentRegistry(?int $now = null): DriveTenantRegistry
+    {
+        $now ??= time();
+        $tenantsFilePath = static::findTenantsFilePath();
+        if ($tenantsFilePath === null) {
+            return static::$currentRegistry ??= DriveTenantRegistry::createEmpty();
+        }
+        if (static::$currentRegistry !== null && $now - static::$currentCheckedAt < static::$currentRegistry->platform->reloadIntervalSeconds) {
+            return static::$currentRegistry;
+        }
+        static::$currentCheckedAt = $now;
+        $fileContent = static::readTenantsFile($tenantsFilePath);
+        $sourceDigest = static::buildSourceDigest($fileContent);
+        if (static::$currentRegistry !== null && $sourceDigest === static::$currentSourceDigest) {
+            return static::$currentRegistry;
+        }
+        $driveTenantRegistry = $fileContent === null
+            ? DriveTenantRegistry::createEmpty('The tenant file cannot be read.')
+            : static::loadFromContent($fileContent, $tenantsFilePath);
+        if ($driveTenantRegistry->loadError !== null && static::$currentRegistry !== null && static::$currentRegistry->loadError === null) {
+            // a reload that cannot read or parse the file keeps the last good registry
+            return static::$currentRegistry;
+        }
+        static::$currentRegistry = $driveTenantRegistry;
+        static::$currentSourceDigest = $sourceDigest;
+        return $driveTenantRegistry;
+    }
+
+    /** The next {@see getCurrentRegistry()} reads the file again (SIGHUP, tests) */
+    public static function forgetCurrentRegistry(): void
+    {
+        static::$currentRegistry = null;
+        static::$currentSourceDigest = null;
+        static::$currentCheckedAt = 0;
+    }
+
+    /**
+     * Parses and checks a tenant file's content. A file that is no object of this apiVersion yields an empty registry
+     * with a load error; everything below is per entry.
+     */
+    public static function loadFromContent(string $fileContent, string $tenantsFilePath = 'tenants.json'): DriveTenantRegistry
+    {
+        try {
+            $fileData = static::parseFileContent($fileContent, $tenantsFilePath);
+        } catch (Throwable) {
+            return DriveTenantRegistry::createEmpty('The tenant file cannot be parsed.');
+        }
+        if (!is_array($fileData) || ($fileData['apiVersion'] ?? null) !== self::API_VERSION || array_diff(array_keys($fileData), ['apiVersion', 'platform', 'tenants']) !== []
+            || !is_array($fileData['tenants'] ?? null) || !array_is_list($fileData['tenants'])) {
+            return DriveTenantRegistry::createEmpty('The tenant file is no ' . self::API_VERSION . ' file (apiVersion, platform, tenants).');
+        }
+        $driveTenantPlatform = static::buildPlatform(is_array($fileData['platform'] ?? null) ? $fileData['platform'] : []);
+        if ($driveTenantPlatform === null) {
+            return DriveTenantRegistry::createEmpty('The platform block of the tenant file is invalid.');
+        }
+        $fingerprintKey = DriveTenantSecretFiles::readDirectory($driveTenantPlatform->platformSecretsDirectory, [DriveTenantFingerprints::FINGERPRINT_KEY_FILE])
+            ->findValue(DriveTenantFingerprints::FINGERPRINT_KEY_FILE);
+        if ($fingerprintKey !== null && strlen($fingerprintKey) < DriveTenantFingerprints::MIN_FINGERPRINT_KEY_BYTES) {
+            $fingerprintKey = null;
+        }
+        $driveTenants = new DriveTenants();
+        $driveTenantSkippedEntries = new DriveTenantSkippedEntries();
+        $entryCountsById = [];
+        foreach ($fileData['tenants'] as $entry) {
+            if (is_array($entry) && is_string($entry['id'] ?? null)) {
+                $entryCountsById[$entry['id']] = ($entryCountsById[$entry['id']] ?? 0) + 1;
+            }
+        }
+        foreach ($fileData['tenants'] as $entryIndex => $entry) {
+            $entryLabel = is_array($entry) && is_string($entry['id'] ?? null) && preg_match(DriveTenant::ID_PATTERN, $entry['id']) === 1 ? $entry['id'] : '#' . $entryIndex;
+            if (($entryCountsById[$entryLabel] ?? 0) > 1) {
+                $driveTenantSkippedEntries->add(new DriveTenantSkippedEntry($entryLabel, self::REASON_DUPLICATE_ID));
+                continue;
+            }
+            $tenantOrSkippedEntry = is_array($entry)
+                ? static::buildTenant($entry, $driveTenantPlatform, $fingerprintKey)
+                : new DriveTenantSkippedEntry($entryLabel, self::REASON_INVALID_ENTRY, 'not an object');
+            if ($tenantOrSkippedEntry instanceof DriveTenantSkippedEntry) {
+                $driveTenantSkippedEntries->add($tenantOrSkippedEntry);
+                continue;
+            }
+            $driveTenants->add($tenantOrSkippedEntry);
+        }
+        static::applyCrossEntryRules($driveTenants, $driveTenantSkippedEntries, $driveTenantPlatform);
+        $generationSource = '';
+        foreach ($driveTenants->getElements() as $driveTenant) {
+            $generationSource .= $driveTenant->id . '=' . $driveTenant->generation . ';';
+        }
+        return new DriveTenantRegistry(substr(hash('sha256', $fileContent . '|' . $generationSource), 0, 16), $driveTenants, $driveTenantSkippedEntries, $driveTenantPlatform);
+    }
+
+    /** @return mixed the decoded file (JSON for `.json`, YAML without objects or custom tags otherwise) */
+    public static function parseFileContent(string $fileContent, string $tenantsFilePath): mixed
+    {
+        if (str_ends_with(strtolower($tenantsFilePath), '.json')) {
+            return json_decode($fileContent, true, 32, JSON_THROW_ON_ERROR);
+        }
+        // no PHP objects, no custom tags, no constants: the file is data (I12); an object tag is an error, not null
+        return Yaml::parse($fileContent, Yaml::PARSE_EXCEPTION_ON_INVALID_TYPE);
+    }
+
+    /** @param array<string, mixed> $platformData */
+    protected static function buildPlatform(array $platformData): ?DriveTenantPlatform
+    {
+        if (array_diff(array_keys($platformData), DriveTenantPlatform::FIELD_NAMES) !== []) {
+            return null;
+        }
+        $consumersByQueue = [];
+        foreach ((array)($platformData['consumers'] ?? []) as $queueName => $consumerCount) {
+            if (!in_array($queueName, self::QUEUE_POOLS, true) || !is_int($consumerCount) || $consumerCount < 1) {
+                return null;
+            }
+            $consumersByQueue[$queueName] = $consumerCount;
+        }
+        $credentialHashes = [];
+        foreach ((array)($platformData['credentials'] ?? []) as $credentialData) {
+            $credentialHash = is_array($credentialData) ? ($credentialData['sha256'] ?? null) : null;
+            if (!is_string($credentialHash) || preg_match('/^[0-9a-f]{64}$/', $credentialHash) !== 1) {
+                return null;
+            }
+            $credentialHashes[] = $credentialHash;
+        }
+        $retiredTenantIds = array_values(array_filter((array)($platformData['retiredTenantIds'] ?? []), 'is_string'));
+        $webSlots = $platformData['webSlots'] ?? DriveTenantPlatform::DEFAULT_WEB_SLOTS;
+        $reloadIntervalSeconds = $platformData['reloadIntervalSeconds'] ?? DriveTenantPlatform::DEFAULT_RELOAD_INTERVAL_SECONDS;
+        $secretsRoot = $platformData['secretsRoot'] ?? DriveTenantPlatform::DEFAULT_SECRETS_ROOT;
+        $platformSecretsDirectory = $platformData['platformSecretsDirectory'] ?? DriveTenantPlatform::DEFAULT_PLATFORM_SECRETS_DIRECTORY;
+        if (!is_int($webSlots) || $webSlots < 1 || !is_int($reloadIntervalSeconds) || $reloadIntervalSeconds < 1
+            || !is_string($secretsRoot) || !str_starts_with($secretsRoot, '/') || !is_string($platformSecretsDirectory) || !str_starts_with($platformSecretsDirectory, '/')) {
+            return null;
+        }
+        return new DriveTenantPlatform($consumersByQueue, $webSlots, $credentialHashes, $retiredTenantIds, rtrim($secretsRoot, '/'), rtrim($platformSecretsDirectory, '/'), $reloadIntervalSeconds);
+    }
+
+    /**
+     * One entry: the tenant, or the skipped entry with its reason.
+     *
+     * @param array<string, mixed> $entry
+     */
+    protected static function buildTenant(array $entry, DriveTenantPlatform $driveTenantPlatform, ?string $fingerprintKey): DriveTenant|DriveTenantSkippedEntry
+    {
+        $tenantId = $entry['id'] ?? null;
+        $label = is_string($tenantId) && preg_match(DriveTenant::ID_PATTERN, $tenantId) === 1 ? $tenantId : '#?';
+        $refuse = static fn (string $reason, string $detail = ''): DriveTenantSkippedEntry => new DriveTenantSkippedEntry($label, $reason, $detail);
+        if (!is_string($tenantId) || preg_match(DriveTenant::ID_PATTERN, $tenantId) !== 1) {
+            return $refuse(self::REASON_INVALID_ID);
+        }
+        if (in_array($tenantId, DriveTenant::RESERVED_IDS, true)) {
+            return $refuse(self::REASON_RESERVED_ID);
+        }
+        if (in_array($tenantId, $driveTenantPlatform->retiredTenantIds, true)) {
+            return $refuse(self::REASON_RETIRED_ID);
+        }
+        $unknownFields = array_diff(array_keys($entry), self::ENTRY_FIELD_NAMES);
+        if ($unknownFields !== []) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'unknown field ' . implode(', ', $unknownFields));
+        }
+        $isEnabled = $entry['enabled'] ?? true;
+        if (!is_bool($isEnabled)) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'enabled is true or false');
+        }
+        $driveTenantHosts = static::buildHosts($entry['hosts'] ?? null);
+        if ($driveTenantHosts === null) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'hosts');
+        }
+        $driveTenantShares = static::buildShares($entry['shares'] ?? []);
+        if ($driveTenantShares === null) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'shares');
+        }
+        $driveTenantLimits = static::buildLimits($entry['limits'] ?? []);
+        if ($driveTenantLimits === null) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'limits');
+        }
+        $settings = $entry['settings'] ?? [];
+        if (!is_array($settings)) {
+            return $refuse(self::REASON_SETTING_NOT_ALLOWED, 'settings is an object');
+        }
+        $settingsRefusalReason = DriveTenantSettingsAllowlist::findRefusalReason($settings);
+        if ($settingsRefusalReason !== null) {
+            return $refuse(self::REASON_SETTING_NOT_ALLOWED, $settingsRefusalReason);
+        }
+        $resourceFingerprints = $entry['resourceFingerprints'] ?? null;
+        if (!is_array($resourceFingerprints) || array_keys($resourceFingerprints) != ['database', 'bucket'] && array_keys($resourceFingerprints) != ['bucket', 'database']
+            || !static::isFingerprint($resourceFingerprints['database'] ?? null) || !static::isFingerprint($resourceFingerprints['bucket'] ?? null)) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'resourceFingerprints {database, bucket}');
+        }
+        $retiredCredentialFingerprints = $entry['retiredCredentialFingerprints'] ?? [];
+        if (!is_array($retiredCredentialFingerprints) || array_filter($retiredCredentialFingerprints, static fn (mixed $fingerprint): bool => !static::isFingerprint($fingerprint)) !== []) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'retiredCredentialFingerprints');
+        }
+        $legacyTokenKeysUntil = static::parseTime($entry['legacyTokenKeysUntil'] ?? null);
+        if (($entry['legacyTokenKeysUntil'] ?? null) !== null && $legacyTokenKeysUntil === null) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'legacyTokenKeysUntil');
+        }
+        $sourceStores = $entry['sourceStores'] ?? [];
+        if (!is_array($sourceStores) || array_filter($sourceStores, static fn (mixed $storeName): bool => !is_string($storeName) || preg_match('/^[a-z][a-z0-9_-]{0,63}$/i', $storeName) !== 1) !== []) {
+            return $refuse(self::REASON_INVALID_ENTRY, 'sourceStores');
+        }
+        // the secrets: always <secretsRoot>/<id>/, bound to the entry by the marker and the fingerprints
+        $secretDirectory = $driveTenantPlatform->secretsRoot . '/' . $tenantId;
+        $driveTenantSecretFiles = DriveTenantSecretFiles::readDirectory($secretDirectory, DriveTenantSecretFiles::TENANT_FILE_NAMES);
+        foreach (DriveTenantSecretFiles::TENANT_FILE_NAMES as $fileName) {
+            if (!in_array($fileName, DriveTenantSecretFiles::OPTIONAL_TENANT_FILE_NAMES, true) && !$driveTenantSecretFiles->hasFile($fileName)) {
+                return $refuse(self::REASON_SECRET_BINDING_MISMATCH, 'secret file ' . $fileName . ' missing');
+            }
+        }
+        if (!hash_equals($tenantId, (string)$driveTenantSecretFiles->findValue('tenant-id'))) {
+            return $refuse(self::REASON_SECRET_BINDING_MISMATCH, 'tenant-id marker');
+        }
+        if ($fingerprintKey === null
+            || !hash_equals((string)$resourceFingerprints['database'], (string)DriveTenantFingerprints::buildDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))
+            || !hash_equals((string)$resourceFingerprints['bucket'], (string)DriveTenantFingerprints::buildBucketFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))) {
+            return $refuse(self::REASON_SECRET_BINDING_MISMATCH, 'resource fingerprints');
+        }
+        foreach (['db/password', 'storage/accessKeyId', 'storage/secretAccessKey', 'queue/signingKey'] as $secretFileName) {
+            $secretFingerprint = DriveTenantFingerprints::buildCredentialFingerprint($fingerprintKey, (string)$driveTenantSecretFiles->findValue($secretFileName));
+            foreach ($retiredCredentialFingerprints as $retiredCredentialFingerprint) {
+                if (hash_equals($retiredCredentialFingerprint, $secretFingerprint)) {
+                    return $refuse(self::REASON_CREDENTIAL_RETIRED, $secretFileName);
+                }
+            }
+        }
+        $secretDigests = $driveTenantSecretFiles->buildDigests();
+        $normalizedEntry = $entry;
+        ksort($normalizedEntry);
+        $generation = substr(hash('sha256', json_encode($normalizedEntry) . '|' . json_encode($secretDigests) . '|' . $secretDirectory), 0, 16);
+        return new DriveTenant(
+            $tenantId,
+            $generation,
+            $isEnabled,
+            $driveTenantHosts,
+            $driveTenantShares,
+            $driveTenantLimits,
+            (string)$resourceFingerprints['database'],
+            (string)$resourceFingerprints['bucket'],
+            $secretDirectory,
+            $secretDigests,
+            $settings,
+            $legacyTokenKeysUntil,
+            array_values($sourceStores)
+        );
+    }
+
+    protected static function buildHosts(mixed $hostsData): ?DriveTenantHosts
+    {
+        if (!is_array($hostsData) || !array_is_list($hostsData) || $hostsData === []) {
+            return null;
+        }
+        $driveTenantHosts = new DriveTenantHosts();
+        foreach ($hostsData as $hostData) {
+            if (!is_array($hostData) || array_diff(array_keys($hostData), ['hostId', 'keys', 'contextPublicKeys']) !== []) {
+                return null;
+            }
+            $hostId = $hostData['hostId'] ?? null;
+            if (!is_string($hostId) || preg_match('/^[a-z0-9][a-z0-9._-]{0,63}$/', $hostId) !== 1 || $driveTenantHosts->findByHostId($hostId) !== null) {
+                return null;
+            }
+            $driveTenantCredentials = new DriveTenantCredentials();
+            foreach ((array)($hostData['keys'] ?? []) as $keyData) {
+                $kind = is_array($keyData) ? ($keyData['kind'] ?? null) : null;
+                $sha256 = is_array($keyData) ? ($keyData['sha256'] ?? null) : null;
+                if (!is_array($keyData) || array_diff(array_keys($keyData), ['kind', 'sha256']) !== []
+                    || !in_array($kind, DriveTenantRegistry::CREDENTIAL_KINDS, true) || !is_string($sha256) || preg_match('/^[0-9a-f]{64}$/', $sha256) !== 1) {
+                    return null;
+                }
+                $driveTenantCredentials->add(new DriveTenantCredential($kind, $sha256));
+            }
+            $driveTenantContextKeys = new DriveTenantContextKeys();
+            foreach ((array)($hostData['contextPublicKeys'] ?? []) as $contextKeyData) {
+                $keyId = is_array($contextKeyData) ? ($contextKeyData['kid'] ?? null) : null;
+                $publicKeyBase64 = is_array($contextKeyData) ? ($contextKeyData['key'] ?? null) : null;
+                $publicKey = is_string($publicKeyBase64) ? base64_decode($publicKeyBase64, true) : false;
+                if (!is_array($contextKeyData) || array_diff(array_keys($contextKeyData), ['kid', 'key']) !== []
+                    || !is_string($keyId) || preg_match('/^[A-Za-z0-9._-]{1,64}$/', $keyId) !== 1 || $publicKey === false || strlen($publicKey) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                    return null;
+                }
+                $driveTenantContextKeys->add(new DriveTenantContextKey($keyId, (string)$publicKeyBase64));
+            }
+            $driveTenantHosts->add(new DriveTenantHost($hostId, $driveTenantCredentials, $driveTenantContextKeys));
+        }
+        return $driveTenantHosts;
+    }
+
+    protected static function buildShares(mixed $sharesData): ?DriveTenantShares
+    {
+        if (!is_array($sharesData)) {
+            return null;
+        }
+        $driveTenantShares = new DriveTenantShares();
+        foreach ($sharesData as $pool => $shareData) {
+            if (!in_array($pool, [DriveTenantShare::POOL_WEB, ...self::QUEUE_POOLS], true) || !is_array($shareData)
+                || array_diff(array_keys($shareData), ['reserved', 'burst']) !== []) {
+                return null;
+            }
+            $reserved = $shareData['reserved'] ?? 0;
+            $burst = $shareData['burst'] ?? max(1, is_int($reserved) ? $reserved : 1);
+            if (!is_int($reserved) || !is_int($burst) || $reserved < 0 || $burst < 1 || $burst < $reserved) {
+                return null;
+            }
+            $driveTenantShares->add(new DriveTenantShare((string)$pool, $reserved, $burst));
+        }
+        return $driveTenantShares;
+    }
+
+    protected static function buildLimits(mixed $limitsData): ?DriveTenantLimits
+    {
+        if (!is_array($limitsData) || array_diff(array_keys($limitsData), DriveTenantLimits::FIELD_NAMES) !== []) {
+            return null;
+        }
+        foreach ($limitsData as $limitValue) {
+            if (!is_int($limitValue) || $limitValue < 1) {
+                return null;
+            }
+        }
+        return new DriveTenantLimits(
+            $limitsData['maxFileBytes'] ?? null,
+            $limitsData['renditionScratchBytes'] ?? null,
+            $limitsData['webScratchBytes'] ?? null,
+            $limitsData['requestsPerMinute'] ?? null
+        );
+    }
+
+    /** Conflicts between entries (class docblock › Across entries), in file order */
+    protected static function applyCrossEntryRules(DriveTenants $driveTenants, DriveTenantSkippedEntries $driveTenantSkippedEntries, DriveTenantPlatform $driveTenantPlatform): void
+    {
+        $skip = static function (DriveTenant $driveTenant, string $reason, string $detail = '') use ($driveTenants, $driveTenantSkippedEntries): void {
+            $driveTenants->remove($driveTenant->id);
+            $driveTenantSkippedEntries->add(new DriveTenantSkippedEntry($driveTenant->id, $reason, $detail));
+        };
+        // two entries on one database or bucket: both skipped, whatever the secrets say
+        foreach (['databaseFingerprint', 'bucketFingerprint'] as $fingerprintProperty) {
+            $tenantIdsByFingerprint = [];
+            foreach ($driveTenants->getElements() as $driveTenant) {
+                $tenantIdsByFingerprint[$driveTenant->{$fingerprintProperty}][] = $driveTenant->id;
+            }
+            foreach ($tenantIdsByFingerprint as $tenantIds) {
+                if (count($tenantIds) < 2) {
+                    continue;
+                }
+                foreach ($tenantIds as $tenantId) {
+                    $driveTenant = $driveTenants->findById($tenantId);
+                    if ($driveTenant !== null) {
+                        $skip($driveTenant, self::REASON_SHARED_RESOURCE, $fingerprintProperty === 'databaseFingerprint' ? 'database' : 'bucket');
+                    }
+                }
+            }
+        }
+        // a hostId in two entries leaves both; a credential hash in two entries (or twice) is dropped everywhere
+        $tenantIdsByHostId = [];
+        $countsByHash = [];
+        foreach ($driveTenants->getElements() as $driveTenant) {
+            foreach ($driveTenant->hosts->getElements() as $driveTenantHost) {
+                $tenantIdsByHostId[$driveTenantHost->hostId][] = $driveTenant->id;
+                foreach ($driveTenantHost->credentials->getElements() as $driveTenantCredential) {
+                    $countsByHash[$driveTenantCredential->sha256] = ($countsByHash[$driveTenantCredential->sha256] ?? 0) + 1;
+                }
+            }
+        }
+        foreach ($driveTenantPlatform->credentialHashes as $platformCredentialHash) {
+            $countsByHash[$platformCredentialHash] = ($countsByHash[$platformCredentialHash] ?? 0) + 1;
+        }
+        $conflictingHashes = array_keys(array_filter($countsByHash, static fn (int $count): bool => $count > 1));
+        foreach ($driveTenants->getElements() as $driveTenant) {
+            $driveTenantHosts = new DriveTenantHosts();
+            foreach ($driveTenant->hosts->getElements() as $driveTenantHost) {
+                if (count($tenantIdsByHostId[$driveTenantHost->hostId] ?? []) > 1) {
+                    continue;
+                }
+                $driveTenantHosts->add(new DriveTenantHost($driveTenantHost->hostId, $driveTenantHost->credentials->withoutHashes($conflictingHashes), $driveTenantHost->contextKeys));
+            }
+            if ($driveTenantHosts->getElements() === []) {
+                $skip($driveTenant, self::REASON_NO_HOST, 'every host is in another entry too');
+                continue;
+            }
+            $driveTenants->replace($driveTenant->withHosts($driveTenantHosts));
+        }
+        // capacity: Σ reserved ≤ consumers − 1, burst ≤ consumers − 1 (consumers > 1) per queue; web Σ reserved ≤ slots
+        $reservedSumsByPool = [];
+        foreach ($driveTenants->getElements() as $driveTenant) {
+            $overflowReason = null;
+            foreach (self::QUEUE_POOLS as $queueName) {
+                $driveTenantShare = $driveTenant->shares->findShareOfPool($queueName);
+                $consumers = $driveTenantPlatform->getConsumersOfQueue($queueName);
+                if ($consumers > 1 && $driveTenantShare->burst > $consumers - 1) {
+                    $overflowReason ??= [self::REASON_BURST_EXCEEDS_CONSUMERS, $queueName];
+                }
+                if (($reservedSumsByPool[$queueName] ?? 0) + $driveTenantShare->reserved > max(0, $consumers - 1)) {
+                    $overflowReason ??= [self::REASON_RESERVED_EXCEEDS_CONSUMERS, $queueName];
+                }
+            }
+            $webShare = $driveTenant->shares->findShareOfPool(DriveTenantShare::POOL_WEB);
+            if (($reservedSumsByPool[DriveTenantShare::POOL_WEB] ?? 0) + $webShare->reserved > $driveTenantPlatform->webSlots || $webShare->burst > $driveTenantPlatform->webSlots) {
+                $overflowReason ??= [self::REASON_RESERVED_EXCEEDS_WEB_SLOTS, DriveTenantShare::POOL_WEB];
+            }
+            if ($overflowReason !== null) {
+                $skip($driveTenant, $overflowReason[0], $overflowReason[1]);
+                continue;
+            }
+            foreach ($driveTenant->shares->getElements() as $driveTenantShare) {
+                $reservedSumsByPool[$driveTenantShare->pool] = ($reservedSumsByPool[$driveTenantShare->pool] ?? 0) + $driveTenantShare->reserved;
+            }
+        }
+    }
+
+    protected static function isFingerprint(mixed $value): bool
+    {
+        return is_string($value) && preg_match('/^hmac:[0-9a-f]{64}$/', $value) === 1;
+    }
+
+    protected static function parseTime(mixed $value): ?int
+    {
+        if (is_int($value) && $value > 0) {
+            return $value;
+        }
+        if (!is_string($value) || $value === '') {
+            return null;
+        }
+        try {
+            return (new DateTimeImmutable($value))->getTimestamp();
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    protected static function readTenantsFile(string $tenantsFilePath): ?string
+    {
+        if (!is_file($tenantsFilePath)) {
+            return null;
+        }
+        $fileContent = @file_get_contents($tenantsFilePath, false, null, 0, self::MAX_FILE_BYTES + 1);
+        return is_string($fileContent) && strlen($fileContent) <= self::MAX_FILE_BYTES ? $fileContent : null;
+    }
+
+    /**
+     * The digest that decides a reload: the file and every secret directory the file names (a rotation is a change
+     * even when the file stays the same).
+     */
+    protected static function buildSourceDigest(?string $fileContent): string
+    {
+        if ($fileContent === null) {
+            return 'unreadable';
+        }
+        $digestSource = hash('sha256', $fileContent);
+        $currentRegistry = static::$currentRegistry;
+        $driveTenantPlatform = $currentRegistry?->platform ?? new DriveTenantPlatform();
+        try {
+            $fileData = static::parseFileContent($fileContent, (string)static::findTenantsFilePath());
+        } catch (Throwable) {
+            return $digestSource;
+        }
+        foreach ((array)($fileData['tenants'] ?? []) as $entry) {
+            $tenantId = is_array($entry) ? ($entry['id'] ?? null) : null;
+            if (is_string($tenantId) && preg_match(DriveTenant::ID_PATTERN, $tenantId) === 1) {
+                $secretsRoot = is_string($fileData['platform']['secretsRoot'] ?? null) ? rtrim($fileData['platform']['secretsRoot'], '/') : $driveTenantPlatform->secretsRoot;
+                $digestSource .= '|' . $tenantId . ':' . json_encode(DriveTenantSecretFiles::readDirectory($secretsRoot . '/' . $tenantId, DriveTenantSecretFiles::TENANT_FILE_NAMES)->buildDigests());
+            }
+        }
+        $platformSecretsDirectory = is_string($fileData['platform']['platformSecretsDirectory'] ?? null) ? $fileData['platform']['platformSecretsDirectory'] : $driveTenantPlatform->platformSecretsDirectory;
+        $digestSource .= '|platform:' . json_encode(DriveTenantSecretFiles::readDirectory($platformSecretsDirectory, [DriveTenantFingerprints::FINGERPRINT_KEY_FILE])->buildDigests());
+        return hash('sha256', $digestSource);
+    }
+}

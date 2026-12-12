@@ -16,6 +16,12 @@ class DriveReasonCodes
     public const string CONTEXT_BINDING_MISMATCH = 'CONTEXT_BINDING_MISMATCH';
     public const string CONTEXT_ID_UNKNOWN = 'CONTEXT_ID_UNKNOWN';
     public const string READ_ONLY_CREDENTIAL = 'READ_ONLY_CREDENTIAL';
+
+    /** A TRANSFER credential outside the working-copy byte routes (docs/api.md 1.2) */
+    public const string TRANSFER_CREDENTIAL = 'TRANSFER_CREDENTIAL';
+
+    /** Multi-tenant mode: the caller's tenant cannot be served now (breaker open, secrets not verified) */
+    public const string TENANT_UNAVAILABLE = 'TENANT_UNAVAILABLE';
     public const string SYSTEM_ONLY = 'SYSTEM_ONLY';
     public const string OPERATION_KEY_REQUIRED = 'OPERATION_KEY_REQUIRED';
     public const string OPERATION_KEY_INVALID = 'OPERATION_KEY_INVALID';
