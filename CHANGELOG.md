@@ -12,6 +12,9 @@ docs/api.md › 1.8.
 - PHP API: `DriveServiceCredentials::verifyAuthorizationHeader()` returns a `DriveTenantCredentialMatch` (tenant,
   host, kind) and `DriveServiceCredentials::readEntries()` a `DriveServiceCredentialEntries`. Code of a host kernel
   that calls them changes with them.
+- PHP API: `DriveControlStoreService::attachMessageToLease()` takes the admission id (`$admissionId`) and answers
+  `ATTACH_RESULT_ADMISSION_EXPIRED` when the admission is no longer valid; a subclass that overrides it changes its
+  signature.
 - The web gateway's slot record grows to 121 bytes (a 40-character tenant id). The container's start writes the slot
   file fresh; nothing to migrate.
 - A new job `DriveIngestBlobMessage` on `drive_ingest` (the scan of a completed K11 blob in multi-tenant mode). The
@@ -82,7 +85,8 @@ docs/api.md › 1.8.
 ### Host steps
 
 Single-tenant deployments: none beyond the routing line for a kernel of your own (BREAKING above). The schema apply
-and control store apply of every release stay as they are.
+and control store apply of every release stay as they are; this release's `app:drive:schema:apply` adds the partial
+index `drive_messenger_delivered` on the job table (the hint query works without it, slower).
 
 Moving to multi-tenant mode (docs/operations.md › Tenants):
 
@@ -92,7 +96,8 @@ Moving to multi-tenant mode (docs/operations.md › Tenants):
    `CLOUDDRIVE_SERVER_TENANTS_FILE`, remove `PLATFORM_DB_DEFAULT_*` (direct ones included),
    `CLOUDDRIVE_SERVER_API_KEYS`, `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`, `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` from the
    deployment, set `Base.Database.requireActiveScope` and leave `Common.Workers.enabled` off.
-3. `app:drive:control-store:apply` (the tenant tables of the control store), then
+3. `app:drive:control-store:apply` (the tenant tables of the control store, `tenant_queue_deaths` and
+   `tenant_queue_pauses` included), then
    `app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`.
 4. Size consumers to Σ reserved + 1 per queue, `webSlots` to `pm.max_children` − 2; one prober
    (`app:drive:tenants:probe`) per deployment beside the maintenance loop (`app:drive:maintain --all-tenants`).
