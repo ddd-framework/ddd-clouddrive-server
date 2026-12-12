@@ -11,12 +11,12 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  * Limits):
  * - `maxFileBytes` caps every space's largest file (uploads are refused above it) and an ingest refuses a stored
  *   object above it;
- * - `webScratchBytes` is the room of the tenant's temp files in one web pod (all its FPM children together); no web
- *   path writes tenant bytes to scratch in this release (ingests run in consumers, archives stream), so it is read
- *   by nothing yet;
+ * - `webScratchBytes` is the room of the tenant's temp files in one web pod (all its FPM children together); a text
+ *   merge (the only web path that writes tenant bytes to scratch: ingests run in consumers, archives stream) is
+ *   refused when less room is left than it needs;
  * - `requestsPerMinute` is counted per pod at the gateway's admission (429 above it);
- * - `renditionScratchBytes` is the size of a converter sandbox's tmpfs; renditions are off in multi-tenant mode until
- *   the per-job sandbox is wired, so it is read by nothing yet.
+ * - `renditionScratchBytes` is the size of the tmpfs of each of the tenant's rendition jobs (the converter sandbox,
+ *   DriveConverterIsolationService::findSandboxScratchBytes()); null = `officeRenditions.sandboxScratchBytes`.
  */
 #[Exclude]
 class DriveTenantLimits

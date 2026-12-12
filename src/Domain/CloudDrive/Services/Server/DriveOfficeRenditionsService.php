@@ -12,6 +12,8 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Renditions\DriveOfficeRendition;
 use DDD\Domain\CloudDrive\Entities\Renditions\DriveOfficeRenditionMarker;
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveConverterRun;
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveConverterSandboxRequest;
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
 use DDD\Domain\CloudDrive\Exceptions\DriveOfficeRenditionFailedException;
@@ -181,9 +183,22 @@ class DriveOfficeRenditionsService extends Service
         ['/org.openoffice.Setup/Office', 'ooSetupInstCompleted', 'true'],
     ];
 
+    /**
+     * The settings of renditions in this process: with isolation `sandbox` (forced in multi-tenant mode) renditions are
+     * off while the sandbox cannot run here, and `converterSandboxProblem` says why
+     * ({@see DriveConverterIsolationService::findSandboxProblem()}).
+     */
     public function getSettings(): DriveOfficeRenditionSettings
     {
-        return DriveOfficeRenditionSettings::fromConfig();
+        $driveOfficeRenditionSettings = DriveOfficeRenditionSettings::fromConfig();
+        if ($driveOfficeRenditionSettings->enabled && $driveOfficeRenditionSettings->isolation === DriveOfficeRenditionSettings::ISOLATION_SANDBOX) {
+            $converterSandboxProblem = $this->getDriveConverterIsolationService()->findSandboxProblem($driveOfficeRenditionSettings);
+            if ($converterSandboxProblem !== null) {
+                $driveOfficeRenditionSettings->enabled = false;
+                $driveOfficeRenditionSettings->converterSandboxProblem = $converterSandboxProblem;
+            }
+        }
+        return $driveOfficeRenditionSettings;
     }
 
     /**
@@ -530,6 +545,14 @@ class DriveOfficeRenditionsService extends Service
         $storageKey = (string)$driveBlob->storageKey;
         $pendingMarkerStorageKey = static::buildPendingMarkerStorageKey($storageKey);
         $driveOfficeRenditionSettings = $this->getSettings();
+        if ($driveOfficeRenditionSettings->converterSandboxProblem !== null) {
+            // configured on, but this worker cannot run the sandbox: fails closed, never converts outside it; the marker
+            // (transient) keeps requests from dispatching again until it expires
+            $this->logRenditionFailureOfContent($driveFileVersion, $driveBlob, self::FAILURE_UNAVAILABLE, $driveOfficeRenditionSettings->converterSandboxProblem);
+            $this->storeFailureMarker($objectStorage, $storageKey, self::FAILURE_UNAVAILABLE);
+            $objectStorage->deleteObject($pendingMarkerStorageKey);
+            return DriveOfficeRendition::create(DriveOfficeRendition::STATE_FAILED, static::findFailureReason(self::FAILURE_UNAVAILABLE));
+        }
         if (!$driveOfficeRenditionSettings->enabled || !$driveBlob->isReadableByPeople() || !static::isRenditionSourceContentType($driveBlob->contentType)) {
             // nothing to tell a reader about the file: no failure marker, the next request decides again
             $objectStorage->deleteObject($pendingMarkerStorageKey);
@@ -542,6 +565,7 @@ class DriveOfficeRenditionsService extends Service
             return DriveOfficeRendition::create(DriveOfficeRendition::STATE_READY);
         }
         $workingDirectory = null;
+        $isScratchReserved = false;
         try {
             $extension = DriveFileFamily::findExtension($fileName);
             if (!isset(self::EXPORT_FILTERS_BY_EXTENSION[$extension])) {
@@ -550,7 +574,13 @@ class DriveOfficeRenditionsService extends Service
             if ((int)$driveBlob->sizeBytes > $driveOfficeRenditionSettings->maxSourceBytes) {
                 throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_TOO_LARGE, sprintf('%d bytes are more than maxSourceBytes', (int)$driveBlob->sizeBytes));
             }
-            $workingDirectory = IsolatedProcess::createWorkingDirectory('office-render');
+            // multi-tenant: the source and the PDF are reserved against the pod's scratch before anything is written
+            $neededScratchBytes = (int)$driveBlob->sizeBytes + self::MAX_RENDITION_BYTES;
+            if (!DriveTenantContextService::instance()->reserveScratchBytes($neededScratchBytes, $this->getDriveBlobsService()->findLocalScratchBytes() ?? PHP_INT_MAX)) {
+                throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, sprintf('not enough local room for the conversion now (needs %d bytes)', $neededScratchBytes));
+            }
+            $isScratchReserved = true;
+            $workingDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('office-render');
             $sourceFilePath = $this->downloadSource($objectStorage, $storageKey, $workingDirectory, $extension, $driveOfficeRenditionSettings);
             $this->inspectSourceArchive($sourceFilePath, $extension);
             $this->writeProfile($workingDirectory);
@@ -574,6 +604,9 @@ class DriveOfficeRenditionsService extends Service
         } finally {
             if ($workingDirectory !== null) {
                 IsolatedProcess::removeWorkingDirectory($workingDirectory);
+            }
+            if ($isScratchReserved) {
+                DriveTenantContextService::instance()->releaseScratchBytes();
             }
         }
     }
@@ -695,17 +728,26 @@ class DriveOfficeRenditionsService extends Service
      * profile, the export of the first `maxPages` pages through the format's filter, into `<working directory>/out`.
      *
      * @param string $sourceFilePath server-generated
+     * @param string|null $profileDirectory the profile the converter uses; null = {@see buildProfileDirectory()}
+     *     (the sandbox passes its copy in the tmpfs)
+     * @param string|null $outputDirectory where the PDF goes; null = {@see buildOutputDirectory()}
      * @return string[]
      * @throws DriveOfficeRenditionFailedException an extension without a filter
      */
-    public static function buildConvertArguments(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $workingDirectory, string $sourceFilePath, string $extension): array
-    {
+    public static function buildConvertArguments(
+        DriveOfficeRenditionSettings $driveOfficeRenditionSettings,
+        string $workingDirectory,
+        string $sourceFilePath,
+        string $extension,
+        ?string $profileDirectory = null,
+        ?string $outputDirectory = null
+    ): array {
         $exportFilter = self::EXPORT_FILTERS_BY_EXTENSION[$extension] ?? null;
         if ($exportFilter === null) {
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_NOT_A_DOCUMENT, 'the file has no supported extension');
         }
         $filterOptions = json_encode(['PageRange' => ['type' => 'string', 'value' => '1-' . $driveOfficeRenditionSettings->maxPages]], JSON_THROW_ON_ERROR);
-        $profileUrl = 'file://' . implode('/', array_map('rawurlencode', explode('/', static::buildProfileDirectory($workingDirectory))));
+        $profileUrl = 'file://' . implode('/', array_map('rawurlencode', explode('/', $profileDirectory ?? static::buildProfileDirectory($workingDirectory))));
         return [
             '-env:UserInstallation=' . $profileUrl,
             '--headless',
@@ -716,7 +758,7 @@ class DriveOfficeRenditionsService extends Service
             '--convert-to',
             'pdf:' . $exportFilter . ':' . $filterOptions,
             '--outdir',
-            static::buildOutputDirectory($workingDirectory),
+            $outputDirectory ?? static::buildOutputDirectory($workingDirectory),
             $sourceFilePath,
         ];
     }
@@ -767,16 +809,32 @@ class DriveOfficeRenditionsService extends Service
      */
     protected function convertToPdf(DriveOfficeRenditionSettings $driveOfficeRenditionSettings, string $workingDirectory, string $sourceFilePath, string $extension): string
     {
+        $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+        $isSandboxed = $driveOfficeRenditionSettings->isolation === DriveOfficeRenditionSettings::ISOLATION_SANDBOX;
         $outputDirectory = static::buildOutputDirectory($workingDirectory);
-        if (!mkdir($outputDirectory, 0700) && !is_dir($outputDirectory)) {
+        if (!$isSandboxed && !mkdir($outputDirectory, 0700) && !is_dir($outputDirectory)) {
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_UNAVAILABLE, 'the output directory cannot be created');
         }
+        // sandboxed: the job's directory is read-only there; the profile is copied into the tmpfs, the PDF is written
+        // there and leaves on standard output
+        $sandboxOutputFilePath = DriveConverterSandboxRequest::SANDBOX_OUTPUT_DIRECTORY . '/' . pathinfo($sourceFilePath, PATHINFO_FILENAME) . '.pdf';
         try {
-            $driveConverterRun = $this->getDriveConverterIsolationService()->runConverter(
+            $driveConverterRun = $driveConverterIsolationService->runConverter(
                 $driveOfficeRenditionSettings,
                 $workingDirectory,
                 $driveOfficeRenditionSettings->binary,
-                static::buildConvertArguments($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension)
+                $isSandboxed
+                    ? static::buildConvertArguments($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension, DriveConverterSandboxRequest::SANDBOX_PROFILE_DIRECTORY, DriveConverterSandboxRequest::SANDBOX_OUTPUT_DIRECTORY)
+                    : static::buildConvertArguments($driveOfficeRenditionSettings, $workingDirectory, $sourceFilePath, $extension),
+                null,
+                true,
+                true,
+                $isSandboxed ? DriveConverterSandboxRequest::create(
+                    $driveConverterIsolationService->findSandboxScratchBytes($driveOfficeRenditionSettings),
+                    self::MAX_RENDITION_BYTES,
+                    static::buildProfileDirectory($workingDirectory),
+                    $sandboxOutputFilePath
+                ) : null
             );
         } catch (ProcessTimedOutException) {
             throw DriveOfficeRenditionFailedException::forReason(self::FAILURE_TIMEOUT, sprintf('the converter was stopped after %d seconds', $driveOfficeRenditionSettings->timeoutSeconds));
@@ -793,6 +851,9 @@ class DriveOfficeRenditionsService extends Service
                 in_array($exitCode, [124, 137], true) ? self::FAILURE_TIMEOUT : self::FAILURE_CONVERSION,
                 sprintf('the converter ended with exit code %s (%s): %s', (string)$exitCode, $driveConverterRun->isolationLevel, $driveConverterRun->output)
             );
+        }
+        if ($driveConverterRun->isolationLevel === DriveConverterRun::ISOLATION_LEVEL_SANDBOX) {
+            return (string)$driveConverterRun->standardOutputFilePath;
         }
         return $outputDirectory . '/' . pathinfo($sourceFilePath, PATHINFO_FILENAME) . '.pdf';
     }

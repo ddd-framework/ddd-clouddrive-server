@@ -46,6 +46,25 @@ jobs:
       - name: Integration tests (through PgBouncer)
         run: DDD_CLOUDDRIVE_SERVER_TEST_DB=1 DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT=5437 vendor/bin/phpunit --testsuite integration
 
+  # The converter sandbox (docs/operations.md › Converter isolation › Sandbox) inside the image's base stage: a default
+  # container must keep renditions and merges off, a container that allows user namespaces and an unmasked /proc must
+  # enforce every rule (tests/Sandbox/run-in-image.sh)
+  sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: imagick, intl, pdo_pgsql, sodium, zip, pcntl
+          coverage: none
+          tools: composer:2.8
+      - run: composer install --no-interaction --no-progress --no-scripts
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; bubblewrap inside the container needs them
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Sandbox tests
+        run: tests/Sandbox/run-in-image.sh
+
   # The knowledge gate: new public symbols are named by the skills / READMEs, every named symbol and link exists
   # (bin/ddd-knowledge-check of mgamadeus/ddd; README "Knowledge check of packages" there). Red means no tag.
   knowledge:

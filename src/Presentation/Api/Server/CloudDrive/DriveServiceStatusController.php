@@ -70,7 +70,9 @@ class DriveServiceStatusController extends DriveServiceController
         }
         $responseDto->ingestBacklog = static::countWaitingMessages(DriveIngestVersionHandler::TRANSPORT);
         $responseDto->bulkIngestBacklog = static::countWaitingMessages(DriveIngestVersionHandler::BULK_TRANSPORT);
-        $responseDto->renditionsEnabled = $driveOfficeRenditionsService->getSettings()->enabled;
+        $driveOfficeRenditionSettings = $driveOfficeRenditionsService->getSettings();
+        $responseDto->renditionsEnabled = $driveOfficeRenditionSettings->enabled;
+        $responseDto->converterSandboxProblem = $driveOfficeRenditionSettings->converterSandboxProblem;
         $responseDto->renditionRoutingProblem = $responseDto->renditionsEnabled ? $driveOfficeRenditionsService->findRenditionRoutingProblem() : null;
         $warningMinutes = (int)(DriveServerSettings::get('settings.preparedTransferWarningMinutes') ?? 60);
         foreach ($driveTransfersService->findTransfersPreparedLongerThan($warningMinutes)->getElements() as $driveTransfer) {

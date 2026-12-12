@@ -35,6 +35,13 @@ class DriveServiceStatusResponseDto extends RestResponseDto
     #[Parameter(in: Parameter::RESPONSE, required: false)]
     public ?string $renditionRoutingProblem = null;
 
+    /**
+     * @var string|null Why renditions and text merges are off although renditions are configured on: the converter
+     *     sandbox their isolation requires (forced in multi-tenant mode) cannot run in this process; null otherwise
+     */
+    #[Parameter(in: Parameter::RESPONSE, required: false)]
+    public ?string $converterSandboxProblem = null;
+
     /** @var int[] Transfers PREPARED for longer than `preparedTransferWarningMinutes` */
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public array $staleTransferIds = [];

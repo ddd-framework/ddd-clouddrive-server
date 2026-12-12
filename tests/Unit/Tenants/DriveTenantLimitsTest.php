@@ -7,8 +7,11 @@ namespace DDD\Tests\CloudDriveServer\Unit\Tenants;
 use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\Merges\DriveTextMergeResult;
+use DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService;
+use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTextMergeService;
+use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
 use DDD\Tests\CloudDriveServer\Support\WebProcessDriveTenantContextService;
@@ -17,7 +20,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * The tenant limits are enforced (review findings): the largest file, the web scratch budget of all of a tenant's
  * processes together, temp directories per process emptied on leave and deleted for dead processes, converters and
- * merges off while the per-job sandbox is not wired.
+ * merges off while the per-job sandbox cannot run.
  */
 class DriveTenantLimitsTest extends TestCase
 {
@@ -78,12 +81,25 @@ class DriveTenantLimitsTest extends TestCase
         $webProcessDriveTenantContextService->abandonTenant();
     }
 
-    public function testConvertersAndMergesAreOffInMultiTenantMode(): void
+    public function testConvertersAndMergesAreOffInMultiTenantModeWithoutTheSandbox(): void
     {
-        $this->assertFalse(DriveOfficeRenditionSettings::fromConfig()->enabled);
-        /** @var DriveTextMergeService $driveTextMergeService */
-        $driveTextMergeService = DDDService::instance()->getService(DriveTextMergeService::class);
-        $this->assertSame(DriveTextMergeResult::OUTCOME_NOT_MERGEABLE, $driveTextMergeService->mergeTexts("a\n", "b\n", "c\n")->outcome);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.enabled', true);
+        DriveConverterIsolationService::rememberSandboxRuntimeProblem('the converter sandbox cannot run in this container (test)');
+        try {
+            $driveTenantContextService = DriveTenantContextService::instance();
+            $driveTenantContextService->enterTenant($driveTenantContextService->getRegistry()->findServedTenant('tenant-a'));
+            $this->assertSame(DriveOfficeRenditionSettings::ISOLATION_SANDBOX, DriveOfficeRenditionSettings::fromConfig()->isolation, 'multi-tenant: only the sandbox, whatever the settings say');
+            /** @var DriveOfficeRenditionsService $driveOfficeRenditionsService */
+            $driveOfficeRenditionsService = DDDService::instance()->getService(DriveOfficeRenditionsService::class);
+            $driveOfficeRenditionSettings = $driveOfficeRenditionsService->getSettings();
+            $this->assertFalse($driveOfficeRenditionSettings->enabled);
+            $this->assertStringContainsString('cannot run in this container', (string)$driveOfficeRenditionSettings->converterSandboxProblem);
+            /** @var DriveTextMergeService $driveTextMergeService */
+            $driveTextMergeService = DDDService::instance()->getService(DriveTextMergeService::class);
+            $this->assertSame(DriveTextMergeResult::OUTCOME_NOT_MERGEABLE, $driveTextMergeService->mergeTexts("a\n", "b\n", "c\n")->outcome);
+        } finally {
+            DriveConverterIsolationService::resetProbedConverterIdentities();
+        }
     }
 
     public function testScratchIsReservedForTheWholePodBeforeItIsWritten(): void

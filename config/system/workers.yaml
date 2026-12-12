@@ -12,7 +12,9 @@
 #   drive_ingest_bulk has no routing line in messenger.yaml: a bulk ingest is stamped at dispatch
 #   (DriveIngestVersionMessage::buildDispatchStamps(), TransportNamesStamp, setting `bulkIngestTransport`, on by default).
 #   drive_render needs LibreOffice (in the image) and is used only with `officeRenditions.enabled`; its scratchDir is
-#   the supervisor's --scratchRoot (TMPDIR of the consumer and the converter, emptied after every job).
+#   the supervisor's --scratchRoot (TMPDIR of the consumer and the converter, emptied after every job). In
+#   multi-tenant mode its pods (and the web pods, for text merges) need a runtime that runs the converter sandbox
+#   (docs/operations.md › Converter isolation › Sandbox); each job's tmpfs counts against the pod's memory.
 # loops — console commands in a loop, one replica, never two at once.
 consumers:
   # ingest of uploads and writes: scan (clamd), type detection; a person waits for the release

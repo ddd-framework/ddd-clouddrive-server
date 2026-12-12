@@ -4,7 +4,9 @@
   - unit: no kernel state, no database;
   - kernel: the reference kernel (container, routes, schema rendering) without a database;
   - integration: the database tests and the route tests against docs/api.md, on the throwaway PostgreSQL of
-    tests/Integration/docker-compose.yml (DDD_CLOUDDRIVE_SERVER_TEST_DB=1; without it they skip themselves).
+    tests/Integration/docker-compose.yml (DDD_CLOUDDRIVE_SERVER_TEST_DB=1; without it they skip themselves);
+  - sandbox: the converter sandbox inside the image's base stage (tests/Sandbox/run-in-image.sh;
+    DDD_CLOUDDRIVE_SERVER_TEST_SANDBOX=1, without it they skip themselves).
 -->
 <phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
@@ -26,6 +28,9 @@
         </testsuite>
         <testsuite name="integration">
             <directory>tests/Integration</directory>
+        </testsuite>
+        <testsuite name="sandbox">
+            <directory>tests/Sandbox</directory>
         </testsuite>
     </testsuites>
 </phpunit>

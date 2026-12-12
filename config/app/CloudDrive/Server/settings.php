@@ -179,7 +179,10 @@ return [
         //          issues log once per process;
         // 'converterUid' = only as the converter uid: without it every conversion fails (UNAVAILABLE);
         // 'sameUid' = never switch (the runner still gives a session of its own, a clean environment and kills
-        //          every process the converter left)
+        //          every process the converter left);
+        // 'sandbox' = a bubblewrap sandbox of its own per job (no network, the job read-only, writes in a sized tmpfs);
+        //          without the sandbox in the container, renditions and text merges are off. Multi-tenant mode
+        //          always uses 'sandbox' (docs/operations.md › Converter isolation › Sandbox)
         'isolation' => 'auto',
         // the runner of the image (docker/converter-runner); null = none (the converter is started directly)
         'converterRunnerBinary' => '/usr/local/libexec/clouddrive/clouddrive-converter-run',
@@ -194,6 +197,11 @@ return [
         'maxFileBytes' => 512 * 1024 * 1024,
         'maxOpenFiles' => 1024,
         'maxProcesses' => 256,
+        // isolation 'sandbox': the size of a rendition job's tmpfs, every write of the converter (it counts against the
+        // pod's memory); in multi-tenant mode a tenant's limits.renditionScratchBytes replaces it
+        'sandboxScratchBytes' => 256 * 1024 * 1024,
+        // isolation 'sandbox': an absolute path to a compiled seccomp BPF program for the converter; null = none
+        'sandboxSeccompProgramPath' => null,
     ],
     // system folders of an agent workspace (root folders of a space): hidden from people's lists; `scan` whether their
     // files go through the malware scan (missing: not scanned, except `.agent`); their files expire after `expiryDays`

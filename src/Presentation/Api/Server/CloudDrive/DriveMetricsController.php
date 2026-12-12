@@ -72,7 +72,7 @@ class DriveMetricsController extends HttpController
         }
         static::addGauge($lines, 'drive_scanner_problem', 'The scanner refuses or is missing (the reason is in L1).', [[[], $status->scannerProblem !== null ? 1 : 0]]);
         static::addGauge($lines, 'drive_transfers_stale', 'Transfers prepared longer than preparedTransferWarningMinutes.', [[[], count($status->staleTransferIds)]]);
-        static::addGauge($lines, 'drive_renditions_problem', 'Office renditions are enabled but not routed to a worker.', [[[], $status->renditionRoutingProblem !== null ? 1 : 0]]);
+        static::addGauge($lines, 'drive_renditions_problem', 'Office renditions are enabled but not routed to a worker, or their converter sandbox cannot run (the reason is in L1).', [[[], $status->renditionRoutingProblem !== null || $status->converterSandboxProblem !== null ? 1 : 0]]);
         return static::buildResponse($lines);
     }
 
