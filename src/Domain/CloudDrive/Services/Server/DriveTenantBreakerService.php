@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Infrastructure\Cache\Cache;
+use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
+use Psr\Log\LogLevel;
 use Throwable;
 
 /**
@@ -47,8 +49,8 @@ class DriveTenantBreakerService extends Service
 
     /**
      * The state of a tenant's breaker: the in-process or cache mirror while fresh, else the control store. A store
-     * that cannot be read keeps the last state this process knew (closed when it knew none: the first enter of a
-     * tenant needs the store anyway and fails closed there).
+     * that cannot be read keeps the last state this process knew, and reads as open when it knew none (fail closed:
+     * a tenant is not served on a breaker nobody can read).
      */
     public function findState(string $tenantId): DriveTenantBreakerState
     {
@@ -64,7 +66,7 @@ class DriveTenantBreakerService extends Service
         try {
             $driveTenantBreakerState = $this->getDriveControlStoreService()->findTenantBreakerState($tenantId);
         } catch (Throwable) {
-            return $knownState ?? $mirroredState ?? DriveTenantBreakerState::createClosed($tenantId, $now);
+            return $knownState ?? $mirroredState ?? new DriveTenantBreakerState($tenantId, true, 0, $now, 0, $now);
         }
         $this->rememberState($driveTenantBreakerState);
         return $driveTenantBreakerState;
@@ -81,12 +83,26 @@ class DriveTenantBreakerService extends Service
                 self::FIRST_PROBE_SECONDS,
                 self::MAX_PROBE_SECONDS
             ));
-        } catch (Throwable) {
+        } catch (Throwable $throwable) {
             // the store cannot count it now: the call already failed for its caller; the prober's probes count on
+            $this->logBookkeepingFailure('a failure of tenant ' . $driveTenant->id . ' was not counted', $throwable);
         }
     }
 
-    /** The prober's half-open (or routine) probe of a tenant: a success closes the breaker, a failure backs off */
+    /**
+     * A stalled fetch of a tenant (its database took the whole fetch deadline: a supervisor kill, an admission that
+     * expired): opens its breaker at once, so no consumer waits on it again until the prober finds it answering
+     */
+    public function recordStall(string $tenantId): void
+    {
+        try {
+            $this->rememberState($this->getDriveControlStoreService()->recordTenantBreakerFailure($tenantId, 1, self::FAILURE_WINDOW_SECONDS, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS));
+        } catch (Throwable $throwable) {
+            $this->logBookkeepingFailure('a stall of tenant ' . $tenantId . ' was not recorded', $throwable);
+        }
+    }
+
+    /** The prober's half-open (or routine) probe of a tenant: a success closes the breaker, a failure opens or backs off */
     public function recordProbe(DriveTenant $driveTenant, bool $isSuccessful): DriveTenantBreakerState
     {
         $driveControlStoreService = $this->getDriveControlStoreService();
@@ -95,21 +111,22 @@ class DriveTenantBreakerService extends Service
             // a closed breaker stays as it is: a routine probe does not clear the failures calls counted
             return $currentState;
         }
+        // a failed probe of a closed breaker opens it at once: the probe is the deliberate check with a hard deadline,
+        // and its rounds (ROUND_SECONDS apart) would never reach the call threshold within its window
         $driveTenantBreakerState = $isSuccessful || $currentState->isOpen
             ? $driveControlStoreService->recordTenantBreakerProbe($driveTenant->id, $isSuccessful, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS)
-            : $driveControlStoreService->recordTenantBreakerFailure($driveTenant->id, self::FAILURE_THRESHOLD, self::FAILURE_WINDOW_SECONDS, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS);
+            : $driveControlStoreService->recordTenantBreakerFailure($driveTenant->id, 1, self::FAILURE_WINDOW_SECONDS, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS);
         $this->rememberState($driveTenantBreakerState);
         return $driveTenantBreakerState;
     }
 
-    /** @return string[] the tenants whose breaker is open (one read of the store; the in-process mirror on failure) */
+    /**
+     * @return string[] the tenants whose breaker is open (one read of the store)
+     * @throws Throwable when the store cannot be read: the caller admits nothing (never every tenant as closed)
+     */
     public function findOpenTenantIds(): array
     {
-        try {
-            return $this->getDriveControlStoreService()->findOpenBreakerTenantIds();
-        } catch (Throwable) {
-            return array_values(array_map('strval', array_keys(array_filter($this->statesByTenantId, static fn (DriveTenantBreakerState $state): bool => $state->isOpen))));
-        }
+        return $this->getDriveControlStoreService()->findOpenBreakerTenantIds();
     }
 
     public static function buildMirrorKey(string $tenantId): string
@@ -140,6 +157,17 @@ class DriveTenantBreakerService extends Service
             return null;
         }
         return $mirroredState instanceof DriveTenantBreakerState ? $mirroredState : null;
+    }
+
+    protected function logBookkeepingFailure(string $what, Throwable $throwable): void
+    {
+        try {
+            /** @var IssuesLogService $issuesLogService */
+            $issuesLogService = DDDService::instance()->getService(IssuesLogService::class);
+            $issuesLogService->logThrowable($throwable, LogLevel::WARNING, ['step' => 'tenant breaker: ' . $what], false);
+        } catch (Throwable) {
+            error_log('tenant breaker: ' . $what . ' (' . $throwable::class . ')');
+        }
     }
 
     protected function getDriveControlStoreService(): DriveControlStoreService

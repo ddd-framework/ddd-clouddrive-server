@@ -98,7 +98,12 @@ class DriveMetricsController extends HttpController
         static::addGauge($lines, 'drive_tenant_registry_error', 'The tenant file could not be read (the last good registry is served).', [[[], $driveTenantRegistry->loadError !== null ? 1 : 0]]);
         /** @var DriveTenantBreakerService $driveTenantBreakerService */
         $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
-        $openTenantIds = $driveTenantBreakerService->findOpenTenantIds();
+        try {
+            $openTenantIds = $driveTenantBreakerService->findOpenTenantIds();
+        } catch (Throwable) {
+            // the store cannot be read: every breaker counts as open (its consumers admit nothing either)
+            $openTenantIds = $driveTenantRegistry->tenants->getIds();
+        }
         $breakerSamples = [];
         foreach ($driveTenantRegistry->tenants->getIds() as $tenantId) {
             $breakerSamples[] = [['tenant' => $tenantId], in_array($tenantId, $openTenantIds, true) ? 1 : 0];

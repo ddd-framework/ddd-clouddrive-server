@@ -79,12 +79,10 @@ class TenantBreakerTest extends ServerApiTestCase
         $driveTenantsProbe->hangingTenantIds = ['tenant-a'];
         $output = new BufferedOutput();
         $startedAt = microtime(true);
-        for ($round = 0; $round < 3; $round++) {
-            $driveTenantsProbe->runRound(8, $output);
-        }
-        $this->assertLessThan(10, microtime(true) - $startedAt, 'each hanging probe ends at its deadline');
+        $driveTenantsProbe->runRound(8, $output);
+        $this->assertLessThan(10, microtime(true) - $startedAt, 'a hanging probe ends at its deadline');
         $this->assertStringContainsString('tenant tenant-a: deadline', $output->fetch());
-        $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen, 'three killed probes open the breaker');
+        $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen, 'one killed probe opens the breaker (rounds never reach the call threshold in its window)');
         $this->assertFalse((new DriveTenantBreakerService())->findState('tenant-b')->isOpen);
 
         // open and not due: the next round does not probe it
@@ -107,5 +105,20 @@ class TenantBreakerTest extends ServerApiTestCase
             $driveTenantContextService->abandonTenant();
         }
         $this->assertTrue((new DriveTenantBreakerService())->isOpen($tenantA));
+    }
+
+    public function testTheBackoffOfALongOutageNeverOverflows(): void
+    {
+        $tenantA = DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a');
+        $driveTenantBreakerService = new DriveTenantBreakerService();
+        $driveTenantBreakerService->recordStall('tenant-a');
+        // about eleven hours of failed probes
+        $superuserConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
+        $superuserConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_breakers SET open_count = 40 WHERE tenant_id = ?', ['tenant-a']);
+        $superuserConnection->close();
+        $afterFailedProbe = (new DriveTenantBreakerService())->recordProbe($tenantA, false);
+        $this->assertTrue($afterFailedProbe->isOpen);
+        $this->assertLessThanOrEqual(time() + DriveTenantBreakerService::MAX_PROBE_SECONDS + 5, (int)$afterFailedProbe->probeDueAt);
+        $this->assertFalse((new DriveTenantBreakerService())->recordProbe($tenantA, true)->isOpen, 'and a probe still closes it');
     }
 }

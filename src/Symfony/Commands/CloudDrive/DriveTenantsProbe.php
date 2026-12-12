@@ -114,8 +114,13 @@ class DriveTenantsProbe extends Command
                 }
                 unset($runningProcesses[$tenantId]);
                 $isSuccessful = !$isTimedOut && $process->getExitCode() === Command::SUCCESS;
-                $driveTenantBreakerState = $driveTenantBreakerService->recordProbe($driveTenantsById[$tenantId], $isSuccessful);
-                $output->writeln(sprintf('tenant %s: %s%s', $tenantId, $isSuccessful ? 'ok' : ($isTimedOut ? 'deadline' : 'failed'), $driveTenantBreakerState->isOpen ? ' (breaker open)' : ''));
+                try {
+                    $driveTenantBreakerState = $driveTenantBreakerService->recordProbe($driveTenantsById[$tenantId], $isSuccessful);
+                    $output->writeln(sprintf('tenant %s: %s%s', $tenantId, $isSuccessful ? 'ok' : ($isTimedOut ? 'deadline' : 'failed'), $driveTenantBreakerState->isOpen ? ' (breaker open)' : ''));
+                } catch (Throwable $throwable) {
+                    // one tenant's bookkeeping never ends the loop: the other tenants' breakers still close
+                    $output->writeln(sprintf('<error>tenant %s: the probe result was not recorded (%s)</error>', $tenantId, $throwable::class));
+                }
             }
             usleep(50000);
         }

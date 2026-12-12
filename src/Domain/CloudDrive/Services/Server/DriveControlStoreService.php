@@ -114,6 +114,9 @@ class DriveControlStoreService extends Service
      * The tables only multi-tenant mode needs (3.0): required there, checked for writers in every mode (a single-tenant
      * store without them stays available until its next schema apply)
      */
+    /** The cap of the doubling of a breaker's probe backoff (2^16 × the first probe exceeds any maximum) */
+    public const int MAX_PROBE_BACKOFF_EXPONENT = 16;
+
     public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers'];
 
     /** Leases one prune statement deletes at most */
@@ -1701,34 +1704,43 @@ class DriveControlStoreService extends Service
 
     /**
      * Multi-tenant: counts a failure of a tenant's own resources. `$threshold` failures within `$windowSeconds` open
-     * the breaker; an open breaker stays open (only the prober's probe closes it). The probe of a breaker that just
-     * opened is due after `$firstProbeSeconds`, doubled per opening in a row up to `$maxProbeSeconds`.
+     * the breaker (a threshold of 1 opens it at once: a failed probe, a stalled fetch); an open breaker stays open
+     * (only the prober's probe closes it). The probe of a breaker that just opened is due after `$firstProbeSeconds`,
+     * doubled per opening in a row up to `$maxProbeSeconds` (the exponent capped: no overflow after many openings).
      */
     public function recordTenantBreakerFailure(string $tenantId, int $threshold, int $windowSeconds, int $firstProbeSeconds, int $maxProbeSeconds): DriveTenantBreakerState
     {
+        $opensNow = '(:threshold <= 1 OR (COALESCE(breaker.window_started_at >= pg_catalog.now() - pg_catalog.make_interval(secs => :windowSeconds), false) AND breaker.failure_count + 1 >= :threshold))';
         $row = $this->executeControlStatementReturningRow(
             'INSERT INTO %s.tenant_breakers AS breaker (tenant_id, failure_count, window_started_at, is_open, probe_due_at, open_count)
-             VALUES (?, 1, pg_catalog.now(), ? <= 1, CASE WHEN ? <= 1 THEN pg_catalog.now() + pg_catalog.make_interval(secs => ?) END, CASE WHEN ? <= 1 THEN 1 ELSE 0 END)
+             VALUES (:tenantId, 1, pg_catalog.now(), :threshold <= 1, CASE WHEN :threshold <= 1 THEN pg_catalog.now() + pg_catalog.make_interval(secs => :firstProbeSeconds) END, CASE WHEN :threshold <= 1 THEN 1 ELSE 0 END)
              ON CONFLICT (tenant_id) DO UPDATE SET
                 failure_count = CASE WHEN breaker.is_open THEN breaker.failure_count
-                    WHEN breaker.window_started_at IS NULL OR breaker.window_started_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?) THEN 1
+                    WHEN breaker.window_started_at IS NULL OR breaker.window_started_at < pg_catalog.now() - pg_catalog.make_interval(secs => :windowSeconds) THEN 1
                     ELSE breaker.failure_count + 1 END,
                 window_started_at = CASE WHEN breaker.is_open THEN breaker.window_started_at
-                    WHEN breaker.window_started_at IS NULL OR breaker.window_started_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?) THEN pg_catalog.now()
+                    WHEN breaker.window_started_at IS NULL OR breaker.window_started_at < pg_catalog.now() - pg_catalog.make_interval(secs => :windowSeconds) THEN pg_catalog.now()
                     ELSE breaker.window_started_at END,
-                is_open = breaker.is_open OR (COALESCE(breaker.window_started_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?), false) AND breaker.failure_count + 1 >= ?),
+                is_open = breaker.is_open OR ' . $opensNow . ',
                 probe_due_at = CASE WHEN breaker.is_open THEN breaker.probe_due_at
-                    WHEN COALESCE(breaker.window_started_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?), false) AND breaker.failure_count + 1 >= ?
-                    THEN pg_catalog.now() + pg_catalog.make_interval(secs => LEAST(?, ? * pg_catalog.power(2, breaker.open_count)::integer))
+                    WHEN ' . $opensNow . ' THEN pg_catalog.now() + pg_catalog.make_interval(secs => ' . static::buildProbeBackoffExpression() . ')
                     ELSE breaker.probe_due_at END,
-                open_count = CASE WHEN NOT breaker.is_open AND COALESCE(breaker.window_started_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?), false) AND breaker.failure_count + 1 >= ?
-                    THEN breaker.open_count + 1 ELSE breaker.open_count END,
+                open_count = CASE WHEN NOT breaker.is_open AND ' . $opensNow . ' THEN breaker.open_count + 1 ELSE breaker.open_count END,
                 changed_at = pg_catalog.now()
              RETURNING tenant_id, failure_count, is_open, pg_catalog.date_part(\'epoch\', probe_due_at)::bigint AS probe_due_at, open_count',
-            [$tenantId, $threshold, $threshold, $firstProbeSeconds, $threshold,
-                $windowSeconds, $windowSeconds, $windowSeconds, $threshold, $windowSeconds, $threshold, $maxProbeSeconds, $firstProbeSeconds, $windowSeconds, $threshold]
+            ['tenantId' => $tenantId, 'threshold' => $threshold, 'windowSeconds' => $windowSeconds, 'firstProbeSeconds' => $firstProbeSeconds, 'maxProbeSeconds' => $maxProbeSeconds]
         );
         return $this->buildTenantBreakerState($row, $tenantId);
+    }
+
+    /**
+     * The seconds to the next probe of a breaker (named parameters `firstProbeSeconds`, `maxProbeSeconds`): doubled per
+     * opening in a row, the exponent capped at {@see MAX_PROBE_BACKOFF_EXPONENT} so no integer overflows however long
+     * a tenant stays down
+     */
+    public static function buildProbeBackoffExpression(): string
+    {
+        return 'LEAST(:maxProbeSeconds::bigint, :firstProbeSeconds::bigint * pg_catalog.power(2, LEAST(breaker.open_count, ' . self::MAX_PROBE_BACKOFF_EXPONENT . '))::bigint)::integer';
     }
 
     /**
@@ -1748,11 +1760,11 @@ class DriveControlStoreService extends Service
         }
         $row = $this->executeControlStatementReturningRow(
             'UPDATE %s.tenant_breakers AS breaker SET
-                probe_due_at = pg_catalog.now() + pg_catalog.make_interval(secs => LEAST(?, ? * pg_catalog.power(2, breaker.open_count)::integer)),
-                open_count = breaker.open_count + 1, changed_at = pg_catalog.now()
-             WHERE tenant_id = ? AND is_open
+                probe_due_at = pg_catalog.now() + pg_catalog.make_interval(secs => ' . static::buildProbeBackoffExpression() . '),
+                open_count = LEAST(breaker.open_count + 1, 1000000), changed_at = pg_catalog.now()
+             WHERE tenant_id = :tenantId AND is_open
              RETURNING tenant_id, failure_count, is_open, pg_catalog.date_part(\'epoch\', probe_due_at)::bigint AS probe_due_at, open_count',
-            [$maxProbeSeconds, $firstProbeSeconds, $tenantId]
+            ['maxProbeSeconds' => $maxProbeSeconds, 'firstProbeSeconds' => $firstProbeSeconds, 'tenantId' => $tenantId]
         );
         return $row === null ? $this->findTenantBreakerState($tenantId) : $this->buildTenantBreakerState($row, $tenantId);
     }
