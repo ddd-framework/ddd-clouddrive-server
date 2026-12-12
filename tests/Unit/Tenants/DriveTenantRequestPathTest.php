@@ -14,6 +14,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentTokensService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantShare;
@@ -254,6 +255,37 @@ class DriveTenantRequestPathTest extends TestCase
             $_ENV[DriveServiceCredentials::ENV_NAME] = $previousEnvValue;
             $_SERVER[DriveServiceCredentials::ENV_NAME] = $previousServerValue;
         }
+    }
+
+    public function testTheIssuesContextCarriesTheEnteredTenantAndNeverTheOneBefore(): void
+    {
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $driveTenantContextService = DriveTenantContextService::instance();
+        /** @var IssuesLogService $issuesLogService */
+        $issuesLogService = DDDService::instance()->getService(IssuesLogService::class);
+        $registry = $driveTenantContextService->getRegistry();
+
+        $driveTenantContextService->enterTenant($registry->findServedTenant('tenant-a'));
+        $this->assertSame('tenant-a', $issuesLogService->getContextValues()[DriveTenantContextService::ISSUES_CONTEXT_TENANT] ?? null);
+        // a value code of tenant a set during its call: the switch of the scope empties it with the tenant label
+        $issuesLogService->setContextValue('driveProbe', 'set-under-tenant-a');
+        $driveTenantContextService->leaveTenant();
+        $this->assertSame([], $issuesLogService->getContextValues(), 'outside a tenant no tenant label is left');
+
+        $driveTenantContextService->enterTenant($registry->findServedTenant('tenant-b'));
+        $this->assertSame(
+            [DriveTenantContextService::ISSUES_CONTEXT_TENANT => 'tenant-b'],
+            $issuesLogService->getContextValues(),
+            'the second tenant\'s events carry its own label, nothing of the tenant before'
+        );
+        $driveTenantContextService->abandonTenant();
+
+        // a consumer that leaves a job half-way and serves the first tenant again: its label is set after the switch
+        $issuesLogService->setContextValue('driveProbe', 'set-between-tenants');
+        $driveTenantContextService->enterTenant($registry->findServedTenant('tenant-a'));
+        $this->assertSame([DriveTenantContextService::ISSUES_CONTEXT_TENANT => 'tenant-a'], $issuesLogService->getContextValues());
     }
 
     public function testWebAdmissionKeepsReservedSharesOfOtherTenants(): void
