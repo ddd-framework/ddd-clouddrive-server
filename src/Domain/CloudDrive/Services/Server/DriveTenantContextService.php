@@ -71,6 +71,9 @@ class DriveTenantContextService extends Service
     /** {@see setControlStoreTimeReporter()} */
     protected ?Closure $controlStoreTimeReporter = null;
 
+    /** The side last reported to {@see $controlStoreTimeReporter} (true: the store's) */
+    protected bool $isControlStoreTimeReported = false;
+
     /** @var string|null `<tenant id>@<generation>` the process state last belonged to (a long-lived process) */
     protected ?string $lastEnteredTenantKey = null;
 
@@ -298,10 +301,12 @@ class DriveTenantContextService extends Service
     public function setControlStoreTimeReporter(?Closure $controlStoreTimeReporter): void
     {
         $this->controlStoreTimeReporter = $controlStoreTimeReporter;
+        $this->isControlStoreTimeReported = false;
     }
 
     protected function reportControlStoreTime(bool $isControlStoreTime): void
     {
+        $this->isControlStoreTimeReported = $isControlStoreTime;
         if ($this->controlStoreTimeReporter !== null) {
             ($this->controlStoreTimeReporter)($isControlStoreTime);
         }
@@ -342,11 +347,26 @@ class DriveTenantContextService extends Service
             return $work($tenantConnection);
         } finally {
             if ($tenantConnection->isTransactionActive()) {
-                try {
-                    $tenantConnection->rollBack();
-                } catch (\Throwable) {
+                // the rollback waits on the tenant's database: its time, whichever side the work ended on; then
+                // back to that side (a store failure's bookkeeping stays the platform's)
+                $wasControlStoreTime = $this->isControlStoreTimeReported;
+                if ($wasControlStoreTime) {
+                    $this->reportControlStoreTime(false);
+                }
+                $this->rollBackTenantConnectionQuietly($tenantConnection);
+                if ($wasControlStoreTime) {
+                    $this->reportControlStoreTime(true);
                 }
             }
+        }
+    }
+
+    /** Rolls back the bounded transaction on the tenant's connection (it only read); a failure is left to the next use */
+    protected function rollBackTenantConnectionQuietly(Connection $tenantConnection): void
+    {
+        try {
+            $tenantConnection->rollBack();
+        } catch (\Throwable) {
         }
     }
 

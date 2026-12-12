@@ -799,6 +799,44 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertSame([], array_values(array_diff($observedQuestions, ['store:platform', 'tenant:tenant'])), 'each question is charged to the side it asks');
     }
 
+    public function testTheTenantsRollbackAfterTheTrustCheckIsTheTenantsTime(): void
+    {
+        // review finding: the rollback on the tenant's connection ran after the trust check's store part, still as the
+        // platform's time: a tenant database hanging there was killed as the platform's and never counted
+        $this->writeFreshHeartbeats(3);
+        $recordingDriveQueueConsumerService = new class () extends DriveQueueConsumerService {
+            public string $currentAttribution = 'none';
+
+            public function reportPhase(string $phase, string $queueName, ?string $leaseId, int $deadlineSeconds, bool $isPlatformTime = false): void
+            {
+                if ($phase === self::PHASE_FETCH && $leaseId !== null) {
+                    $this->currentAttribution = $isPlatformTime ? 'platform' : 'tenant';
+                }
+            }
+        };
+        $rollbackObservingDriveTenantContextService = new class ($recordingDriveQueueConsumerService) extends DriveTenantContextService {
+            /** @var string[] the attribution at each rollback of a bounded transaction */
+            public array $attributionsAtRollback = [];
+
+            public function __construct(public DriveQueueConsumerService $recordingConsumerService)
+            {
+                parent::__construct();
+            }
+
+            protected function rollBackTenantConnectionQuietly(Connection $tenantConnection): void
+            {
+                $this->attributionsAtRollback[] = $this->recordingConsumerService->currentAttribution;
+                parent::rollBackTenantConnectionQuietly($tenantConnection);
+            }
+        };
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveQueueConsumerServiceOverride = $recordingDriveQueueConsumerService;
+        $hookedDriveDoctrineTransport->driveTenantContextServiceOverride = $rollbackObservingDriveTenantContextService;
+        $this->assertSame([], [...$hookedDriveDoctrineTransport->get()]);
+        $this->assertGreaterThanOrEqual(2, count($rollbackObservingDriveTenantContextService->attributionsAtRollback), 'the identity question and the trust check each rolled back');
+        $this->assertSame(['tenant'], array_values(array_unique($rollbackObservingDriveTenantContextService->attributionsAtRollback)), 'every rollback waits on the tenant: its time');
+    }
+
     public function testAFailedStoreStepOfTheEnterStaysThePlatformsTimeUntilTheClose(): void
     {
         // review finding: after a failed claim the phase went back to the tenant, and the breaker write and the close

@@ -1210,7 +1210,8 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   the store — its role, its server, the roles and rights of the tenant's roles there —, the lease, the queue checks,
   the hint, the job's outcome, the breaker's bookkeeping and the admission's close, also after a failed step — the
   time stays the platform's from a failed store step to the close) is the platform's, a kill there counts for no tenant — a slow control store is never counted against a
-  tenant. The enter's statements on the tenant's database run under a 3 s statement timeout: a slow statement fails
+  tenant. The enter's statements on the tenant's database (their rollback included, also after the trust check's
+  questions to the store) are the tenant's time and run under a 3 s statement timeout: a slow statement fails
   there and counts for the tenant's breaker. The timeout is the server's, so a server that answers nothing at all (a
   paused pooler, a hung host) is not ended by it: the supervisor's kill at the fetch deadline ends that fetch, in the
   tenant's time, and counts for its breaker too, also on a freshly started consumer. An expiry alone charges nobody; the consumer also adds up the time its fetch spent on the
