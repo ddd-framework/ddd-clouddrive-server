@@ -1450,7 +1450,7 @@ class DriveBlobsService extends EntitiesService
      * Multi-tenant K11, F5 and F7 with `scanWaitSeconds`: waits until the blob's ingest job settled it (a state other than PENDING
      * and SCAN_FAILED, or its job handled since the last dispatch) or `$waitSeconds` (at most
      * {@see MAX_SCAN_WAIT_SECONDS}) passed, polling the blob's row; the dispatch must be committed before
-     * ({@see DriveOperationsService::commitCurrentOperationWork()}). The wait holds the call's gateway slot, so it counts
+     * ({@see DriveOperationsService::completeCurrentOperationAndCommit()}, with the operation's result). The wait holds the call's gateway slot, so it counts
      * against the tenant's web share. Answers the blob as it is then, null when it is gone.
      */
     public function waitForIngestOfBlob(int $driveBlobId, int $waitSeconds): ?DriveBlob

@@ -56,6 +56,9 @@ class DriveOperationsService extends EntitiesService implements WorkerStateReset
 
     protected ?int $currentLeaseExtendedAt = null;
 
+    /** Whether the request's running operation stored its result with its work already ({@see completeCurrentOperationAndCommit()}) */
+    protected bool $isCurrentOperationCompleted = false;
+
     protected ?Connection $leaseConnection = null;
 
     /** The database scope key (scope and generation) the lease connection was opened for; null = no scope */
@@ -112,33 +115,55 @@ class DriveOperationsService extends EntitiesService implements WorkerStateReset
     {
         $this->currentOperation = $driveRunningOperation;
         $this->currentLeaseExtendedAt = null;
+        $this->isCurrentOperationCompleted = false;
     }
 
     /**
-     * Commits the work of the request's running operation now, before the answer (a call that waits for what another
-     * process does with it: K11 with `scanWaitSeconds` waits for its ingest job, which the consumer sees only once
-     * committed), and runs the work queued for after the commit. The operation's result is then stored in a statement
-     * of its own when the answer is built; a retry before that finds the work done and answers the same (the work is
-     * idempotent: one waiting job per blob). Without a running operation nothing happens.
+     * Stores the result of the request's running operation in its work's transaction ({@see completeOperation()}) and
+     * commits both now, before the answer, then runs the work queued for after the commit: for a call that waits for
+     * what another process does with its work (K11, F5, F7 with `scanWaitSeconds` wait for the ingest job, which the
+     * consumer sees only once committed). From here the key is DONE: a wait that fails, or a process that dies while
+     * it waits, leaves it DONE, and a retry replays the stored result instead of running the work again. Without a
+     * running operation it only commits.
+     *
+     * @param array<string, mixed> $resultIds the ids of the answer, as {@see DriveRequestSubscriber::extractResultIds()} reads them
+     * @throws \RuntimeException the lease is no longer the caller's (the work is rolled back by the caller's error path)
      */
-    public function commitCurrentOperationWork(): void
+    public function completeCurrentOperationAndCommit(int $responseStatus, array $resultIds): void
     {
-        if ($this->currentOperation === null) {
-            return;
+        if ($this->currentOperation !== null && !$this->isCurrentOperationCompleted) {
+            $this->completeOperation(
+                $this->currentOperation->hostId,
+                $this->currentOperation->operationKey,
+                $this->currentOperation->leaseToken,
+                $responseStatus,
+                $this->currentOperation->resultKind,
+                $resultIds
+            );
         }
         $connection = EntityManagerFactory::getInstance()->getConnection();
         while ($connection->isTransactionActive()) {
             $connection->commit();
+        }
+        if ($this->currentOperation !== null) {
+            $this->isCurrentOperationCompleted = true;
         }
         /** @var DriveAfterCommitService $driveAfterCommitService */
         $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
         $driveAfterCommitService->runPending();
     }
 
+    /** Whether the request's running operation stored its result with its work already ({@see completeCurrentOperationAndCommit()}) */
+    public function isCurrentOperationCompleted(): bool
+    {
+        return $this->isCurrentOperationCompleted;
+    }
+
     public function endCurrentOperation(): void
     {
         $this->currentOperation = null;
         $this->currentLeaseExtendedAt = null;
+        $this->isCurrentOperationCompleted = false;
     }
 
     /**

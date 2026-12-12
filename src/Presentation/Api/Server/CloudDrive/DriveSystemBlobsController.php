@@ -156,7 +156,8 @@ class DriveSystemBlobsController extends DriveServiceController
             }
             /** @var DriveOperationsService $driveOperationsService */
             $driveOperationsService = DDDService::instance()->getService(DriveOperationsService::class);
-            $driveOperationsService->commitCurrentOperationWork();
+            // the result is stored with the dispatch before the wait: a retry replays it
+            $driveOperationsService->completeCurrentOperationAndCommit(200, ['driveBlobId' => (int)$driveBlob->id]);
             $waitedBlob = $driveBlobsService->waitForIngestOfBlob((int)$driveBlob->id, $scanWaitSeconds);
             return DriveServerResponses::buildBlobResponse($waitedBlob ?? $driveBlob);
         }

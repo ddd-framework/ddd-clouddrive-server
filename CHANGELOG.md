@@ -48,7 +48,8 @@ docs/api.md › 1.8.
   `limits.maxFileBytes`, scratch reserved before it is written; every local copy reads at most the reserved bytes
   (a store without ranged reads, `StreamingObjectStorage`, is refused for copies and import sources).
 - feat(tenants): one shared clamd: every scan runs in an ingest consumer (D3 and K11 queue it and answer `PENDING`;
-  K11, F5 and F7 with `scanWaitSeconds` commit the job first and wait for it, at most 10 s, answering the state reached;
+  K11, F5 and F7 with `scanWaitSeconds` commit the job first, with the operation's result (a retry after a failed or
+  cut-off wait replays it), and wait for it, at most 10 s, answering the state reached;
   D3 with `isQueued`, answering the blob's state now, never a `PENDING` it does not have), a tenant sees only the
   outcome; the scanner's words go to the platform log.
 - fix(scans): a blob without a version whose scan failed (`SCAN_FAILED`, an EXTERNAL space's blob of K9-K11) is

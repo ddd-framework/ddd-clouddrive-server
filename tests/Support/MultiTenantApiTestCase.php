@@ -223,6 +223,49 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
         return $process;
     }
 
+    /**
+     * The service as a web process of its own (PHP's built-in server on the front controller, the environment of
+     * {@see createConsoleProcess()}): a call through it can be cut off by killing the process. Answers the started
+     * server and its base URL; the caller stops it.
+     *
+     * @return array{0: Process, 1: string}
+     */
+    public function startWebProcess(): array
+    {
+        $socket = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int)substr((string)stream_socket_get_name($socket, false), strrpos((string)stream_socket_get_name($socket, false), ':') + 1);
+        fclose($socket);
+        $consoleProcess = $this->createConsoleProcess([], 60);
+        $webProcess = new Process([PHP_BINARY, '-d', 'memory_limit=1G', '-S', '127.0.0.1:' . $port, dirname(__DIR__, 2) . '/app/public/index.php'], dirname(__DIR__, 2) . '/app/public', $consoleProcess->getEnv(), null, null);
+        $webProcess->start();
+        $startedAt = microtime(true);
+        while (@fsockopen('127.0.0.1', $port) === false && microtime(true) - $startedAt < 10) {
+            usleep(100000);
+        }
+        return [$webProcess, 'http://127.0.0.1:' . $port];
+    }
+
+    /**
+     * A call of a tenant sent through `curl` to a web process of its own ({@see startWebProcess()}), started in the
+     * background: the same request {@see callAs()} sends in process
+     *
+     * @param array<string, mixed>|null $body
+     * @param array<string, mixed> $claims
+     */
+    public function startCallAsThroughWebProcess(string $baseUrl, string $tenantId, string $method, string $path, ?array $body, array $claims, string $operationKey): Process
+    {
+        $claims += ['iss' => static::getHostId($tenantId)];
+        return new Process([
+            'curl', '-s', '-X', $method, $baseUrl . $path,
+            '-H', 'Content-Type: application/json',
+            '-H', 'Accept: application/json',
+            '-H', 'Authorization: Bearer ' . $this->tenantFileFixture->credentialsById[$tenantId],
+            '-H', 'X-Drive-Context: ' . static::signContext($method, (string)parse_url($path, PHP_URL_PATH), $claims),
+            '-H', 'X-Drive-Operation-Key: ' . $operationKey,
+            '--data-binary', (string)json_encode($body),
+        ], null, null, null, 120);
+    }
+
     /** @param string[] $arguments */
     protected function createConsoleProcess(array $arguments, int $timeoutSeconds): Process
     {

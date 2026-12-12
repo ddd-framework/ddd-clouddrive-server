@@ -247,9 +247,19 @@ class DriveRequestSubscriber implements EventSubscriberInterface
             return;
         }
         $request->attributes->remove(self::ATTRIBUTE_OPERATION);
+        $isCompletedEarly = $this->getDriveOperationsService()->isCurrentOperationCompleted();
         $this->getDriveOperationsService()->endCurrentOperation();
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $response = $event->getResponse();
+        if ($isCompletedEarly) {
+            // its result was stored and committed with its work before a wait: what the answer read since is committed
+            // as well (reads only), and a retry replays the stored result
+            while ($connection->isTransactionActive()) {
+                $connection->commit();
+            }
+            $this->getDriveAfterCommitService()->runPending();
+            return;
+        }
         try {
             if ($response->getStatusCode() >= 400) {
                 throw new \RuntimeException('The operation answered ' . $response->getStatusCode());

@@ -284,7 +284,7 @@ class DriveUploadsController extends DriveServiceController
      */
     /**
      * Multi-tenant with `scanWaitSeconds` (F5, F7): the scan runs in an ingest consumer, so the write is committed
-     * first, then the call waits up to min(scanWaitSeconds, {@see DriveBlobsService::MAX_SCAN_WAIT_SECONDS}) for the
+     * first, with the operation's result ({@see DriveOperationsService::completeCurrentOperationAndCommit()}), then the call waits up to min(scanWaitSeconds, {@see DriveBlobsService::MAX_SCAN_WAIT_SECONDS}) for the
      * job ({@see DriveBlobsService::waitForIngestOfBlob()}), holding its gateway slot (the tenant's web share), and the
      * written file is read again: the answer shows the state reached. Single-tenant the scan already ran in the call.
      */
@@ -296,7 +296,13 @@ class DriveUploadsController extends DriveServiceController
         }
         /** @var DriveOperationsService $driveOperationsService */
         $driveOperationsService = DDDService::instance()->getService(DriveOperationsService::class);
-        $driveOperationsService->commitCurrentOperationWork();
+        // the result is stored with the write before the wait: a failed wait or a process that dies in it leaves the
+        // key DONE, and a retry replays it instead of writing again
+        $driveOperationsService->completeCurrentOperationAndCommit(200, [
+            'driveNodeId' => (int)$driveFileWriteResult->driveNode->id,
+            'isConflict' => $driveFileWriteResult->isConflict ? true : null,
+            'conflictReason' => $driveFileWriteResult->isConflict ? $driveFileWriteResult->conflictReason : null,
+        ]);
         $driveBlobsService->waitForIngestOfBlob($driveBlobId, $waitSeconds);
         $driveNodeId = (int)$driveFileWriteResult->driveNode->id;
         $doctrineEntityRegistry = DoctrineEntityRegistry::getInstance();

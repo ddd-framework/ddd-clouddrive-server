@@ -234,6 +234,48 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
         $this->assertSame($completed['driveNode']['latestVersionId'], $completed['driveNode']['currentVersionId'] ?? null, 'the answer shows the version released by the consumer within the wait');
     }
 
+    public function testAnUploadCompletionCutOffWhileItWaitsIsReplayedNotWrittenAgain(): void
+    {
+        // review finding: the write was committed before its operation's result: a process that died (or a poll that
+        // failed) while it waited released the key or left it RUNNING, and the retry wrote again or was refused
+        $driveSpace = $this->createSpaceAs('tenant-a', 'space-scan-cut');
+        $claims = static::systemClaims();
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/spaces/' . (int)$driveSpace['id'] . '/uploads', ['sizeBytes' => 3, 'contentType' => 'text/plain', 'fileName' => 'cut.txt'], $claims, 'reserve-cut'))['reservation'];
+        if (!($reservation['isContentKnown'] ?? false)) {
+            $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', 'cut', ['X-Drive-Token' => (string)$reservation['uploadToken'], 'Content-Type' => 'application/octet-stream']);
+        }
+        $completePath = '/api/drive/uploads/' . (int)$reservation['driveBlobId'] . '/complete';
+        $completeBody = ['name' => 'cut.txt', 'scanWaitSeconds' => 10];
+        [$webProcess, $baseUrl] = $this->startWebProcess();
+        try {
+            // no consumer: the call waits its 10 s; it is cut off in the middle of the wait
+            $callProcess = $this->startCallAsThroughWebProcess($baseUrl, 'tenant-a', 'POST', $completePath, $completeBody, $claims, 'complete-cut');
+            $callProcess->start();
+            $operationState = null;
+            $startedAt = microtime(true);
+            while (microtime(true) - $startedAt < 8 && $operationState !== 'DONE') {
+                usleep(200000);
+                $operationState = $this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+                    'SELECT "state" FROM "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Operations\DBDriveOperationModel::getTableName() . '" WHERE "operationKey" = ?',
+                    ['complete-cut']
+                ));
+            }
+            $this->assertSame('DONE', $operationState, 'the result is stored with the write, before the wait');
+            $webProcess->signal(9);
+            $callProcess->stop(0);
+        } finally {
+            $webProcess->stop(0);
+        }
+        $retried = $this->callAs('tenant-a', 'POST', $completePath, $completeBody, $claims, 'complete-cut');
+        $this->assertSame(200, $retried->getStatusCode(), (string)$retried->getContent());
+        $versionCount = (int)$this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT COUNT(*) FROM "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel::getTableName() . '" WHERE "driveNodeId" = ?',
+            [(int)static::json($retried)['driveNode']['id']]
+        ));
+        $this->assertSame(1, $versionCount, 'replayed: one version, not a second write');
+        $this->assertNotTrue(static::json($retried)['isConflict'] ?? null, 'the retry is no conflict with its own first attempt');
+    }
+
     protected function reserveAndUploadExternalBlob(string $spaceKey, string $reservationKey, string $fileName, string $content): int
     {
         $external = $this->callAs('tenant-a', 'PUT', '/api/drive/system/spaces/keys/' . rawurlencode($spaceKey), ['spaceKind' => 'externalDrive', 'audience' => 'INTERNAL', 'title' => 'External', 'scopeKeys' => []], static::systemClaims(), 'create-' . $reservationKey);
