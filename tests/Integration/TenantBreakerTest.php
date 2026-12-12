@@ -33,7 +33,7 @@ class TenantBreakerTest extends ServerApiTestCase
         $this->tenantFileFixture = new TenantFileFixture();
         $this->installTenantControlStore(['tenant-a', 'tenant-b']);
         $this->tenantFileFixture->addTenant('tenant-a', static::buildTestDatabaseValues());
-        $this->tenantFileFixture->addTenant('tenant-b', static::buildTestDatabaseValues('localhost'));
+        $this->tenantFileFixture->addTenant('tenant-b', static::buildTestDatabaseValues('127.0.0.1', 'tenant-b'));
         $this->tenantFileFixture->installMultiTenantProcess();
     }
 

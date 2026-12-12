@@ -296,6 +296,35 @@ class DriveTenantContextService extends Service
      *
      * @throws DriveTenantUnavailableException
      */
+    /**
+     * The tenant's database roles reach no write on the control store (§3.3.16): checked with the tenant's own
+     * connection when it is first entered (per generation, with its database identity). A violation or a check that
+     * cannot be made: the tenant is not served (503, the reason in the platform log), the other tenants are.
+     *
+     * @throws DriveTenantUnavailableException
+     */
+    protected function assertTrustBoundaryOfActiveTenant(DriveControlStoreService $driveControlStoreService): void
+    {
+        $driveTenant = $this->requireActiveTenant();
+        try {
+            $trustBoundaryViolation = $driveControlStoreService->findTenantTrustBoundaryViolation(
+                $driveTenant->id,
+                EntityManagerFactory::getInstance()->getConnection(),
+                (string)(DriveTenantSecretFiles::readVerified($driveTenant->secretDirectory, $driveTenant->getSecretDigests())->findValue('db/user') ?? '')
+            );
+        } catch (\Throwable $throwable) {
+            $trustBoundaryViolation = 'the boundary cannot be verified: ' . $throwable->getMessage();
+        }
+        if ($trustBoundaryViolation === null) {
+            return;
+        }
+        $this->getIssuesLogService()?->logThrowable(
+            DriveTenantIsolationException::withMessage(sprintf('CONTROL_STORE_TRUST_BOUNDARY: tenant %s is not served: %s', $driveTenant->id, $trustBoundaryViolation)),
+            LogLevel::ERROR
+        );
+        throw DriveTenantUnavailableException::forCaller();
+    }
+
     protected function assertDatabaseIdentityOfActiveTenant(): void
     {
         $driveTenant = $this->requireActiveTenant();
@@ -317,6 +346,10 @@ class DriveTenantContextService extends Service
         } catch (\Throwable $throwable) {
             // the control store cannot confirm the binding: fail closed
             throw DriveTenantUnavailableException::forCaller();
+        }
+        if ($holderTenantId === $driveTenant->id) {
+            $this->assertTrustBoundaryOfActiveTenant($driveControlStoreService);
+            return;
         }
         if ($holderTenantId !== $driveTenant->id) {
             $this->getIssuesLogService()?->logThrowable(

@@ -21,6 +21,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveControlStoreUnavailableExceptio
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use Doctrine\DBAL\Connection;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueState;
@@ -311,6 +312,11 @@ class DriveControlStoreService extends Service
         $controlRoleName = (string)$connection->fetchOne('SELECT current_user');
         $controlServerIdentity = $this->findServerIdentity($connection);
         $isSeparateServerAsserted = Config::get(self::SEPARATE_SERVER_ASSERTION_SETTING) === true;
+        if (DriveTenantRegistryLoader::isMultiTenantMode()) {
+            // multi-tenant: there is no application connection of the platform; each tenant's roles are checked when a
+            // process first enters the tenant ({@see findTenantTrustBoundaryViolation()})
+            return null;
+        }
         $checkedConnectionCount = 0;
         foreach (self::APPLICATION_CONNECTION_NAMES as $connectionName) {
             $loginRoleName = (string)(Config::getEnv('PLATFORM_DB_DEFAULT_USER') ?: '');
@@ -321,59 +327,15 @@ class DriveControlStoreService extends Service
             }
             $checkedConnectionCount++;
             try {
-                $sessionRoles = $applicationConnection->fetchAssociative('SELECT session_user AS session_role, current_user AS current_role');
-                $applicationServerIdentity = $this->findServerIdentity($applicationConnection);
-            } catch (Throwable $throwable) {
-                throw DriveControlStoreUnavailableException::withReason(
-                    DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
-                    "the application connection {$connectionName} (login {$loginRoleName}) cannot be opened or asked for its roles: " . $throwable::class . ': ' . $throwable->getMessage()
-                );
+                $connectionViolation = $this->findConnectionTrustBoundaryViolation($applicationConnection, $connectionName, $loginRoleName, $controlRoleName, $controlServerIdentity, $isSeparateServerAsserted);
             } finally {
                 try {
                     $applicationConnection->close();
                 } catch (Throwable) {
                 }
             }
-            $isSameServer = $controlServerIdentity !== null && $applicationServerIdentity === $controlServerIdentity;
-            $effectiveRoleNames = array_values(array_unique(array_filter([(string)($sessionRoles['session_role'] ?? ''), (string)($sessionRoles['current_role'] ?? '')])));
-            if ($effectiveRoleNames === []) {
-                throw DriveControlStoreUnavailableException::withReason(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, "the application connection {$connectionName} named no role");
-            }
-            $checkedRoleNames = $effectiveRoleNames;
-            if ($loginRoleName !== '' && !in_array($loginRoleName, $checkedRoleNames, true) && $this->isRoleOfServer($loginRoleName)) {
-                // a pooler maps the login to another role; a role of the login's name on the store's server would take
-                // the same credentials on a direct login
-                $checkedRoleNames[] = $loginRoleName;
-            }
-            foreach ($checkedRoleNames as $checkedRoleName) {
-                $roleLabel = "the application role {$checkedRoleName}" . ($checkedRoleName === $loginRoleName ? '' : " (connection {$connectionName}, login {$loginRoleName})");
-                if ($checkedRoleName === $controlRoleName) {
-                    return "{$roleLabel} is the control role";
-                }
-                if (!$this->isRoleOfServer($checkedRoleName)) {
-                    if ($isSameServer) {
-                        throw DriveControlStoreUnavailableException::withReason(
-                            DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
-                            "{$roleLabel} is not a role of the store's server although the connection reaches it"
-                        );
-                    }
-                    continue;
-                }
-                $roleViolation = $this->findApplicationRoleViolation($checkedRoleName, $controlRoleName);
-                if ($roleViolation !== null) {
-                    return "{$roleLabel} {$roleViolation}";
-                }
-            }
-            if (!$isSameServer && !$isSeparateServerAsserted) {
-                throw DriveControlStoreUnavailableException::withReason(
-                    DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
-                    "the application connection {$connectionName} (as " . implode(', ', $effectiveRoleNames) . ') '
-                    . ($controlServerIdentity === null || $applicationServerIdentity === null
-                        ? 'cannot be told apart from the store\'s server (pg_control_system() is not readable)'
-                        : 'reaches another server than the store')
-                    . ': what its credentials reach there cannot be checked; assert it with the setting '
-                    . self::SEPARATE_SERVER_ASSERTION_SETTING . ' (docs/operations.md › Control store role)'
-                );
+            if ($connectionViolation !== null) {
+                return $connectionViolation;
             }
         }
         if ($checkedConnectionCount === 0) {
@@ -382,6 +344,98 @@ class DriveControlStoreService extends Service
             throw DriveControlStoreUnavailableException::withReason(
                 DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
                 'no application connection to ask: PLATFORM_DB_DEFAULT_HOST and PLATFORM_DB_DEFAULT_DIRECT_HOST are empty'
+            );
+        }
+        return null;
+    }
+
+    /**
+     * Multi-tenant: the trust boundary for one tenant, checked on the connection of its active scope when a process
+     * first enters it (per generation): its effective roles and its login role (`db/user` of its secret) must reach no
+     * write on the store, exactly as an application role in single-tenant mode ({@see findTrustBoundaryViolation()}).
+     * The store needs a role of its own here (shared credentials are refused in every stage).
+     *
+     * @throws DriveControlStoreUnavailableException the boundary cannot be verified (REASON_TRUST_BOUNDARY_UNVERIFIED)
+     */
+    public function findTenantTrustBoundaryViolation(string $tenantId, Connection $tenantConnection, string $loginRoleName): ?string
+    {
+        if (!$this->hasOwnCredentials()) {
+            return 'no role of its own (set ' . self::ENV_PREFIX . 'USER and ' . self::ENV_PREFIX . 'PASSWORD): multi-tenant mode refuses shared credentials';
+        }
+        $connection = $this->getConnection();
+        return $this->findConnectionTrustBoundaryViolation(
+            $tenantConnection,
+            'of tenant ' . $tenantId,
+            $loginRoleName,
+            (string)$connection->fetchOne('SELECT current_user'),
+            $this->findServerIdentity($connection),
+            Config::get(self::SEPARATE_SERVER_ASSERTION_SETTING) === true
+        );
+    }
+
+    /**
+     * The trust boundary of one application connection (left open; its caller closes it): its `session_user` and
+     * `current_user`, and the login role when a role of that name exists on the store's server, each with every role
+     * it can act as. Fails closed as {@see findTrustBoundaryViolation()} describes.
+     *
+     * @throws DriveControlStoreUnavailableException REASON_TRUST_BOUNDARY_UNVERIFIED
+     */
+    protected function findConnectionTrustBoundaryViolation(
+        Connection $applicationConnection,
+        string $connectionName,
+        string $loginRoleName,
+        string $controlRoleName,
+        ?string $controlServerIdentity,
+        bool $isSeparateServerAsserted
+    ): ?string {
+        try {
+            $sessionRoles = $applicationConnection->fetchAssociative('SELECT session_user AS session_role, current_user AS current_role');
+            $applicationServerIdentity = $this->findServerIdentity($applicationConnection);
+        } catch (Throwable $throwable) {
+            throw DriveControlStoreUnavailableException::withReason(
+                DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
+                "the application connection {$connectionName} (login {$loginRoleName}) cannot be opened or asked for its roles: " . $throwable::class . ': ' . $throwable->getMessage()
+            );
+        }
+        $isSameServer = $controlServerIdentity !== null && $applicationServerIdentity === $controlServerIdentity;
+        $effectiveRoleNames = array_values(array_unique(array_filter([(string)($sessionRoles['session_role'] ?? ''), (string)($sessionRoles['current_role'] ?? '')])));
+        if ($effectiveRoleNames === []) {
+            throw DriveControlStoreUnavailableException::withReason(DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED, "the application connection {$connectionName} named no role");
+        }
+        $checkedRoleNames = $effectiveRoleNames;
+        if ($loginRoleName !== '' && !in_array($loginRoleName, $checkedRoleNames, true) && $this->isRoleOfServer($loginRoleName)) {
+            // a pooler maps the login to another role; a role of the login's name on the store's server would take
+            // the same credentials on a direct login
+            $checkedRoleNames[] = $loginRoleName;
+        }
+        foreach ($checkedRoleNames as $checkedRoleName) {
+            $roleLabel = "the application role {$checkedRoleName}" . ($checkedRoleName === $loginRoleName ? '' : " (connection {$connectionName}, login {$loginRoleName})");
+            if ($checkedRoleName === $controlRoleName) {
+                return "{$roleLabel} is the control role";
+            }
+            if (!$this->isRoleOfServer($checkedRoleName)) {
+                if ($isSameServer) {
+                    throw DriveControlStoreUnavailableException::withReason(
+                        DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
+                        "{$roleLabel} is not a role of the store's server although the connection reaches it"
+                    );
+                }
+                continue;
+            }
+            $roleViolation = $this->findApplicationRoleViolation($checkedRoleName, $controlRoleName);
+            if ($roleViolation !== null) {
+                return "{$roleLabel} {$roleViolation}";
+            }
+        }
+        if (!$isSameServer && !$isSeparateServerAsserted) {
+            throw DriveControlStoreUnavailableException::withReason(
+                DriveControlStoreUnavailableException::REASON_TRUST_BOUNDARY_UNVERIFIED,
+                "the application connection {$connectionName} (as " . implode(', ', $effectiveRoleNames) . ') '
+                . ($controlServerIdentity === null || $applicationServerIdentity === null
+                    ? 'cannot be told apart from the store\'s server (pg_control_system() is not readable)'
+                    : 'reaches another server than the store')
+                . ': what its credentials reach there cannot be checked; assert it with the setting '
+                . self::SEPARATE_SERVER_ASSERTION_SETTING . ' (docs/operations.md › Control store role)'
             );
         }
         return null;
