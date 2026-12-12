@@ -231,6 +231,15 @@ return [
     ],
     // a transfer PREPARED for longer than this many minutes is reported by GET /api/drive/system/status
     'preparedTransferWarningMinutes' => 60,
+    // multi-tenant mode only (docs/operations.md › Tenants › Settings)
+    'tenants' => [
+        // seconds one tenant's subprocess of an --all-tenants run may take before it is stopped (exit 124) and the
+        // next tenant starts
+        'allTenantsChildTimeoutSeconds' => 3600,
+        // seconds a pod serves on the last breaker state it read while the control store cannot be read; after that
+        // every breaker reads as open
+        'breakerStaleServingSeconds' => 300,
+    ],
     // the largest read of D4 (`maxBytes` default and ceiling)
     'maxBytesRead' => 16 * 1024 * 1024,
     // ZIP downloads of several files and folders (docs/api.md E5–E7, K18): streamed from the store, stored without

@@ -1091,6 +1091,13 @@ credential.
 `asyncTransfer`. Any other path skips the entry (`SETTING_NOT_ALLOWED`). The values are data: checked by type, never
 evaluated. Inside a tenant every read of these settings sees the overlay; outside a tenant the platform's values.
 
+Platform settings of multi-tenant mode (the drive's settings file, `tenants`; never in an entry):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `tenants.allTenantsChildTimeoutSeconds` | 3600 | the time one tenant's subprocess of an `--all-tenants` run may take; then it is stopped (exit 124) and the next tenant starts |
+| `tenants.breakerStaleServingSeconds` | 300 | how long a pod serves on the last breaker state it read while the control store cannot be read (Breaker and prober) |
+
 ### Reload
 
 Every `reloadIntervalSeconds` the file and every secret directory are compared by digest; a change loads
@@ -1202,7 +1209,10 @@ file's number. When heartbeats stop, burst work stops before reserved work.
 A tenant's breaker opens after 3 failures of its own database or store within 60 s (calls, stalled or killed
 fetches, killed acks). An open breaker answers that tenant's requests 503 `TENANT_UNAVAILABLE` (with
 `Retry-After`), skips its commands (`--all-tenants` exits 75 for it) and its jobs. The state lives in the control
-store; a store that cannot be read counts as every breaker open (fail closed).
+store; a pod trusts the state it read for 5 s. While the store cannot be read, a pod serves on the last state it read
+for at most `tenants.breakerStaleServingSeconds` (300 s) after reading it, so a short control-store outage does not
+take every tenant down; after that, or when it never read one, every breaker reads as open (fail closed). Consumers
+admit no tenant while the store cannot be read.
 
 Run **one prober per deployment**, beside the maintenance loop, never in a consumer:
 

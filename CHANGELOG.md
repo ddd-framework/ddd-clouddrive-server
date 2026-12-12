@@ -61,7 +61,9 @@ docs/api.md › 1.8.
 - Office renditions and text merges are off in multi-tenant mode whatever the settings say (their converters need a
   per-job sandbox not wired yet). Single-tenant unchanged.
 - The tenant file is accepted as JSON or YAML (data only).
-- The breaker state lives in the control store (not in a cache); a cache only mirrors it.
+- The breaker state lives in the control store (not in a cache); a cache only mirrors it. While the control store
+  cannot be read, a pod serves on the last state it read for at most `settings.tenants.breakerStaleServingSeconds`
+  (default 300 s), then fails closed (every breaker open).
 - The test suites run the buckets on SeaweedFS (S3-compatible); a provider's guarantees are still checked with
   `app:drive:store-probe`.
 

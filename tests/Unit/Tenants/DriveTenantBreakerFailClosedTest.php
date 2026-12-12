@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Unit\Tenants;
 
 use DDD\Tests\CloudDriveServer\Support\UnreadableStoreDriveTenantBreakerService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
 use PHPUnit\Framework\TestCase;
 use Throwable;
 
@@ -14,6 +16,17 @@ class DriveTenantBreakerFailClosedTest extends TestCase
     public function testAnUnreadableStoreReadsAsOpen(): void
     {
         $this->assertTrue((new UnreadableStoreDriveTenantBreakerService())->findState('tenant-a')->isOpen);
+    }
+
+    public function testTheLastStateReadIsServedUpToTheStaleServingBoundThenOpen(): void
+    {
+        $unreadableStoreDriveTenantBreakerService = new UnreadableStoreDriveTenantBreakerService();
+        $staleServingSeconds = $unreadableStoreDriveTenantBreakerService->getStaleServingSeconds();
+        $this->assertSame(DriveTenantBreakerService::DEFAULT_STALE_SERVING_SECONDS, $staleServingSeconds);
+        $unreadableStoreDriveTenantBreakerService->rememberStateReadEarlier(DriveTenantBreakerState::createClosed('tenant-a', time() - $staleServingSeconds + 10));
+        $this->assertFalse($unreadableStoreDriveTenantBreakerService->findState('tenant-a')->isOpen, 'within the bound: the last state read (plan 3.3.16)');
+        $unreadableStoreDriveTenantBreakerService->rememberStateReadEarlier(DriveTenantBreakerState::createClosed('tenant-a', time() - $staleServingSeconds - 1));
+        $this->assertTrue($unreadableStoreDriveTenantBreakerService->findState('tenant-a')->isOpen, 'past the bound: fail closed');
     }
 
     public function testTheOpenTenantsOfAnUnreadableStoreAreNoEmptyList(): void

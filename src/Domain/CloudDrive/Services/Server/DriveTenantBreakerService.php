@@ -10,6 +10,7 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use Psr\Log\LogLevel;
 use Throwable;
 
@@ -21,8 +22,11 @@ use Throwable;
  * (`app:drive:tenants:probe`, a subprocess per tenant with a hard deadline), never by a call or a consumer: the first
  * probe after {@see FIRST_PROBE_SECONDS}, then doubled per failed probe up to {@see MAX_PROBE_SECONDS}.
  *
- * The control store holds the state (authoritative for every pod). A web pod mirrors it in its cache for
- * {@see MIRROR_SECONDS}; a lost mirror is read again from the store, so cache loss never closes a breaker. Keys
+ * The control store holds the state (authoritative for every pod). A pod trusts its mirror (in process, and the cache
+ * on a web pod) for {@see MIRROR_SECONDS}, then reads the store again; a lost mirror is read again from the store, so
+ * cache loss never closes a breaker. While the store cannot be read, the last state read is served for at most
+ * {@see STALE_SERVING_SETTING} seconds after it was read (default {@see DEFAULT_STALE_SERVING_SECONDS}, plan §3.3.16);
+ * after that, and with no state read at all, the breaker reads as open (fail closed). Keys
  * `clouddrive.platform.breaker.<tenant>` (platform state, no secret, no tenant data).
  */
 class DriveTenantBreakerService extends Service
@@ -39,6 +43,11 @@ class DriveTenantBreakerService extends Service
 
     public const string KEY_PREFIX = 'clouddrive.platform.breaker.';
 
+    /** Seconds the last state read is served while the control store cannot be read */
+    public const string STALE_SERVING_SETTING = 'settings.tenants.breakerStaleServingSeconds';
+
+    public const int DEFAULT_STALE_SERVING_SECONDS = 300;
+
     /** @var DriveTenantBreakerState[] the last state read per tenant id (in-process mirror) */
     protected array $statesByTenantId = [];
 
@@ -49,8 +58,9 @@ class DriveTenantBreakerService extends Service
 
     /**
      * The state of a tenant's breaker: the in-process or cache mirror while fresh, else the control store. A store
-     * that cannot be read keeps the last state this process knew, and reads as open when it knew none (fail closed:
-     * a tenant is not served on a breaker nobody can read).
+     * that cannot be read keeps the last state read (in process or cache) while it is younger than the stale-serving
+     * bound, and reads as open after that or when none was read (fail closed: a tenant is not served on a breaker
+     * nobody has read for longer than the bound).
      */
     public function findState(string $tenantId): DriveTenantBreakerState
     {
@@ -66,7 +76,14 @@ class DriveTenantBreakerService extends Service
         try {
             $driveTenantBreakerState = $this->getDriveControlStoreService()->findTenantBreakerState($tenantId);
         } catch (Throwable) {
-            return $knownState ?? $mirroredState ?? new DriveTenantBreakerState($tenantId, true, 0, $now, 0, $now);
+            $lastReadState = $knownState;
+            if ($mirroredState !== null && ($lastReadState === null || $mirroredState->readAt > $lastReadState->readAt)) {
+                $lastReadState = $mirroredState;
+            }
+            if ($lastReadState !== null && $now - $lastReadState->readAt <= $this->getStaleServingSeconds()) {
+                return $lastReadState;
+            }
+            return new DriveTenantBreakerState($tenantId, true, 0, $now, 0, $now);
         }
         $this->rememberState($driveTenantBreakerState);
         return $driveTenantBreakerState;
@@ -135,6 +152,17 @@ class DriveTenantBreakerService extends Service
         $this->statesByTenantId = [];
     }
 
+    /** The stale-serving bound ({@see STALE_SERVING_SETTING}); never negative */
+    public function getStaleServingSeconds(): int
+    {
+        try {
+            $staleServingSeconds = DriveServerSettings::get(self::STALE_SERVING_SETTING);
+        } catch (Throwable) {
+            $staleServingSeconds = null;
+        }
+        return max(0, is_int($staleServingSeconds) ? $staleServingSeconds : self::DEFAULT_STALE_SERVING_SECONDS);
+    }
+
     public static function buildMirrorKey(string $tenantId): string
     {
         return self::KEY_PREFIX . $tenantId;
@@ -147,7 +175,8 @@ class DriveTenantBreakerService extends Service
             return;
         }
         try {
-            Cache::instance()->set(static::buildMirrorKey($driveTenantBreakerState->tenantId), $driveTenantBreakerState, self::MIRROR_SECONDS);
+            // kept for the stale-serving bound: trusted for MIRROR_SECONDS, served beyond only while the store is unreadable
+            Cache::instance()->set(static::buildMirrorKey($driveTenantBreakerState->tenantId), $driveTenantBreakerState, max(self::MIRROR_SECONDS, $this->getStaleServingSeconds()));
         } catch (Throwable) {
         }
     }
