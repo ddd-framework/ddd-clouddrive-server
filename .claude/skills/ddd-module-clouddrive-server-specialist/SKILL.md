@@ -116,7 +116,8 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
   (`buildCacheKey()`), the store client (`DriveBlobsService::getObjectStorage()`), scratch, the settings overlay
   (`DriveServerSettings`) and tokens (claim `tn`, key per tenant, `DriveContentTokensService`) follow the active
   tenant. No tenant active in multi-tenant mode: fail closed.
-- **Entries:** checked one by one, skipped with a reason; secrets in `<secretsRoot>/<id>/` bound by
+- **Entries:** checked one by one, skipped with a reason; secrets in `<secretsRoot>/<id>/` (optional `storage/prefix`: the
+  tenant's objects below a key prefix in a bucket of the same owner, never two tenants in one bucket) bound by
   `resourceFingerprints` (`database`, `directDatabase`, `bucket`; `app:drive:tenants:fingerprint`); the database
   identified server-side on first use, on the pooled and the direct host (control store `tenant_databases`).
 - **Queue:** jobs in each tenant's own `messenger_messages` table; shared consumers admitted per tenant by

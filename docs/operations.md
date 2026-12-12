@@ -285,7 +285,7 @@ files of the same paths, or a stage file `app/config/app/@stages/<APP_STAGE>/…
 |---|---|---|
 | `Base.Database.scopes.DEFAULT.driver` | `pdo_pgsql` | PostgreSQL only |
 | `Common.ObjectStorage.stores.clouddrive` `driver`, `pathStyle`, `httpVersion` | `s3`, `false`, `1.1` | `httpVersion` `1.1` where the store's HTTP/2 misbehaves |
-| `Common.ObjectStorage.stores.clouddrive.prefix` | none | key prefix of every object, e.g. the workspace name (development: one bucket for all workspaces). Every read, write, sweep and listing stays below it (Core's store adapter; `MaintenanceAndReconcileTest::testStorePrefixConfinesObjectsAndSweeps`) |
+| `Common.ObjectStorage.stores.clouddrive.prefix` | none | key prefix of every object, e.g. the workspace name (development: one bucket for all workspaces). Every read, write, sweep and listing stays below it (Core's store adapter; `MaintenanceAndReconcileTest::testStorePrefixConfinesObjectsAndSweeps`). Single-tenant only: a tenant's bucket takes the tenant's own `storage/prefix` (Tenants › Secrets layout) |
 | `CloudDrive.Server.settings.malwareScanner` | `clamd` | `none` releases unscanned: local tests only |
 | `CloudDrive.Server.settings.asyncIngest` | `true` | `false` ingests in the request |
 | `CloudDrive.Server.settings.asyncTransfer` | `false` | `true` runs H2 as a job (`isQueued`) |
@@ -1330,7 +1330,8 @@ tenants:
 **Each entry is checked on its own;** an invalid one is skipped with a reason (log, `drive_tenants_skipped`), the
 others are served. Unknown fields, a bad id, a reserved or retired id, a setting outside the allowlist: the entry is
 skipped. Across entries: a credential hash in two entries is dropped from both; a duplicate id disables every entry
-with it; two entries on one database or bucket fingerprint are both skipped (`SHARED_RESOURCE`); per queue
+with it; two entries on one database or one bucket (whatever their key prefixes) are both skipped (`SHARED_RESOURCE`); a refused
+`storage/prefix` skips the entry (`INVALID_STORAGE_PREFIX`); per queue
 Σ reserved ≤ consumers − 1 and burst ≤ consumers − 1 (consumers > 1), on the web Σ reserved ≤ webSlots and burst
 ≤ webSlots: the entries that overflow are skipped in file order (`RESERVED_EXCEEDS_CONSUMERS`,
 `BURST_EXCEEDS_CONSUMERS`, `RESERVED_EXCEEDS_WEB_SLOTS`). A tenant that is not served answers 401 like an unknown
@@ -1373,6 +1374,7 @@ The secrets are files, never environment values, and never named by the tenant f
 | | `db/host`, `db/port`, `db/database`, `db/user`, `db/password` | the tenant database through the pooler |
 | | `db/directHost`, `db/directPort` | the same database without the pooler (schema, locks) |
 | | `storage/url`, `storage/bucket`, `storage/accessKeyId`, `storage/secretAccessKey`; optional `storage/region`, `storage/pathStyle` | the tenant bucket |
+| | optional `storage/prefix` | the tenant's key prefix in its bucket (Key prefix, below); missing or empty: the bucket's root |
 | | `queue/signingKey` | the MAC key of the tenant's job rows (raw or base64, a comma list during a rotation) |
 | `<platformSecretsDirectory>/` | `fingerprint-key` | the HMAC key of the fingerprints (≥ 16 bytes) |
 | | `token-signing-keys` | the secret the tenants' token keys are derived from (`HMAC(<kind>:<tenant>)`) |
@@ -1386,10 +1388,33 @@ first connection in a process each tenant database is also identified server-sid
 OID), on the pooled connection and on a short connection to the direct host, which must reach the same database;
 two tenants reaching one database, or a direct host that reaches another one or does not answer, are refused.
 
+**Key prefix.** A bucket that holds other data of the same owner gets the drive below a prefix of its own:
+`storage/prefix` (e.g. `owner/drive/`). Every object of the tenant (blobs, renditions, upload attempts, multipart
+uploads) lies below it, and every listing, sweep, probe and deletion stays below it: an object outside it in the same
+bucket is never listed, touched or deleted (`TenantStoragePrefixTest`). Strict form
+(`DriveTenantStoragePrefix::findProblem()`): segments of letters, digits, `.`, `_` and `-`, each starting with a letter or digit
+(so no `.` or `..`), single slashes between them, no leading slash, at most
+`DriveTenantStoragePrefix::MAX_SEGMENTS` segments and `DriveTenantStoragePrefix::MAX_BYTES` bytes; the trailing
+slash is added when missing. Anything else skips the entry (`INVALID_STORAGE_PREFIX`,
+`DriveTenantRegistryLoader::REASON_INVALID_STORAGE_PREFIX`; the log names the rule). The
+prefix is part of the bucket fingerprint (`resourceFingerprints.bucket`; `app:drive:tenants:fingerprint` includes it;
+a tenant without a prefix keeps its fingerprint). The named store's own prefix
+(`Common.ObjectStorage.stores.clouddrive.prefix`) is not applied to a tenant's bucket: a tenant's keys are its
+prefix plus the drive's key.
+
+- **No bucket for two tenants:** two entries in one bucket are both skipped (`SHARED_RESOURCE`) whatever their
+  prefixes; a bucket may hold the owner's other data beside one drive tenant, never a second tenant.
+- **Changing a tenant's prefix is changing its store.** Nothing is moved: with a new prefix the entry needs its new
+  bucket fingerprint (until then `SECRET_BINDING_MISMATCH`), and the drive then finds none of its objects below the
+  new prefix: every read of an existing file fails. Copy the objects to the new prefix first (the same relative keys),
+  or treat it as a new tenant. A tenant without a prefix stays as it is; adding one later is such a
+  change.
+
 ### Onboarding a tenant
 
-1. Create the database and its role under the PostgreSQL rules below, and an empty bucket.
-2. Mount the secret directory `<secretsRoot>/<id>/`.
+1. Create the database and its role under the PostgreSQL rules below, and an empty bucket, or an empty key prefix in a
+   bucket of the same owner that holds no other drive tenant (Secrets layout › Key prefix).
+2. Mount the secret directory `<secretsRoot>/<id>/` (with `storage/prefix` for a prefix).
 3. `app:drive:tenants:fingerprint <id>` prints the entry's `resourceFingerprints` from the mounted secrets (no secret
    is printed).
 4. Add the entry with **`enabled: false`** (credential hashes, host id, the host's context public keys, shares,

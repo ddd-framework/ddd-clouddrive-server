@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A key prefix per tenant: the optional secret file `storage/prefix` of a tenant's directory puts every object of the
+  tenant below it in its bucket (blobs, renditions, upload attempts, multipart uploads), and every listing, sweep,
+  store probe and deletion stays below it, so a bucket may hold the owner's other data beside the drive
+  (`DriveTenantStoragePrefix`). Strict form (segments of letters, digits, `.`, `_`, `-`, no leading slash, no empty,
+  `.` or `..` segment, at most `DriveTenantStoragePrefix::MAX_SEGMENTS` segments and
+  `DriveTenantStoragePrefix::MAX_BYTES` bytes, the trailing slash added); anything else skips the entry with the new
+  reason `DriveTenantRegistryLoader::REASON_INVALID_STORAGE_PREFIX`. The prefix is part of the bucket fingerprint
+  (`DriveTenantFingerprints::buildBucketFingerprint()`, `app:drive:tenants:fingerprint`); a tenant without one keeps
+  its fingerprint and its keys. Two entries in one bucket stay refused whatever their prefixes (`SHARED_RESOURCE`).
+- The reference manifest shows the prefix and switches `officeRenditions.enabled` on through a stage file, so the
+  sandbox probe runs.
+
+### Upgrade
+
+- Nothing to change for tenants without a prefix. Changing a tenant's prefix later is changing its store: it needs
+  the new bucket fingerprint, and nothing is moved (docs/operations.md › Tenants › Secrets layout › Key prefix).
+- The named store's prefix (`Common.ObjectStorage.stores.clouddrive.prefix`) stays single-tenant only: a tenant's keys
+  are its own prefix plus the drive's key.
+
 ## 3.1.0
 
 ### Added

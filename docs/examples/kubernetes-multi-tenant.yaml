@@ -22,7 +22,8 @@
 # Secrets are files, never env, except the control store's login and APP_SECRET:
 #   platform  fingerprint-key, token-signing-keys, APP_SECRET: generated once in the cluster
 #   control   PLATFORM_DB_DRIVE_CONTROL_USER / _PASSWORD: every role holds it (web: breakers, identity confirmation)
-#   tenant    <secretsRoot>/<id>/: db/* (pooler for calls, direct host for schema and locks), storage/*, queue/signingKey
+#   tenant    <secretsRoot>/<id>/: db/* (pooler for calls, direct host for schema and locks), storage/* (prefix
+#             optional: the tenant's objects below it in a bucket of the same owner), queue/signingKey
 #   tenants   the tenant file, rendered from the hosts' credentials (only their SHA-256 lands in it)
 #
 # Onboarding a tenant (docs/operations.md › Onboarding a tenant): database, role and bucket; its secret directory
@@ -128,6 +129,9 @@ spec:
         storage-region: <region>
         storage-bucket: <tenant-a-bucket>
         storage-pathStyle: "false"
+        # optional: the tenant's key prefix in a bucket that holds other data of the same owner (never a second tenant);
+        # drop it and its item below for the bucket's root. Changing it later is changing the store (nothing moves).
+        storage-prefix: <tenant-a-prefix, e.g. owner/drive/>
         storage-accessKeyId: "{{ .storeAccessKey }}"
         storage-secretAccessKey: "{{ .storeSecretKey }}"
   data:
@@ -202,6 +206,25 @@ spec:
     - {secretKey: credentialTransfer, remoteRef: {key: <tenant-a-transfer-credential>, property: credential}}
     - {secretKey: contextPublicKey, remoteRef: {key: <tenant-a-context-key>, property: public_key}}
 ---
+# ---------------------------------------------------------------------------------------------------------------- config
+# The deployment's settings as a stage file (APP_STAGE=prod below): merged key by key over the image's defaults, so it
+# names only what differs. Office renditions are off by default; on here, so every web and render pod probes its
+# sandbox and offers renditions where the probe passes (L1 converterSandboxProblem names why not).
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: drive-settings, namespace: clouddrive}
+data:
+  settings.php: |
+    <?php
+
+    declare(strict_types=1);
+
+    return [
+        'officeRenditions' => [
+            'enabled' => true,
+        ],
+    ];
+---
 # ------------------------------------------------------------------------------------------------------------------- web
 # No database file is mounted: the image turns Base.Database.requireActiveScope on by itself when
 # CLOUDDRIVE_SERVER_TENANTS_FILE is set (Tenants › Start checks).
@@ -230,6 +253,8 @@ spec:
           env: &env
             - {name: APP_ENV, value: prod}
             - {name: APP_DEBUG, value: "0"}
+            # the stage of app/config/app/@stages/prod/ (the drive-settings ConfigMap)
+            - {name: APP_STAGE, value: prod}
             - {name: CLOUDDRIVE_SERVER_TENANTS_FILE, value: /var/run/clouddrive-tenants/tenants.yaml}
             - {name: CLOUDDRIVE_SERVER_CLAMD_URL, value: "tcp://clamd.clouddrive.svc.cluster.local:3310"}
             - {name: CLOUDDRIVE_SERVER_TRUSTED_PROXIES, value: "<pod-cidr>"}
@@ -246,6 +271,7 @@ spec:
             - {name: tenant-secrets, mountPath: /var/run/tenant-secrets, readOnly: true}
             - {name: platform-secrets, mountPath: /var/run/platform-secrets, readOnly: true}
             - {name: spool, mountPath: /var/lib/clouddrive/spool}
+            - {name: drive-settings, mountPath: /srv/clouddrive/app/config/app/@stages/prod/CloudDrive/Server/settings.php, subPath: settings.php, readOnly: true}
           resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 1Gi}}
         - name: nginx
           image: *image
@@ -263,6 +289,7 @@ spec:
         - {name: tmp, emptyDir: {sizeLimit: 2Gi}}
         - {name: spool, emptyDir: {sizeLimit: 1152Mi}}     # 16 FPM children × 64 MiB + 10 %
         - {name: tenants, secret: {secretName: tenants, defaultMode: 0440}}
+        - {name: drive-settings, configMap: {name: drive-settings}}
         - name: tenant-secrets
           projected:
             defaultMode: 0440
@@ -282,6 +309,7 @@ spec:
                     - {key: storage-region, path: tenant-a/storage/region}
                     - {key: storage-bucket, path: tenant-a/storage/bucket}
                     - {key: storage-pathStyle, path: tenant-a/storage/pathStyle}
+                    - {key: storage-prefix, path: tenant-a/storage/prefix}
                     - {key: storage-accessKeyId, path: tenant-a/storage/accessKeyId}
                     - {key: storage-secretAccessKey, path: tenant-a/storage/secretAccessKey}
               - secret:
