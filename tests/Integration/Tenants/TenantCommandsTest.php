@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantFingerprints;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 
 /**
@@ -42,5 +43,28 @@ class TenantCommandsTest extends MultiTenantApiTestCase
             'SELECT COUNT(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ?',
             [$queueName]
         ));
+    }
+
+    public function testTheFingerprintCommandPrintsTheEntrysFingerprintsWithoutASecret(): void
+    {
+        [$tenantId] = $this->getTenantIds();
+        $fingerprint = $this->runConsole(['app:drive:tenants:fingerprint', $tenantId]);
+        $this->assertSame(0, $fingerprint->getExitCode(), $fingerprint->getOutput() . $fingerprint->getErrorOutput());
+        $printed = json_decode($fingerprint->getOutput(), true);
+        $this->assertSame($this->tenantFileFixture->entriesById[$tenantId]['resourceFingerprints'], $printed['resourceFingerprints'] ?? null, 'the fingerprints the entry needs');
+        $secretDirectory = $this->tenantFileFixture->secretsRoot . '/' . $tenantId;
+        foreach (['db/password', 'storage/secretAccessKey', 'queue/signingKey'] as $secretFileName) {
+            $this->assertStringNotContainsString((string)file_get_contents($secretDirectory . '/' . $secretFileName), $fingerprint->getOutput());
+        }
+
+        $credentialFile = $this->tenantFileFixture->rootDirectory . '/retired-credential';
+        file_put_contents($credentialFile, $this->tenantFileFixture->credentialsById[$tenantId] . "\n");
+        $retired = $this->runConsole(['app:drive:tenants:fingerprint', $tenantId, '--credentialFile=' . $credentialFile]);
+        $this->assertSame(0, $retired->getExitCode(), $retired->getErrorOutput());
+        $this->assertSame(
+            DriveTenantFingerprints::buildCredentialFingerprint($this->tenantFileFixture->fingerprintKey, $this->tenantFileFixture->credentialsById[$tenantId]),
+            trim($retired->getOutput())
+        );
+        $this->assertSame(1, $this->runConsole(['app:drive:tenants:fingerprint', '../' . $tenantId])->getExitCode(), 'no path outside secretsRoot');
     }
 }

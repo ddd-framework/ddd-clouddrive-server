@@ -10,7 +10,7 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
 /**
  * HMAC fingerprints under the platform's fingerprint key (`fingerprint-key` of the platform secret directory): of what
  * a tenant's secrets point at (database `host|port|name`, bucket `endpoint|region|bucket`, normalised) and of
- * credentials that must never be in force again (`retiredCredentialFingerprints`). `app:drive:tenant:fingerprint`
+ * credentials that must never be in force again (`retiredCredentialFingerprints`). `app:drive:tenants:fingerprint`
  * prints them from the mounted secrets; no fingerprint reveals the value it was made of.
  */
 #[Exclude]

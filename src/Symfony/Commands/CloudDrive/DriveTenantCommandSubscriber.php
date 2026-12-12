@@ -40,7 +40,7 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     public const string DRIVE_COMMAND_PREFIX = 'app:drive:';
 
-    public const array PLATFORM_COMMANDS = ['app:drive:queue:supervise', 'app:drive:queue:check-control-store', DriveTenantsProbe::COMMAND_NAME, DriveControlStoreApply::COMMAND_NAME];
+    public const array PLATFORM_COMMANDS = ['app:drive:queue:supervise', 'app:drive:queue:check-control-store', DriveTenantsProbe::COMMAND_NAME, DriveControlStoreApply::COMMAND_NAME, DriveTenantsFingerprint::COMMAND_NAME];
 
     /** Options never forwarded to every tenant at once (`--all-tenants`): run them per tenant, deliberately */
     public const array OPTIONS_REFUSED_FOR_ALL_TENANTS = ['allowDestructive', 'bypassLargeTableGuard', 'apply'];
