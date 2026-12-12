@@ -19,7 +19,9 @@ docs/api.md › 1.8.
   file fresh; nothing to migrate.
 - A new job `DriveIngestBlobMessage` on `drive_ingest` (the scan of a completed K11 blob in multi-tenant mode). The
   reference kernel routes it; **a kernel of your own adds**
-  `DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage: drive_ingest` to its Messenger routing.
+  `DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage: drive_ingest` to its Messenger routing. A
+  consumer of 2.1.0 does not know the type and refuses such a row into `drive_failed`: in a rolling upgrade, roll the
+  `drive_ingest` consumers before the web pods and the maintenance (the other ingest rows decode on both releases).
 
 ### Added
 
