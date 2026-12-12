@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
@@ -112,17 +113,7 @@ class DriveMetricsController extends HttpController
             $breakerSamples[] = [['tenant' => $tenantId], in_array($tenantId, $openTenantIds, true) ? 1 : 0];
         }
         static::addGauge($lines, 'drive_tenant_breaker_open', 'The breaker of the tenant is open (its requests and jobs answer TENANT_UNAVAILABLE).', $breakerSamples);
-        $upSamples = [];
-        foreach ($driveTenantRegistry->tenants->getIds() as $tenantId) {
-            $upSamples[] = [['tenant' => $tenantId], in_array($tenantId, $openTenantIds, true) ? 0 : 1];
-        }
-        foreach ($driveTenantRegistry->skippedEntries->getElements() as $driveTenantSkippedEntry) {
-            // an entry the file names but the registry does not serve (invalid, secrets pending): down
-            if (preg_match(DriveTenant::ID_PATTERN, (string)$driveTenantSkippedEntry->tenantIdOrIndex) === 1) {
-                $upSamples[] = [['tenant' => (string)$driveTenantSkippedEntry->tenantIdOrIndex], 0];
-            }
-        }
-        static::addGauge($lines, 'drive_tenant_up', 'The tenant is served: its entry is valid and its breaker closed (0: skipped entry or open breaker).', $upSamples);
+        static::addGauge($lines, 'drive_tenant_up', 'The tenant is served: its entry is valid and its breaker closed (0: skipped entry or open breaker).', static::buildTenantUpSamples($driveTenantRegistry, $openTenantIds));
         $runningSamples = [];
         $dueSamples = [];
         $pausedSamples = [];
@@ -241,6 +232,31 @@ class DriveMetricsController extends HttpController
             $oldestReadyMessageAgeSecondsPerQueue[(string)$queueName] = max(0, $now->getTimestamp() - $oldestAvailableAtTime->getTimestamp());
         }
         return $oldestReadyMessageAgeSecondsPerQueue;
+    }
+
+    /**
+     * The samples of `drive_tenant_up`: one per tenant. A served tenant (also one serving its retained generation while
+     * its new entry is skipped) is up unless its breaker is open; an entry the registry does not serve at all is down.
+     *
+     * @param string[] $openTenantIds
+     * @return array<int, array{0: array<string, string>, 1: int}> labels and value
+     */
+    protected static function buildTenantUpSamples(DriveTenantRegistry $driveTenantRegistry, array $openTenantIds): array
+    {
+        $upSamples = [];
+        $servedTenantIds = $driveTenantRegistry->tenants->getIds();
+        foreach ($servedTenantIds as $tenantId) {
+            $upSamples[] = [['tenant' => $tenantId], in_array($tenantId, $openTenantIds, true) ? 0 : 1];
+        }
+        foreach ($driveTenantRegistry->skippedEntries->getElements() as $driveTenantSkippedEntry) {
+            $skippedTenantId = (string)$driveTenantSkippedEntry->tenantIdOrIndex;
+            // an entry the file names but the registry does not serve (invalid, secrets pending): down; one that
+            // still serves its retained generation is listed once, above
+            if (preg_match(DriveTenant::ID_PATTERN, $skippedTenantId) === 1 && !in_array($skippedTenantId, $servedTenantIds, true)) {
+                $upSamples[] = [['tenant' => $skippedTenantId], 0];
+            }
+        }
+        return $upSamples;
     }
 
     /**

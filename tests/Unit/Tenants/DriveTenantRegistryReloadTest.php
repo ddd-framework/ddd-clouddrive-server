@@ -6,6 +6,7 @@ namespace DDD\Tests\CloudDriveServer\Unit\Tenants;
 
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
+use DDD\Presentation\Api\Server\CloudDrive\DriveMetricsController;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveServiceCredentials;
 use DDD\Tests\CloudDriveServer\Support\InMemorySharedStateDriveTenantRegistryLoader;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
@@ -64,6 +65,8 @@ class DriveTenantRegistryReloadTest extends TestCase
         $this->assertSame($before->generation, $after->findServedTenant('tenant-a')?->generation, 'the previous generation is kept');
         $this->assertSame($now + 10, $after->findBindingMismatchSince('tenant-a'));
         $this->assertNotNull($after->findServedTenant('tenant-b'));
+        $tenantAUpSamples = array_values(array_filter((new \ReflectionMethod(DriveMetricsController::class, 'buildTenantUpSamples'))->invoke(null, $after, []), static fn (array $sample): bool => $sample[0]['tenant'] === 'tenant-a'));
+        $this->assertSame([[['tenant' => 'tenant-a'], 1]], $tenantAUpSamples, 'served on its retained generation: one drive_tenant_up sample, up');
 
         $later = DriveTenantRegistryLoader::getCurrentRegistry($now + 200);
         $this->assertSame($now + 10, $later->findBindingMismatchSince('tenant-a'), 'the mismatch keeps its first time');
