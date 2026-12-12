@@ -209,6 +209,24 @@ class DriveTenantProcessGuardTest extends TestCase
         $this->assertLessThan(13.0, microtime(true) - $startedAt, 'one shared grace: 5 s budget + 5 s, not + 10 s');
     }
 
+    public function testAChildWhoseBudgetEndsDuringAnotherChildsGraceIsStoppedOnTime(): void
+    {
+        // review finding: stopping children blocked the loop for the whole grace, so a child whose budget ended
+        // meanwhile was stopped up to 5 s late
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        Config::overrideSettingForTest('CloudDrive.Server.' . DriveTenantCommandSubscriber::CHILD_TIMEOUT_SETTING, 2);
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $ignoringTermCommandLine = ['sh', '-c', 'trap "" TERM; sleep 60 & wait; sleep 60'];
+        // a ignores SIGTERM (budget ends at 2 s, killed at 7 s); b ends after 1 s, so c starts then and its budget
+        // ends at 3 s, inside a's grace; c ignores SIGTERM too
+        $recordingDriveTenantCommandSubscriber->commandLinesByTenantId = ['tenant-a' => $ignoringTermCommandLine, 'tenant-b' => ['sleep', '1'], 'tenant-c' => $ignoringTermCommandLine];
+        $startedAt = microtime(true);
+        $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput(), 2, 'app:drive:schema:apply');
+        $this->assertLessThan(10.0, microtime(true) - $startedAt, 'c gets SIGTERM at 3 s and SIGKILL at 8 s, not at 7 s and 12 s');
+    }
+
     public function testTheControlStoreIsBootstrappedWithoutATenant(): void
     {
         // review finding: schema:apply enters a tenant, which needs the control store table it is to create

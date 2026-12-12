@@ -245,7 +245,10 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
         $deadlinesByTenantId = [];
         /** @var array<string, int> $budgetSecondsByTenantId method-local */
         $budgetSecondsByTenantId = [];
+        /** @var array<string, float> $killAtByTenantId method-local: children stopped at their budget, SIGKILL due then */
+        $killAtByTenantId = [];
         while ($tenantsToRun !== [] || $runningProcesses !== []) {
+            // a child being stopped still holds its slot: never more than --parallel processes alive
             while ($tenantsToRun !== [] && count($runningProcesses) < $parallel) {
                 $driveTenant = array_shift($tenantsToRun);
                 $tenantTimeoutSeconds = $childTimeoutSeconds;
@@ -257,30 +260,33 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
                 $budgetSecondsByTenantId[$driveTenant->id] = max(1, $tenantTimeoutSeconds);
                 $deadlinesByTenantId[$driveTenant->id] = microtime(true) + max(1, $tenantTimeoutSeconds);
             }
-            /** @var Process[] $timedOutProcesses method-local, by tenant id */
-            $timedOutProcesses = [];
+            $now = microtime(true);
             foreach ($runningProcesses as $tenantId => $process) {
-                $isTimedOut = $process->isRunning() && microtime(true) >= $deadlinesByTenantId[$tenantId];
-                if (!$isTimedOut && $process->isRunning()) {
+                $isRunning = $process->isRunning();
+                if ($isRunning && !isset($killAtByTenantId[$tenantId]) && $now >= $deadlinesByTenantId[$tenantId]) {
+                    // past its budget: SIGTERM now, SIGKILL after the grace; the loop goes on meanwhile, so the
+                    // deadlines of the other children are kept and children past their budget share one grace
+                    $this->signalProcessQuietly($process, 15);
+                    $killAtByTenantId[$tenantId] = $now + self::CHILD_STOP_GRACE_SECONDS;
+                    continue;
+                }
+                if ($isRunning && isset($killAtByTenantId[$tenantId]) && $now >= $killAtByTenantId[$tenantId]) {
+                    $process->stop(0);
+                    $isRunning = false;
+                }
+                if ($isRunning) {
                     continue;
                 }
                 unset($runningProcesses[$tenantId]);
-                if ($isTimedOut) {
-                    $timedOutProcesses[$tenantId] = $process;
-                    continue;
+                $output->writeln(sprintf('<info>tenant %s</info>', $tenantId));
+                $output->write($process->getOutput() . $process->getErrorOutput());
+                if (isset($killAtByTenantId[$tenantId])) {
+                    $output->writeln(sprintf('<error>tenant %s stopped after %d s (its time budget)</error>', $tenantId, $budgetSecondsByTenantId[$tenantId]));
+                    $exitCodesByTenantId[$tenantId] = self::EXIT_CHILD_TIMED_OUT;
+                } else {
+                    $exitCodesByTenantId[$tenantId] = (int)$process->getExitCode();
                 }
-                $output->writeln(sprintf('<info>tenant %s</info>', $tenantId));
-                $output->write($process->getOutput() . $process->getErrorOutput());
-                $exitCodesByTenantId[$tenantId] = (int)$process->getExitCode();
                 $worstExitCode = max($worstExitCode, $exitCodesByTenantId[$tenantId]);
-            }
-            $this->stopProcessesTogether($timedOutProcesses);
-            foreach ($timedOutProcesses as $tenantId => $process) {
-                $output->writeln(sprintf('<info>tenant %s</info>', $tenantId));
-                $output->write($process->getOutput() . $process->getErrorOutput());
-                $output->writeln(sprintf('<error>tenant %s stopped after %d s (its time budget)</error>', $tenantId, $budgetSecondsByTenantId[$tenantId]));
-                $exitCodesByTenantId[$tenantId] = self::EXIT_CHILD_TIMED_OUT;
-                $worstExitCode = max($worstExitCode, self::EXIT_CHILD_TIMED_OUT);
             }
             if ($runningProcesses !== []) {
                 usleep(50000);
@@ -292,39 +298,14 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
         return $worstExitCode;
     }
 
-    /**
-     * Stops children past their budget together: SIGTERM to all of them, one shared grace
-     * ({@see CHILD_STOP_GRACE_SECONDS}), then SIGKILL to those still running
-     *
-     * @param Process[] $processes
-     */
-    protected function stopProcessesTogether(array $processes): void
+    /** Sends a signal to a child that may have ended meanwhile */
+    protected function signalProcessQuietly(Process $process, int $signal): void
     {
-        if ($processes === []) {
-            return;
-        }
-        foreach ($processes as $process) {
-            try {
-                if ($process->isRunning()) {
-                    $process->signal(15);
-                }
-            } catch (\Throwable) {
-            }
-        }
-        $graceEndsAt = microtime(true) + self::CHILD_STOP_GRACE_SECONDS;
-        do {
-            $isAnyRunning = false;
-            foreach ($processes as $process) {
-                $isAnyRunning = $isAnyRunning || $process->isRunning();
-            }
-            if ($isAnyRunning) {
-                usleep(50000);
-            }
-        } while ($isAnyRunning && microtime(true) < $graceEndsAt);
-        foreach ($processes as $process) {
+        try {
             if ($process->isRunning()) {
-                $process->stop(0);
+                $process->signal($signal);
             }
+        } catch (\Throwable) {
         }
     }
 
