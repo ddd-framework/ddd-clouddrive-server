@@ -244,7 +244,7 @@ class DriveControlStoreService extends Service
         $this->extendReadFailureMemo(self::READ_FAILURE_MEMO_SECONDS);
         $this->readRecoveryUntil = time() + self::READ_RECOVERY_SECONDS;
         try {
-            Cache::instance()->set(self::READ_RECOVERY_KEY, $this->readRecoveryUntil, self::READ_RECOVERY_SECONDS);
+            $this->getCache()->set(self::READ_RECOVERY_KEY, $this->readRecoveryUntil, self::READ_RECOVERY_SECONDS);
         } catch (Throwable) {
         }
     }
@@ -266,7 +266,7 @@ class DriveControlStoreService extends Service
         }
         $attemptSeconds = intdiv(self::STATEMENT_TIMEOUT_MILLISECONDS, 1000) + self::CONNECT_TIMEOUT_SECONDS + 1;
         try {
-            $cache = Cache::instance();
+            $cache = $this->getCache();
             if ($cache->canHoldLocks()) {
                 $this->readProbeLockToken = $cache->acquireLock(self::READ_PROBE_LOCK_KEY, $attemptSeconds);
                 if ($this->readProbeLockToken === null) {
@@ -290,7 +290,7 @@ class DriveControlStoreService extends Service
         $this->readRecoveryUntil = 0;
         $this->readFailureRememberedUntil = 0;
         try {
-            $cache = Cache::instance();
+            $cache = $this->getCache();
             $cache->delete(self::READ_RECOVERY_KEY);
             $cache->delete(self::READ_FAILURE_MEMO_KEY);
         } catch (Throwable) {
@@ -305,11 +305,17 @@ class DriveControlStoreService extends Service
             return true;
         }
         try {
-            $recoveryUntil = Cache::instance()->get(self::READ_RECOVERY_KEY);
+            $recoveryUntil = $this->getCache()->get(self::READ_RECOVERY_KEY);
         } catch (Throwable) {
             return false;
         }
         return is_int($recoveryUntil) && $recoveryUntil > $now;
+    }
+
+    /** The cache the workers of a pool share the store's read state through (the memo, the recovery, the probe lock) */
+    protected function getCache(): Cache
+    {
+        return Cache::instance();
     }
 
     protected function releaseReadProbeLock(): void
@@ -318,7 +324,7 @@ class DriveControlStoreService extends Service
             return;
         }
         try {
-            Cache::instance()->releaseLock(self::READ_PROBE_LOCK_KEY, $this->readProbeLockToken);
+            $this->getCache()->releaseLock(self::READ_PROBE_LOCK_KEY, $this->readProbeLockToken);
         } catch (Throwable) {
         }
         $this->readProbeLockToken = null;
@@ -328,7 +334,7 @@ class DriveControlStoreService extends Service
     {
         $this->readFailureRememberedUntil = time() + $seconds;
         try {
-            Cache::instance()->set(self::READ_FAILURE_MEMO_KEY, $this->readFailureRememberedUntil, $seconds);
+            $this->getCache()->set(self::READ_FAILURE_MEMO_KEY, $this->readFailureRememberedUntil, $seconds);
         } catch (Throwable) {
         }
     }
@@ -344,7 +350,7 @@ class DriveControlStoreService extends Service
             return true;
         }
         try {
-            $rememberedUntil = Cache::instance()->get(self::READ_FAILURE_MEMO_KEY);
+            $rememberedUntil = $this->getCache()->get(self::READ_FAILURE_MEMO_KEY);
         } catch (Throwable) {
             return false;
         }
