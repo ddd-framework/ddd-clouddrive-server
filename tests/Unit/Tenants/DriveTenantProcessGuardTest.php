@@ -109,8 +109,22 @@ class DriveTenantProcessGuardTest extends TestCase
     public function testTheMaintenanceRoundIsSharedByTheTenants(): void
     {
         $driveTenantCommandSubscriber = new DriveTenantCommandSubscriber();
-        $this->assertSame(300, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3), '900 s / 3 tenants (§3.3.14), whatever --parallel is');
-        $this->assertSame(9, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 100));
+        $this->assertSame(295, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3), '900 s / 3 tenants (§3.3.14), the stop grace left out');
+        // review finding: 100 tenants got 9 s each; the share never falls under 60 s (§3.3.14): more run at once
+        $this->assertSame(8, $driveTenantCommandSubscriber->findMaintenanceParallel(100, 1));
+        $this->assertSame(900, $driveTenantCommandSubscriber->findMaintenanceRoundSeconds(100, 8));
+        $this->assertSame(64, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 100, 8));
+        // beyond MAX_PARALLEL the round takes longer, the share stays at its minimum
+        $this->assertSame(DriveTenantCommandSubscriber::MAX_PARALLEL, $driveTenantCommandSubscriber->findMaintenanceParallel(1000, 1));
+        $this->assertGreaterThan(900, $driveTenantCommandSubscriber->findMaintenanceRoundSeconds(1000, DriveTenantCommandSubscriber::MAX_PARALLEL));
+        $this->assertSame(DriveTenantCommandSubscriber::MIN_MAINTENANCE_CHILD_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 1000, DriveTenantCommandSubscriber::MAX_PARALLEL));
+        \DDD\Infrastructure\Libs\Config::overrideSettingForTest('CloudDrive.Server.' . DriveTenantCommandSubscriber::CHILD_TIMEOUT_SETTING, 30);
+        try {
+            $this->assertSame(DriveTenantCommandSubscriber::MIN_MAINTENANCE_CHILD_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3), 'a lower setting never takes maintain under its minimum');
+            $this->assertSame(30, $driveTenantCommandSubscriber->findChildTimeoutSeconds('app:drive:schema:apply', 3));
+        } finally {
+            \DDD\Infrastructure\Libs\Config::resetSettingOverridesForTest();
+        }
         $this->assertSame(DriveTenantCommandSubscriber::DEFAULT_CHILD_TIMEOUT_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds('app:drive:schema:apply', 3), 'the other commands: the setting');
         $this->assertSame(['bin/console', 'app:drive:maintain', '--dryRun'], DriveTenantCommandSubscriber::buildChildArguments(['bin/console', 'app:drive:maintain', '--all-tenants', '--parallel', '4', '--dryRun']));
         $this->assertSame(['bin/console', 'app:drive:maintain'], DriveTenantCommandSubscriber::buildChildArguments(['bin/console', '--parallel=4', 'app:drive:maintain', '--all-tenants']));
@@ -123,13 +137,51 @@ class DriveTenantProcessGuardTest extends TestCase
         $this->tenantFileFixture->addTenant('tenant-c');
         $this->tenantFileFixture->installMultiTenantProcess();
         $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
-        $recordingDriveTenantCommandSubscriber->maintenanceRoundSecondsOverride = 12;
+        $recordingDriveTenantCommandSubscriber->maintenanceRoundSecondsOverride = 20;
+        $recordingDriveTenantCommandSubscriber->minimumMaintenanceChildSecondsOverride = 2;
         $recordingDriveTenantCommandSubscriber->commandLinesByTenantId = ['tenant-a' => ['sleep', '60'], 'tenant-b' => ['sleep', '60'], 'tenant-c' => ['sleep', '60']];
         $startedAt = microtime(true);
         $exitCode = $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput(), 2, DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME);
-        $this->assertLessThanOrEqual(12.0, microtime(true) - $startedAt, 'three stalled tenants, two at once: the round stays within its 12 s');
+        $this->assertLessThanOrEqual(20.0, microtime(true) - $startedAt, 'three stalled tenants, two at once: the round stays within its 20 s');
         $this->assertSame(['tenant-a', 'tenant-b', 'tenant-c'], $recordingDriveTenantCommandSubscriber->startedTenantIds, 'every tenant got its share');
         $this->assertSame(DriveTenantCommandSubscriber::EXIT_CHILD_TIMED_OUT, $exitCode);
+    }
+
+    public function testNoMaintenanceChildIsStoppedBeforeItsMinimum(): void
+    {
+        // review finding: the share 900 s / tenants dropped the 60 s floor of §3.3.14; more children run at once instead
+        foreach (['tenant-b', 'tenant-c', 'tenant-d', 'tenant-e', 'tenant-f'] as $tenantId) {
+            $this->tenantFileFixture->addTenant($tenantId);
+        }
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $recordingDriveTenantCommandSubscriber->maintenanceRoundSecondsOverride = 12;
+        $recordingDriveTenantCommandSubscriber->minimumMaintenanceChildSecondsOverride = 3;
+        foreach (['tenant-a', 'tenant-b', 'tenant-c', 'tenant-d', 'tenant-e', 'tenant-f'] as $tenantId) {
+            $recordingDriveTenantCommandSubscriber->commandLinesByTenantId[$tenantId] = ['sleep', '60'];
+        }
+        $output = new BufferedOutput();
+        $startedAt = microtime(true);
+        $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant($output, 1, DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME);
+        $elapsedSeconds = microtime(true) - $startedAt;
+        $this->assertCount(6, $recordingDriveTenantCommandSubscriber->startedTenantIds, 'every tenant ran: more at once than --parallel=1');
+        $this->assertDoesNotMatchRegularExpression('/stopped after [0-2] s/', $output->fetch(), 'none stopped before its 3 s');
+        $this->assertLessThanOrEqual(12.0, $elapsedSeconds, 'and the round kept its time');
+    }
+
+    public function testChildrenPastTheirBudgetAreStoppedTogether(): void
+    {
+        // review finding: timed-out children were stopped one after the other, each ignoring SIGTERM costing its grace
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $recordingDriveTenantCommandSubscriber->maintenanceRoundSecondsOverride = 10;
+        $recordingDriveTenantCommandSubscriber->minimumMaintenanceChildSecondsOverride = 2;
+        $ignoringTermCommandLine = ['sh', '-c', 'trap "" TERM; sleep 60 & wait; sleep 60'];
+        $recordingDriveTenantCommandSubscriber->commandLinesByTenantId = ['tenant-a' => $ignoringTermCommandLine, 'tenant-b' => $ignoringTermCommandLine];
+        $startedAt = microtime(true);
+        $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput(), 2, DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME);
+        $this->assertLessThan(13.0, microtime(true) - $startedAt, 'one shared grace: 5 s budget + 5 s, not + 10 s');
     }
 
     public function testTheControlStoreIsBootstrappedWithoutATenant(): void
