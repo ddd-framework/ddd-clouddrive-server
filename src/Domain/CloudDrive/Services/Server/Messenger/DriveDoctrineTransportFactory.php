@@ -41,6 +41,9 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
     /** The failure transport's queue (`failure_transport` of messenger.yaml) */
     public const string FAILED_QUEUE_NAME = 'drive_failed';
 
+    /** Seconds after which a delivered row that was never acknowledged is due again (`redeliver_timeout`) */
+    public const int DEFAULT_REDELIVER_TIMEOUT_SECONDS = 3600;
+
     /** Deliveries of one queue row before it goes to the failed queue, when the setting is missing */
     public const int DEFAULT_MAX_DELIVERIES = 5;
 
@@ -91,7 +94,7 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
         return new DriveDoctrineConnection([
             'table_name' => self::TABLE_NAME,
             'queue_name' => $queueName,
-            'redeliver_timeout' => (int)($options['redeliver_timeout'] ?? $query['redeliver_timeout'] ?? 3600),
+            'redeliver_timeout' => (int)($options['redeliver_timeout'] ?? $query['redeliver_timeout'] ?? self::DEFAULT_REDELIVER_TIMEOUT_SECONDS),
             'auto_setup' => false,
         ], DriveTenantRegistryLoader::isMultiTenantMode() && DriveTenantContextService::instance()->getActiveTenant() === null
             // multi-tenant: no connection before a tenant is entered (the transport binds the tenant's at every use);

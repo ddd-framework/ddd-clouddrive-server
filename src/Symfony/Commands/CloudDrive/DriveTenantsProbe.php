@@ -8,6 +8,7 @@ use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineConnection;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
@@ -143,9 +144,11 @@ class DriveTenantsProbe extends Command
             $driveTenantContextService->enterTenant($driveTenant);
             $connection = EntityManagerFactory::getInstance()->getConnection();
             $connection->fetchOne('SELECT 1');
+            // waiting rows and delivered rows never acknowledged (due again after the redeliver timeout)
             $nextAvailableAtByQueue = $connection->fetchAllKeyValue(
-                'SELECT queue_name, pg_catalog.date_part(\'epoch\', MIN(available_at))::bigint FROM ' . DriveDoctrineTransportFactory::TABLE_NAME
-                . ' WHERE delivered_at IS NULL GROUP BY queue_name'
+                'SELECT queue_name, pg_catalog.date_part(\'epoch\', MIN(' . DriveDoctrineConnection::buildDueAtExpression() . '))::bigint FROM '
+                . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name <> ? GROUP BY queue_name',
+                [DriveDoctrineTransportFactory::DEFAULT_REDELIVER_TIMEOUT_SECONDS, DriveDoctrineTransportFactory::FAILED_QUEUE_NAME]
             );
             /** @var DriveControlStoreService $driveControlStoreService */
             $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);

@@ -53,14 +53,24 @@ class DriveDoctrineConnection extends Connection
         $this->driverConnection = EntityManagerFactory::getInstance()->getConnection();
     }
 
-    /** The time of the earliest row of the queue that is not delivered (null: none), for the tenant's queue hint */
+    /**
+     * The time the earliest row of the queue is due (null: none), for the tenant's queue hint: a row not delivered at
+     * its `available_at`, a delivered one that was never acknowledged (its consumer died, its ack failed, its uuid was
+     * held) when `redeliver_timeout` has passed — else nobody would ask the tenant for it again
+     */
     public function findNextAvailableAt(): ?int
     {
         $nextAvailableAt = $this->driverConnection->fetchOne(
-            sprintf('SELECT pg_catalog.date_part(\'epoch\', MIN(available_at))::bigint FROM %s WHERE queue_name = ? AND delivered_at IS NULL', $this->configuration['table_name']),
-            [$this->configuration['queue_name']]
+            sprintf('SELECT pg_catalog.date_part(\'epoch\', MIN(%s))::bigint FROM %s WHERE queue_name = ?', static::buildDueAtExpression(), $this->configuration['table_name']),
+            [(int)$this->configuration['redeliver_timeout'], $this->configuration['queue_name']]
         );
         return $nextAvailableAt === false || $nextAvailableAt === null ? null : (int)$nextAvailableAt;
+    }
+
+    /** The SQL of a row's due time (one parameter: the redeliver timeout in seconds), as {@see get()} picks rows */
+    public static function buildDueAtExpression(): string
+    {
+        return 'CASE WHEN delivered_at IS NULL THEN available_at ELSE GREATEST(available_at, delivered_at + pg_catalog.make_interval(secs => ?)) END';
     }
 
     public function get(int $maxRowBytes = DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES): ?array

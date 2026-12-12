@@ -84,6 +84,35 @@ class TenantTransportEndToEndTest extends MultiTenantApiTestCase
         $controlConnection->close();
     }
 
+    public function testAJobWhoseConsumerDiedKeepsItsTenantAsked(): void
+    {
+        // a row delivered two hours ago and never acknowledged: its consumer died (OOM) in the middle of the job
+        $this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'INSERT INTO ' . DriveDoctrineTransportFactory::TABLE_NAME . ' (body, headers, queue_name, created_at, available_at, delivered_at)
+             VALUES (?, ?, ?, pg_catalog.now() - interval \'3 hours\', pg_catalog.now() - interval \'3 hours\', pg_catalog.now() - interval \'2 hours\')',
+            ['{}', '{}', 'drive_transfer']
+        ));
+        $driveDoctrineConnection = DriveDoctrineTransportFactory::createConnection('drive-doctrine://default?queue_name=drive_transfer');
+        $nextAvailableAt = $this->runInTenant('tenant-a', static function () use ($driveDoctrineConnection): ?int {
+            $driveDoctrineConnection->bindToActiveScope();
+            return $driveDoctrineConnection->findNextAvailableAt();
+        });
+        $this->assertNotNull($nextAvailableAt, 'the hint of an empty fetch names the row due again');
+        $this->assertLessThanOrEqual(time(), $nextAvailableAt);
+
+        $controlConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
+        $controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_queues');
+        $probe = $this->runConsole(['app:drive:tenants:probe', '--probeTenant=tenant-a', '--no-ansi'], 60);
+        $this->assertSame(0, $probe->getExitCode(), $probe->getOutput() . $probe->getErrorOutput());
+        $notBefore = $controlConnection->fetchOne(
+            'SELECT pg_catalog.date_part(\'epoch\', not_before)::bigint FROM ' . static::$controlSchemaName . '.tenant_queues WHERE queue = ? AND tenant_id = ?',
+            ['drive_transfer', 'tenant-a']
+        );
+        $controlConnection->close();
+        $this->assertNotFalse($notBefore, 'the prober hints the tenant of a row due again');
+        $this->assertLessThanOrEqual(time(), (int)$notBefore);
+    }
+
     protected function countQueuedRows(string $tenantId): int
     {
         return (int)$this->runInTenant($tenantId, static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
