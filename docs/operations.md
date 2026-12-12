@@ -653,7 +653,7 @@ tenants' jobs, the sandbox does not. Per job:
   no capability, no new user namespace inside. The net namespace has no address and no route: no socket to clamd,
   a tenant database, the control store, the store or anything else. Core (mgamadeus/ddd 4.3.2) creates it with
   `unshare --user --map-user --map-group --net` before bubblewrap (util-linux 2.36.1 or later; the image build
-  checks it): loopback down on runc, up under gVisor (the new namespace's own loopback, which gVisor brings up by
+  checks it): loopback down on runc, up under gVisor runsc release-20261102.0 (down from release-20261109.0) (the new namespace's own loopback, which gVisor brings up by
   itself); either way no route and nothing of the host reachable. Only where `unshare` cannot, and never under gVisor,
   does bubblewrap create it (`--unshare-net`, loopback up, 127.0.0.1 only). The mount check reads the arguments of the mode Core chose for the job
   (`DriveConverterIsolationService::buildSandboxBubblewrapArguments()`, both modes in the availability check:
