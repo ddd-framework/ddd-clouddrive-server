@@ -1270,13 +1270,15 @@ Tenant commands take `--tenant=<id>` (required in multi-tenant mode) or `--all-t
 `store-probe`, `reconcile`: one subprocess per tenant, at most `--parallel=<n>` at once (default 1, at most 16), one
 failing tenant does not stop the next; each child's output is printed when it ends, then one `tenant <id>: exit <n>`
 line per tenant; the destructive options are refused there). Each child has a time budget: for `maintain` its share
-of one 900 s round (900 s divided by the waves of `--parallel` children, less the 5 s stop grace of each wave; the next
-run resumes where it stopped), never less than 60 s, also not by `tenants.allTenantsChildTimeoutSeconds`, which
-otherwise caps it. When the tenants do not fit 900 s at `--parallel` with 60 s each, more children run at once (up to
-16; with 1 they fit up to 13 tenants); beyond 16 at once (more than about 220 tenants) the round takes longer, 65 s per
-wave. No child runs past the round's end, however many tenants stall; a tenant that could not get its 60 s before it is
-left to the next round. A child past its budget gets SIGTERM, all of them together, and SIGKILL 5 s later. For the
-other commands the budget is `tenants.allTenantsChildTimeoutSeconds`. A stopped or skipped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
+of one 900 s round, planned in whole waves of `--parallel` children (900 s divided by the waves, less the 5 s stop
+grace and 2 s scheduling overhead of each wave; the next run resumes where it stopped), never less than 60 s, also not
+by `tenants.allTenantsChildTimeoutSeconds`, which otherwise caps it. Never more than `--parallel` children run at once:
+when the waves do not fit 900 s with 60 s each (with `--parallel=1` more than 13 tenants, 67 s per wave), the round
+takes as long as its waves — tenants ÷ `--parallel`, rounded up, × 67 s — and the command says so in a warning; raise
+`--parallel` to shorten it. Every served tenant runs every round. The tenants start in an order rotated by the round
+(the clock divided by the round's length), so none is always last. A child past its budget gets SIGTERM, all of them
+together, and SIGKILL 5 s later. For the other commands (registry order) the budget is
+`tenants.allTenantsChildTimeoutSeconds`. A stopped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
 `app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
 `app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`, `app:drive:tenants:queue-unpause`.
 

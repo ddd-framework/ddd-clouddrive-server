@@ -109,14 +109,13 @@ class DriveTenantProcessGuardTest extends TestCase
     public function testTheMaintenanceRoundIsSharedByTheTenants(): void
     {
         $driveTenantCommandSubscriber = new DriveTenantCommandSubscriber();
-        $this->assertSame(295, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3), '900 s / 3 tenants (§3.3.14), the stop grace left out');
-        // review finding: 100 tenants got 9 s each; the share never falls under 60 s (§3.3.14): more run at once
-        $this->assertSame(8, $driveTenantCommandSubscriber->findMaintenanceParallel(100, 1));
-        $this->assertSame(900, $driveTenantCommandSubscriber->findMaintenanceRoundSeconds(100, 8));
-        $this->assertSame(64, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 100, 8));
-        // beyond MAX_PARALLEL the round takes longer, the share stays at its minimum
-        $this->assertSame(DriveTenantCommandSubscriber::MAX_PARALLEL, $driveTenantCommandSubscriber->findMaintenanceParallel(1000, 1));
-        $this->assertGreaterThan(900, $driveTenantCommandSubscriber->findMaintenanceRoundSeconds(1000, DriveTenantCommandSubscriber::MAX_PARALLEL));
+        $this->assertSame(293, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3), '900 s / 3 tenants (§3.3.14), stop grace and scheduling overhead left out');
+        // review finding: the share never falls under 60 s (§3.3.14), and never more than --parallel run at once: the
+        // round is planned in whole waves of 60 s + grace + overhead and takes as long as that
+        $this->assertSame(900, $driveTenantCommandSubscriber->findMaintenanceRoundSeconds(100, 8), '13 waves of 67 s fit 900 s');
+        $this->assertSame(62, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 100, 8));
+        $this->assertSame(27 * 67, $driveTenantCommandSubscriber->findMaintenanceRoundSeconds(27, 1), '27 tenants one at a time: 27 whole waves');
+        $this->assertSame(DriveTenantCommandSubscriber::MIN_MAINTENANCE_CHILD_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 27, 1));
         $this->assertSame(DriveTenantCommandSubscriber::MIN_MAINTENANCE_CHILD_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 1000, DriveTenantCommandSubscriber::MAX_PARALLEL));
         \DDD\Infrastructure\Libs\Config::overrideSettingForTest('CloudDrive.Server.' . DriveTenantCommandSubscriber::CHILD_TIMEOUT_SETTING, 30);
         try {
@@ -147,9 +146,10 @@ class DriveTenantProcessGuardTest extends TestCase
         $this->assertSame(DriveTenantCommandSubscriber::EXIT_CHILD_TIMED_OUT, $exitCode);
     }
 
-    public function testNoMaintenanceChildIsStoppedBeforeItsMinimum(): void
+    public function testNoMaintenanceChildIsStoppedBeforeItsMinimumAndNoneRunsBeyondParallel(): void
     {
-        // review finding: the share 900 s / tenants dropped the 60 s floor of §3.3.14; more children run at once instead
+        // review findings: the share 900 s / tenants dropped the 60 s floor of §3.3.14; then more children ran at once
+        // than --parallel, and the last tenant could be skipped every round: whole waves, each tenant its minimum
         foreach (['tenant-b', 'tenant-c', 'tenant-d', 'tenant-e', 'tenant-f'] as $tenantId) {
             $this->tenantFileFixture->addTenant($tenantId);
         }
@@ -164,9 +164,34 @@ class DriveTenantProcessGuardTest extends TestCase
         $startedAt = microtime(true);
         $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant($output, 1, DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME);
         $elapsedSeconds = microtime(true) - $startedAt;
-        $this->assertCount(6, $recordingDriveTenantCommandSubscriber->startedTenantIds, 'every tenant ran: more at once than --parallel=1');
-        $this->assertDoesNotMatchRegularExpression('/stopped after [0-2] s/', $output->fetch(), 'none stopped before its 3 s');
-        $this->assertLessThanOrEqual(12.0, $elapsedSeconds, 'and the round kept its time');
+        $outputText = $output->fetch();
+        $this->assertSame(['tenant-a', 'tenant-b', 'tenant-c', 'tenant-d', 'tenant-e', 'tenant-f'], $recordingDriveTenantCommandSubscriber->startedTenantIds, 'every tenant ran, the last one too');
+        $this->assertSame(6, substr_count($outputText, 'stopped after 3 s'), 'each its 3 s, none less');
+        $this->assertGreaterThanOrEqual(18.0, $elapsedSeconds, 'one at a time (--parallel=1): six budgets of 3 s one after the other');
+        $this->assertStringContainsString('longer than its 12 s', $outputText, 'the longer round is announced');
+    }
+
+    public function testTheMaintenanceOrderRotatesWithTheRound(): void
+    {
+        // review finding: every round started in registry order, so the same tenant was always last
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $startedTenantIdsByRound = [];
+        foreach ([0, 1, 2, 3] as $roundNumber) {
+            $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+            $recordingDriveTenantCommandSubscriber->maintenanceRoundNumberOverride = $roundNumber;
+            $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput(), 1, DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME);
+            $startedTenantIdsByRound[$roundNumber] = $recordingDriveTenantCommandSubscriber->startedTenantIds;
+        }
+        $this->assertSame(['tenant-a', 'tenant-b', 'tenant-c'], $startedTenantIdsByRound[0]);
+        $this->assertSame(['tenant-b', 'tenant-c', 'tenant-a'], $startedTenantIdsByRound[1]);
+        $this->assertSame(['tenant-c', 'tenant-a', 'tenant-b'], $startedTenantIdsByRound[2]);
+        $this->assertSame($startedTenantIdsByRound[0], $startedTenantIdsByRound[3]);
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $recordingDriveTenantCommandSubscriber->maintenanceRoundNumberOverride = 1;
+        $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput(), 1, 'app:drive:schema:apply');
+        $this->assertSame(['tenant-a', 'tenant-b', 'tenant-c'], $recordingDriveTenantCommandSubscriber->startedTenantIds, 'the other commands keep the registry\'s order');
     }
 
     public function testChildrenPastTheirBudgetAreStoppedTogether(): void

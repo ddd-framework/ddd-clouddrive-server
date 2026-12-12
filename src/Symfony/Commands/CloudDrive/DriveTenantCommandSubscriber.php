@@ -65,6 +65,9 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
     /** A tenant's `maintain` child is never stopped before this (§3.3.14): its share of a round is at least this */
     public const int MIN_MAINTENANCE_CHILD_SECONDS = 60;
 
+    /** What starting and collecting one child costs beside its budget and stop grace, planned into every wave */
+    public const int MAINTENANCE_SCHEDULING_OVERHEAD_SECONDS = 2;
+
     /** The exit code of a tenant's subprocess stopped at its time budget (as `timeout(1)`) */
     public const int EXIT_CHILD_TIMED_OUT = 124;
 
@@ -194,11 +197,11 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
      * ({@see EXIT_CHILD_TIMED_OUT}) and the next one starts. A tenant whose breaker is open is skipped
      * ({@see EXIT_TENANT_UNAVAILABLE}): its database or store is known to fail. A child's output is printed whole when
      * it ends, under its tenant's line, then one summary line per tenant. `app:drive:maintain` shares one round among
-     * the tenants ({@see findMaintenanceRoundSeconds()}): each child gets at least {@see getMinimumMaintenanceChildSeconds()};
-     * when the tenants do not fit the round at `--parallel`, more run at once ({@see findMaintenanceParallel()}, at most
-     * {@see MAX_PARALLEL}), and beyond that the round takes longer. No child runs past the round's end (its stop grace
-     * included), however many tenants stall; a tenant that could not get its minimum before it is left to the next round
-     * ({@see EXIT_CHILD_TIMED_OUT}). Children past their budget are stopped together, so the grace is spent once.
+     * the tenants in whole waves of `--parallel` children, never more at once ({@see findMaintenanceRoundSeconds()}):
+     * each child gets the same budget, at least {@see getMinimumMaintenanceChildSeconds()}, and every tenant runs; when
+     * the waves do not fit {@see getMaintenanceRoundSeconds()} the round takes longer, with a warning. The tenants start
+     * in an order rotated by the round ({@see findMaintenanceRoundNumber()}), so none is always last. Children past their
+     * budget are stopped together, so the grace is spent once.
      */
     protected function runForEveryTenant(OutputInterface $output, int $parallel = 1, string $commandName = ''): int
     {
@@ -217,14 +220,23 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             $tenantsToRun[] = $driveTenant;
         }
         $parallel = max(1, min(self::MAX_PARALLEL, $parallel));
-        $isMaintenance = $commandName === self::MAINTAIN_COMMAND_NAME;
-        if ($isMaintenance) {
-            $parallel = $this->findMaintenanceParallel(count($tenantsToRun), $parallel);
-        }
         $childTimeoutSeconds = $this->findChildTimeoutSeconds($commandName, count($tenantsToRun), $parallel);
-        $roundEndsAt = $isMaintenance
-            ? microtime(true) + $this->findMaintenanceRoundSeconds(count($tenantsToRun), $parallel) - self::CHILD_STOP_GRACE_SECONDS
-            : null;
+        if ($commandName === self::MAINTAIN_COMMAND_NAME && $tenantsToRun !== []) {
+            $roundSeconds = $this->findMaintenanceRoundSeconds(count($tenantsToRun), $parallel);
+            if ($roundSeconds > $this->getMaintenanceRoundSeconds()) {
+                $output->writeln(sprintf(
+                    '<comment>the maintenance round of %d tenants at --parallel=%d takes up to %d s, longer than its %d s: every tenant keeps its %d s; raise --parallel to shorten it</comment>',
+                    count($tenantsToRun),
+                    $parallel,
+                    $roundSeconds,
+                    $this->getMaintenanceRoundSeconds(),
+                    $childTimeoutSeconds
+                ));
+            }
+            // rotated by the round: the tenant that started last this round starts earlier in the next
+            $startOffset = $this->findMaintenanceRoundNumber($roundSeconds) % count($tenantsToRun);
+            $tenantsToRun = [...array_slice($tenantsToRun, $startOffset), ...array_slice($tenantsToRun, 0, $startOffset)];
+        }
         /** @var Process[] $runningProcesses method-local, by tenant id */
         $runningProcesses = [];
         /** @var array<string, int> $exitCodesByTenantId method-local */
@@ -237,16 +249,6 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             while ($tenantsToRun !== [] && count($runningProcesses) < $parallel) {
                 $driveTenant = array_shift($tenantsToRun);
                 $tenantTimeoutSeconds = $childTimeoutSeconds;
-                if ($roundEndsAt !== null) {
-                    $remainingRoundSeconds = (int)floor($roundEndsAt - microtime(true));
-                    if ($remainingRoundSeconds < min($childTimeoutSeconds, $this->getMinimumMaintenanceChildSeconds())) {
-                        $output->writeln(sprintf('<comment>tenant %s not run: the maintenance round\'s %d s are spent (the next round runs it)</comment>', $driveTenant->id, $this->getMaintenanceRoundSeconds()));
-                        $exitCodesByTenantId[$driveTenant->id] = self::EXIT_CHILD_TIMED_OUT;
-                        $worstExitCode = max($worstExitCode, self::EXIT_CHILD_TIMED_OUT);
-                        continue;
-                    }
-                    $tenantTimeoutSeconds = min($tenantTimeoutSeconds, $remainingRoundSeconds);
-                }
                 $process = $this->createTenantChildProcess([PHP_BINARY, ...$arguments, '--' . self::OPTION_TENANT . '=' . $driveTenant->id], $driveTenant->id);
                 // the budget is kept here, not by the process's own timeout (which kills at once, without the grace)
                 $process->setTimeout(null);
@@ -327,35 +329,21 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
     }
 
     /**
-     * The tenants' `maintain` children at once: `--parallel`, raised (at most {@see MAX_PARALLEL}) until every tenant
-     * fits one round ({@see getMaintenanceRoundSeconds()}) with its minimum share and its stop grace
-     */
-    public function findMaintenanceParallel(int $tenantCount, int $parallel): int
-    {
-        $parallel = max(1, min(self::MAX_PARALLEL, $parallel));
-        if ($tenantCount < 1) {
-            return $parallel;
-        }
-        $slotSeconds = $this->getMinimumMaintenanceChildSeconds() + self::CHILD_STOP_GRACE_SECONDS;
-        $neededParallel = (int)ceil($tenantCount * $slotSeconds / max(1, $this->getMaintenanceRoundSeconds()));
-        return max($parallel, min(self::MAX_PARALLEL, $neededParallel));
-    }
-
-    /**
-     * The seconds of one maintenance round of `$tenantCount` tenants, `$parallel` at once: {@see getMaintenanceRoundSeconds()},
-     * longer only when even {@see MAX_PARALLEL} children at once cannot give every tenant its minimum share
+     * The seconds of one maintenance round of `$tenantCount` tenants, `$parallel` at once, planned in whole waves:
+     * {@see getMaintenanceRoundSeconds()}, longer when the waves of `--parallel` children with their minimum share, stop
+     * grace and scheduling overhead ({@see MAINTENANCE_SCHEDULING_OVERHEAD_SECONDS}) do not fit it (more never run at once)
      */
     public function findMaintenanceRoundSeconds(int $tenantCount, int $parallel): int
     {
-        $waveCount = (int)ceil(max(1, $tenantCount) / max(1, $parallel));
-        return max($this->getMaintenanceRoundSeconds(), $waveCount * ($this->getMinimumMaintenanceChildSeconds() + self::CHILD_STOP_GRACE_SECONDS));
+        $waveCount = (int)ceil(max(1, $tenantCount) / max(1, min(self::MAX_PARALLEL, $parallel)));
+        return max($this->getMaintenanceRoundSeconds(), $waveCount * ($this->getMinimumMaintenanceChildSeconds() + self::CHILD_STOP_GRACE_SECONDS + self::MAINTENANCE_SCHEDULING_OVERHEAD_SECONDS));
     }
 
     /**
      * The time budget of one tenant's subprocess: for `app:drive:maintain` its share of one round, the round divided by
-     * the waves of `$parallel` children (§3.3.14; the stop grace of each wave left out; the next run resumes where it
-     * stopped), never below {@see getMinimumMaintenanceChildSeconds()} (also not below it by {@see CHILD_TIMEOUT_SETTING});
-     * the other commands: {@see CHILD_TIMEOUT_SETTING} (default {@see DEFAULT_CHILD_TIMEOUT_SECONDS})
+     * the waves of `$parallel` children (§3.3.14; each wave's stop grace and scheduling overhead left out; the next run
+     * resumes where it stopped), never below {@see getMinimumMaintenanceChildSeconds()} (also not below it by
+     * {@see CHILD_TIMEOUT_SETTING}); the other commands: {@see CHILD_TIMEOUT_SETTING} (default {@see DEFAULT_CHILD_TIMEOUT_SECONDS})
      */
     public function findChildTimeoutSeconds(string $commandName, int $tenantCount, int $parallel = 1): int
     {
@@ -363,9 +351,18 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
         if ($commandName !== self::MAINTAIN_COMMAND_NAME || $tenantCount < 1) {
             return $childTimeoutSeconds;
         }
-        $waveCount = (int)ceil($tenantCount / max(1, $parallel));
-        $shareSeconds = intdiv($this->findMaintenanceRoundSeconds($tenantCount, $parallel), $waveCount) - self::CHILD_STOP_GRACE_SECONDS;
+        $waveCount = (int)ceil($tenantCount / max(1, min(self::MAX_PARALLEL, $parallel)));
+        $shareSeconds = intdiv($this->findMaintenanceRoundSeconds($tenantCount, $parallel), $waveCount) - self::CHILD_STOP_GRACE_SECONDS - self::MAINTENANCE_SCHEDULING_OVERHEAD_SECONDS;
         return max($this->getMinimumMaintenanceChildSeconds(), min($childTimeoutSeconds, $shareSeconds));
+    }
+
+    /**
+     * The number of the maintenance round now (the clock divided by the round's length): the start of the tenants'
+     * order rotates by it, so consecutive rounds start with different tenants and none is always last
+     */
+    protected function findMaintenanceRoundNumber(int $roundSeconds): int
+    {
+        return intdiv(time(), max(1, $roundSeconds));
     }
 
     /** {@see MIN_MAINTENANCE_CHILD_SECONDS} */
