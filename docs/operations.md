@@ -599,18 +599,31 @@ tenants' jobs, the sandbox does not. Per job:
   bytes are reserved (Tenants › Scratch); a refused reservation fails the job as `UNAVAILABLE` (a merge: `NOT_MERGEABLE`)
   before the converter starts. A rendition reads its source only up to the blob's recorded size (one byte more tells
   it grew) and refuses a stored size that differs.
-- **No memory limit per job.** The address space is a limit per process (`RLIMIT_AS`); a job's memory is at most
-  its processes (`maxProcesses`; 16 for a merge) times `addressSpaceBytes`, plus its tmpfs. A memory cgroup per job
-  would need a writable, delegated cgroup tree in the container, which Docker and Kubernetes mount read-only, and
+- **System calls:** every job runs under the image's seccomp program
+  (`sandboxSeccompProgramPath`, default `DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH`, built by
+  `docker/sandbox-seccomp/clouddrive-sandbox-seccomp.c` in the image build for the image's architecture, amd64 or
+  arm64). It refuses (EPERM) SysV shared memory, message queues and semaphores and `memfd_create`/`memfd_secret`:
+  memory a job could hold beside its limits (SysV shared memory still counts after the job detached it, in no address
+  space and no RSS, and the OOM killer then ends other processes of the pod first); a system call of another ABI ends
+  the process. LibreOffice, git and the sandbox script need none of them. Multi-tenant mode refuses a sandbox without
+  the program (renditions and merges off, `converterSandboxProblem` names it), and the runtime probe runs its job under
+  the program and requires SysV shared memory to be refused
+  (`DriveConverterIsolationService::SANDBOX_PROBE_SECCOMP_SCRIPT`). Single-tenant deployments may set it empty
+  (`null`: no filter).
+- **No memory limit per job.** The address space is a limit per process (`RLIMIT_AS`); with SysV IPC and memfd
+  refused, a job's memory is at most its processes (`maxProcesses`; 16 for a merge) times `addressSpaceBytes`, plus
+  its tmpfs, plus the kernel memory of its processes (page tables, sockets of its loopback, pipes). A memory cgroup per
+  job would need a writable, delegated cgroup tree in the container, which Docker and Kubernetes mount read-only, and
   bubblewrap creates none. The bound of all jobs together is the pod's memory limit (cgroup of the container): a job
-  that exceeds it is killed with the pod's other processes, so size the pod for its concurrent jobs.
+  that exceeds it can take the pod's other processes with it (the OOM killer picks by size), so size the pod for its
+  concurrent jobs.
 - **Environment:** only `PATH`, `HOME`, `TMPDIR`, `LANG`.
 
 | Key (`officeRenditions`) | Default | Meaning |
 |---|---|---|
 | `isolation` | `auto` | `sandbox`: the sandbox or no conversion and no merge (forced in multi-tenant mode) |
 | `sandboxScratchBytes` | 256 MiB | the tmpfs of a rendition job (it counts against the pod's memory: memory limit ≥ PHP + `addressSpaceBytes` in use + the largest tmpfs + headroom) |
-| `sandboxSeccompProgramPath` | `null` | an absolute path to a compiled seccomp BPF program for the converter; `null`: no system-call filter (the image ships none) |
+| `sandboxSeccompProgramPath` | the image's `/usr/local/lib/clouddrive/converter-sandbox.bpf` | the compiled seccomp BPF program of every job (System calls, above); empty: no filter, refused in multi-tenant mode |
 
 `commandPrefix` is not run inside the sandbox: a `commandPrefix` with `isolation: 'sandbox'` (or in multi-tenant mode)
 turns renditions and merges off. The converter binary must lie below `/usr` (the image's `soffice` does).
@@ -641,11 +654,18 @@ mount. In production give the pods exactly that, and nothing more:
     (`kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `bwrap`).
   - Kubernetes: the profile as a `Localhost` seccomp profile of the node (`seccompProfile: { type: Localhost,
     localhostProfile: <path below the kubelet's seccomp directory> }`), `procMount: Unmasked` (which needs
-    `hostUsers: false`, a user namespace of the pod).
-  - The risk that remains: user namespaces and mounts are allowed to every process of the pod (PHP included), so a
-    kernel flaw reachable through them is reachable from a compromised worker; the unmasked `/proc` shows the
-    container's `/proc` paths that Docker otherwise masks (`/proc/kcore` and similar, still not readable without
-    capabilities).
+    `hostUsers: false`, a user namespace of the pod). On nodes with AppArmor the container's default profile
+    (`runtime/default`) refuses `mount` like Docker's: the render and web containers (only those, never the whole pod)
+    need an AppArmor profile loaded on the node that allows `mount` and `pivot_root` (`appArmorProfile: { type:
+    Localhost, localhostProfile: <name> }`), or `appArmorProfile: { type: Unconfined }` as the fallback, which takes
+    the file, mount and capability rules of AppArmor away from that container. No AppArmor profile is shipped.
+  - The risk that remains: user namespaces and mounts are allowed to every process of the container (PHP included),
+    so a kernel flaw reachable through them is reachable from a compromised worker. The unmasked `/proc`
+    (`systempaths=unconfined`, `procMount: Unmasked`) shows the `/proc` paths the runtime otherwise masks
+    (`/proc/kcore`, `/proc/keys`, `/proc/timer_list` and similar) and leaves `/proc/sys` and `/proc/sysrq-trigger`
+    writable instead of read-only: a root process in the container (not the image's `www-data`, but `docker exec` or
+    `kubectl exec` as root) could change kernel parameters of the node or trigger SysRq actions there. Keep the
+    container's user non-root and exec access restricted.
 - **Not for production:** `--security-opt seccomp=unconfined --security-opt apparmor=unconfined` lifts every
   system-call filter and the AppArmor confinement of the whole container (PHP and every converter); use it on a
   development machine or as a short fallback only, knowing that an exploit of a parser then reaches every system call
@@ -666,8 +686,11 @@ per guarantee: CAUGHT or SURVIVED).
   `DriveOfficeRenditionSettings::buildSandboxLimitArguments()`.
 - Availability: `DriveConverterIsolationService::findSandboxProblem()` (a `commandPrefix`, an unreadable seccomp
   program, a writable mount beside `/tmp`: `DriveConverterIsolationService::findWritableMountProblem()` with
-  `DriveConverterIsolationService::SANDBOX_READ_ONLY_REMOUNTS`, `DriveConverterIsolationService::SANDBOX_TMPFS_PATH` and
-  `DriveConverterIsolationService::BUBBLEWRAP_MOUNT_OPTIONS`, then the runtime probe), `DriveConverterIsolationService::rememberSandboxRuntimeProblem()` (the probe's
+  `DriveConverterIsolationService::SANDBOX_READ_ONLY_REMOUNTS`, `DriveConverterIsolationService::SANDBOX_TMPFS_PATH`,
+  `DriveConverterIsolationService::BUBBLEWRAP_MOUNT_OPTIONS`, and every writable bind
+  (`DriveConverterIsolationService::BUBBLEWRAP_WRITABLE_BIND_OPTIONS`) bound again read-only later
+  (`DriveConverterIsolationService::BUBBLEWRAP_READ_ONLY_BIND_OPTIONS`) unless allowed, then multi-tenant mode without
+  the seccomp program, then the runtime probe), `DriveConverterIsolationService::rememberSandboxRuntimeProblem()` (the probe's
   answer given, for tests and a start check); the probe job may take
   `DriveConverterIsolationService::SANDBOX_PROBE_TIMEOUT_SECONDS`.
 - A job: `DriveConverterIsolationService::createJobWorkingDirectory()` (below the tenant's temp directory),
@@ -689,8 +712,9 @@ per guarantee: CAUGHT or SURVIVED).
   `DriveOfficeRenditionsService::createConvertProcess()` cannot start an unsandboxed converter there either (both are
   removed in the next major).
 
-**Not enforced:** no seccomp filter inside the sandbox unless `sandboxSeccompProgramPath` names one (the container's
-profile still applies around it); the tmpfs caps bytes, not inodes (its inodes cost the pod's memory, which its limit
+**Not enforced:** single-tenant with an empty `sandboxSeccompProgramPath`: no seccomp filter inside the sandbox (the
+container's profile still applies around it); the program refuses SysV IPC and memfd only, every other system call the
+container's profile allows reaches the kernel; the tmpfs caps bytes, not inodes (its inodes cost the pod's memory, which its limit
 bounds); no memory limit per job (above); a local-file reference inside a document is never followed on load (links
 are not updated) and could only resolve inside the sandbox, which holds the job's own input and the image.
 
@@ -1508,10 +1532,17 @@ request ends 429 `TOO_MANY_REQUESTS` before its body is read.
 ### Scratch
 
 A process reserves its bytes in `<temp>/drive/.reservations` (one file per process, `<bytes> <tenant>`, under a lock
-shared by the pod) before it writes them; a dead process's reservation is dropped. Two budgets are checked apart
-(`DriveTenantContextService::reserveScratchBytes()`): the pod's room (`DriveBlobsService::findPodScratchBytes()`:
-`ingest.localScratchBytes` and the free space; every tenant's reservations count) and, in a web pod, the tenant's
-`webScratchBytes` (only the tenant's own reservations and files count; another tenant's never fill it). Every download of an object to scratch (the ingest's copy for
+shared by the pod) before it writes them; a dead process's reservation is dropped. Every byte counts once: a process
+holds the larger of its reservation and what its temp directories (`<temp>/drive/<tenant>/<pid>`) hold now, since the
+bytes it writes under its reservation are part of it. Three checks, apart
+(`DriveTenantContextService::reserveScratchBytes()`): the configured room `ingest.localScratchBytes`
+(`DriveBlobsService::findConfiguredScratchBytes()`; every tenant's processes count), the free space of the temp file
+system (only reserved bytes not written yet count against it: the written ones are no longer free; the up-front
+check of an ingest takes the smaller of both, `DriveBlobsService::findPodScratchBytes()`) and, in a web pod,
+the tenant's `webScratchBytes` (only the tenant's own processes and files count; another tenant's never fill it). A
+directory that disappears while it is measured (a job of another process that ended) counts as what was found of it,
+never as an error; a reservation that cannot be made is a refusal (`NOT_MERGEABLE`, `UNAVAILABLE`), never an
+exception. Every download of an object to scratch (the ingest's copy for
 a scan, the picture facts of a streamed ingest, an import's copy) is reserved first and stops one byte past the size
 that was checked; a write that does not take every byte (a full disk) fails the job instead of leaving a short file.
 Blob bytes are copied to scratch only in ingest consumers, render consumers and console commands, never in a web

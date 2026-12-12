@@ -28,6 +28,11 @@
   and git inside the sandbox, and renditions and merges off in a default container. `tests/Sandbox/run-mutations.sh`
   breaks each guarantee and expects its test to fail.
 
+- The image builds a seccomp program for the sandbox (`docker/sandbox-seccomp`, for the image's architecture) and uses
+  it by default (`officeRenditions.sandboxSeccompProgramPath`): SysV shared memory, message queues and semaphores and
+  `memfd_create` are refused in every job, so a job holds no memory beside its limits. Multi-tenant mode refuses the
+  sandbox without the program; the runtime probe checks it is in force.
+
 ### Changed
 
 - Text merges run under an address-space cap of their own at every isolation level
@@ -35,9 +40,13 @@
   most 16 processes; above it a merge is `NOT_MERGEABLE`.
 - A rendition reads its source only up to the blob's recorded size (`DriveBlobsService::copyObjectToFileUpTo()`) and
   refuses a stored object whose size differs (`UNAVAILABLE`, tried again later).
-- Scratch reservations check two budgets apart: the pod's room (`DriveBlobsService::findPodScratchBytes()`, every
-  tenant) and a web pod's tenant budget `webScratchBytes` (the tenant's own reservations only). Before, another
-  tenant's reservations counted against a tenant's allowance.
+- Scratch reservations count every byte once (a process holds the larger of its reservation and its written files)
+  and check apart: the configured room (`DriveBlobsService::findConfiguredScratchBytes()`, every tenant), the free
+  space (reserved bytes not written yet) and a web pod's tenant budget `webScratchBytes` (the tenant's own processes
+  only). Before, another tenant's reservations counted against a tenant's allowance and written bytes counted twice.
+  A directory removed while it is measured is no error, and a merge whose reservation fails answers `NOT_MERGEABLE`.
+- `DriveConverterIsolationService::findWritableMountProblem()` also refuses a writable bind that is not bound again
+  read-only.
 
 ### Deprecated
 
