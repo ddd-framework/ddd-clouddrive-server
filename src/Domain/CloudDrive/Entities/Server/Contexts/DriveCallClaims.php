@@ -33,9 +33,14 @@ class DriveCallClaims extends ValueObject
     /** @var string[] Lowest first: a right implies every right before it */
     public const array RIGHTS_IN_ORDER = [self::RIGHT_READ, self::RIGHT_WRITE, self::RIGHT_MANAGE];
 
-    /** @var string The credential kind of the call: NORMAL or READ_ONLY (docs/api.md 1.2) */
+    /** @var string The credential kind of the call: NORMAL, READ_ONLY or TRANSFER (docs/api.md 1.2) */
     public const string CREDENTIAL_NORMAL = 'NORMAL';
     public const string CREDENTIAL_READ_ONLY = 'READ_ONLY';
+
+    /** @var string A transfer proxy's credential: the working-copy byte routes only (`/drive-content/workingCopies/…`) */
+    public const string CREDENTIAL_TRANSFER = 'TRANSFER';
+
+    public const array CREDENTIAL_KINDS = [self::CREDENTIAL_NORMAL, self::CREDENTIAL_READ_ONLY, self::CREDENTIAL_TRANSFER];
 
     public string $mode = self::MODE_SYSTEM;
 
@@ -55,6 +60,9 @@ class DriveCallClaims extends ValueObject
     public ?string $hostId = null;
 
     public string $credentialKind = self::CREDENTIAL_NORMAL;
+
+    /** @var string|null Multi-tenant mode: the tenant of the credential (the active tenant of the call); null single-tenant */
+    public ?string $tenantId = null;
 
     public function __construct()
     {

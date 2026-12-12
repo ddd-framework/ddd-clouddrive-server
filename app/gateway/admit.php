@@ -5,7 +5,8 @@ declare(strict_types=1);
 /**
  * The admission of the web gateway (docs/operations.md › Web gateway): nginx's `auth_request` subrequest, served by the
  * FPM pool `admit` before nginx reads any body byte. No kernel, no database: it checks the service credential against
- * the hashes of CLOUDDRIVE_SERVER_API_KEYS and reserves a slot in the pod's slot file.
+ * the hashes of CLOUDDRIVE_SERVER_API_KEYS (multi-tenant: the tenant file) and reserves a slot in the pod's slot file —
+ * multi-tenant within the tenant's web share (reserved, burst; docs/operations.md › Tenants › Shares).
  *
  * 200 + `X-Drive-Admission: <id>` admitted; 401 credential missing or unknown; 403 + `X-Drive-Refusal: 429` (no free
  * slot) or `503` (slot file unusable), which nginx turns into those statuses (only 2xx, 401 and 403 pass
@@ -14,7 +15,9 @@ declare(strict_types=1);
  */
 
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveServiceCredentials;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile;
+use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionTenantShares;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionUnavailableException;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
@@ -42,14 +45,24 @@ if (is_string($credentialsVariable)) {
     $_ENV[DriveServiceCredentials::ENV_NAME] ??= $credentialsVariable;
 }
 header('Content-Type: text/plain');
+$tenantsFileVariable = getenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME);
+if (is_string($tenantsFileVariable)) {
+    $_ENV[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME] ??= $tenantsFileVariable;
+}
 try {
-    DriveServiceCredentials::verifyAuthorizationHeader(isset($_SERVER['HTTP_AUTHORIZATION']) ? (string)$_SERVER['HTTP_AUTHORIZATION'] : null);
+    $driveTenantCredentialMatch = DriveServiceCredentials::verifyAuthorizationHeader(isset($_SERVER['HTTP_AUTHORIZATION']) ? (string)$_SERVER['HTTP_AUTHORIZATION'] : null);
+    $driveTenantRegistry = DriveTenantRegistryLoader::isMultiTenantMode() ? DriveTenantRegistryLoader::getCurrentRegistry() : null;
+    if ($driveTenantRegistry !== null && $driveTenantRegistry->findServedTenant((string)$driveTenantCredentialMatch->tenantId) === null) {
+        throw new RuntimeException('tenant not served');
+    }
 } catch (Throwable) {
     http_response_code(401);
     exit;
 }
 try {
-    $admissionId = DriveAdmissionSlotFile::fromServerParameters($_SERVER)->admit();
+    $admissionId = $driveTenantRegistry === null
+        ? DriveAdmissionSlotFile::fromServerParameters($_SERVER)->admit()
+        : DriveAdmissionSlotFile::fromServerParameters($_SERVER)->admit((string)$driveTenantCredentialMatch->tenantId, DriveAdmissionTenantShares::fromRegistry($driveTenantRegistry));
 } catch (DriveAdmissionUnavailableException) {
     $admissionId = false;
 }

@@ -61,4 +61,25 @@ class DriveAdmissionSlotRecords
         }
         return $occupiedCount;
     }
+
+    public function countInState(string $state): int
+    {
+        $count = 0;
+        foreach ($this->recordsBySlotIndex as $record) {
+            $count += $record->state === $state ? 1 : 0;
+        }
+        return $count;
+    }
+
+    /** @return array<string, int> the slots each tenant holds (admitted, reading or bound), by tenant id */
+    public function countHeldByTenant(): array
+    {
+        $heldCountsByTenantId = [];
+        foreach ($this->recordsBySlotIndex as $record) {
+            if (in_array($record->state, [DriveAdmissionSlotFile::STATE_ADMITTED, DriveAdmissionSlotFile::STATE_READING_BODY, DriveAdmissionSlotFile::STATE_BOUND], true)) {
+                $heldCountsByTenantId[$record->tenantId] = ($heldCountsByTenantId[$record->tenantId] ?? 0) + 1;
+            }
+        }
+        return $heldCountsByTenantId;
+    }
 }

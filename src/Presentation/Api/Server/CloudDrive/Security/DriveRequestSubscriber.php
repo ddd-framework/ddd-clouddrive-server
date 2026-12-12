@@ -12,6 +12,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOperationsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
@@ -19,6 +20,8 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceForbiddenException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnavailableException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantCredentialMatch;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveNodeGetResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\DriveServerResponses;
 use Doctrine\DBAL\Exception\ConnectionException;
@@ -67,6 +70,9 @@ class DriveRequestSubscriber implements EventSubscriberInterface
 
     public const string ATTRIBUTE_RETRY_AFTER = '_drive_retry_after';
 
+    /** The only paths a TRANSFER credential reaches (the transfer proxy's working-copy bytes) */
+    public const string TRANSFER_CREDENTIAL_PATH_PREFIX = '/drive-content/workingCopies/';
+
     public static function getSubscribedEvents(): array
     {
         return [
@@ -87,13 +93,33 @@ class DriveRequestSubscriber implements EventSubscriberInterface
     public function checkByteRoute(Request $request, DriveByteRoute $driveByteRoute): void
     {
         $credential = DriveServiceCredentials::verifyAuthorizationHeader($request->headers->get('Authorization'));
-        if ($driveByteRoute->mutating && $credential['kind'] === DriveCallClaims::CREDENTIAL_READ_ONLY) {
+        static::assertCredentialOfActiveTenant($credential);
+        if ($driveByteRoute->mutating && $credential->kind === DriveCallClaims::CREDENTIAL_READ_ONLY) {
             throw DriveServiceForbiddenException::withReason(DriveReasonCodes::READ_ONLY_CREDENTIAL, 'A read-only credential cannot write bytes.');
         }
+        if ($credential->kind === DriveCallClaims::CREDENTIAL_TRANSFER && !str_starts_with($request->getPathInfo(), self::TRANSFER_CREDENTIAL_PATH_PREFIX)) {
+            throw DriveServiceForbiddenException::withReason(DriveReasonCodes::TRANSFER_CREDENTIAL, 'A transfer credential reaches the working-copy byte routes only.');
+        }
         $claims = DriveCallClaims::forSystem('bytes');
-        $claims->hostId = $credential['hostId'];
-        $claims->credentialKind = $credential['kind'];
+        $claims->hostId = $credential->hostId;
+        $claims->credentialKind = $credential->kind;
+        $claims->tenantId = $credential->tenantId;
         $request->attributes->set(self::ATTRIBUTE_PREVIOUS_CLAIMS, [DriveCallContextService::instance()->setClaims($claims)]);
+    }
+
+    /**
+     * Multi-tenant mode: the credential's tenant is the active tenant of the request ({@see DriveTenantRequestSubscriber}
+     * entered it from the same header); anything else is an isolation failure, never served.
+     */
+    public static function assertCredentialOfActiveTenant(DriveTenantCredentialMatch $driveTenantCredentialMatch): void
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if (!$driveTenantContextService->isMultiTenantMode()) {
+            return;
+        }
+        if ($driveTenantCredentialMatch->tenantId === null || $driveTenantCredentialMatch->tenantId !== $driveTenantContextService->requireActiveTenant()->id) {
+            throw DriveTenantIsolationException::withMessage('The credential belongs to another tenant than the active one.');
+        }
     }
 
     /**
@@ -125,22 +151,27 @@ class DriveRequestSubscriber implements EventSubscriberInterface
         $driveRoute = $driveRoutes[0];
         $request = $event->getRequest();
         $credential = DriveServiceCredentials::verifyAuthorizationHeader($request->headers->get('Authorization'));
-        if ($driveRoute->mutating && $credential['kind'] === DriveCallClaims::CREDENTIAL_READ_ONLY) {
+        static::assertCredentialOfActiveTenant($credential);
+        if ($credential->kind === DriveCallClaims::CREDENTIAL_TRANSFER) {
+            throw DriveServiceForbiddenException::withReason(DriveReasonCodes::TRANSFER_CREDENTIAL, 'A transfer credential reaches the working-copy byte routes only.');
+        }
+        if ($driveRoute->mutating && $credential->kind === DriveCallClaims::CREDENTIAL_READ_ONLY) {
             throw DriveServiceForbiddenException::withReason(DriveReasonCodes::READ_ONLY_CREDENTIAL, 'A read-only credential cannot change anything.');
         }
         $driveCallContextService = DriveCallContextService::instance();
         if ($driveRoute->withoutContext) {
             $claims = DriveCallClaims::forSystem('registration');
-            $claims->hostId = $credential['hostId'];
-            $claims->credentialKind = $credential['kind'];
+            $claims->hostId = $credential->hostId;
+            $claims->credentialKind = $credential->kind;
         } else {
             $claims = DriveContextVerifier::verify(
                 $this->findContextJws($request),
-                $credential['hostId'],
-                $credential['kind'],
+                (string)$credential->hostId,
+                $credential->kind,
                 DriveCallBinding::hashOfRequest($request)
             );
         }
+        $claims->tenantId = $credential->tenantId;
         if ($driveRoute->systemOnly && !$claims->isSystem()) {
             throw DriveServiceForbiddenException::withReason(DriveReasonCodes::SYSTEM_ONLY, 'Only a SYSTEM context may call this route.');
         }

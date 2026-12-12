@@ -52,6 +52,12 @@ class DriveContentTokensService extends Service
     /** Context of the key derivation: `<prefix>:<kind>` */
     public const string KEY_CONTEXT_PREFIX = 'ddd-clouddrive-server-token-v1';
 
+    /** Multi-tenant: the claim naming the token's tenant; a token of another tenant never verifies */
+    public const string TENANT_CLAIM = 'tn';
+
+    /** Multi-tenant: the platform secret file of the token secrets (a comma list during a rotation) */
+    public const string PLATFORM_SECRET_FILE = 'token-signing-keys';
+
     /**
      * @throws DriveServiceBadRequestException TOKEN_TOO_LONG
      * @throws InternalErrorException without a secret
@@ -227,6 +233,11 @@ class DriveContentTokensService extends Service
     protected function sign(string $kind, array $payload): string
     {
         $payload['h'] = static::getCallerHostId();
+        $activeTenant = $this->getDriveTenantContextService()->getActiveTenantIfMultiTenant();
+        if ($activeTenant !== null) {
+            // multi-tenant: the token names its tenant and is signed with that tenant's key (docs/api.md 1.5)
+            $payload[self::TENANT_CLAIM] = $activeTenant->id;
+        }
         $encodedPayload = static::encodeBase64Url((string)json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
         $token = $encodedPayload . '.' . static::encodeBase64Url(hash_hmac('sha256', $encodedPayload, $this->getSigningKeys($kind)[0], true));
         if (strlen($token) > (int)$this->getTokenSettings()['maxTokenLength']) {
@@ -256,11 +267,24 @@ class DriveContentTokensService extends Service
             // every key is compared (no early exit): the time does not tell which secret matched
             $isGenuine = hash_equals(static::encodeBase64Url(hash_hmac('sha256', $encodedPayload, $signingKey, true)), $mac) || $isGenuine;
         }
-        if (!$isGenuine) {
+        $isLegacyGenuine = false;
+        foreach ($this->getLegacySigningKeysOfActiveTenant($kind) as $legacySigningKey) {
+            $isLegacyGenuine = hash_equals(static::encodeBase64Url(hash_hmac('sha256', $encodedPayload, $legacySigningKey, true)), $mac) || $isLegacyGenuine;
+        }
+        if (!$isGenuine && !$isLegacyGenuine) {
             return null;
         }
         $decodedPayload = json_decode((string)static::decodeBase64Url($encodedPayload), true);
         if (!is_array($decodedPayload) || ($decodedPayload['h'] ?? null) !== static::getCallerHostId()) {
+            return null;
+        }
+        $activeTenant = $this->getDriveTenantContextService()->getActiveTenantIfMultiTenant();
+        if ($activeTenant !== null && $isGenuine && ($decodedPayload[self::TENANT_CLAIM] ?? null) !== $activeTenant->id) {
+            // a tenant key verifies only a token that names the active tenant (I4)
+            return null;
+        }
+        if ($activeTenant !== null && !$isGenuine && array_key_exists(self::TENANT_CLAIM, $decodedPayload)) {
+            // a legacy key (before multi-tenant mode) never signed a token with a tenant
             return null;
         }
         return $decodedPayload;
@@ -284,16 +308,67 @@ class DriveContentTokensService extends Service
     }
 
     /**
-     * The keys of `$kind`, one per listed secret, the signing one first. Each secret is raw or base64 and holds at least
-     * {@see MIN_SECRET_BYTES} bytes; a raw secret holds no comma. Blanks around an entry and empty entries are ignored.
+     * The keys of `$kind`, one per secret, the signing one first. Single-tenant: the secrets of
+     * `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS`, key `HMAC(<prefix>:<kind>, secret)`. Multi-tenant: the platform's secret
+     * file `token-signing-keys` (the variable is refused there), key `HMAC(<prefix>:<kind>:<tenant>, secret)` of the
+     * active tenant; the queue kind takes the tenant's own `queue/signingKey`. Each secret is raw or base64 and holds
+     * at least {@see MIN_SECRET_BYTES} bytes; a raw secret holds no comma.
      *
      * @return non-empty-list<string>
      * @throws InternalErrorException without a secret, or with one shorter than {@see MIN_SECRET_BYTES}
      */
     protected function getSigningKeys(string $kind): array
     {
-        $signingKeys = [];
-        foreach (explode(',', (string)(Config::getEnv(self::SECRET_ENV_NAME) ?: '')) as $secret) {
+        $driveTenantContextService = $this->getDriveTenantContextService();
+        if (!$driveTenantContextService->isMultiTenantMode()) {
+            return static::deriveSigningKeys(
+                static::parseSecrets((string)(Config::getEnv(self::SECRET_ENV_NAME) ?: ''), self::SECRET_ENV_NAME),
+                self::KEY_CONTEXT_PREFIX . ':' . $kind
+            );
+        }
+        $activeTenant = $driveTenantContextService->requireActiveTenant();
+        if ($kind === self::KIND_QUEUE) {
+            return static::deriveSigningKeys(
+                static::parseSecrets((string)$driveTenantContextService->findTenantSecretValue('queue/signingKey'), 'the tenant secret queue/signingKey'),
+                self::KEY_CONTEXT_PREFIX . ':' . $kind . ':' . $activeTenant->id
+            );
+        }
+        return static::deriveSigningKeys(
+            static::parseSecrets((string)$driveTenantContextService->findPlatformSecretValue(self::PLATFORM_SECRET_FILE), 'the platform secret ' . self::PLATFORM_SECRET_FILE),
+            self::KEY_CONTEXT_PREFIX . ':' . $kind . ':' . $activeTenant->id
+        );
+    }
+
+    /**
+     * Multi-tenant: the keys of the single-tenant derivation, accepted (never used to sign) for the active tenant until
+     * its `legacyTokenKeysUntil` — the tokens a host still holds from before the move to multi-tenant mode.
+     *
+     * @return string[]
+     */
+    protected function getLegacySigningKeysOfActiveTenant(string $kind, ?int $now = null): array
+    {
+        $activeTenant = $this->getDriveTenantContextService()->getActiveTenantIfMultiTenant();
+        if ($activeTenant === null || $kind === self::KIND_QUEUE || $activeTenant->legacyTokenKeysUntil === null || $activeTenant->legacyTokenKeysUntil < ($now ?? time())) {
+            return [];
+        }
+        try {
+            return static::deriveSigningKeys(
+                static::parseSecrets((string)$this->getDriveTenantContextService()->findPlatformSecretValue(self::PLATFORM_SECRET_FILE), self::PLATFORM_SECRET_FILE),
+                self::KEY_CONTEXT_PREFIX . ':' . $kind
+            );
+        } catch (InternalErrorException) {
+            return [];
+        }
+    }
+
+    /**
+     * @return string[] the secrets of a comma list, each at least {@see MIN_SECRET_BYTES} bytes (raw or base64)
+     * @throws InternalErrorException
+     */
+    protected static function parseSecrets(string $secretList, string $sourceName): array
+    {
+        $secrets = [];
+        foreach (explode(',', $secretList) as $secret) {
             $secret = trim($secret);
             if ($secret === '') {
                 continue;
@@ -301,14 +376,32 @@ class DriveContentTokensService extends Service
             $decodedSecret = base64_decode($secret, true);
             $secretBytes = $decodedSecret !== false && strlen($decodedSecret) >= self::MIN_SECRET_BYTES ? $decodedSecret : $secret;
             if (strlen($secretBytes) < self::MIN_SECRET_BYTES) {
-                throw new InternalErrorException(sprintf('Every secret of %s needs at least %d bytes (base64 allowed); entry %d is shorter.', self::SECRET_ENV_NAME, self::MIN_SECRET_BYTES, count($signingKeys) + 1));
+                throw new InternalErrorException(sprintf('Every secret of %s needs at least %d bytes (base64 allowed); entry %d is shorter.', $sourceName, self::MIN_SECRET_BYTES, count($secrets) + 1));
             }
-            $signingKeys[] = hash_hmac('sha256', self::KEY_CONTEXT_PREFIX . ':' . $kind, $secretBytes, true);
+            $secrets[] = $secretBytes;
         }
-        if ($signingKeys === []) {
-            throw new InternalErrorException(sprintf('The drive service signs its tokens with %s: set it (at least %d bytes, base64 allowed; a comma list during a rotation). There is no fallback.', self::SECRET_ENV_NAME, self::MIN_SECRET_BYTES));
+        if ($secrets === []) {
+            throw new InternalErrorException(sprintf('The drive service signs its tokens with %s: set it (at least %d bytes, base64 allowed; a comma list during a rotation). There is no fallback.', $sourceName, self::MIN_SECRET_BYTES));
+        }
+        return $secrets;
+    }
+
+    /**
+     * @param string[] $secrets
+     * @return non-empty-list<string>
+     */
+    protected static function deriveSigningKeys(array $secrets, string $keyContext): array
+    {
+        $signingKeys = [];
+        foreach ($secrets as $secretBytes) {
+            $signingKeys[] = hash_hmac('sha256', $keyContext, $secretBytes, true);
         }
         return $signingKeys;
+    }
+
+    protected function getDriveTenantContextService(): DriveTenantContextService
+    {
+        return DriveTenantContextService::instance();
     }
 
     /** @return array{maxTokenLength: int, maxFileNameLength: int} */

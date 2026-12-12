@@ -6,14 +6,17 @@ namespace DDD\Presentation\Api\Server\CloudDrive\Security;
 
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveScopeGrant;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceUnauthorizedException;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 
 /**
  * Verifies a call context (docs/api.md 1.3): a compact JWS signed by the host with Ed25519 (`alg` EdDSA; anything else,
  * `HS256` included, is refused), `kid` among the host's public keys (`CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`: a comma list of
- * `<hostId>:<kid>:<public key>`, several per host during a rotation), `iss` = the credential's host, `aud`
+ * `<hostId>:<kid>:<public key>`, several per host during a rotation; multi-tenant: the `contextPublicKeys` of the
+ * active tenant's host in the tenant file), `iss` = the credential's host, `aud`
  * `clouddrive-service`, `exp - iat` at most 60 s with a clock skew of 5 s, and `cb` = the hash of the call it rides on.
  * Answers the claims; every refusal is 401 with a reason code.
  *
@@ -156,6 +159,13 @@ class DriveContextVerifier
 
     protected static function findPublicKey(string $hostId, string $keyId): ?string
     {
+        if (DriveTenantRegistryLoader::isMultiTenantMode()) {
+            // the keys of the active tenant's host only (the variable is refused in multi-tenant mode)
+            $activeTenant = DriveTenantContextService::instance()->requireActiveTenant();
+            $publicKeyBase64 = DriveTenantRegistryLoader::getCurrentRegistry()->findContextPublicKey($activeTenant->id, $hostId, $keyId);
+            $publicKey = $publicKeyBase64 === null ? false : base64_decode($publicKeyBase64, true);
+            return $publicKey !== false && strlen($publicKey) === SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES ? $publicKey : null;
+        }
         foreach (explode(',', (string)(Config::getEnv(self::ENV_NAME) ?: '')) as $rawEntry) {
             $parts = explode(':', trim($rawEntry), 3);
             if (count($parts) !== 3 || $parts[0] !== $hostId || preg_match(self::KEY_ID_PATTERN, $parts[1]) !== 1 || !hash_equals($parts[1], $keyId)) {

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Support;
 
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Infrastructure\Libs\Config;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantFingerprints;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 
@@ -130,9 +133,37 @@ class TenantFileFixture
         return $filePath;
     }
 
+    /** @var array<string, string> the single-tenant variables put aside by {@see installMultiTenantProcess()} */
+    protected array $setAsideEnvironmentValues = [];
+
+    /**
+     * Installs the file and makes this process a multi-tenant one: `requireActiveScope` on, the single-tenant variables
+     * (database, credentials, context keys, token secrets) put aside until {@see uninstall()}.
+     */
+    public function installMultiTenantProcess(): string
+    {
+        foreach (DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES as $variableName) {
+            $value = getenv($variableName);
+            if (is_string($value)) {
+                $this->setAsideEnvironmentValues[$variableName] = $value;
+            }
+            putenv($variableName);
+            unset($_ENV[$variableName], $_SERVER[$variableName]);
+        }
+        Config::overrideSettingForTest(EntityManagerFactory::REQUIRE_ACTIVE_SCOPE_SETTING, true);
+        return $this->install();
+    }
+
     /** Back to single-tenant mode and removes the files */
     public function uninstall(): void
     {
+        DriveTenantContextService::instance()->abandonTenant();
+        foreach ($this->setAsideEnvironmentValues as $variableName => $value) {
+            putenv($variableName . '=' . $value);
+            $_ENV[$variableName] = $_SERVER[$variableName] = $value;
+        }
+        $this->setAsideEnvironmentValues = [];
+        Config::resetSettingOverridesForTest();
         putenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME);
         unset($_ENV[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME], $_SERVER[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME]);
         DriveTenantRegistryLoader::forgetCurrentRegistry();

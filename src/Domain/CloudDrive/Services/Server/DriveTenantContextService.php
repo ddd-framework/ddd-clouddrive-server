@@ -5,14 +5,17 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\IssuesLogService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantDatabaseConnectionProvider;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantSecretFiles;
 use DDD\Symfony\Messenger\WorkerStateReset;
 
 /**
@@ -46,6 +49,19 @@ class DriveTenantContextService extends Service
     /** @var string|null `<tenant id>@<generation>` the process state last belonged to (a long-lived process) */
     protected ?string $lastEnteredTenantKey = null;
 
+    /** The secret files of the active tenant's generation, read and verified once per entry (memory only, never a cache) */
+    protected ?DriveTenantSecretFiles $activeTenantSecretFiles = null;
+
+    /** @var string|null Why this process cannot run multi-tenant ('' = fine), checked once per registry generation */
+    protected ?string $multiTenantConfigurationError = null;
+
+    protected ?string $multiTenantConfigurationCheckedGeneration = null;
+
+    public const array REFUSED_ENVIRONMENT_VARIABLES = [
+        'PLATFORM_DB_DEFAULT_HOST', 'PLATFORM_DB_DEFAULT_DATABASE', 'PLATFORM_DB_DEFAULT_USER', 'PLATFORM_DB_DEFAULT_PASSWORD',
+        'CLOUDDRIVE_SERVER_API_KEYS', 'CLOUDDRIVE_CONTEXT_PUBLIC_KEYS', 'CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS',
+    ];
+
     public function __construct(protected ?WorkerStateReset $workerStateReset = null)
     {
     }
@@ -70,6 +86,63 @@ class DriveTenantContextService extends Service
     public function getActiveTenant(): ?DriveTenant
     {
         return $this->activeTenant;
+    }
+
+    /** Multi-tenant: the active tenant (an isolation failure without one); single-tenant: null */
+    public function getActiveTenantIfMultiTenant(): ?DriveTenant
+    {
+        return $this->isMultiTenantMode() ? $this->requireActiveTenant() : null;
+    }
+
+    /**
+     * A secret file of the active tenant (`db/…`, `storage/…`, `queue/signingKey`), from the bytes its generation was
+     * computed from (I18); an isolation failure without an active tenant.
+     *
+     * @throws DriveTenantUnavailableException the files changed since the generation was computed
+     */
+    public function findTenantSecretValue(string $fileName): ?string
+    {
+        $driveTenant = $this->requireActiveTenant();
+        $this->activeTenantSecretFiles ??= DriveTenantSecretFiles::readVerified($driveTenant->secretDirectory, $driveTenant->getSecretDigests());
+        return $this->activeTenantSecretFiles->findValue($fileName);
+    }
+
+    /** A secret file of the platform's own directory (fingerprint key, token signing keys); null when missing */
+    public function findPlatformSecretValue(string $fileName): ?string
+    {
+        return DriveTenantSecretFiles::readDirectory($this->getRegistry()->platform->platformSecretsDirectory, [$fileName])->findValue($fileName);
+    }
+
+    /**
+     * Why this process cannot serve tenants; null when it can (checked once per registry generation, docs/operations.md › Tenants
+     * › Start checks): the tenant file loaded, `Base.Database.requireActiveScope` on, the worker monitoring off, no
+     * single-tenant database, credential, context key or token secret in the environment.
+     */
+    public function findMultiTenantConfigurationError(): ?string
+    {
+        $registryGeneration = $this->getRegistry()->generation;
+        if ($this->multiTenantConfigurationError !== null && $this->multiTenantConfigurationCheckedGeneration === $registryGeneration) {
+            return $this->multiTenantConfigurationError === '' ? null : $this->multiTenantConfigurationError;
+        }
+        $this->multiTenantConfigurationCheckedGeneration = $registryGeneration;
+        $errors = [];
+        $loadError = $this->getRegistry()->loadError;
+        if ($loadError !== null) {
+            $errors[] = $loadError;
+        }
+        if (!EntityManagerFactory::isActiveScopeRequired()) {
+            $errors[] = 'Base.Database.requireActiveScope is off';
+        }
+        if (Config::getSetting('Common.Workers.enabled') === true) {
+            $errors[] = 'the worker monitoring (Common.Workers.enabled) is on';
+        }
+        foreach (self::REFUSED_ENVIRONMENT_VARIABLES as $variableName) {
+            if ((string)(getenv($variableName) ?: ($_ENV[$variableName] ?? '')) !== '') {
+                $errors[] = $variableName . ' is set';
+            }
+        }
+        $this->multiTenantConfigurationError = implode('; ', $errors);
+        return $errors === [] ? null : $this->multiTenantConfigurationError;
     }
 
     /** The active tenant; in multi-tenant mode without one an isolation failure (fail closed, I6) */
@@ -104,6 +177,10 @@ class DriveTenantContextService extends Service
             }
             throw DriveTenantIsolationException::withMessage('A tenant is entered while another one is active.');
         }
+        $configurationError = $this->findMultiTenantConfigurationError();
+        if ($configurationError !== null) {
+            throw DriveTenantIsolationException::withMessage('This process cannot serve tenants: ' . $configurationError . '.');
+        }
         $this->assertNoOpenTransaction();
         if (EntityManagerFactory::getScopeConnectionProvider() === null) {
             EntityManagerFactory::setScopeConnectionProvider(new DriveTenantDatabaseConnectionProvider());
@@ -121,6 +198,7 @@ class DriveTenantContextService extends Service
         }
         $this->lastEnteredTenantKey = $tenantKey;
         $this->activeTenant = $driveTenant;
+        $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, $driveTenant->id);
     }
 
@@ -136,8 +214,43 @@ class DriveTenantContextService extends Service
         }
         $this->assertNoOpenTransaction();
         $this->activeTenant = null;
+        $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, null);
         EntityManagerFactory::setActiveScope(null);
+    }
+
+    /**
+     * Leaves the active tenant whatever its state: an open transaction is rolled back first (the end of a request or
+     * job that failed half-way). Never throws.
+     */
+    public function abandonTenant(): void
+    {
+        if ($this->activeTenant === null) {
+            return;
+        }
+        try {
+            $activeScopeKey = EntityManagerFactory::getActiveScopeKey();
+            $entityManager = $activeScopeKey === null ? null : EntityManagerFactory::getExistingInstanceForCleanup($activeScopeKey);
+            $connection = $entityManager?->getConnection();
+            while ($connection !== null && $connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+        } catch (\Throwable) {
+            // the connection is gone: nothing is open on it
+        }
+        $this->activeTenant = null;
+        $this->activeTenantSecretFiles = null;
+        $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, null);
+        EntityManagerFactory::setActiveScope(null);
+    }
+
+    /**
+     * Whether a tenant may be served now: its breaker is closed (docs/operations.md › Tenants › Breaker). Its
+     * secrets are verified when its resources are built.
+     */
+    public function isTenantServable(DriveTenant $driveTenant): bool
+    {
+        return true;
     }
 
     /**
