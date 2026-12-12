@@ -61,6 +61,11 @@ class DriveTenantRegistryLoader
     public const string REASON_RESERVED_EXCEEDS_WEB_SLOTS = 'RESERVED_EXCEEDS_WEB_SLOTS';
     public const string REASON_NO_HOST = 'NO_HOST';
 
+    /** Seconds a tenant keeps its previous generation while its secrets do not match before the mismatch alerts */
+    public const int BINDING_MISMATCH_ALERT_SECONDS = 120;
+
+    public const string SHARED_STATE_KEY_PREFIX = 'clouddrive.platform.tenants.';
+
     protected static ?DriveTenantRegistry $currentRegistry = null;
 
     protected static ?string $currentSourceDigest = null;
@@ -93,6 +98,10 @@ class DriveTenantRegistryLoader
         if ($tenantsFilePath === null) {
             return static::$currentRegistry ??= DriveTenantRegistry::createEmpty();
         }
+        if (static::$currentRegistry === null) {
+            // a new request of a web worker: the last state of the pool (no file read, no secret read) when it is fresh
+            static::restoreSharedState($tenantsFilePath);
+        }
         if (static::$currentRegistry !== null && $now - static::$currentCheckedAt < static::$currentRegistry->platform->reloadIntervalSeconds) {
             return static::$currentRegistry;
         }
@@ -100,18 +109,97 @@ class DriveTenantRegistryLoader
         $fileContent = static::readTenantsFile($tenantsFilePath);
         $sourceDigest = static::buildSourceDigest($fileContent);
         if (static::$currentRegistry !== null && $sourceDigest === static::$currentSourceDigest) {
+            static::storeSharedState($tenantsFilePath);
             return static::$currentRegistry;
         }
         $driveTenantRegistry = $fileContent === null
             ? DriveTenantRegistry::createEmpty('The tenant file cannot be read.')
             : static::loadFromContent($fileContent, $tenantsFilePath);
         if ($driveTenantRegistry->loadError !== null && static::$currentRegistry !== null && static::$currentRegistry->loadError === null) {
-            // a reload that cannot read or parse the file keeps the last good registry
+            // a reload that cannot read or parse the file keeps the last good registry (also for the next requests)
+            static::storeSharedState($tenantsFilePath);
             return static::$currentRegistry;
+        }
+        if (static::$currentRegistry !== null) {
+            $driveTenantRegistry = static::retainPreviousGenerations($driveTenantRegistry, static::$currentRegistry, $now);
         }
         static::$currentRegistry = $driveTenantRegistry;
         static::$currentSourceDigest = $sourceDigest;
+        static::storeSharedState($tenantsFilePath);
         return $driveTenantRegistry;
+    }
+
+    /**
+     * §2.3.4: an entry whose secrets do not match it after a reload (the file and the secret volume change at
+     * different moments) keeps its previous generation while it matched before; the generation serves only what was
+     * built from its own bytes (a new connection or store verifies the secrets again and fails). The time of the
+     * mismatch is kept across reloads (an alert after {@see BINDING_MISMATCH_ALERT_SECONDS}). A previous tenant one of
+     * whose credential hashes now belongs to another entry or the platform is not kept.
+     */
+    public static function retainPreviousGenerations(DriveTenantRegistry $driveTenantRegistry, DriveTenantRegistry $previousRegistry, int $now): DriveTenantRegistry
+    {
+        $retainedTenants = new DriveTenants();
+        $bindingMismatchSinceByTenantId = [];
+        foreach ($driveTenantRegistry->skippedEntries->getElements() as $driveTenantSkippedEntry) {
+            if ($driveTenantSkippedEntry->reason !== self::REASON_SECRET_BINDING_MISMATCH) {
+                continue;
+            }
+            $previousTenant = $previousRegistry->findServedTenant($driveTenantSkippedEntry->tenantIdOrIndex);
+            if ($previousTenant === null || $driveTenantRegistry->tenants->findById($previousTenant->id) !== null) {
+                continue;
+            }
+            $isConflicting = false;
+            foreach ($previousTenant->hosts->getElements() as $driveTenantHost) {
+                foreach ($driveTenantHost->credentials->getElements() as $driveTenantCredential) {
+                    $isConflicting = $isConflicting || $driveTenantRegistry->isCredentialHashTaken($driveTenantCredential->sha256);
+                }
+            }
+            if ($isConflicting) {
+                continue;
+            }
+            $retainedTenants->add($previousTenant);
+            $bindingMismatchSinceByTenantId[$previousTenant->id] = $previousRegistry->findBindingMismatchSince($previousTenant->id) ?? $now;
+        }
+        return $retainedTenants->getElements() === [] ? $driveTenantRegistry : $driveTenantRegistry->withRetainedTenants($retainedTenants, $bindingMismatchSinceByTenantId);
+    }
+
+    /** The key of a pool's shared state (APCu) of one tenant file */
+    public static function buildSharedStateKey(string $tenantsFilePath): string
+    {
+        return self::SHARED_STATE_KEY_PREFIX . hash('sha256', $tenantsFilePath);
+    }
+
+    /**
+     * Web workers (one request per PHP lifetime of the statics): the pool's last registry, its source digest and the
+     * time of its check from APCu, so a request neither parses the file nor reads the secrets while it is fresh, and
+     * a broken file keeps the last good registry for every following request (I11). The registry holds no secret.
+     * Without APCu (the CLI) the statics of the process are the state.
+     */
+    protected static function restoreSharedState(string $tenantsFilePath): void
+    {
+        if (!static::isSharedStateAvailable()) {
+            return;
+        }
+        $sharedState = apcu_fetch(static::buildSharedStateKey($tenantsFilePath));
+        if (!$sharedState instanceof DriveTenantRegistrySharedState) {
+            return;
+        }
+        static::$currentRegistry = $sharedState->registry;
+        static::$currentSourceDigest = $sharedState->sourceDigest;
+        static::$currentCheckedAt = $sharedState->checkedAt;
+    }
+
+    protected static function storeSharedState(string $tenantsFilePath): void
+    {
+        if (!static::isSharedStateAvailable() || static::$currentRegistry === null || static::$currentSourceDigest === null) {
+            return;
+        }
+        apcu_store(static::buildSharedStateKey($tenantsFilePath), new DriveTenantRegistrySharedState(static::$currentRegistry, static::$currentSourceDigest, static::$currentCheckedAt));
+    }
+
+    protected static function isSharedStateAvailable(): bool
+    {
+        return PHP_SAPI !== 'cli' && function_exists('apcu_enabled') && apcu_enabled();
     }
 
     /** The next {@see getCurrentRegistry()} reads the file again (SIGHUP, tests) */
@@ -284,21 +372,29 @@ class DriveTenantRegistryLoader
         if (!is_array($sourceStores) || array_filter($sourceStores, static fn (mixed $storeName): bool => !is_string($storeName) || preg_match('/^[a-z][a-z0-9_-]{0,63}$/i', $storeName) !== 1) !== []) {
             return $refuse(self::REASON_INVALID_ENTRY, 'sourceStores');
         }
-        // the secrets: always <secretsRoot>/<id>/, bound to the entry by the marker and the fingerprints
+        // the secrets: always <secretsRoot>/<id>/, bound to the entry by the marker and the fingerprints; a mismatch
+        // keeps the entry's credential hashes (503 for its caller instead of 401, §2.3)
+        $pendingCredentialHashes = [];
+        foreach ($driveTenantHosts->getElements() as $driveTenantHost) {
+            foreach ($driveTenantHost->credentials->getElements() as $driveTenantCredential) {
+                $pendingCredentialHashes[] = $driveTenantCredential->sha256;
+            }
+        }
+        $refuseBinding = static fn (string $detail): DriveTenantSkippedEntry => new DriveTenantSkippedEntry($label, self::REASON_SECRET_BINDING_MISMATCH, $detail, $isEnabled ? $pendingCredentialHashes : []);
         $secretDirectory = $driveTenantPlatform->secretsRoot . '/' . $tenantId;
         $driveTenantSecretFiles = DriveTenantSecretFiles::readDirectory($secretDirectory, DriveTenantSecretFiles::TENANT_FILE_NAMES);
         foreach (DriveTenantSecretFiles::TENANT_FILE_NAMES as $fileName) {
             if (!in_array($fileName, DriveTenantSecretFiles::OPTIONAL_TENANT_FILE_NAMES, true) && !$driveTenantSecretFiles->hasFile($fileName)) {
-                return $refuse(self::REASON_SECRET_BINDING_MISMATCH, 'secret file ' . $fileName . ' missing');
+                return $refuseBinding('secret file ' . $fileName . ' missing');
             }
         }
         if (!hash_equals($tenantId, (string)$driveTenantSecretFiles->findValue('tenant-id'))) {
-            return $refuse(self::REASON_SECRET_BINDING_MISMATCH, 'tenant-id marker');
+            return $refuseBinding('tenant-id marker');
         }
         if ($fingerprintKey === null
             || !hash_equals((string)$resourceFingerprints['database'], (string)DriveTenantFingerprints::buildDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))
             || !hash_equals((string)$resourceFingerprints['bucket'], (string)DriveTenantFingerprints::buildBucketFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))) {
-            return $refuse(self::REASON_SECRET_BINDING_MISMATCH, 'resource fingerprints');
+            return $refuseBinding('resource fingerprints');
         }
         foreach (['db/password', 'storage/accessKeyId', 'storage/secretAccessKey', 'queue/signingKey'] as $secretFileName) {
             $secretFingerprint = DriveTenantFingerprints::buildCredentialFingerprint($fingerprintKey, (string)$driveTenantSecretFiles->findValue($secretFileName));

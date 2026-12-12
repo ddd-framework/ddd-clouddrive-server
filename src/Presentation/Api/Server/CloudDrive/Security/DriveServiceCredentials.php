@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive\Security;
 
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
@@ -52,7 +53,12 @@ class DriveServiceCredentials
             throw DriveServiceUnauthorizedException::withReason(DriveReasonCodes::CREDENTIAL_MISSING, 'The service credential is missing.');
         }
         if (DriveTenantRegistryLoader::isMultiTenantMode()) {
-            $driveTenantCredentialMatch = DriveTenantRegistryLoader::getCurrentRegistry()->resolveCredential($headerMatches[1]);
+            $driveTenantRegistry = DriveTenantRegistryLoader::getCurrentRegistry();
+            $driveTenantCredentialMatch = $driveTenantRegistry->resolveCredential($headerMatches[1]);
+            if ($driveTenantCredentialMatch === null && $driveTenantRegistry->findBindingPendingTenantIdOfCredential($headerMatches[1]) !== null) {
+                // the entry of this credential waits for its secrets to match (§2.3): unavailable, not unknown
+                throw DriveTenantUnavailableException::forCaller();
+            }
             if ($driveTenantCredentialMatch === null) {
                 throw DriveServiceUnauthorizedException::withReason(DriveReasonCodes::CREDENTIAL_UNKNOWN, 'The service credential is not known.');
             }

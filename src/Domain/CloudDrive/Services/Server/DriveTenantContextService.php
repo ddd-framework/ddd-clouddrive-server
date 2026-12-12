@@ -53,6 +53,9 @@ class DriveTenantContextService extends Service
     /** The secret files of the active tenant's generation, read and verified once per entry (memory only, never a cache) */
     protected ?DriveTenantSecretFiles $activeTenantSecretFiles = null;
 
+    /** The registry generation whose binding mismatches were alerted (or found without one to alert) */
+    protected ?string $bindingMismatchAlertedGeneration = null;
+
     /** The database scope key of the tenant entered last (checked for an open transaction at the next enter) */
     protected ?string $lastEnteredScopeKey = null;
 
@@ -87,7 +90,31 @@ class DriveTenantContextService extends Service
 
     public function getRegistry(): DriveTenantRegistry
     {
-        return DriveTenantRegistryLoader::getCurrentRegistry();
+        $driveTenantRegistry = DriveTenantRegistryLoader::getCurrentRegistry();
+        if ($driveTenantRegistry->generation !== $this->bindingMismatchAlertedGeneration) {
+            $this->bindingMismatchAlertedGeneration = $driveTenantRegistry->generation;
+            $this->alertLongBindingMismatches($driveTenantRegistry);
+        }
+        return $driveTenantRegistry;
+    }
+
+    /**
+     * §2.3.4: a tenant that serves its previous generation because its secrets do not match its entry alerts once
+     * per registry generation after {@see DriveTenantRegistryLoader::BINDING_MISMATCH_ALERT_SECONDS} (platform log,
+     * no tenant answer).
+     */
+    protected function alertLongBindingMismatches(DriveTenantRegistry $driveTenantRegistry): void
+    {
+        $tenantIds = $driveTenantRegistry->findTenantIdsWithBindingMismatchOlderThan(DriveTenantRegistryLoader::BINDING_MISMATCH_ALERT_SECONDS, time());
+        if ($tenantIds === []) {
+            // re-check at the next registry read while a mismatch is younger than the alert time
+            $this->bindingMismatchAlertedGeneration = $driveTenantRegistry->findTenantIdsWithBindingMismatchOlderThan(0, time()) === [] ? $driveTenantRegistry->generation : null;
+            return;
+        }
+        $this->getIssuesLogService()?->logThrowable(
+            DriveTenantIsolationException::withMessage('SECRET_BINDING_MISMATCH: tenants serve their previous generation, their secrets do not match their entry: ' . implode(', ', $tenantIds)),
+            LogLevel::ERROR
+        );
     }
 
     public function getActiveTenant(): ?DriveTenant

@@ -18,6 +18,11 @@ class DriveTenantSkippedEntry
         public readonly string $tenantIdOrIndex,
         public readonly string $reason,
         public readonly string $detail = '',
+        /**
+         * @var string[] `SECRET_BINDING_MISMATCH` only: the credential hashes of the entry's hosts. Their caller is
+         * answered 503 `TENANT_UNAVAILABLE` (the secrets and the file change at different moments, §2.3), never served.
+         */
+        public readonly array $pendingCredentialHashes = [],
     ) {
     }
 }

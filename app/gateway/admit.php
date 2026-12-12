@@ -14,6 +14,7 @@ declare(strict_types=1);
  * slot file (entrypoint; exit 1 when either fails: the container does not start).
  */
 
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveServiceCredentials;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile;
@@ -55,6 +56,11 @@ try {
     if ($driveTenantRegistry !== null && $driveTenantRegistry->findServedTenant((string)$driveTenantCredentialMatch->tenantId) === null) {
         throw new RuntimeException('tenant not served');
     }
+} catch (DriveTenantUnavailableException) {
+    // the credential's entry waits for its secrets (§2.3): the drive answers 503 TENANT_UNAVAILABLE
+    http_response_code(403);
+    header('X-Drive-Refusal: 503');
+    exit;
 } catch (Throwable) {
     http_response_code(401);
     exit;
