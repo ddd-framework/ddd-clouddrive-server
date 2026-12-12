@@ -40,9 +40,9 @@ docs/api.md › 1.8.
   (`app:drive:tenants:queue-unpause` lifts it); a breaker per tenant in the control store (3 failures in 60 s,
   supervisor kills of a fetch or an ack on the tenant's database count, once per admission or lease; the phase pipe
   and the control event mark the control store's time as the platform's, a kill there counts for nobody; a fetch
-  whose tenant time adds up past the fetch deadline is a stall at its close, and so are 3
-  fetches of a tenant in a row whose admission expired before the attach after the tenant's own time took 90 % of the
-  deadline (repetition alone counts nothing); a control store that cannot confirm a
+  whose tenant time adds up past the fetch deadline is a stall at its close, and so is a fetch
+  whose admission expired before the attach while the tenant's own time was the larger share (once per admission;
+  an expiry the platform's time caused counts for nobody); a control store that cannot confirm a
   tenant's identity costs it nothing, while the enter's statements on the tenant's database are its time, under a 3 s
   statement timeout, and the trust check charges each question to the side it asks; after a failed read of the store one request asks it again, the others answer from the memo) and the prober loop `app:drive:tenants:probe` (only a probe that finds the
   database taking writes clears the backoff).

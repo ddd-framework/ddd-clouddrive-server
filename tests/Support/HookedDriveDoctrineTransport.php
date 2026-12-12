@@ -35,15 +35,12 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
 
     protected float $clockOffsetSeconds = 0.0;
 
-    /** The tenant's share of the fetch deadline its admissions report as measured (null: measured) */
+    /** The tenant's share of its admissions' time, as measured (null: measured) */
     public ?float $measuredTenantShareOverride = null;
 
-    protected function findMeasuredTenantSecondsOfAdmission(DriveTenantAdmission $driveTenantAdmission): float
+    protected function findTenantShareOfAdmission(DriveTenantAdmission $driveTenantAdmission): float
     {
-        if ($this->measuredTenantShareOverride !== null) {
-            return $this->measuredTenantShareOverride * $this->getDriveQueueSettings()->fetchDeadlineSeconds;
-        }
-        return parent::findMeasuredTenantSecondsOfAdmission($driveTenantAdmission);
+        return $this->measuredTenantShareOverride ?? parent::findTenantShareOfAdmission($driveTenantAdmission);
     }
 
     protected function findNowSeconds(): float
