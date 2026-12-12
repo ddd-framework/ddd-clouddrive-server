@@ -27,12 +27,12 @@ class RecordingDriveTenantCommandSubscriber extends DriveTenantCommandSubscriber
     /** A shorter minimum share than the real 60 s */
     public ?int $minimumMaintenanceChildSecondsOverride = null;
 
-    /** The maintenance round's number (the rotation of the tenants' order); 0 keeps the registry's order */
+    /** The maintenance round's number (the rotation of the tenants' order); 0 keeps the registry's order, null counts it */
     public ?int $maintenanceRoundNumberOverride = 0;
 
-    protected function findMaintenanceRoundNumber(int $roundSeconds): int
+    protected function findMaintenanceRoundNumber(): int
     {
-        return $this->maintenanceRoundNumberOverride ?? parent::findMaintenanceRoundNumber($roundSeconds);
+        return $this->maintenanceRoundNumberOverride ?? parent::findMaintenanceRoundNumber();
     }
 
     protected function getMinimumMaintenanceChildSeconds(): int

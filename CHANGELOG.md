@@ -73,7 +73,7 @@ docs/api.md › 1.8.
   bootstrap) and `app:drive:tenants:fingerprint` (an entry's `resourceFingerprints`, a retired credential's
   fingerprint; prints no secret), `--all-tenants --parallel=<n>` (tenant subprocesses at once; `maintain` children
   share a 900 s round in whole waves, at least 60 s each and never more than `--parallel` at once: when they do not
-  fit, the round takes longer with a warning; every tenant runs, in an order rotated per round) and `app:drive:tenants:breaker-reset` (closes a tenant's breaker after the cause
+  fit, the round takes longer with a warning; every tenant runs, in an order rotated by the round number the control store counts) and `app:drive:tenants:breaker-reset` (closes a tenant's breaker after the cause
   is fixed). The prober half-open-probes only open breakers and never opens a closed one; its hint query reads one
   indexed row per queue (`app:drive:schema:apply` adds the partial index `drive_messenger_delivered`).
 - test: the process-state inventory (`tests/Kernel/ProcessStateInventoryTest.php`,
@@ -116,7 +116,7 @@ Moving to multi-tenant mode (docs/operations.md › Tenants):
    `CLOUDDRIVE_SERVER_API_KEYS`, `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS`, `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` from the
    deployment, set `Base.Database.requireActiveScope` and leave `Common.Workers.enabled` off.
 3. `app:drive:control-store:apply` (the tenant tables of the control store, `tenant_queue_deaths`,
-   `tenant_queue_pauses`, `tenant_bookkeeping_failures` and `tenant_admission_ends` included), then
+   `tenant_queue_pauses`, `tenant_bookkeeping_failures`, `tenant_admission_ends` and `maintenance_rounds` included), then
    `app:drive:schema:apply --all-tenants --dryRun` and without `--dryRun`.
 4. Size consumers to Σ reserved + 1 per queue, `webSlots` to `pm.max_children` − 2; one prober
    (`app:drive:tenants:probe`) per deployment beside the maintenance loop (`app:drive:maintain --all-tenants`).

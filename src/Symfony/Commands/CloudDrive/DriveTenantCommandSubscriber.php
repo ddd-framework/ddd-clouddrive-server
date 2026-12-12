@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Symfony\Commands\CloudDrive;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Infrastructure\Services\DDDService;
@@ -200,8 +201,8 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
      * the tenants in whole waves of `--parallel` children, never more at once ({@see findMaintenanceRoundSeconds()}):
      * each child gets the same budget, at least {@see getMinimumMaintenanceChildSeconds()}, and every tenant runs; when
      * the waves do not fit {@see getMaintenanceRoundSeconds()} the round takes longer, with a warning. The tenants start
-     * in an order rotated by the round ({@see findMaintenanceRoundNumber()}), so none is always last. Children past their
-     * budget are stopped together, so the grace is spent once.
+     * in an order rotated by the round's number ({@see findMaintenanceRoundNumber()}), so none is always last. Children past their
+     * budget are stopped each at its own deadline, their graces running side by side.
      */
     protected function runForEveryTenant(OutputInterface $output, int $parallel = 1, string $commandName = ''): int
     {
@@ -234,7 +235,7 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
                 ));
             }
             // rotated by the round: the tenant that started last this round starts earlier in the next
-            $startOffset = $this->findMaintenanceRoundNumber($roundSeconds) % count($tenantsToRun);
+            $startOffset = $this->findMaintenanceRoundNumber() % count($tenantsToRun);
             $tenantsToRun = [...array_slice($tenantsToRun, $startOffset), ...array_slice($tenantsToRun, 0, $startOffset)];
         }
         /** @var Process[] $runningProcesses method-local, by tenant id */
@@ -338,12 +339,20 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
     }
 
     /**
-     * The number of the maintenance round now (the clock divided by the round's length): the start of the tenants'
-     * order rotates by it, so consecutive rounds start with different tenants and none is always last
+     * The number of this maintenance round, counted in the control store
+     * ({@see DriveControlStoreService::advanceMaintenanceRoundNumber()}): the start of the tenants' order moves on by one
+     * tenant per round, so each is first once in every so many rounds and none is always last. A store that cannot
+     * count it: a random start (never the same tenant last for good)
      */
-    protected function findMaintenanceRoundNumber(int $roundSeconds): int
+    protected function findMaintenanceRoundNumber(): int
     {
-        return intdiv(time(), max(1, $roundSeconds));
+        try {
+            /** @var DriveControlStoreService $driveControlStoreService */
+            $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+            return $driveControlStoreService->advanceMaintenanceRoundNumber(self::MAINTAIN_COMMAND_NAME);
+        } catch (\Throwable) {
+            return random_int(0, PHP_INT_MAX);
+        }
     }
 
     /** {@see MIN_MAINTENANCE_CHILD_SECONDS} */

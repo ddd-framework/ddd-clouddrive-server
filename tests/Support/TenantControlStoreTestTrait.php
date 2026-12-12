@@ -62,6 +62,11 @@ trait TenantControlStoreTestTrait
             if (in_array($tableName, ['heartbeats'], true)) {
                 continue;
             }
+            if ($tableName === 'maintenance_rounds') {
+                // per command, not per tenant
+                $driveControlStoreService->getConnection()->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.maintenance_rounds');
+                continue;
+            }
             $driveControlStoreService->getConnection()->executeStatement(
                 'DELETE FROM ' . static::$controlSchemaName . ".{$tableName} WHERE tenant_id = ANY(CAST(? AS text[]))",
                 ['{' . implode(',', $tenantIds) . '}']

@@ -24,6 +24,9 @@ use DDD\Tests\CloudDriveServer\Support\SilentDatabaseDriveTenantContextService;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
+use DDD\Tests\CloudDriveServer\Support\RecordingDriveTenantCommandSubscriber;
+use DDD\Symfony\Commands\CloudDrive\DriveTenantCommandSubscriber;
+use Symfony\Component\Console\Output\BufferedOutput;
 use Doctrine\DBAL\Connection;
 use Symfony\Component\Messenger\Envelope;
 
@@ -244,6 +247,24 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
             $this->assertSame($expectedFailureCount, $this->findBreakerFailureCount('tenant-a'), $admissionSeconds . ' s in the admission, 4 s on the tenant');
             $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_breakers');
         }
+    }
+
+    public function testTheMaintenanceOrderRotatesByTheRoundsTheControlStoreCounts(): void
+    {
+        // review finding: the rotation came from the clock divided by the round's length, so rounds of another length
+        // than planned could start with the same tenant again: the store counts the rounds
+        $driveControlStoreService = $this->getTenantControlStoreService();
+        $firstRoundNumber = $driveControlStoreService->advanceMaintenanceRoundNumber('app:drive:maintain');
+        $this->assertSame($firstRoundNumber + 1, $driveControlStoreService->advanceMaintenanceRoundNumber('app:drive:maintain'), 'one more per round');
+        $firstTenantIds = [];
+        for ($round = 1; $round <= 2; $round++) {
+            $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+            $recordingDriveTenantCommandSubscriber->maintenanceRoundNumberOverride = null;
+            $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput(), 1, DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME);
+            $this->assertCount(2, $recordingDriveTenantCommandSubscriber->startedTenantIds, 'every tenant runs');
+            $firstTenantIds[] = $recordingDriveTenantCommandSubscriber->startedTenantIds[0];
+        }
+        $this->assertNotSame($firstTenantIds[0], $firstTenantIds[1], 'two tenants: consecutive rounds start with the other one');
     }
 
     public function testAnAdmissionExpiredMostlyInThePlatformsTimeIsNoStall(): void

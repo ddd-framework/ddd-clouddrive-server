@@ -144,7 +144,7 @@ class DriveControlStoreService extends Service
     /** The cap of the doubling of a breaker's probe backoff (2^16 × the first probe exceeds any maximum) */
     public const int MAX_PROBE_BACKOFF_EXPONENT = 16;
 
-    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions', 'tenant_queue_deaths', 'tenant_queue_pauses', 'tenant_bookkeeping_failures', 'tenant_admission_ends'];
+    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers', 'tenant_admissions', 'tenant_queue_deaths', 'tenant_queue_pauses', 'tenant_bookkeeping_failures', 'tenant_admission_ends', 'maintenance_rounds'];
 
     /** How long an ended admission stays known for a late kill event ({@see tenant_admission_ends}) */
     public const int ADMISSION_END_RETENTION_SECONDS = 86400;
@@ -1437,6 +1437,22 @@ class DriveControlStoreService extends Service
      * died while it ran.
      * Answers whether a pause was running.
      */
+    /**
+     * Counts one more round of an `--all-tenants` command (`maintenance_rounds`) and answers its number (1 for the first):
+     * the start of the tenants' order rotates by it, one tenant per round, whenever and however long the rounds run
+     *
+     * @throws Throwable the store cannot count it
+     */
+    public function advanceMaintenanceRoundNumber(string $commandName): int
+    {
+        $row = $this->executeControlStatementReturningRow(
+            'INSERT INTO %s.maintenance_rounds (command, round_number) VALUES (?, 1)
+             ON CONFLICT (command) DO UPDATE SET round_number = maintenance_rounds.round_number + 1 RETURNING round_number',
+            [$commandName]
+        );
+        return (int)($row['round_number'] ?? 0);
+    }
+
     public function liftTenantQueuePause(string $queueName, string $tenantId): bool
     {
         return $this->executeControlStatement(
@@ -1802,6 +1818,11 @@ class DriveControlStoreService extends Service
                 failure_count bigint NOT NULL,
                 last_failed_at timestamptz NOT NULL,
                 PRIMARY KEY (tenant_id, operation)
+            )',
+            // multi-tenant (3.0): the rounds of an `--all-tenants` command so far (the start of its tenants' order)
+            'CREATE TABLE IF NOT EXISTS %s.maintenance_rounds (
+                command text PRIMARY KEY,
+                round_number bigint NOT NULL
             )',
             // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
             'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
