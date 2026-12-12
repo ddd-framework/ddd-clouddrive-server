@@ -475,7 +475,7 @@ class DriveSpaceTransfersService extends Service
             $latestBlob = $latestVersion instanceof DriveFileVersion ? $this->getDriveBlobsService()->find((int)$latestVersion->driveBlobId, false) : null;
             return $latestBlob instanceof DriveBlob && $latestBlob->state === DriveBlob::STATE_BLOCKED
                 ? DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_BLOCKED, 'it has no released version: the scan or the type rules blocked it')
-                : DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_RELEASED, 'it has no released version (it waits for its scan, or the scan blocked it)');
+                : DriveNodeSkipReason::create(DriveNodeBulkSkipWithCode::REASON_NOT_RELEASED, 'it has no released version yet (it waits for its scan, or its scan runs again)');
         }
         return null;
     }

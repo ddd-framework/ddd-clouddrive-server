@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- fix(content): E1 (and the rendition and card checks behind it) for a file never released no longer answers "waits
+  for its scan" when its only version was blocked: the 404 names the outcome from the newest version's blob (blocked by
+  the malware scan, refused by the type rules, scan failed and run again, or waiting), never the scanner's words. The
+  C16 card `state` is derived from the blob state, not from the message text: a file refused by the type rules is now
+  `blocked` (was `pending scan`). `DriveContentGrantsService::buildUnreadableBlobReason()`,
+  `findFileCardStateOfUnreadableBlob()`, `CARD_STATE_*`. The transfer skip `NOT_RELEASED` no longer says "or the scan
+  blocked it" (a blocked file is `BLOCKED`).
+
 ## 3.0.0
 
 **Multi-tenant mode.** One deployment can serve several host deployments, each with its own database, bucket and keys,

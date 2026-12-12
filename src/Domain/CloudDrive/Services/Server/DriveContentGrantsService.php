@@ -52,6 +52,15 @@ class DriveContentGrantsService extends Service
 
     public const string PDF_CONTENT_TYPE = 'application/pdf';
 
+    /** The state of a file card whose newest content the scan or the type rules blocked (no content URLs) */
+    public const string CARD_STATE_BLOCKED = 'blocked';
+
+    /** The state of a file card whose content is not released yet: waiting for its scan, or a scan run again (no content URLs) */
+    public const string CARD_STATE_PENDING_SCAN = 'pending scan';
+
+    /** The state of a file card of content a third party wrote */
+    public const string CARD_STATE_WRITTEN_BY_THIRD_PARTY = 'written by a third party';
+
     /** The type a text is served inline as: never its own (a `text/markdown` or `text/csv` some browsers would download or render) */
     public const string TEXT_INLINE_CONTENT_TYPE = 'text/plain; charset=utf-8';
 
@@ -217,11 +226,59 @@ class DriveContentGrantsService extends Service
                 ? 'The file is in the trash: only the staff can download it.'
                 : sprintf('The %s variant of this file is not available.', strtolower($purpose)));
         }
-        $driveFileVersion ??= $driveNode->currentVersionId !== null ? $this->getDriveVersionsService()->find((int)$driveNode->currentVersionId, false) : null;
-        if (!$driveFileVersion instanceof DriveFileVersion || $driveFileVersion->driveNodeId !== $driveNode->id) {
-            throw new NotFoundException('The file has no released version yet (it waits for its scan).');
+        if ($driveFileVersion instanceof DriveFileVersion) {
+            if ((int)$driveFileVersion->driveNodeId !== (int)$driveNode->id) {
+                throw new NotFoundException('The version is no version of this file.');
+            }
+            return $driveFileVersion;
+        }
+        $driveFileVersion = $driveNode->currentVersionId !== null ? $this->getDriveVersionsService()->find((int)$driveNode->currentVersionId, false) : null;
+        if (!$driveFileVersion instanceof DriveFileVersion || (int)$driveFileVersion->driveNodeId !== (int)$driveNode->id) {
+            // never released: the newest version's blob tells why (blocked, refused, scan run again, or waiting)
+            throw new NotFoundException(static::buildUnreadableBlobReason($this->findBlobOfNewestVersion($driveNode)));
         }
         return $driveFileVersion;
+    }
+
+    /**
+     * The blob of a file's newest version (`latestVersionId`): the content a file without a released version is
+     * waiting with, or that the scan refused. Null when the file has no newest version or its blob is gone.
+     */
+    protected function findBlobOfNewestVersion(DriveNode $driveNode): ?DriveBlob
+    {
+        $newestVersion = $driveNode->latestVersionId !== null ? $this->getDriveVersionsService()->find((int)$driveNode->latestVersionId, false) : null;
+        if (!$newestVersion instanceof DriveFileVersion || (int)$newestVersion->driveNodeId !== (int)$driveNode->id) {
+            return null;
+        }
+        $driveBlob = $this->getDriveBlobsService()->find((int)$newestVersion->driveBlobId, false);
+        return $driveBlob instanceof DriveBlob ? $driveBlob : null;
+    }
+
+    /**
+     * Why content of `$driveBlob` is not readable by people, as the 404 message says it (docs/api.md E1 / D4): blocked
+     * by the malware scan, refused by the type rules, a scan that could not run and runs again, content not available,
+     * or waiting for its scan (also for an unknown blob). The outcome only, never the scanner's words.
+     */
+    public static function buildUnreadableBlobReason(?DriveBlob $driveBlob): string
+    {
+        return match ($driveBlob?->state) {
+            DriveBlob::STATE_BLOCKED => $driveBlob->findScanStatus() === DriveBlob::SCAN_STATUS_BLOCKED
+                ? 'The file was refused by the type rules of this space.'
+                : 'The file was blocked by the malware scan.',
+            DriveBlob::STATE_SCAN_FAILED => 'The malware scan could not run yet; the file is scanned again shortly.',
+            DriveBlob::STATE_FAILED => 'The content of the version is not available.',
+            default => 'The version is not released yet (it waits for its scan).',
+        };
+    }
+
+    /**
+     * The file card state of content people cannot read, from its blob's state (never from a message): `blocked` for
+     * a blob the malware scan or the type rules blocked, else `pending scan` (waiting, or a scan run again). Both are
+     * the client's states without content URLs.
+     */
+    public static function findFileCardStateOfUnreadableBlob(?DriveBlob $driveBlob): string
+    {
+        return $driveBlob?->state === DriveBlob::STATE_BLOCKED ? self::CARD_STATE_BLOCKED : self::CARD_STATE_PENDING_SCAN;
     }
 
     /**
@@ -236,14 +293,7 @@ class DriveContentGrantsService extends Service
         $driveBlob = $this->getDriveBlobsService()->find((int)$driveFileVersion->driveBlobId, false);
         if (!$driveBlob instanceof DriveBlob || !$driveBlob->isReadableByPeople()) {
             // docs/api.md E1 / D4: content that is not released answers 404 (the reason stays in the message)
-            throw new NotFoundException(match ($driveBlob?->state) {
-                DriveBlob::STATE_BLOCKED => $driveBlob->findScanStatus() === DriveBlob::SCAN_STATUS_BLOCKED
-                    ? 'The file was refused by the type rules of this space.'
-                    : 'The file was blocked by the malware scan.',
-                DriveBlob::STATE_SCAN_FAILED => 'The malware scan could not run yet; the file is scanned again shortly.',
-                DriveBlob::STATE_FAILED => 'The content of the version is not available.',
-                default => 'The version is not released yet (it waits for its scan).',
-            });
+            throw new NotFoundException(static::buildUnreadableBlobReason($driveBlob instanceof DriveBlob ? $driveBlob : null));
         }
         // a blob stored without a telling type (older writes kept only the writer's claim) gets it from its bytes once
         // and keeps it: a PDF an agent wrote opens inline like an uploaded one
@@ -403,7 +453,7 @@ class DriveContentGrantsService extends Service
             $driveFileCard->modifiedAt = $driveNode->getLastEditTime();
             $driveFileCard->versionNumber = $driveNode->versionNumber;
             $driveFileCard->childCount = $driveNode->isFolder() ? (int)$driveNode->childCount : null;
-            $driveFileCard->state = $driveNode->isContentUntrusted ? 'written by a third party' : null;
+            $driveFileCard->state = $driveNode->isContentUntrusted ? self::CARD_STATE_WRITTEN_BY_THIRD_PARTY : null;
             if ($driveNode->isFile()) {
                 try {
                     // the checks of a grant without its URLs: the client mints the host URLs (docs/api.md C16)
@@ -417,13 +467,25 @@ class DriveContentGrantsService extends Service
                     // the inline grant of an SVG is its sanitised copy, or an attachment when none could be made
                     $driveFileCard->hasSanitizedImage = $inlineGrant->isInline
                         && UntrustedContentHeaders::normalizeContentType($inlineGrant->contentType) === self::SVG_CONTENT_TYPE;
-                } catch (ForbiddenException|NotFoundException $grantRefusal) {
-                    $driveFileCard->state = str_contains($grantRefusal->getMessage(), 'blocked') ? 'blocked' : 'pending scan';
+                } catch (ForbiddenException|NotFoundException) {
+                    // the state comes from the blob a reader would get (the current version's, else the newest one's)
+                    $driveFileCard->state = static::findFileCardStateOfUnreadableBlob($this->findBlobOfReadOrNewestVersion($driveNode));
                 }
             }
             $driveFileCards->add($driveFileCard);
         }
         return $driveFileCards;
+    }
+
+    /** The blob of the file's current version, else of its newest version (a file never released); null when none */
+    protected function findBlobOfReadOrNewestVersion(DriveNode $driveNode): ?DriveBlob
+    {
+        if ($driveNode->currentVersionId === null) {
+            return $this->findBlobOfNewestVersion($driveNode);
+        }
+        $currentVersion = $this->getDriveVersionsService()->find((int)$driveNode->currentVersionId, false);
+        $driveBlob = $currentVersion instanceof DriveFileVersion ? $this->getDriveBlobsService()->find((int)$currentVersion->driveBlobId, false) : null;
+        return $driveBlob instanceof DriveBlob ? $driveBlob : null;
     }
 
     /** The account an agent acts for (recorded with the access) */

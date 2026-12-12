@@ -308,7 +308,7 @@ exist.
 
 | # | Route | Mode | Request → Response | Op | Errors, notes |
 |---|---|---|---|---|---|
-| E1 | `GET /nodes/{driveNodeId}/content` | U/S, R | `DriveContentGetRequestDto` → `DriveContentGrantResponseDto` | – | 404 not released / no rendition; 404 a `versionId` in the trash on its own (also E2, E3); 400 purpose; `grant.url` empty (the client mints the host URL) |
+| E1 | `GET /nodes/{driveNodeId}/content` | U/S, R | `DriveContentGetRequestDto` → `DriveContentGrantResponseDto` | – | 404 not released / no rendition (the message names the outcome of the version read, for a file never released of its newest version: blocked by the malware scan, refused by the type rules, a scan that could not run and runs again, content not available, or waiting for its scan; never the scanner's words); 404 a `versionId` in the trash on its own (also E2, E3); 400 purpose; `grant.url` empty (the client mints the host URL) |
 | E2 | `GET /nodes/{driveNodeId}/rendition` | U/S, R | `DriveRenditionGetRequestDto` → `DriveRenditionResponseDto` | – | 400 not an Office file; `grant.url` empty |
 | E3 | `POST /deliveries` | U/S, R | `DriveContentDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: same checks as E1 under the current context; answers the internal path `/drive-content/deliveries?token=…` (60 s, bound to the calling host), which the host streams or hands to its nginx (1.7); 403 / 404 as E1 |
 | E4 | `GET`/`HEAD /drive-content/deliveries?token=` | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only) |
@@ -470,7 +470,7 @@ persisted entity and set and binds its database repository there). What the serv
 | `DriveSpaceListItem` | `canEmptyTrash`: the caller may empty the space's trash and purge trashed entries (4.12); `canManage` implies it |
 | `DriveTrashEntry` (C20) | `origin` / `currentVersionOrigin` of a trashed file (4.11) |
 | `DriveNodeListItem`, `DriveChangeEventListItem`, `DriveFileVersionListItem`, `DriveFileCopyOrigin`, `DriveNodeListQuery` | principal keys (`…PrincipalKey`); every `…Name` beside them is null in the service's answer and filled by the client |
-| `DriveServerFileCard` (C16) | the client's `DriveFileCard` plus `parentNodeId` (the folder the item sits in) and `aiImageKind` (the node's AI mark, 4.10) |
+| `DriveServerFileCard` (C16) | the client's `DriveFileCard` plus `parentNodeId` (the folder the item sits in) and `aiImageKind` (the node's AI mark, 4.10); `state` of a file people cannot read comes from the blob state of its current, else newest version: `blocked` (malware scan or type rules), `pending scan` (waiting, or a scan run again); else `written by a third party` or null |
 | `DriveContentGrant`, `DriveFileCard`, `DriveNodeListItem.thumbnailUrl` | `url` / `…Url` empty in the service's answer; the client mints host URLs |
 | `DriveUploadReservation` | `uploadUrl`, `partUploadUrlPrefix`, `uploadUrlExpiresAt` (no presigned store request) |
 | `DriveSpaceTransferResult` | `driveTransferId`, `state` (`QUEUED`, `PREPARED`, `FINALIZED`, `FAILED`); `isQueued` (= `state QUEUED`) |
