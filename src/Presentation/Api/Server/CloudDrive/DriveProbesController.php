@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Presentation\Base\Controller\HttpController;
 use DDD\Presentation\Base\Router\Routes\Get;
 use Symfony\Component\HttpFoundation\JsonResponse;
@@ -13,7 +14,7 @@ use Throwable;
 
 /**
  * L3: probes without a credential, outside `/api/drive`: `/healthz` = the process answers,
- * `/readyz` = the database is reachable. JSON with its status only.
+ * `/readyz` = the database is reachable (multi-tenant: the process may serve tenants, no database is asked). JSON with its status only.
  */
 class DriveProbesController extends HttpController
 {
@@ -28,6 +29,13 @@ class DriveProbesController extends HttpController
     #[Get('/readyz')]
     public function getReadiness(): Response
     {
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if ($driveTenantContextService->isMultiTenantMode()) {
+            // multi-tenant: no tenant's database and never the DEFAULT one; ready = the process may serve tenants
+            // (configuration complete, tenant file loaded, at least one tenant served)
+            return static::buildProbeResponse($driveTenantContextService->findMultiTenantConfigurationError() === null
+                && $driveTenantContextService->getRegistry()->tenants->getElements() !== [] ? Response::HTTP_OK : Response::HTTP_SERVICE_UNAVAILABLE);
+        }
         try {
             EntityManagerFactory::getInstance()->getConnection()->fetchOne('SELECT 1');
             return static::buildProbeResponse(Response::HTTP_OK);

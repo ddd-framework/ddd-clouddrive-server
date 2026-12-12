@@ -43,6 +43,9 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     public const int EXIT_REFUSED = 64;
 
+    /** Command prefixes that may reach a database; refused in a multi-tenant process whose configuration is incomplete */
+    public const array DATABASE_COMMAND_PREFIXES = ['app:', 'messenger:', 'doctrine:', 'dbal:'];
+
     public static function getSubscribedEvents(): array
     {
         return [
@@ -60,6 +63,14 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
         $isMultiTenantMode = $driveTenantContextService->isMultiTenantMode();
         if ($command === null) {
             return;
+        }
+        if ($isMultiTenantMode && $this->isDatabaseCommand($commandName)) {
+            $configurationError = $driveTenantContextService->findMultiTenantConfigurationError();
+            if ($configurationError !== null) {
+                // without requireActiveScope a command would reach the DEFAULT database (I6): nothing runs
+                $this->refuse($consoleCommandEvent, sprintf('%s is refused: this process cannot serve tenants (%s).', $commandName, $configurationError));
+                return;
+            }
         }
         if ($isMultiTenantMode && str_starts_with($commandName, 'messenger:') && !in_array($commandName, self::ALLOWED_MESSENGER_COMMANDS, true)) {
             $this->refuse($consoleCommandEvent, sprintf('%s is not available in multi-tenant mode (the app:drive:queue:* commands take --tenant).', $commandName));
@@ -97,6 +108,16 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             return;
         }
         $driveTenantContextService->enterTenant($driveTenant);
+    }
+
+    public function isDatabaseCommand(string $commandName): bool
+    {
+        foreach (self::DATABASE_COMMAND_PREFIXES as $databaseCommandPrefix) {
+            if (str_starts_with($commandName, $databaseCommandPrefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function onConsoleTerminate(ConsoleTerminateEvent $consoleTerminateEvent): void

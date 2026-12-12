@@ -124,7 +124,8 @@ class DriveTenantContextService extends Service
      */
     public function findMultiTenantConfigurationError(): ?string
     {
-        $registryGeneration = $this->getRegistry()->generation;
+        // the registry generation and the scope requirement (a setting tests change at runtime)
+        $registryGeneration = $this->getRegistry()->generation . '|' . (EntityManagerFactory::isActiveScopeRequired() ? '1' : '0');
         if ($this->multiTenantConfigurationError !== null && $this->multiTenantConfigurationCheckedGeneration === $registryGeneration) {
             return $this->multiTenantConfigurationError === '' ? null : $this->multiTenantConfigurationError;
         }
