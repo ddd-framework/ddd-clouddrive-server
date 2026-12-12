@@ -22,6 +22,12 @@ class ServerTestEnvironment
 
     public const string DEFAULT_POSTGRES_PORT = '5436';
 
+    /**
+     * The port of the database server itself, past any pooler (the direct host of named locks, index builds, schema
+     * applies): through PgBouncer (`DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT=5437`) it stays the server's
+     */
+    public const string POSTGRES_DIRECT_PORT_VARIABLE = 'DDD_CLOUDDRIVE_SERVER_TEST_PG_DIRECT_PORT';
+
     /** The stage of the suites (APP_STAGE): the reference kernel's `app/config/app/@stages/test` */
     public const string STAGE = 'test';
 
@@ -66,7 +72,7 @@ class ServerTestEnvironment
             'PLATFORM_DB_DEFAULT_PASSWORD' => 'ddd-clouddrive-server-test',
             'PLATFORM_DB_DEFAULT_SERVER_VERSION' => '18.0',
             'PLATFORM_DB_DEFAULT_DIRECT_HOST' => '127.0.0.1',
-            'PLATFORM_DB_DEFAULT_DIRECT_PORT' => static::getPostgresPort(),
+            'PLATFORM_DB_DEFAULT_DIRECT_PORT' => static::getPostgresDirectPort(),
             'CLOUDDRIVE_SERVER_API_KEYS' => self::HOST_ID . ':NORMAL:' . hash('sha256', self::NORMAL_CREDENTIAL)
                 . ',' . self::HOST_ID . ':READ_ONLY:' . hash('sha256', self::READ_ONLY_CREDENTIAL)
                 . ',' . self::OTHER_HOST_ID . ':NORMAL:' . hash('sha256', self::OTHER_HOST_CREDENTIAL),
@@ -104,5 +110,11 @@ class ServerTestEnvironment
     protected static function getPostgresPort(): string
     {
         return (string)(getenv(self::POSTGRES_PORT_VARIABLE) ?: self::DEFAULT_POSTGRES_PORT);
+    }
+
+    /** {@see POSTGRES_DIRECT_PORT_VARIABLE} */
+    public static function getPostgresDirectPort(): string
+    {
+        return (string)(getenv(self::POSTGRES_DIRECT_PORT_VARIABLE) ?: self::DEFAULT_POSTGRES_PORT);
     }
 }

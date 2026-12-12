@@ -126,6 +126,9 @@ trait TenantControlStoreTestTrait
             'database' => static::getTenantDatabaseName($tenantId),
             'user' => static::getTenantRoleName($tenantId),
             'password' => 'drive-mt-' . $tenantId . '-test',
+            // the direct host is the server itself, also when the suite runs through the pooler
+            'directHost' => $host,
+            'directPort' => ServerTestEnvironment::getPostgresDirectPort(),
         ];
     }
 
