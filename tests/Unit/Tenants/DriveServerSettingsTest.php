@@ -28,6 +28,15 @@ class DriveServerSettingsTest extends TestCase
         $this->tenantFileFixture->uninstall();
     }
 
+    /**
+     * Reads that never take a tenant value (platform decisions a tenant must not change): the control store's
+     * separate-server assertion, the queue settings (consumers and fairness are the platform's)
+     */
+    public const array PLATFORM_ONLY_SETTING_READS = [
+        'Domain/CloudDrive/Services/Server/DriveControlStoreService.php self::SEPARATE_SERVER_ASSERTION_SETTING',
+        'Domain/CloudDrive/Entities/Server/Queue/DriveQueueSettings.php self::SETTINGS_PATH',
+    ];
+
     public function testNoSettingIsReadAroundTheReader(): void
     {
         $sourceDirectory = dirname(__DIR__, 3) . '/src';
@@ -37,9 +46,17 @@ class DriveServerSettingsTest extends TestCase
             if ($fileInfo->getExtension() !== 'php' || str_ends_with($fileInfo->getPathname(), '/Tenants/DriveServerSettings.php')) {
                 continue;
             }
+            $relativePath = substr($fileInfo->getPathname(), strlen($sourceDirectory) + 1);
             foreach (file($fileInfo->getPathname()) as $lineIndex => $line) {
-                if (preg_match('/Config::get(Setting)?\(\s*[\'"]CloudDrive\.Server/', $line) === 1) {
-                    $offendingLines[] = substr($fileInfo->getPathname(), strlen($sourceDirectory) + 1) . ':' . ($lineIndex + 1);
+                if (preg_match('/Config::get(Setting)?\(\s*([^)]*)\)/', $line, $matches) !== 1) {
+                    continue;
+                }
+                $argument = trim($matches[2]);
+                // a literal path outside the drive settings is fine; any other read (a drive path, a constant, a
+                // variable) goes through the reader unless it is a platform-only setting named here
+                $isOtherLiteralPath = preg_match('/^[\'"]/', $argument) === 1 && preg_match('/^[\'"]CloudDrive\.Server/', $argument) !== 1;
+                if (!$isOtherLiteralPath && !in_array($relativePath . ' ' . $argument, self::PLATFORM_ONLY_SETTING_READS, true)) {
+                    $offendingLines[] = $relativePath . ':' . ($lineIndex + 1);
                 }
             }
         }
