@@ -121,6 +121,9 @@ class DriveDoctrineTransport extends DoctrineTransport
         $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
         $driveQueueSettings = $this->getDriveQueueSettings();
         $driveQueueConsumerService = $this->getDriveQueueConsumerService();
+        if (!$this->reconcileConsumerBeforeAdmission($driveQueueConsumerService)) {
+            return [];
+        }
         $askedTenantIds = [];
         foreach ($driveTenantRegistry->tenants->getIds() as $ignored) {
             // one tenant per admission, admitted atomically for every consumer of the queue (shares, breakers,
@@ -178,6 +181,30 @@ class DriveDoctrineTransport extends DoctrineTransport
             $driveTenantContextService->leaveTenant();
         }
         return [];
+    }
+
+    /**
+     * Multi-tenant: before any tenant is chosen, this consumer's own leftovers are settled — the supervisor's pending
+     * control events, the deaths of its predecessor's live leases and a lease an attach may have written before its
+     * commit answer was lost. Those leases count against their tenants' shares: settled only after an admission, a
+     * dead predecessor's lease would keep its tenant's burst full and the admission that leads to the cleanup would
+     * never come. False when the store cannot do it: nothing is fetched (fail closed, logged).
+     */
+    protected function reconcileConsumerBeforeAdmission(DriveQueueConsumerService $driveQueueConsumerService): bool
+    {
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        try {
+            if (!$driveControlStoreService->isAvailable()) {
+                return false;
+            }
+            $driveQueueConsumerService->recordPredecessorDeathsOnce($driveControlStoreService);
+            $driveQueueConsumerService->closePossiblyWrittenLeases($driveControlStoreService);
+            return true;
+        } catch (Throwable $throwable) {
+            $driveControlStoreService->markUnavailableAfterFailure($throwable);
+            $this->logControlFailure('settling this consumer\'s leftovers before choosing a tenant (pending control events, predecessor deaths, a possibly written lease)', $throwable);
+            return false;
+        }
     }
 
     /** Closes an admission; a close that fails is logged (the admission then expires and reads as a stall) */

@@ -10,6 +10,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
@@ -105,6 +106,42 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertSame('tenant-a', $this->controlConnection->fetchOne('SELECT tenant_id FROM ' . static::$controlSchemaName . '.kills WHERE lease_id = ?', [$driveTenantAdmission->admissionId]), 'the kill is the tenant\'s, not default');
         $this->assertTrue((new DriveTenantBreakerService())->findState('tenant-a')->isOpen);
         $this->assertNull($this->admit('consumer-2'), 'no consumer waits on it again');
+    }
+
+    public function testAPredecessorsLeasesAreSettledBeforeATenantIsChosen(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        $consumerId = 'consumer-restarted';
+        // the dead predecessor (same consumer id under the same supervisor) held tenant-a's whole burst of two
+        foreach ([1, 2] as $leaseNumber) {
+            $this->controlConnection->executeStatement(
+                'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
+                ['00000000-0000-4000-8000-00000000010' . $leaseNumber, $consumerId, 'tenant-a', 'drive_ingest', (string)$leaseNumber, '00000000-0000-4000-8000-00000000020' . $leaseNumber, '00000000-0000-4000-8000-00000000030' . $leaseNumber]
+            );
+        }
+        $this->assertNull($this->admit('consumer-other'), 'precondition: the predecessor\'s leases fill tenant-a\'s burst');
+        $driveQueueConsumerService = DDDService::instance()->getService(DriveQueueConsumerService::class);
+        $arePredecessorDeathsRecorded = new \ReflectionProperty($driveQueueConsumerService, 'arePredecessorDeathsRecorded');
+        $wereRecorded = $arePredecessorDeathsRecorded->getValue($driveQueueConsumerService);
+        $arePredecessorDeathsRecorded->setValue($driveQueueConsumerService, false);
+        putenv(DriveQueueConsumerService::CONSUMER_ID_ENV . '=' . $consumerId);
+        try {
+            $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_ingest', [], new DriveQueueSerializer());
+            [...$driveDoctrineTransport->get()];
+        } finally {
+            putenv(DriveQueueConsumerService::CONSUMER_ID_ENV);
+            $arePredecessorDeathsRecorded->setValue($driveQueueConsumerService, $wereRecorded);
+        }
+        $this->assertSame(0, (int)$this->controlConnection->fetchOne(
+            'SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.leases WHERE consumer_id = ? AND closed_at IS NULL',
+            [$consumerId]
+        ), 'the restarted consumer settles its predecessor\'s leases although they keep the tenant from being admitted');
+        $this->assertSame(2, (int)$this->controlConnection->fetchOne(
+            'SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.deaths WHERE tenant_id = ? AND queue = ?',
+            ['tenant-a', 'drive_ingest']
+        ), 'each is a death of its job');
+        $this->assertSame(0, $this->getTenantControlStoreService()->findTenantQueueStates('drive_ingest')->findStateOfTenant('tenant-a')->runningCount, 'the burst is free again');
     }
 
     protected function admit(string $consumerId): ?DriveTenantAdmission
