@@ -1316,6 +1316,19 @@ class DriveControlStoreService extends Service
     }
 
     /**
+     * Lifts a tenant's quarantine on a queue now (`app:drive:tenants:queue-unpause`, an operator's decision after a
+     * fix): its pause ends, its start stays, so the deaths that caused it still never count towards the next one.
+     * Answers whether a pause was running.
+     */
+    public function liftTenantQueuePause(string $queueName, string $tenantId): bool
+    {
+        return $this->executeControlStatement(
+            'UPDATE %s.tenant_queue_pauses SET paused_until = pg_catalog.now() WHERE queue = ? AND tenant_id = ? AND paused_until > pg_catalog.now()',
+            [$queueName, $tenantId]
+        ) > 0;
+    }
+
+    /**
      * Logs a quarantine (WARNING, section MESSENGER, context `tenant`, `queue`, `pausedUntil`): the tenant's jobs on the
      * queue died {@see QUEUE_QUARANTINE_DEATHS} times within the queue's window; the platform's text only
      */

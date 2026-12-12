@@ -85,4 +85,22 @@ class TenantCommandsTest extends MultiTenantApiTestCase
         $this->assertSame([false, 0, null, 0], [(bool)$breakerRow['is_open'], (int)$breakerRow['failure_count'], $breakerRow['probe_due_at'], (int)$breakerRow['open_count']]);
         $this->assertSame(1, $this->runConsole(['app:drive:tenants:breaker-reset', '../x'])->getExitCode());
     }
+
+    public function testTheQueueUnpauseLiftsAQuarantine(): void
+    {
+        [$tenantId] = $this->getTenantIds();
+        $controlConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
+        $controlConnection->executeStatement(
+            'INSERT INTO ' . static::$controlSchemaName . '.tenant_queue_pauses (queue, tenant_id, paused_at, paused_until) VALUES (?, ?, pg_catalog.now(), pg_catalog.now() + interval \'30 minutes\')
+             ON CONFLICT (queue, tenant_id) DO UPDATE SET paused_at = EXCLUDED.paused_at, paused_until = EXCLUDED.paused_until',
+            ['drive_ingest', $tenantId]
+        );
+        $unpause = $this->runConsole(['app:drive:tenants:queue-unpause', $tenantId, 'drive_ingest']);
+        $this->assertSame(0, $unpause->getExitCode(), $unpause->getOutput() . $unpause->getErrorOutput());
+        $this->assertStringContainsString('is lifted', $unpause->getOutput());
+        $this->assertSame(0, (int)$controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ? AND paused_until > pg_catalog.now()', [$tenantId]), 'no running pause');
+        $this->assertSame(1, (int)$controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ?', [$tenantId]), 'its start stays (the deaths before it never count again)');
+        $controlConnection->close();
+        $this->assertSame(1, $this->runConsole(['app:drive:tenants:queue-unpause', $tenantId, 'no_such_queue'])->getExitCode());
+    }
 }

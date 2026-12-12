@@ -36,7 +36,8 @@ docs/api.md › 1.8.
 - feat(tenants): job queue across tenant databases: each tenant's jobs in its own `messenger_messages` table, signed
   with its own key; shared consumers admitted per tenant atomically by the control store (`tenant_admissions`;
   reserved shares first, then least recently served within burst; live consumers by heartbeat); quarantine of a
-  tenant on a queue after 3 job deaths in 30 minutes; a breaker per tenant in the control store (3 failures in 60 s,
+  tenant on a queue after 3 job deaths within 3 × (handle deadline + 120 s) + 10 min, paused for 30 minutes
+  (`app:drive:tenants:queue-unpause` lifts it); a breaker per tenant in the control store (3 failures in 60 s,
   supervisor kills of a fetch or an ack on the tenant's database count, once per admission or lease; the phase pipe
   and the control event mark the control store's time as the platform's, a kill there counts for nobody) and the prober loop
   `app:drive:tenants:probe`.
@@ -88,7 +89,9 @@ docs/api.md › 1.8.
 
 Single-tenant deployments: none beyond the routing line for a kernel of your own (BREAKING above). The schema apply
 and control store apply of every release stay as they are; this release's `app:drive:schema:apply` adds the partial
-index `drive_messenger_delivered` on the job table (the hint query works without it, slower).
+index `drive_messenger_delivered` on the job table, built CONCURRENTLY (sends and fetches go on; an older open
+transaction makes it wait at most 10 s, then the apply warns and the next apply builds it; the hint query works
+without it, slower).
 
 Moving to multi-tenant mode (docs/operations.md › Tenants):
 

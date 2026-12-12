@@ -1143,9 +1143,9 @@ two tenants reaching one database, or a direct host that reaches another one or 
    reservations against the consumers.
 5. `app:drive:schema:apply --tenant=<id> --dryRun`, then without `--dryRun` (the tenant's own role on its direct host:
    tables and the tenant's job table `messenger_messages`).
-6. Only now hand the host its credential. Never let an entry be called before its schema exists: from the reload of
-   step 4 on the entry is served, and every request or job of it fails (and counts for its breaker) until step 5 ran.
-   Hand the host its credential and the drive URL. The host's client needs no change: its tokens carry the tenant
+6. Only now hand the host its credential and the drive URL. Never let an entry be called before its schema exists:
+   from the reload of step 4 on the entry is served, and every request or job of it fails (and counts for its breaker)
+   until step 5 ran. The host's client needs no change: its tokens carry the tenant
    (`tn`, docs/api.md › 1.5).
 
 Removing a tenant: set `enabled: false` (requests 401, no polling), later remove the entry and add the id to
@@ -1209,7 +1209,9 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   the supervisor's deadline, together past it), counted once per admission.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
   10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); the
-  deaths that caused a pause do not count towards the next. Other tenants are not affected.
+  deaths that caused a pause do not count towards the next. Other tenants are not affected. An operator who fixed the
+  cause lifts it at once: `app:drive:tenants:queue-unpause <tenantId> <queue>` (platform command; the deaths that
+  caused it still never count again).
 - **Work hints:** a sender raises its tenant's hint after its commit; the prober raises the hints of every waiting or
   redelivered job, so a lost hint costs at most one prober round.
 
@@ -1258,7 +1260,7 @@ past the round's end, so the whole round stays within 900 s however many tenants
 after it is left to the next round); for the others `tenants.allTenantsChildTimeoutSeconds`, which also caps the
 `maintain` share. A stopped or skipped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
 `app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
-`app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`.
+`app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`, `app:drive:tenants:queue-unpause`.
 
 ### Rollout
 
