@@ -84,9 +84,10 @@ class DriveConverterIsolationService extends Service
     public const int SANDBOX_PROBE_TIMEOUT_SECONDS = 20;
 
     /**
-     * The probe job under a seccomp program: SysV shared memory (`ipcmk`, util-linux) and memfd_create (`perl`'s
-     * syscall, the numbers of x86_64 and aarch64) must answer "Operation not permitted". Anything else (allowed, a
-     * missing tool, another error, an architecture without a number here) fails the probe: no sandbox.
+     * The probe job under a seccomp program: SysV shared memory (`ipcmk`, util-linux), memfd_create (`perl`'s
+     * syscall, the numbers of x86_64 and aarch64) and a new user namespace (`unshare --user`, util-linux) must answer
+     * "Operation not permitted". Anything else (allowed, a missing tool, another error, an architecture without a
+     * number here) fails the probe: no sandbox.
      */
     public const string SANDBOX_PROBE_SECCOMP_SCRIPT = <<<'SCRIPT'
         shared_memory=$(ipcmk -M 4096 2>&1)
@@ -99,6 +100,11 @@ class DriveConverterIsolationService extends Service
             echo "clouddrive-sandbox: the seccomp program does not refuse memfd_create: $memfd" >&2
             exit 1
         fi
+        user_namespace=$(unshare --user true 2>&1)
+        case "$user_namespace" in
+            *"Operation not permitted"*) ;;
+            *) echo "clouddrive-sandbox: the seccomp program does not refuse new user namespaces: $user_namespace" >&2; exit 1 ;;
+        esac
         SCRIPT;
 
     /** Waits between two reads of a sandboxed converter's output */

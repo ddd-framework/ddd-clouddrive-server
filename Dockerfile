@@ -19,7 +19,8 @@ RUN gcc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong -
         -o /clouddrive-converter-run /src/clouddrive-converter-run.c
 
 # The seccomp program of the converter sandbox (docker/sandbox-seccomp, docs/operations.md › Converter isolation ›
-# Sandbox): built and written on the architecture of the image (amd64, arm64), refuses SysV IPC and memfd_create
+# Sandbox): built and written on the architecture of the image (amd64, arm64), refuses SysV IPC, memfd_create and new user
+# namespaces (unshare/clone with CLONE_NEWUSER: EPERM, clone3: ENOSYS)
 FROM debian:bookworm-slim AS sandbox-seccomp
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev libseccomp-dev \
@@ -28,6 +29,11 @@ COPY docker/sandbox-seccomp/clouddrive-sandbox-seccomp.c /src/clouddrive-sandbox
 RUN gcc -O2 -Wall -Wextra -Werror -o /clouddrive-sandbox-seccomp /src/clouddrive-sandbox-seccomp.c -lseccomp \
     && /clouddrive-sandbox-seccomp /converter-sandbox.bpf \
     && test -s /converter-sandbox.bpf
+
+# The program alone (tests/Sandbox/run-mutations.sh builds a mutated one):
+#   docker build --target sandbox-seccomp-program --output type=local,dest=<directory> .
+FROM scratch AS sandbox-seccomp-program
+COPY --from=sandbox-seccomp /converter-sandbox.bpf /converter-sandbox.bpf
 
 FROM php:8.3-fpm-bookworm AS base
 

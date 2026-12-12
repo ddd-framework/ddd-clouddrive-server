@@ -15,10 +15,14 @@
 # and Writer's link update. With all of them relaxed, the image's LibreOffice (--convert-to) still neither ran the
 # fixture's load macro nor updated its linked section, so a mutation of one switch shows nothing; tests/Sandbox keeps
 # the behaviour (the load macro and linked sections stay inert) against a LibreOffice update. The spreadsheet's
-# recalculation switch does change the output and is mutated (S13).
+# recalculation switch does change the output and is mutated (S13). The clone3 rule is mutated to EPERM, not removed: the
+# container profile of the suite (Docker's default plus bubblewrap's calls) answers clone3 with ENOSYS itself, so a
+# missing rule shows nothing there; under gVisor or another runtime the program's rule is what answers.
 #
 # "sandbox" runs tests/Sandbox/run-in-image.sh in the copy (the image's base stage; see that script for what the
-# container needs); "unit" runs the named unit tests on this host. `composer install` before (the copy takes vendor/).
+# container needs); "seccomp" builds the seccomp program from the copy's source (Dockerfile stage
+# sandbox-seccomp-program) and runs that suite with it mounted over the image's; "unit" runs the named unit tests on
+# this host. `composer install` before (the copy takes vendor/).
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 checkout="$PWD"
@@ -42,6 +46,7 @@ settings=src/Domain/CloudDrive/Entities/Server/Renditions/DriveOfficeRenditionSe
 merges=src/Domain/CloudDrive/Services/Server/DriveTextMergeService.php
 tenants=src/Domain/CloudDrive/Services/Server/DriveTenantContextService.php
 coreProcess=vendor/mgamadeus/ddd/src/Infrastructure/Untrusted/IsolatedProcess.php
+seccompSource=docker/sandbox-seccomp/clouddrive-sandbox-seccomp.c
 sandboxUnitTests='DriveConverterSandboxSettingsTest|DriveTenantLimitsTest|DriveConverterScratchReservationTest|DriveConverterIsolationTest'
 
 # id | guarantee | file | text | replacement | suite ("sandbox" or "unit"); a text holds no "|" (the separator)
@@ -92,6 +97,10 @@ mutations=(
     "U16|a directory removed while it is measured is no error|$tenants|            if (\$entryStat === false) {
                 continue;|            if (\$entryStat === false) {
                 throw new \\RuntimeException('gone');|unit"
+    "B1|the program refuses SysV shared memory|$seccompSource|    \"shmget\", \"shmat\", |    \"shmat\", |seccomp"
+    "B2|the program refuses a new user namespace through unshare|$seccompSource|SCMP_SYS(unshare), 1, SCMP_A0(SCMP_CMP_MASKED_EQ, CLONE_NEWUSER, CLONE_NEWUSER))|SCMP_SYS(unshare), 1, SCMP_A0(SCMP_CMP_MASKED_EQ, CLONE_NEWUSER, 1))|seccomp"
+    "B3|the program refuses a new user namespace through clone|$seccompSource|SCMP_SYS(clone), 1, SCMP_A0(SCMP_CMP_MASKED_EQ, CLONE_NEWUSER, CLONE_NEWUSER))|SCMP_SYS(clone), 1, SCMP_A0(SCMP_CMP_MASKED_EQ, CLONE_NEWUSER, 1))|seccomp"
+    "B4|the program answers clone3 with ENOSYS (the C library's fallback)|$seccompSource|SCMP_ACT_ERRNO(ENOSYS), clone3Number|SCMP_ACT_ERRNO(EPERM), clone3Number|seccomp"
     "U17|a failing reservation is no merge, not an exception|$merges|        } catch (Throwable \$throwable) {|        } catch (\\LogicException \$throwable) {|unit"
     "U18|no writable bind beside the allowed ones|$isolation|            if (!in_array(\$writableBindPath, \$allowedWritableBindPaths, true) && |            if (false && !in_array(\$writableBindPath, \$allowedWritableBindPaths, true) && |unit"
 )
@@ -101,6 +110,11 @@ runSuite() {
     local logName="$1" suite="$2"
     if [[ "$suite" == sandbox ]]; then
         (cd "$copy" && DDD_CLOUDDRIVE_SERVER_SANDBOX_BUILD=0 tests/Sandbox/run-in-image.sh > "$copy/$logName.log" 2>&1)
+    elif [[ "$suite" == seccomp ]]; then
+        rm -rf "$copy/seccomp-program"
+        (cd "$copy" && docker build --quiet --target sandbox-seccomp-program --output "type=local,dest=$copy/seccomp-program" . > "$copy/$logName.log" 2>&1 \
+            && DDD_CLOUDDRIVE_SERVER_SANDBOX_BUILD=0 DDD_CLOUDDRIVE_SERVER_SANDBOX_SECCOMP_PROGRAM="$copy/seccomp-program/converter-sandbox.bpf" \
+                tests/Sandbox/run-in-image.sh >> "$copy/$logName.log" 2>&1)
     else
         (cd "$copy" && php vendor/bin/phpunit --testsuite unit --filter "$sandboxUnitTests" --do-not-cache-result > "$copy/$logName.log" 2>&1)
     fi
@@ -108,7 +122,7 @@ runSuite() {
 
 # the PHPUnit runs a suite makes (run-in-image.sh: two "renditions off" runs and the sandbox suite)
 expectedSummaryCount() {
-    [[ "$1" == sandbox ]] && echo 3 || echo 1
+    [[ "$1" == sandbox || "$1" == seccomp ]] && echo 3 || echo 1
 }
 
 # CAUGHT (assertion) / CAUGHT (error) / SURVIVED / EXECUTION ERROR from a suite's exit code and log

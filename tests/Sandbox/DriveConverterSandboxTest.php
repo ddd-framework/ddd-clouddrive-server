@@ -187,6 +187,26 @@ class DriveConverterSandboxTest extends TestCase
         $this->assertStringEndsWith("0\n", $output, 'no SysV object exists');
     }
 
+    /**
+     * No job gets a user namespace of its own (and with it capabilities there): unshare and clone with CLONE_NEWUSER
+     * answer EPERM, clone3 ENOSYS (the C library then uses clone); forks and threads keep working
+     */
+    public function testAJobCannotCreateAUserNamespace(): void
+    {
+        $this->enterTenant('tenant-a');
+        $jobWorkingDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('office-render');
+        $driveConverterRun = $this->runInSandbox($jobWorkingDirectory, 'sh', ['-c', <<<'SH'
+            unshare --user true 2>&1 || true
+            perl -MPOSIX -e 'my %numbers = (x86_64 => [56, 435], aarch64 => [220, 435]); my ($clone, $clone3) = @{$numbers{(POSIX::uname())[4]}}; my $child = syscall($clone, 0x10000000 | 17, 0, 0, 0, 0); if ($child == 0) { POSIX::_exit(0); } print "clone NEWUSER: ", ($child < 0 ? "refused: $!" : "allowed"), "\n"; waitpid($child, 0) if $child > 0; my $result = syscall($clone3, 0, 0); print "clone3: ", ($result < 0 ? "refused: " . ($! + 0 == POSIX::ENOSYS ? "ENOSYS" : $!) : "allowed"), "\n";'
+            (true) && echo "fork: ok"
+            SH]);
+        $output = $driveConverterRun->standardOutput;
+        $this->assertStringContainsString('unshare failed: Operation not permitted', $output, $output);
+        $this->assertStringContainsString('clone NEWUSER: refused: Operation not permitted', $output, $output);
+        $this->assertStringContainsString('clone3: refused: ENOSYS', $output, $output);
+        $this->assertStringContainsString('fork: ok', $output, $output);
+    }
+
     /** The probe requires an explicit refusal: without the program, or without the tool that asks, it fails */
     public function testTheSeccompProbeAcceptsOnlyAnExplicitRefusal(): void
     {
@@ -197,6 +217,7 @@ class DriveConverterSandboxTest extends TestCase
             'without the program' => ['', ''],
             'without ipcmk' => [DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH, 'ipcmk() { return 127; }; '],
             'without perl' => [DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH, 'perl() { return 127; }; '],
+            'without unshare' => [DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH, 'unshare() { return 127; }; '],
         ];
         $exitCodesByCase = [];
         foreach ($cases as $case => [$seccompProgramPath, $scriptPrefix]) {
@@ -217,7 +238,7 @@ class DriveConverterSandboxTest extends TestCase
             }
         }
         $this->assertSame(
-            ['with the program' => 0, 'without the program' => 'refused by the probe', 'without ipcmk' => 'refused by the probe', 'without perl' => 'refused by the probe'],
+            ['with the program' => 0, 'without the program' => 'refused by the probe', 'without ipcmk' => 'refused by the probe', 'without perl' => 'refused by the probe', 'without unshare' => 'refused by the probe'],
             $exitCodesByCase
         );
     }

@@ -622,12 +622,18 @@ tenants' jobs, the sandbox does not. Per job:
   arm64). It refuses (EPERM) SysV shared memory, message queues and semaphores and `memfd_create`/`memfd_secret`:
   memory a job could hold beside its limits (SysV shared memory still counts after the job detached it, in no address
   space and no RSS, and the OOM killer then ends other processes of the pod first); a system call of another ABI ends
-  the process. LibreOffice, git and the sandbox script need none of them. Multi-tenant mode refuses a sandbox without
-  the program (renditions and merges off, `converterSandboxProblem` names it), and the runtime probe runs its job under
-  the program and requires SysV shared memory (`ipcmk`) and `memfd_create` (`perl`) to answer "Operation not
+  the process. It also refuses every new user namespace: `unshare()` and `clone()` with `CLONE_NEWUSER` answer EPERM,
+  `clone3()` answers ENOSYS (its flags lie in memory a filter cannot read; the C library then falls back to `clone()`),
+  so no job gets capabilities in a namespace of its own, also where the sandbox runs without bubblewrap's
+  `--disable-userns` (gVisor). LibreOffice, git and the sandbox script need none of them (the sandbox suite converts
+  and merges under the program). The program applies inside the job only: bubblewrap loads it after it built the
+  job's namespaces, so the container's own profile (`docker/seccomp/converter-sandbox.json`) keeps allowing
+  `unshare`/`clone` for bubblewrap. Multi-tenant mode refuses a sandbox without the program (renditions and merges off,
+  `converterSandboxProblem` names it), and the runtime probe runs its job under the program and requires SysV shared
+  memory (`ipcmk`), `memfd_create` (`perl`) and a new user namespace (`unshare --user`) to answer "Operation not
   permitted" (`DriveConverterIsolationService::SANDBOX_PROBE_SECCOMP_SCRIPT`); a missing tool or another answer fails
-  the probe. Single-tenant deployments may set it empty
-  (`null`: no filter).
+  the probe. Single-tenant deployments may set it empty (`null`: no filter). `tests/Sandbox/run-mutations.sh` builds
+  mutated programs from the source (Dockerfile stage `sandbox-seccomp-program`) and expects the suite to fail.
 - **No memory limit per job.** The address space is a limit per process (`RLIMIT_AS`); with SysV IPC and memfd
   refused, a job's memory is at most its processes (`maxProcesses`; 16 for a merge) times `addressSpaceBytes`, plus
   its tmpfs, plus the kernel memory of its processes (page tables, sockets of its loopback, pipes). A memory cgroup per

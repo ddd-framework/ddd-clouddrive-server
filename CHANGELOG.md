@@ -16,10 +16,20 @@
 - The reference manifest shows the prefix and switches `officeRenditions.enabled` on through a stage file, so the
   sandbox probe runs.
 
+- The converter sandbox's seccomp program (`/usr/local/lib/clouddrive/converter-sandbox.bpf`,
+  `docker/sandbox-seccomp`) also refuses new user namespaces: `unshare()` and `clone()` with `CLONE_NEWUSER` answer
+  EPERM, `clone3()` answers ENOSYS (the C library falls back to `clone()`). The runtime probe requires the refusal
+  (`unshare --user`), so the sandbox stays off under an older program. LibreOffice and git run unchanged under it.
+  The container's profile `docker/seccomp/converter-sandbox.json` is unchanged: bubblewrap itself still creates the
+  job's namespaces before the program applies.
+
 ### Upgrade
 
 - Nothing to change for tenants without a prefix. Changing a tenant's prefix later is changing its store: it needs
   the new bucket fingerprint, and nothing is moved (docs/operations.md › Tenants › Secrets layout › Key prefix).
+- An installation that points `officeRenditions.sandboxSeccompProgramPath` to a program of its own rebuilds it from
+  `docker/sandbox-seccomp` (or adds the user-namespace rules): the probe refuses a program that allows them, and
+  renditions and merges stay off (L1 names the reason). The image's program needs nothing.
 - The named store's prefix (`Common.ObjectStorage.stores.clouddrive.prefix`) stays single-tenant only: a tenant's keys
   are its own prefix plus the drive's key.
 
