@@ -575,7 +575,10 @@ spec:
     - to: [{podSelector: {matchLabels: {app: clamd}}}]
       ports: [{port: 3310, protocol: TCP}]
 ---
-# clamd: DNS and TCP 443 to the public internet for the signature mirror.
+# clamd: DNS and TCP 443 to its signature mirror ONLY (operations.md: "clamd has no egress except its signature
+# mirror"). clamd reads tenant uploads; open egress would let a compromised scanner reach any public host. Replace the
+# placeholder with the address of your own signature mirror or of an egress proxy that allows only the mirror's
+# hostnames; a policy on 0.0.0.0/0 is not an acceptable stand-in.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: clamd-egress, namespace: clouddrive}
@@ -587,6 +590,5 @@ spec:
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
     - to:
         - ipBlock:
-            cidr: 0.0.0.0/0
-            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+            cidr: <SIGNATURE_MIRROR_OR_EGRESS_PROXY_IP>/32
       ports: [{port: 443, protocol: TCP}]
