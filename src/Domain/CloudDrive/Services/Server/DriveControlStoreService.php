@@ -1228,15 +1228,53 @@ class DriveControlStoreService extends Service
             'INSERT INTO %s.tenant_queue_deaths (tenant_id, queue, lease_id, died_at) VALUES (?, ?, ?, pg_catalog.now()) ON CONFLICT (lease_id) DO NOTHING',
             [$tenantId, $queueName, $leaseId]
         );
-        $this->executeControlStatement(
+        $pausedUntil = $this->getConnection()->fetchOne($this->qualify(
             'INSERT INTO %s.tenant_queue_pauses AS pause (queue, tenant_id, paused_at, paused_until)
                 SELECT ?, ?, pg_catalog.now(), pg_catalog.now() + pg_catalog.make_interval(secs => ?)
                 WHERE (SELECT pg_catalog.count(*) FROM %s.tenant_queue_deaths death
                        WHERE death.tenant_id = ? AND death.queue = ? AND death.died_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)
                          AND death.died_at > COALESCE((SELECT previous.paused_at FROM %s.tenant_queue_pauses previous WHERE previous.queue = ? AND previous.tenant_id = ?), \'-infinity\')) >= ?
-             ON CONFLICT (queue, tenant_id) DO UPDATE SET paused_at = EXCLUDED.paused_at, paused_until = GREATEST(pause.paused_until, EXCLUDED.paused_until)',
+             ON CONFLICT (queue, tenant_id) DO UPDATE SET paused_at = EXCLUDED.paused_at, paused_until = GREATEST(pause.paused_until, EXCLUDED.paused_until)
+             RETURNING pg_catalog.date_part(\'epoch\', paused_until)::bigint'),
             [$queueName, $tenantId, self::QUEUE_QUARANTINE_SECONDS, $tenantId, $queueName, $this->getQueueQuarantineWindowSeconds($queueName), $queueName, $tenantId, self::QUEUE_QUARANTINE_DEATHS]
         );
+        if ($pausedUntil !== false && $pausedUntil !== null) {
+            $this->logQuarantine($tenantId, $queueName, (int)$pausedUntil);
+        }
+    }
+
+    /**
+     * Multi-tenant: the tenants paused on `$queueName` now (quarantine, `tenant_queue_pauses`)
+     *
+     * @return string[]
+     * @throws Throwable when the store cannot be read
+     */
+    public function findPausedTenantIdsOfQueue(string $queueName): array
+    {
+        return array_map('strval', $this->getConnection()->fetchFirstColumn(
+            $this->qualify('SELECT tenant_id FROM %s.tenant_queue_pauses WHERE queue = ? AND paused_until > pg_catalog.now()'),
+            [$queueName]
+        ));
+    }
+
+    /**
+     * Logs a quarantine (WARNING, section MESSENGER, context `tenant`, `queue`, `pausedUntil`): the tenant's jobs on the
+     * queue died {@see QUEUE_QUARANTINE_DEATHS} times within the queue's window; the platform's text only
+     */
+    protected function logQuarantine(string $tenantId, string $queueName, int $pausedUntil): void
+    {
+        try {
+            /** @var IssuesLogService $issuesLogService */
+            $issuesLogService = DDDService::instance()->getService(IssuesLogService::class);
+            $issuesLogService->logThrowable(
+                DriveQueueControlException::withMessage(sprintf('Tenant %s is paused on queue %s until %s: %d job deaths within %d s (quarantine)', $tenantId, $queueName, gmdate('Y-m-d H:i:s', $pausedUntil) . ' UTC', self::QUEUE_QUARANTINE_DEATHS, $this->getQueueQuarantineWindowSeconds($queueName))),
+                LogLevel::WARNING,
+                ['schema' => $this->getSchemaName(), 'tenant' => $tenantId, 'queue' => $queueName, 'pausedUntil' => $pausedUntil],
+                false,
+                IssuesLogService::LOG_MESSAGE_SECTION_MESSENGER
+            );
+        } catch (Throwable) {
+        }
     }
 
     /**
@@ -1830,10 +1868,7 @@ class DriveControlStoreService extends Service
                 $excludedTenantIds,
                 $stalledTenantIds,
                 array_map('strval', $connection->fetchFirstColumn($this->qualify('SELECT tenant_id FROM %s.tenant_breakers WHERE is_open'))),
-                array_map('strval', $connection->fetchFirstColumn(
-                    $this->qualify('SELECT tenant_id FROM %s.tenant_queue_pauses WHERE queue = ? AND paused_until > pg_catalog.now()'),
-                    [$queueName]
-                ))
+                $this->findPausedTenantIdsOfQueue($queueName)
             )));
             // measured, never the configured number: the other consumers with a fresh heartbeat, plus this one (it is
             // asking); no heartbeat at all leaves one consumer, so only reserved work is admitted beyond it

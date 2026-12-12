@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
+use DDD\Presentation\Api\Server\CloudDrive\DriveMetricsController;
+use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
@@ -83,6 +85,38 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->recordDeath('tenant-a', 'a');
         $this->assertNull($this->admit('consumer-1'), 'the third death within the window pauses tenant-a on the queue');
         $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ?', ['tenant-b']), 'only the tenant whose jobs died');
+    }
+
+    public function testAQuarantineIsLoggedAndExported(): void
+    {
+        $recordingDriveControlStoreService = new class () extends DriveControlStoreService {
+            /** @var string[] tenant/queue of every quarantine logged */
+            public array $loggedQuarantines = [];
+
+            protected function logQuarantine(string $tenantId, string $queueName, int $pausedUntil): void
+            {
+                $this->loggedQuarantines[] = $tenantId . '/' . $queueName;
+                parent::logQuarantine($tenantId, $queueName, $pausedUntil);
+            }
+        };
+        $windowSeconds = $recordingDriveControlStoreService->getQueueQuarantineWindowSeconds('drive_ingest');
+        $this->insertDeathHistory('tenant-a', [60, 120]);
+        $leaseId = '00000000-0000-4000-a000-000000000777';
+        $this->controlConnection->executeStatement(
+            'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+             VALUES (CAST(? AS uuid), ?, ?, ?, ?, gen_random_uuid(), gen_random_uuid(), pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
+            [$leaseId, 'consumer-dead-q', 'tenant-a', 'drive_ingest', 'job-q']
+        );
+        $this->assertSame([], $recordingDriveControlStoreService->loggedQuarantines);
+        $recordingDriveControlStoreService->recordDeathOfLease($leaseId);
+        $this->assertSame(['tenant-a/drive_ingest'], $recordingDriveControlStoreService->loggedQuarantines, 'the pause is logged when it starts (window ' . $windowSeconds . ' s)');
+
+        /** @var DriveMalwareScannersService $driveMalwareScannersService */
+        $driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
+        $metrics = implode("\n", DriveMetricsController::buildPlatformLines($driveMalwareScannersService));
+        $this->assertStringContainsString('drive_queue_paused{tenant="tenant-a",queue_name="drive_ingest"} 1', $metrics);
+        $this->assertStringContainsString('drive_queue_paused{tenant="tenant-b",queue_name="drive_ingest"} 0', $metrics);
+        $this->assertStringContainsString('drive_tenant_up{tenant="tenant-a"} 1', $metrics, 'paused on a queue, still served');
     }
 
     public function testDeathsBeforeTheWindowDoNotCount(): void

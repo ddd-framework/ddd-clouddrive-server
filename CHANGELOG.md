@@ -45,7 +45,8 @@ docs/api.md › 1.8.
   scanned again: K11 and the maintenance queue its ingest again, once while one waits
   (`DriveBlobsService::dispatchIngestOfBlobWithoutVersion()`); before, it stayed `SCAN_FAILED` for good.
 - feat(tenants): `/metrics` with the platform credential is the platform view (registry, breakers, queue facts of the
-  control store; no tenant database asked), admitted by the shipped gateway for `/metrics` only; with a tenant
+  control store; no tenant database asked: `drive_tenant_up`, `drive_tenant_breaker_open`, `drive_queue_paused`,
+  `drive_consumers_live`, `drive_consumers_reservation_deficit`, …), admitted by the shipped gateway for `/metrics` only; with a tenant
   credential the tenant's own gauges. The gateway answers a tenant waiting for its secrets 503 `TENANT_UNAVAILABLE`
   with `Retry-After` (its decision: `DriveGatewayAdmission`).
 - feat(tenants): `app:drive:control-store:apply` (the control store's tables with its own role, the platform's

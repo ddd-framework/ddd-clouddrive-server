@@ -1283,7 +1283,9 @@ nothing in this release; it bounds a future web path that writes scratch.
 `/metrics` with the platform credential (the file's `platform.credentials`; through the shipped gateway too) is the
 platform view: `drive_up`,
 `drive_tenants_served`, `drive_tenants_skipped`, `drive_tenant_registry_error`, and per tenant (label `tenant`) only
-the platform's own facts: `drive_tenant_breaker_open`, `drive_tenant_queue_due`, `drive_tenant_jobs_running`; per
+the platform's own facts: `drive_tenant_up` (served and breaker closed; 0 also for a skipped entry),
+`drive_tenant_breaker_open`, `drive_tenant_queue_due`, `drive_tenant_jobs_running`, `drive_queue_paused` (with
+`queue_name`; a quarantine is also logged as a WARNING when it starts); per
 queue `drive_consumers_live` and `drive_consumers_reservation_deficit` (no sample while the control store cannot be
 read). No number
 is read from a tenant database there, and no scanner detail. A tenant credential gets the tenant view: the usual

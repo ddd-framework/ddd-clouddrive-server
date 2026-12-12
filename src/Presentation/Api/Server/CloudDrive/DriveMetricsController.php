@@ -16,6 +16,7 @@ use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactor
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveReleaseHeaderSubscriber;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueSelector;
 use DDD\Presentation\Base\Controller\HttpController;
 use DDD\Presentation\Base\OpenApi\Attributes\Summary;
@@ -111,15 +112,31 @@ class DriveMetricsController extends HttpController
             $breakerSamples[] = [['tenant' => $tenantId], in_array($tenantId, $openTenantIds, true) ? 1 : 0];
         }
         static::addGauge($lines, 'drive_tenant_breaker_open', 'The breaker of the tenant is open (its requests and jobs answer TENANT_UNAVAILABLE).', $breakerSamples);
+        $upSamples = [];
+        foreach ($driveTenantRegistry->tenants->getIds() as $tenantId) {
+            $upSamples[] = [['tenant' => $tenantId], in_array($tenantId, $openTenantIds, true) ? 0 : 1];
+        }
+        foreach ($driveTenantRegistry->skippedEntries->getElements() as $driveTenantSkippedEntry) {
+            // an entry the file names but the registry does not serve (invalid, secrets pending): down
+            if (preg_match(DriveTenant::ID_PATTERN, (string)$driveTenantSkippedEntry->tenantIdOrIndex) === 1) {
+                $upSamples[] = [['tenant' => (string)$driveTenantSkippedEntry->tenantIdOrIndex], 0];
+            }
+        }
+        static::addGauge($lines, 'drive_tenant_up', 'The tenant is served: its entry is valid and its breaker closed (0: skipped entry or open breaker).', $upSamples);
         $runningSamples = [];
         $dueSamples = [];
+        $pausedSamples = [];
         try {
             /** @var DriveControlStoreService $driveControlStoreService */
             $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
             $now = time();
             foreach (DriveDoctrineTransportFactory::QUEUE_NAMES as $queueName) {
                 $driveTenantQueueStates = $driveControlStoreService->findTenantQueueStates($queueName);
+                $pausedTenantIds = $queueName === DriveDoctrineTransportFactory::FAILED_QUEUE_NAME ? [] : $driveControlStoreService->findPausedTenantIdsOfQueue($queueName);
                 foreach ($driveTenantRegistry->tenants->getIds() as $tenantId) {
+                    if ($queueName !== DriveDoctrineTransportFactory::FAILED_QUEUE_NAME) {
+                        $pausedSamples[] = [['tenant' => $tenantId, 'queue_name' => $queueName], in_array($tenantId, $pausedTenantIds, true) ? 1 : 0];
+                    }
                     $driveTenantQueueState = $driveTenantQueueStates->findStateOfTenant($tenantId);
                     $runningSamples[] = [['tenant' => $tenantId, 'queue_name' => $queueName], $driveTenantQueueState->runningCount];
                     $dueSamples[] = [['tenant' => $tenantId, 'queue_name' => $queueName], $driveTenantQueueState->hasHint && $driveTenantQueueState->mayHaveDueWork($now) ? 1 : 0];
@@ -127,6 +144,7 @@ class DriveMetricsController extends HttpController
             }
         } catch (Throwable) {
             // the control store is not reachable or has no tenant tables yet: no queue facts
+            $runningSamples = $dueSamples = $pausedSamples = [];
         }
         $liveSamples = [];
         $deficitSamples = [];
@@ -147,6 +165,7 @@ class DriveMetricsController extends HttpController
         static::addGauge($lines, 'drive_consumers_reservation_deficit', 'Consumers missing for the reserved shares of the queue: max(0, sum of reserved + 1 - live). Above 0 the bounds of the reserved shares do not hold.', $deficitSamples);
         static::addGauge($lines, 'drive_tenant_jobs_running', 'Jobs of the tenant under a lease (control store).', $runningSamples);
         static::addGauge($lines, 'drive_tenant_queue_due', 'The control store knows due work of the tenant in the queue.', $dueSamples);
+        static::addGauge($lines, 'drive_queue_paused', 'The tenant is paused on the queue (quarantine after repeated job deaths; logged when it starts).', $pausedSamples);
         return $lines;
     }
 
