@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.0.0
 
 **Multi-tenant mode.** One deployment can serve several host deployments, each with its own database, bucket and keys,
 chosen by a tenant file (`CLOUDDRIVE_SERVER_TENANTS_FILE`, JSON or YAML, `clouddrive.tenants/v1`). Without the file
