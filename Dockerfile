@@ -70,6 +70,9 @@ RUN apt-get update \
 # Composer 2.8: 2.9 refuses firebase/php-jwt 6.x (an advisory) which mgamadeus/ddd still requires
 COPY --from=composer:2.8 /usr/bin/composer /usr/bin/composer
 COPY docker/php.ini /usr/local/etc/php/conf.d/zz-clouddrive.ini
+# ImageMagick: an allow-list policy (raster coders only, no delegate, no @file) instead of Debian's default, which
+# refuses PostScript and PDF only (MVG decodes, MSL and TEXT crash the reading process); checked in the image stage
+COPY docker/imagemagick-policy.xml /etc/ImageMagick-6/policy.xml
 # loaded after the base image's zz-docker.conf (alphabetical), whose `listen = 9000` would otherwise win
 COPY docker/php-fpm.conf /usr/local/etc/php-fpm.d/zzz-clouddrive.conf
 COPY docker/nginx.conf /etc/nginx/nginx.conf
@@ -122,6 +125,7 @@ COPY . ./
 RUN composer dump-autoload --no-dev --classmap-authoritative \
     && php -d memory_limit=1G app/bin/console app:generate-doctrine-models-for-entities --no-interaction \
     && php app/bin/console cache:warmup --no-interaction \
+    && php app/bin/console app:untrusted-input:check-runtime --no-interaction \
     && chmod +x /usr/local/bin/clouddrive-entrypoint \
     && CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=build-probe-only-not-a-secret-0123456789 docker/probe-check.sh \
     && rm -rf /tmp/clouddrive-gateway /tmp/nginx-* /var/lib/clouddrive/spool/* \

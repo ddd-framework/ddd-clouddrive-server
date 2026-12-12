@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The image runs ImageMagick under an allow-list policy (`docker/imagemagick-policy.xml` as
+  `/etc/ImageMagick-6/policy.xml`: raster coders JPEG, PNG, GIF, WebP, HEIC only, no delegate, no filter, no `@file`)
+  instead of Debian's default, which refuses PostScript and PDF only: MVG was decoded, and an unpinned read of MSL or
+  TEXT crashed the PHP process (`app:untrusted-input:check-runtime` ended with a segmentation fault, exit 139). The
+  image build now runs `app:untrusted-input:check-runtime` and fails on an open interpreter coder.
+
 ## 3.2.0
 
 ### Added
