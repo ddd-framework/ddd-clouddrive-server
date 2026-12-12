@@ -1208,7 +1208,9 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   tenant. The enter's statements on the tenant's database run under a 3 s statement timeout, so a database silent
   after the handshake fails there and counts for its breaker, also on a freshly started consumer. An expiry alone charges nobody; the consumer also adds up the time its fetch spent on the
   tenant's database and closes the admission as a stall when that alone reached the fetch deadline (phases each under
-  the supervisor's deadline, together past it), counted once per admission.
+  the supervisor's deadline, together past it), counted once per admission. A consumer whose fetch of a tenant finds
+  the admission expired before it attached the row (the row goes back unrun) 3 times in a row counts that as one
+  stall of the tenant; a run of the tenant ends the row.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
   10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); the
   deaths that caused a pause do not count towards the next. Other tenants are not affected. An operator who fixed the

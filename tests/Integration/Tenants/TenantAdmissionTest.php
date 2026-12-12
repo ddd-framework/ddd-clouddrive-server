@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueLease;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransport;
 use DDD\Presentation\Api\Server\CloudDrive\DriveMetricsController;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
