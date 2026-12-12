@@ -60,7 +60,8 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
     /** The round of the maintenance loop the tenants' `maintain` children share (§3.3.14) */
     public const int MAINTENANCE_ROUND_SECONDS = 900;
 
-    public const int MIN_MAINTENANCE_CHILD_SECONDS = 60;
+    /** How long a child stopped at its budget may take to end (SIGTERM, then SIGKILL) */
+    public const int CHILD_STOP_GRACE_SECONDS = 5;
 
     /** The exit code of a tenant's subprocess stopped at its time budget (as `timeout(1)`) */
     public const int EXIT_CHILD_TIMED_OUT = 124;
@@ -190,7 +191,9 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
      * the next. Each subprocess has a time budget ({@see findChildTimeoutSeconds()}): a tenant that hangs is stopped
      * ({@see EXIT_CHILD_TIMED_OUT}) and the next one starts. A tenant whose breaker is open is skipped
      * ({@see EXIT_TENANT_UNAVAILABLE}): its database or store is known to fail. A child's output is printed whole when
-     * it ends, under its tenant's line, then one summary line per tenant.
+     * it ends, under its tenant's line, then one summary line per tenant. `app:drive:maintain` keeps its whole round
+     * within {@see getMaintenanceRoundSeconds()}, however many tenants stall: no child runs past the round's end (its
+     * stop grace included); a tenant that would start after it is left to the next round ({@see EXIT_CHILD_TIMED_OUT}).
      */
     protected function runForEveryTenant(OutputInterface $output, int $parallel = 1, string $commandName = ''): int
     {
@@ -209,7 +212,10 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             $tenantsToRun[] = $driveTenant;
         }
         $parallel = max(1, min(self::MAX_PARALLEL, $parallel));
-        $childTimeoutSeconds = $this->findChildTimeoutSeconds($commandName, count($tenantsToRun), $parallel);
+        $childTimeoutSeconds = $this->findChildTimeoutSeconds($commandName, count($tenantsToRun));
+        $roundEndsAt = $commandName === self::MAINTAIN_COMMAND_NAME
+            ? microtime(true) + $this->getMaintenanceRoundSeconds() - self::CHILD_STOP_GRACE_SECONDS
+            : null;
         /** @var Process[] $runningProcesses method-local, by tenant id */
         $runningProcesses = [];
         /** @var array<string, int> $exitCodesByTenantId method-local */
@@ -217,8 +223,19 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
         while ($tenantsToRun !== [] || $runningProcesses !== []) {
             while ($tenantsToRun !== [] && count($runningProcesses) < $parallel) {
                 $driveTenant = array_shift($tenantsToRun);
+                $tenantTimeoutSeconds = $childTimeoutSeconds;
+                if ($roundEndsAt !== null) {
+                    $remainingRoundSeconds = (int)floor($roundEndsAt - microtime(true));
+                    if ($remainingRoundSeconds < 1) {
+                        $output->writeln(sprintf('<comment>tenant %s not run: the maintenance round\'s %d s are spent (the next round runs it)</comment>', $driveTenant->id, $this->getMaintenanceRoundSeconds()));
+                        $exitCodesByTenantId[$driveTenant->id] = self::EXIT_CHILD_TIMED_OUT;
+                        $worstExitCode = max($worstExitCode, self::EXIT_CHILD_TIMED_OUT);
+                        continue;
+                    }
+                    $tenantTimeoutSeconds = min($tenantTimeoutSeconds, $remainingRoundSeconds);
+                }
                 $process = $this->createTenantChildProcess([PHP_BINARY, ...$arguments, '--' . self::OPTION_TENANT . '=' . $driveTenant->id], $driveTenant->id);
-                $process->setTimeout(max(1, $childTimeoutSeconds));
+                $process->setTimeout(max(1, $tenantTimeoutSeconds));
                 $process->start();
                 $runningProcesses[$driveTenant->id] = $process;
             }
@@ -236,8 +253,8 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
                 $output->writeln(sprintf('<info>tenant %s</info>', $tenantId));
                 $output->write($process->getOutput() . $process->getErrorOutput());
                 if ($isTimedOut) {
-                    $process->stop(5);
-                    $output->writeln(sprintf('<error>tenant %s stopped after %d s (its time budget)</error>', $tenantId, $childTimeoutSeconds));
+                    $process->stop(self::CHILD_STOP_GRACE_SECONDS);
+                    $output->writeln(sprintf('<error>tenant %s stopped after %d s (its time budget)</error>', $tenantId, (int)$process->getTimeout()));
                     $exitCodesByTenantId[$tenantId] = self::EXIT_CHILD_TIMED_OUT;
                 } else {
                     $exitCodesByTenantId[$tenantId] = (int)$process->getExitCode();
@@ -256,18 +273,23 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     /**
      * The time budget of one tenant's subprocess: for `app:drive:maintain` its share of one maintenance round
-     * ({@see MAINTENANCE_ROUND_SECONDS} × parallel / tenants, at least {@see MIN_MAINTENANCE_CHILD_SECONDS}; the next
-     * run resumes where it stopped), never above {@see CHILD_TIMEOUT_SETTING} (default
-     * {@see DEFAULT_CHILD_TIMEOUT_SECONDS}), which is the budget of the other commands
+     * ({@see getMaintenanceRoundSeconds()} / tenants, §3.3.14, whatever `--parallel` is; the next run resumes where it
+     * stopped), never above {@see CHILD_TIMEOUT_SETTING} (default {@see DEFAULT_CHILD_TIMEOUT_SECONDS}), which is the
+     * budget of the other commands
      */
-    public function findChildTimeoutSeconds(string $commandName, int $tenantCount, int $parallel): int
+    public function findChildTimeoutSeconds(string $commandName, int $tenantCount): int
     {
         $childTimeoutSeconds = max(1, (int)(DriveServerSettings::get(self::CHILD_TIMEOUT_SETTING) ?? self::DEFAULT_CHILD_TIMEOUT_SECONDS));
         if ($commandName !== self::MAINTAIN_COMMAND_NAME || $tenantCount < 1) {
             return $childTimeoutSeconds;
         }
-        $maintenanceShareSeconds = max(self::MIN_MAINTENANCE_CHILD_SECONDS, intdiv(self::MAINTENANCE_ROUND_SECONDS * max(1, $parallel), $tenantCount));
-        return min($childTimeoutSeconds, $maintenanceShareSeconds);
+        return min($childTimeoutSeconds, max(1, intdiv($this->getMaintenanceRoundSeconds(), $tenantCount)));
+    }
+
+    /** The round of the maintenance loop ({@see MAINTENANCE_ROUND_SECONDS}) */
+    protected function getMaintenanceRoundSeconds(): int
+    {
+        return self::MAINTENANCE_ROUND_SECONDS;
     }
 
     /**

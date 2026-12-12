@@ -1243,8 +1243,10 @@ Tenant commands take `--tenant=<id>` (required in multi-tenant mode) or `--all-t
 `store-probe`, `reconcile`: one subprocess per tenant, at most `--parallel=<n>` at once (default 1, at most 16), one
 failing tenant does not stop the next; each child's output is printed when it ends, then one `tenant <id>: exit <n>`
 line per tenant; the destructive options are refused there). Each child has a time budget: for `maintain` its share
-of one 900 s round (900 s × parallel / tenants, at least 60 s; the next run resumes where it stopped), for the others
-`tenants.allTenantsChildTimeoutSeconds`, which also caps the `maintain` share. A stopped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
+of one 900 s round (900 s / tenants, whatever `--parallel` is; the next run resumes where it stopped), and no child runs
+past the round's end, so the whole round stays within 900 s however many tenants stall (a tenant that would start
+after it is left to the next round); for the others `tenants.allTenantsChildTimeoutSeconds`, which also caps the
+`maintain` share. A stopped or skipped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
 `app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
 `app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`.
 

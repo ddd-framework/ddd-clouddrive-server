@@ -109,12 +109,27 @@ class DriveTenantProcessGuardTest extends TestCase
     public function testTheMaintenanceRoundIsSharedByTheTenants(): void
     {
         $driveTenantCommandSubscriber = new DriveTenantCommandSubscriber();
-        $this->assertSame(300, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3, 1), '900 s / 3 tenants');
-        $this->assertSame(600, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3, 2), 'two at once: twice the share');
-        $this->assertSame(60, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 100, 1), 'at least 60 s');
-        $this->assertSame(DriveTenantCommandSubscriber::DEFAULT_CHILD_TIMEOUT_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds('app:drive:schema:apply', 3, 1), 'the other commands: the setting');
+        $this->assertSame(300, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3), '900 s / 3 tenants (§3.3.14), whatever --parallel is');
+        $this->assertSame(9, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 100));
+        $this->assertSame(DriveTenantCommandSubscriber::DEFAULT_CHILD_TIMEOUT_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds('app:drive:schema:apply', 3), 'the other commands: the setting');
         $this->assertSame(['bin/console', 'app:drive:maintain', '--dryRun'], DriveTenantCommandSubscriber::buildChildArguments(['bin/console', 'app:drive:maintain', '--all-tenants', '--parallel', '4', '--dryRun']));
         $this->assertSame(['bin/console', 'app:drive:maintain'], DriveTenantCommandSubscriber::buildChildArguments(['bin/console', '--parallel=4', 'app:drive:maintain', '--all-tenants']));
+    }
+
+    public function testTheWholeMaintenanceRoundStaysWithinItsTimeWhenEveryTenantStalls(): void
+    {
+        // review finding: the budget was round × parallel / tenants: two waves of stalled tenants took 4/3 of the round
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $recordingDriveTenantCommandSubscriber->maintenanceRoundSecondsOverride = 12;
+        $recordingDriveTenantCommandSubscriber->commandLinesByTenantId = ['tenant-a' => ['sleep', '60'], 'tenant-b' => ['sleep', '60'], 'tenant-c' => ['sleep', '60']];
+        $startedAt = microtime(true);
+        $exitCode = $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant(new BufferedOutput(), 2, DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME);
+        $this->assertLessThanOrEqual(12.0, microtime(true) - $startedAt, 'three stalled tenants, two at once: the round stays within its 12 s');
+        $this->assertSame(['tenant-a', 'tenant-b', 'tenant-c'], $recordingDriveTenantCommandSubscriber->startedTenantIds, 'every tenant got its share');
+        $this->assertSame(DriveTenantCommandSubscriber::EXIT_CHILD_TIMED_OUT, $exitCode);
     }
 
     public function testTheControlStoreIsBootstrappedWithoutATenant(): void

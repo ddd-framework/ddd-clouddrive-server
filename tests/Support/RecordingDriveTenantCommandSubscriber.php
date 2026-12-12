@@ -21,6 +21,14 @@ class RecordingDriveTenantCommandSubscriber extends DriveTenantCommandSubscriber
     /** @var array<string, string[]> the command line per tenant, replacing the real one (e.g. one that hangs) */
     public array $commandLinesByTenantId = [];
 
+    /** A shorter maintenance round than the real 900 s */
+    public ?int $maintenanceRoundSecondsOverride = null;
+
+    protected function getMaintenanceRoundSeconds(): int
+    {
+        return $this->maintenanceRoundSecondsOverride ?? parent::getMaintenanceRoundSeconds();
+    }
+
     public function runChildrenForEveryTenant(OutputInterface $output, int $parallel = 1, string $commandName = ''): int
     {
         return $this->runForEveryTenant($output, $parallel, $commandName);
