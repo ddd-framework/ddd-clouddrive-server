@@ -17,14 +17,18 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
 use DDD\Tests\CloudDriveServer\Support\SandboxTestDriveOfficeRenditionsService;
+use DDD\Tests\CloudDriveServer\Support\OpenDocumentFixture;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use DDD\Tests\CloudDriveServer\Support\SmallAddressSpaceDriveTextMergeService;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
 use PHPUnit\Framework\TestCase;
 
 /**
- * What the converter sandbox enforces (docs/operations.md › Converter isolation; plan tests R-D1, R-D5, R-D6): a job
- * sees only its own processes and files, has no network, leaves no IPC object for the next tenant's job, ends at its
- * time, memory, file size, scratch, process and output limits, and LibreOffice and git work inside it. Needs Linux,
+ * What the converter sandbox enforces (docs/operations.md › Converter isolation; plan tests R-D1, R-D2, R-D5, R-D6): a
+ * job sees only its own processes and files, has no network and no writable mount but its /tmp, leaves no IPC object
+ * for the next tenant's job, ends at its time, memory, file size, scratch, process and output limits (a merge at its
+ * own address space), a document's macros, linked pictures and linked files are not run or read, and LibreOffice and
+ * git work inside it. Needs Linux,
  * bubblewrap and a container that allows user namespaces and an unmasked /proc; runs in the image's base stage:
  *
  *   tests/Sandbox/run-in-image.sh
@@ -105,6 +109,8 @@ class DriveConverterSandboxTest extends TestCase
                 'externalConnected' => @stream_socket_client('tcp://1.1.1.1:53', $errorCode, $errorMessage, 2) !== false,
                 'routeCount' => count($routes),
                 'jobWritable' => @file_put_contents($jobDirectory . '/written-by-the-converter', 'x') !== false,
+                'writableMounts' => array_values(array_filter(['/', '/dev', '/dev/shm', '/usr', '/proc'], fn(string $directory): bool => @file_put_contents(rtrim($directory, '/') . '/written-by-the-converter', 'x') !== false || @mkdir(rtrim($directory, '/') . '/created-by-the-converter'))),
+                'tmpWritable' => @file_put_contents('/tmp/written-by-the-converter', 'x') !== false,
                 'environmentNames' => array_keys(getenv()),
             ]);
             PHP);
@@ -123,6 +129,8 @@ class DriveConverterSandboxTest extends TestCase
         $this->assertSame(0, $probeResult['routeCount'], 'loopback only, no route');
         $this->assertFalse($probeResult['jobWritable'], 'the job directory is read-only for the converter');
         $this->assertFileDoesNotExist($jobWorkingDirectory . '/written-by-the-converter');
+        $this->assertSame([], $probeResult['writableMounts'], 'no writable mount beside /tmp: the root and /dev are read-only, /dev/shm has no tmpfs of its own');
+        $this->assertTrue($probeResult['tmpWritable'], 'the job\'s scratch');
         $this->assertSame([], array_values(array_filter($probeResult['environmentNames'], fn(string $name): bool => !in_array($name, ['PATH', 'HOME', 'TMPDIR', 'LANG', 'PWD', 'SHLVL', '_'], true))), 'no variable of the worker');
         $this->assertSame([], $this->findHostProcessIdsRunning("sleep\0" . '300'), 'the process that left its session ended with the job');
     }
@@ -229,6 +237,113 @@ class DriveConverterSandboxTest extends TestCase
         $conflictResult = $driveTextMergeService->mergeTexts("one\n", "mine\n", "theirs\n");
         $this->assertSame(DriveTextMergeResult::OUTCOME_CONFLICT, $conflictResult->outcome);
         $this->assertStringContainsString('<<<<<<< mine', (string)$conflictResult->conflictText);
+    }
+
+    /** R-D2: a document's own macro never runs, its load event included */
+    public function testADocumentMacroDoesNotRun(): void
+    {
+        $this->enterTenant('tenant-a');
+        $jobWorkingDirectory = $this->createJobWithInputDirectory();
+        OpenDocumentFixture::writeDocumentWithLoadMacro($jobWorkingDirectory . '/in/source.odt', 'Text before any macro');
+
+        $exportedText = (new SandboxTestDriveOfficeRenditionsService())->convertDocumentToText(DriveOfficeRenditionSettings::fromConfig(), $jobWorkingDirectory, $jobWorkingDirectory . '/in/source.odt', 'odt');
+
+        $this->assertStringContainsString('Text before any macro', $exportedText);
+        $this->assertStringNotContainsString(OpenDocumentFixture::MACRO_MARKER, $exportedText);
+        $this->assertSame('%PDF-', $this->renderPdfHead($jobWorkingDirectory . '/in/source.odt'), 'the document renders, without its macro');
+    }
+
+    /** R-D2: a picture linked from a URL is never fetched (no network, no link loaded) and the document still renders */
+    public function testALinkedPictureIsNotFetched(): void
+    {
+        $containerAddress = gethostbyname(gethostname());
+        $hostListener = stream_socket_server('tcp://0.0.0.0:0', $errorCode, $errorMessage);
+        $this->assertNotFalse($hostListener);
+        $hostPort = (int)substr((string)strrchr((string)stream_socket_get_name($hostListener, false), ':'), 1);
+        $this->enterTenant('tenant-a');
+        $jobWorkingDirectory = $this->createJobWithInputDirectory();
+        $linkedUrls = ['http://127.0.0.1:' . $hostPort . '/picture.png', 'http://' . $containerAddress . ':' . $hostPort . '/picture.png'];
+        foreach ($linkedUrls as $linkedUrlIndex => $linkedUrl) {
+            OpenDocumentFixture::writeDocumentWithLinkedPicture($jobWorkingDirectory . '/in/linked-' . $linkedUrlIndex . '.odt', 'Text with a linked picture', $linkedUrl);
+            $this->assertSame('%PDF-', $this->renderPdfHead($jobWorkingDirectory . '/in/linked-' . $linkedUrlIndex . '.odt'));
+        }
+        stream_set_blocking($hostListener, false);
+        $this->assertFalse(@stream_socket_accept($hostListener, 0), 'no connection reached the host: ' . implode(', ', $linkedUrls));
+        fclose($hostListener);
+    }
+
+    /** R-D2: a section linked from a local file keeps its stored text; another tenant's file is not even there */
+    public function testALinkedLocalFileIsNotRead(): void
+    {
+        $otherTenantFile = DriveTenantContextService::instance()->getTenantTemporaryDirectory('tenant-b') . '/' . getmypid() . '/other-tenant.txt';
+        mkdir(dirname($otherTenantFile), 0700, true);
+        $this->createdDirectories[] = dirname($otherTenantFile, 2);
+        file_put_contents($otherTenantFile, 'OTHER-TENANT-CONTENT');
+        $this->enterTenant('tenant-a');
+        $jobWorkingDirectory = $this->createJobWithInputDirectory();
+        // a file the converter can see (the job's own, read-only) and one it cannot (another tenant's)
+        file_put_contents($jobWorkingDirectory . '/in/visible.txt', 'VISIBLE-FILE-CONTENT');
+        $linkedFiles = ['visible' => $jobWorkingDirectory . '/in/visible.txt', 'other-tenant' => $otherTenantFile, 'passwd' => '/etc/passwd'];
+        $renditionsService = new SandboxTestDriveOfficeRenditionsService();
+        foreach ($linkedFiles as $linkedFileName => $linkedFilePath) {
+            $sourceFilePath = $jobWorkingDirectory . '/in/' . $linkedFileName . '.odt';
+            OpenDocumentFixture::writeDocumentWithLinkedSection($sourceFilePath, 'Text with a linked section', 'file://' . $linkedFilePath);
+            $exportedText = $renditionsService->convertDocumentToText(DriveOfficeRenditionSettings::fromConfig(), $jobWorkingDirectory, $sourceFilePath, 'odt');
+            $this->assertStringContainsString(OpenDocumentFixture::STORED_SECTION_TEXT, $exportedText, $linkedFileName . ': the stored text, never the file');
+            $this->assertStringNotContainsString('VISIBLE-FILE-CONTENT', $exportedText, $linkedFileName);
+            $this->assertStringNotContainsString('OTHER-TENANT-CONTENT', $exportedText, $linkedFileName);
+            $this->assertStringNotContainsString('root:', $exportedText, $linkedFileName);
+            IsolatedProcess::removeWorkingDirectory($jobWorkingDirectory . '/profile');
+            @unlink($jobWorkingDirectory . '/' . DriveConverterIsolationService::SANDBOX_STANDARD_OUTPUT_FILE_NAME);
+        }
+    }
+
+    /** R-D2: a spreadsheet is not recalculated on load: a cell that refers to a local file shows its stored result */
+    public function testASpreadsheetsExternalReferenceIsNotRecalculated(): void
+    {
+        $this->enterTenant('tenant-a');
+        $jobWorkingDirectory = $this->createJobWithInputDirectory();
+        file_put_contents($jobWorkingDirectory . '/in/external.csv', "EXTERNAL-FILE-CONTENT\n");
+        $sourceFilePath = $jobWorkingDirectory . '/in/source.ods';
+        OpenDocumentFixture::writeSpreadsheetWithExternalReference($sourceFilePath, 'file://' . $jobWorkingDirectory . '/in/external.csv');
+
+        $exportedText = (new SandboxTestDriveOfficeRenditionsService())->convertDocumentToText(DriveOfficeRenditionSettings::fromConfig(), $jobWorkingDirectory, $sourceFilePath, 'ods');
+
+        $this->assertStringContainsString(OpenDocumentFixture::STORED_CELL_VALUE, $exportedText, 'the stored result, not recalculated (with recalculation: the file\'s content or Err:540)');
+        $this->assertStringNotContainsString('EXTERNAL-FILE-CONTENT', $exportedText);
+    }
+
+    /** A merge's address space is capped through the merge itself: the largest texts need more than a small cap */
+    public function testAMergeEndsAtItsAddressSpace(): void
+    {
+        $this->enterTenant('tenant-a');
+        // the most lines MAX_MERGE_BYTES allows, changed on both sides in different halves (a clean merge of 2 MiB):
+        // xdiff's worst case, measured at 768 MiB (docs/operations.md › Sandbox)
+        $baseText = str_repeat("\n", DriveTextMergeService::MAX_MERGE_BYTES);
+        $halfBytes = intdiv(DriveTextMergeService::MAX_MERGE_BYTES, 2);
+        $mineText = str_replace("\n\n\n", "a\n\n", substr($baseText, 0, $halfBytes)) . substr($baseText, $halfBytes);
+        $theirsText = substr($baseText, 0, $halfBytes) . str_replace("\n\n\n", "b\n\n", substr($baseText, $halfBytes));
+        /** @var DriveTextMergeService $driveTextMergeService */
+        $driveTextMergeService = DDDService::instance()->getService(DriveTextMergeService::class);
+        $this->assertSame(DriveTextMergeResult::OUTCOME_MERGED, $driveTextMergeService->mergeTexts($baseText, $mineText, $theirsText)->outcome, 'MERGE_ADDRESS_SPACE_BYTES covers the measured worst case');
+        $this->assertSame(DriveTextMergeResult::OUTCOME_NOT_MERGEABLE, (new SmallAddressSpaceDriveTextMergeService())->mergeTexts($baseText, $mineText, $theirsText)->outcome, 'above its cap git ends: not mergeable');
+    }
+
+    protected function createJobWithInputDirectory(): string
+    {
+        $jobWorkingDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('office-render');
+        mkdir($jobWorkingDirectory . '/in', 0700);
+        return $jobWorkingDirectory;
+    }
+
+    /** Renders a document of the job as a render job does, in a job directory of its own; the first bytes of the PDF */
+    protected function renderPdfHead(string $sourceFilePath): string
+    {
+        $jobWorkingDirectory = $this->createJobWithInputDirectory();
+        $extension = pathinfo($sourceFilePath, PATHINFO_EXTENSION);
+        copy($sourceFilePath, $jobWorkingDirectory . '/in/source.' . $extension);
+        $renditionFilePath = (new SandboxTestDriveOfficeRenditionsService())->convertDocumentToPdf(DriveOfficeRenditionSettings::fromConfig(), $jobWorkingDirectory, $jobWorkingDirectory . '/in/source.' . $extension, $extension);
+        return (string)file_get_contents($renditionFilePath, false, null, 0, 5);
     }
 
     /**
