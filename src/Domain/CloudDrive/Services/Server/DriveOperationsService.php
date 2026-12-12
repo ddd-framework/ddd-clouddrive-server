@@ -266,6 +266,7 @@ class DriveOperationsService extends EntitiesService implements WorkerStateReset
     {
         $this->currentOperation = null;
         $this->currentLeaseExtendedAt = null;
+        $this->isCurrentOperationCompleted = false;
         $this->closeLeaseConnection();
     }
 
