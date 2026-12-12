@@ -311,7 +311,9 @@ class DriveRequestSubscriber implements EventSubscriberInterface
         if ($tenantUnavailableException instanceof DriveTenantUnavailableException) {
             // the tenant's own resources failed while it was served (its secrets no longer match, its database or
             // store refused): its breaker counts it (a refusal before the tenant was entered has no active tenant)
-            DriveTenantContextService::instance()->recordFailureOfActiveTenant();
+            if (!$tenantUnavailableException->isPlatformCause) {
+                DriveTenantContextService::instance()->recordFailureOfActiveTenant();
+            }
             $request->attributes->set(self::ATTRIBUTE_TENANT_UNAVAILABLE, true);
             $event->setThrowable($tenantUnavailableException);
             $throwable = $tenantUnavailableException;

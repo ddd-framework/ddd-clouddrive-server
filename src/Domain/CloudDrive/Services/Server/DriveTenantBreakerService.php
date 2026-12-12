@@ -73,9 +73,18 @@ class DriveTenantBreakerService extends Service
         if ($mirroredState !== null && $now - $mirroredState->readAt < self::MIRROR_SECONDS) {
             return $this->statesByTenantId[$tenantId] = $mirroredState;
         }
-        try {
-            $driveTenantBreakerState = $this->getDriveControlStoreService()->findTenantBreakerState($tenantId);
-        } catch (Throwable) {
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        $driveTenantBreakerState = null;
+        // a read that failed a moment ago (this or another worker of the pool) is not tried again: the answer comes
+        // from what is known now, never after another statement timeout
+        if (!$driveControlStoreService->isReadFailureRemembered()) {
+            try {
+                $driveTenantBreakerState = $driveControlStoreService->findTenantBreakerState($tenantId);
+            } catch (Throwable) {
+                $driveControlStoreService->rememberReadFailure();
+            }
+        }
+        if ($driveTenantBreakerState === null) {
             $lastReadState = $knownState;
             if ($mirroredState !== null && ($lastReadState === null || $mirroredState->readAt > $lastReadState->readAt)) {
                 $lastReadState = $mirroredState;

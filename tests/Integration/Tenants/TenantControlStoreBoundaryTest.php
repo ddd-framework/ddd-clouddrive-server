@@ -10,6 +10,10 @@ use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
+use DDD\Infrastructure\Cache\Cache;
+use DDD\Tests\CloudDriveServer\Support\PoolMemoDriveTenantContextService;
+use DDD\Tests\CloudDriveServer\Support\UnreadableDriveControlStoreService;
 
 /**
  * The control store's trust boundary in multi-tenant mode (§3.3.16, review finding): there is no platform application
@@ -105,5 +109,39 @@ class TenantControlStoreBoundaryTest extends MultiTenantApiTestCase
         $this->assertNotNull(DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-b'), 'the entry names its direct host: served by the registry');
         $this->assertSame(503, $this->callAs('tenant-b', 'GET', '/api/drive/spaces', null, static::systemClaims())->getStatusCode(), 'its direct host does not answer: fail closed');
         $this->createSpaceAs('tenant-a', 'still-served-direct');
+    }
+
+    public function testAVerifiedIdentityIsServedStaleWhileTheStoreCannotConfirmIt(): void
+    {
+        // review finding: the identity memo expired into a 503 during a store outage, although the breaker served stale
+        $driveTenant = DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a');
+        $memoKey = DriveTenantContextService::buildDatabaseIdentityMemoKey($driveTenant->id . '@' . $driveTenant->generation);
+        $enterWithUnreadableStore = function (?int $verifiedSecondsAgo) use ($driveTenant, $memoKey): ?DriveTenantUnavailableException {
+            $verifiedSecondsAgo === null ? Cache::instance()->delete($memoKey) : Cache::instance()->set($memoKey, time() - $verifiedSecondsAgo, 3600);
+            $poolMemoDriveTenantContextService = new PoolMemoDriveTenantContextService();
+            $poolMemoDriveTenantContextService->driveControlStoreServiceOverride = new UnreadableDriveControlStoreService();
+            try {
+                $poolMemoDriveTenantContextService->enterTenant($driveTenant);
+                $poolMemoDriveTenantContextService->leaveTenant();
+                return null;
+            } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
+                return $driveTenantUnavailableException;
+            }
+        };
+        try {
+            // the web path writes the memo it reads (a key the cache refused was never stored)
+            $writingDriveTenantContextService = new PoolMemoDriveTenantContextService();
+            Cache::instance()->delete($memoKey);
+            $writingDriveTenantContextService->enterTenant($driveTenant);
+            $writingDriveTenantContextService->leaveTenant();
+            $this->assertIsInt(Cache::instance()->get($memoKey), 'the verification is remembered for the pool');
+            $this->assertNull($enterWithUnreadableStore(DriveTenantContextService::DATABASE_IDENTITY_MEMO_SECONDS + 60), 'verified 6 minutes ago, the store down: served on within the stale-serving bound');
+            $pastTheBound = $enterWithUnreadableStore(DriveTenantContextService::DATABASE_IDENTITY_MEMO_SECONDS + DriveTenantBreakerService::DEFAULT_STALE_SERVING_SECONDS + 10);
+            $this->assertNotNull($pastTheBound, 'past the bound: fail closed');
+            $this->assertTrue($pastTheBound->isPlatformCause, 'the store\'s outage, never counted for the tenant\'s breaker');
+            $this->assertTrue($enterWithUnreadableStore(null)?->isPlatformCause, 'never verified: 503, the platform\'s cause');
+        } finally {
+            Cache::instance()->delete($memoKey);
+        }
     }
 }

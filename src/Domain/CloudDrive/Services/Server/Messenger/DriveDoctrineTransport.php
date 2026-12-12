@@ -151,15 +151,20 @@ class DriveDoctrineTransport extends DoctrineTransport
                 continue;
             }
             // the fetch deadline per tenant: the supervisor kills a fetch that waits on one tenant (its kill names the
-            // admission, so it counts for the tenant's breaker), never one that asked many tenants in turn
-            $this->attributeFetchTo($driveTenantAdmission, false);
+            // admission, so it counts for the tenant's breaker), never one that asked many tenants in turn. Entering
+            // the tenant claims its database identity on the control store: the platform's time (its connect is
+            // bounded by the connect timeout); the fetch reports the tenant's time for the statements on its database
+            $this->attributeFetchTo($driveTenantAdmission, true);
             try {
                 $driveTenantContextService->enterTenant($driveTenant);
                 $this->driveDoctrineConnection->bindToActiveScope();
                 $envelopes = $this->getFromActiveScope($driveTenantAdmission);
             } catch (DriveTenantUnavailableException|DBALException|TransportException $tenantFailure) {
-                // the tenant's own database or secrets: its breaker counts it, the other tenants are asked
-                $driveTenantBreakerService->recordFailure($driveTenant);
+                // the tenant's own database or secrets: its breaker counts it, the other tenants are asked; the
+                // control store failing to confirm it is the platform's cause, counted for nobody
+                if (!$tenantFailure instanceof DriveTenantUnavailableException || !$tenantFailure->isPlatformCause) {
+                    $driveTenantBreakerService->recordFailure($driveTenant);
+                }
                 $driveTenantContextService->abandonTenant();
                 $this->closeAdmissionLogged($driveTenantAdmission);
                 $this->logIssue(DriveQueueControlException::withMessage('A tenant could not be asked for a job (' . $tenantFailure::class . ')'), ['queue' => $queueName, 'tenant' => $driveTenant->id]);

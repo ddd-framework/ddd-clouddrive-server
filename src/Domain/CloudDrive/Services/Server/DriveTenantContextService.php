@@ -254,41 +254,88 @@ class DriveTenantContextService extends Service
         $this->activeTenant = $driveTenant;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, $driveTenant->id);
-        if (!in_array($tenantKey, $this->verifiedDatabaseIdentityTenantKeys, true) && !$this->isDatabaseIdentityVerifiedInPool($tenantKey)) {
-            try {
-                $this->assertDatabaseIdentityOfActiveTenant();
-            } catch (\Throwable $throwable) {
-                $this->abandonTenant();
-                throw $throwable;
-            }
-            $this->verifiedDatabaseIdentityTenantKeys[] = $tenantKey;
-            $this->markDatabaseIdentityVerifiedInPool($tenantKey);
+        if (in_array($tenantKey, $this->verifiedDatabaseIdentityTenantKeys, true)) {
+            return;
         }
+        $verifiedAt = $this->findDatabaseIdentityVerifiedAtInPool($tenantKey);
+        if ($verifiedAt !== null && time() - $verifiedAt < self::DATABASE_IDENTITY_MEMO_SECONDS) {
+            return;
+        }
+        try {
+            $this->assertDatabaseIdentityOfActiveTenant();
+        } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
+            if ($driveTenantUnavailableException->isPlatformCause && $verifiedAt !== null && time() - $verifiedAt < self::DATABASE_IDENTITY_MEMO_SECONDS + $this->getStaleServingSeconds()) {
+                // the control store cannot confirm it now: an identity verified before is served on, like the
+                // breaker's last state, up to the stale-serving bound (a store outage costs no tenant)
+                return;
+            }
+            $this->abandonTenant();
+            throw $driveTenantUnavailableException;
+        } catch (\Throwable $throwable) {
+            $this->abandonTenant();
+            throw $throwable;
+        }
+        $this->verifiedDatabaseIdentityTenantKeys[] = $tenantKey;
+        $this->markDatabaseIdentityVerifiedInPool($tenantKey);
+    }
+
+    protected function getDriveControlStoreService(): DriveControlStoreService
+    {
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        return $driveControlStoreService;
+    }
+
+    /** `settings.tenants.breakerStaleServingSeconds`: how long a verified identity outlives its memo while the store cannot answer */
+    protected function getStaleServingSeconds(): int
+    {
+        /** @var DriveTenantBreakerService $driveTenantBreakerService */
+        $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+        return $driveTenantBreakerService->getStaleServingSeconds();
     }
 
     /**
-     * Web workers forget their process state after every request: a verified identity of a tenant generation is kept
-     * in the pool's cache for {@see DATABASE_IDENTITY_MEMO_SECONDS} (platform state; a new generation is checked again).
+     * Web workers forget their process state after every request: when a tenant generation's identity was verified is
+     * kept in the pool's cache (platform state; a new generation is checked again). It is trusted for
+     * {@see DATABASE_IDENTITY_MEMO_SECONDS}, then verified again; while the control store cannot answer, it is served
+     * on up to the breaker's stale-serving bound. Without a shared cache each request verifies again (a control-store
+     * outage is then a 503 at once). Null: never verified (or the cache lost it).
      */
-    protected function isDatabaseIdentityVerifiedInPool(string $tenantKey): bool
+    protected function findDatabaseIdentityVerifiedAtInPool(string $tenantKey): ?int
     {
-        if (PHP_SAPI === 'cli') {
-            return false;
+        if (PHP_SAPI === 'cli' && !$this->isPoolMemoUsedInCli()) {
+            return null;
         }
         try {
-            return Cache::instance()->get(self::DATABASE_IDENTITY_MEMO_KEY_PREFIX . $tenantKey) === true;
+            $verifiedAt = Cache::instance()->get(static::buildDatabaseIdentityMemoKey($tenantKey));
         } catch (\Throwable) {
-            return false;
+            return null;
         }
+        return is_int($verifiedAt) ? $verifiedAt : null;
+    }
+
+    /**
+     * The cache key of a tenant generation's identity memo (`<id>@<generation>` written with a dot: `@` is reserved
+     * in cache keys, and a key with it was never stored)
+     */
+    public static function buildDatabaseIdentityMemoKey(string $tenantKey): string
+    {
+        return self::DATABASE_IDENTITY_MEMO_KEY_PREFIX . str_replace('@', '.', $tenantKey);
+    }
+
+    /** CLI processes keep the verification in process; a test of the web path turns the pool memo on */
+    protected function isPoolMemoUsedInCli(): bool
+    {
+        return false;
     }
 
     protected function markDatabaseIdentityVerifiedInPool(string $tenantKey): void
     {
-        if (PHP_SAPI === 'cli') {
+        if (PHP_SAPI === 'cli' && !$this->isPoolMemoUsedInCli()) {
             return;
         }
         try {
-            Cache::instance()->set(self::DATABASE_IDENTITY_MEMO_KEY_PREFIX . $tenantKey, true, self::DATABASE_IDENTITY_MEMO_SECONDS);
+            Cache::instance()->set(static::buildDatabaseIdentityMemoKey($tenantKey), time(), self::DATABASE_IDENTITY_MEMO_SECONDS + $this->getStaleServingSeconds());
         } catch (\Throwable) {
         }
     }
@@ -319,7 +366,13 @@ class DriveTenantContextService extends Service
                 (string)(DriveTenantSecretFiles::readVerified($driveTenant->secretDirectory, $driveTenant->getSecretDigests())->findValue('db/user') ?? '')
             );
         } catch (\Throwable $throwable) {
-            $trustBoundaryViolation = 'the boundary cannot be verified: ' . $throwable->getMessage();
+            // the store (or the question) failed, no violation was found: the platform's cause, served stale like the
+            // identity claim, never the tenant's breaker
+            $this->getIssuesLogService()?->logThrowable(
+                DriveTenantIsolationException::withMessage(sprintf('CONTROL_STORE_TRUST_BOUNDARY: tenant %s cannot be verified now: %s', $driveTenant->id, $throwable->getMessage())),
+                LogLevel::WARNING
+            );
+            throw DriveTenantUnavailableException::forPlatformCause();
         }
         if ($trustBoundaryViolation === null) {
             return;
@@ -403,13 +456,17 @@ class DriveTenantContextService extends Service
         if (!is_array($databaseIdentity) || ($databaseIdentity['system_identifier'] ?? '') === '' || ($databaseIdentity['database_oid'] ?? null) === null) {
             throw DriveTenantUnavailableException::forCaller();
         }
-        /** @var DriveControlStoreService $driveControlStoreService */
-        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        $driveControlStoreService = $this->getDriveControlStoreService();
+        if ($driveControlStoreService->isReadFailureRemembered()) {
+            // the store failed a moment ago: not asked again (no wait for its timeout); the platform's cause
+            throw DriveTenantUnavailableException::forPlatformCause();
+        }
         try {
             $holderTenantId = $driveControlStoreService->claimTenantDatabaseIdentity((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid'], $driveTenant->id);
         } catch (\Throwable $throwable) {
-            // the control store cannot confirm the binding: fail closed
-            throw DriveTenantUnavailableException::forCaller();
+            // the control store cannot confirm the binding: fail closed, as the platform's cause (no tenant's breaker)
+            $driveControlStoreService->rememberReadFailure();
+            throw DriveTenantUnavailableException::forPlatformCause();
         }
         if ($holderTenantId === $driveTenant->id) {
             $this->assertDirectHostReachesTheSameDatabase((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid']);

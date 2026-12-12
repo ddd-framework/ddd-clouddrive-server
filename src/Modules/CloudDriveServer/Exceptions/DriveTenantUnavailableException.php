@@ -16,8 +16,22 @@ class DriveTenantUnavailableException extends DriveServiceUnavailableException
     /** The `Retry-After` of the answer: about one probe interval of the breaker */
     public const int RETRY_AFTER_SECONDS = 10;
 
+    /**
+     * The platform's control store could not answer (a stall, an outage), not the tenant's own resources: it never
+     * counts for the tenant's breaker
+     */
+    public bool $isPlatformCause = false;
+
     public static function forCaller(): static
     {
         return new static('The drive service cannot serve this deployment right now; retry later.');
+    }
+
+    /** The same answer to the caller; the cause is the control store, so no breaker counts it */
+    public static function forPlatformCause(): static
+    {
+        $driveTenantUnavailableException = static::forCaller();
+        $driveTenantUnavailableException->isPlatformCause = true;
+        return $driveTenantUnavailableException;
     }
 }

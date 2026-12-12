@@ -29,6 +29,18 @@ class DriveTenantBreakerFailClosedTest extends TestCase
         $this->assertTrue($unreadableStoreDriveTenantBreakerService->findState('tenant-a')->isOpen, 'past the bound: fail closed');
     }
 
+    public function testAFailedReadIsRememberedSoRequestsDoNotEachWaitForTheStore(): void
+    {
+        // review finding: while serving stale, every request first waited for the store's statement timeout
+        $unreadableStoreDriveTenantBreakerService = new UnreadableStoreDriveTenantBreakerService();
+        $unreadableStoreDriveTenantBreakerService->rememberStateReadEarlier(DriveTenantBreakerState::createClosed('tenant-a', time() - 60));
+        $unreadableStoreDriveTenantBreakerService->rememberStateReadEarlier(DriveTenantBreakerState::createClosed('tenant-b', time() - 60));
+        foreach (['tenant-a', 'tenant-b', 'tenant-a'] as $tenantId) {
+            $this->assertFalse($unreadableStoreDriveTenantBreakerService->findState($tenantId)->isOpen, 'served stale');
+        }
+        $this->assertSame(1, $unreadableStoreDriveTenantBreakerService->unreadableDriveControlStoreService->breakerReadCount, 'one read waited, the others answered from the memo');
+    }
+
     public function testTheOpenTenantsOfAnUnreadableStoreAreNoEmptyList(): void
     {
         $this->expectException(Throwable::class);

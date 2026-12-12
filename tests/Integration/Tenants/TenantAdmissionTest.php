@@ -16,6 +16,7 @@ use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactor
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantAdmission;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Tests\CloudDriveServer\Support\HookedDriveDoctrineTransport;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
@@ -536,6 +537,35 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
         $this->assertContains('drive_tenant_bookkeeping_failures_total{tenant="tenant-a",operation="hint_empty"} 1', DriveMetricsController::buildPlatformLines($driveMalwareScannersService));
         $failingHintDriveControlStoreService->getConnection()->close();
+    }
+
+    public function testAControlStoreThatCannotConfirmATenantCostsItNothing(): void
+    {
+        // decision: a control-store stall or outage never costs a tenant (the identity claim on entering it included)
+        $this->writeFreshHeartbeats(3);
+        $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time()));
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $verifiedKeys = new \ReflectionProperty($driveTenantContextService, 'verifiedDatabaseIdentityTenantKeys');
+        $verifiedKeysBefore = $verifiedKeys->getValue($driveTenantContextService);
+        $readFailureUntil = new \ReflectionProperty(DriveControlStoreService::class, 'readFailureRememberedUntil');
+        $driveControlStoreService = $this->getTenantControlStoreService();
+        try {
+            $verifiedKeys->setValue($driveTenantContextService, []);
+            // the store failed a read a moment ago: entering tenant-a cannot confirm its identity (not tried again)
+            $readFailureUntil->setValue($driveControlStoreService, time() + 60);
+            $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_ingest', [], new DriveQueueSerializer());
+            $this->assertSame([], [...$driveDoctrineTransport->get()], 'tenant-a is not asked');
+            try {
+                $this->runInTenant('tenant-a', static fn () => null);
+                $this->fail('the identity could not be confirmed: not served');
+            } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
+                $this->assertTrue($driveTenantUnavailableException->isPlatformCause);
+            }
+            $this->assertSame(0, $this->findBreakerFailureCount('tenant-a'), 'nothing counted for tenant-a');
+        } finally {
+            $readFailureUntil->setValue($driveControlStoreService, 0);
+            $verifiedKeys->setValue($driveTenantContextService, $verifiedKeysBefore);
+        }
     }
 
     protected function isBreakerOpen(string $tenantId): bool

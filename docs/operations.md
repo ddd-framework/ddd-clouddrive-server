@@ -1222,6 +1222,15 @@ for at most `tenants.breakerStaleServingSeconds` (300 s) after reading it, so a 
 take every tenant down; after that, or when it never read one, every breaker reads as open (fail closed). Consumers
 admit no tenant while the store cannot be read.
 
+A control-store stall or outage never costs a tenant: a tenant's database identity is confirmed on the control store
+(when a process first enters it, on a web pool every 300 s); a store that cannot confirm it is the platform's cause,
+counted for no breaker. A pool keeps serving an identity it verified before for the same stale-serving bound beyond
+its 300 s, and a failed read of the store is remembered for 5 s (in process and in the pool's cache), so requests
+answer from what is known (or 503 at once) instead of each waiting for the statement timeout. **The web pool needs a
+shared cache** (the image's APCu per FPM pool, or Redis) for the breaker mirror, the identity memo and that memory:
+without one, every request reads the store and verifies the identity again, and a control-store outage is a 503 at
+once for every tenant.
+
 Run **one prober per deployment**, beside the maintenance loop, never in a consumer:
 
 ```bash

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Infrastructure\Cache\Cache;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBookkeepingFailureCounts;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBookkeepingFailureCount;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
@@ -72,6 +73,15 @@ class DriveControlStoreService extends Service
     public const string DEFAULT_SCHEMA = 'drive_control';
 
     public const int AVAILABILITY_RECHECK_SECONDS = 30;
+
+    /**
+     * Seconds a failed read of the store (a breaker state, an identity claim) is remembered, in process and in the
+     * pool's cache ({@see READ_FAILURE_MEMO_KEY}): the requests meanwhile answer from what they know (the breaker's
+     * stale state, a verified identity) or 503 at once, instead of each waiting for the statement timeout
+     */
+    public const int READ_FAILURE_MEMO_SECONDS = 5;
+
+    public const string READ_FAILURE_MEMO_KEY = 'clouddrive.platform.controlstore.readfailure';
 
     public const int UNAVAILABLE_LOG_INTERVAL_SECONDS = 600;
 
@@ -183,6 +193,9 @@ class DriveControlStoreService extends Service
 
     protected ?Connection $controlStoreConnection = null;
 
+    /** Unix seconds until which a failed read of the store is remembered in this process */
+    protected int $readFailureRememberedUntil = 0;
+
     protected ?bool $isAvailableMemo = null;
 
     protected int $availabilityCheckedAt = 0;
@@ -207,6 +220,38 @@ class DriveControlStoreService extends Service
      * Whether the control store is reachable and has its tables; memoised per process, rechecked after
      * {@see AVAILABILITY_RECHECK_SECONDS} when it was not.
      */
+    /** Remembers a failed read of the store for {@see READ_FAILURE_MEMO_SECONDS} (process and pool cache) */
+    public function rememberReadFailure(): void
+    {
+        $this->readFailureRememberedUntil = time() + self::READ_FAILURE_MEMO_SECONDS;
+        try {
+            Cache::instance()->set(self::READ_FAILURE_MEMO_KEY, $this->readFailureRememberedUntil, self::READ_FAILURE_MEMO_SECONDS);
+        } catch (Throwable) {
+        }
+    }
+
+    /**
+     * Whether a read of the store failed within {@see READ_FAILURE_MEMO_SECONDS} (this process, or another worker of
+     * the pool through the cache; without a shared cache each process learns it by its own first failed read)
+     */
+    public function isReadFailureRemembered(): bool
+    {
+        $now = time();
+        if ($this->readFailureRememberedUntil > $now) {
+            return true;
+        }
+        try {
+            $rememberedUntil = Cache::instance()->get(self::READ_FAILURE_MEMO_KEY);
+        } catch (Throwable) {
+            return false;
+        }
+        if (is_int($rememberedUntil) && $rememberedUntil > $now) {
+            $this->readFailureRememberedUntil = $rememberedUntil;
+            return true;
+        }
+        return false;
+    }
+
     public function isAvailable(): bool
     {
         $secondsSinceCheck = time() - $this->availabilityCheckedAt;

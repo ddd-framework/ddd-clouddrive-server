@@ -90,9 +90,12 @@ class DriveTenantRequestSubscriber implements EventSubscriberInterface
         try {
             $driveTenantContextService->enterTenant($driveTenant);
         } catch (DriveTenantUnavailableException $driveTenantUnavailableException) {
-            /** @var DriveTenantBreakerService $driveTenantBreakerService */
-            $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
-            $driveTenantBreakerService->recordFailure($driveTenant);
+            // the tenant's own resources count for its breaker; the control store failing to confirm it never does
+            if (!$driveTenantUnavailableException->isPlatformCause) {
+                /** @var DriveTenantBreakerService $driveTenantBreakerService */
+                $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
+                $driveTenantBreakerService->recordFailure($driveTenant);
+            }
             throw $driveTenantUnavailableException;
         }
     }
