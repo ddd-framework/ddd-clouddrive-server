@@ -160,7 +160,7 @@ class DriveDoctrineTransport extends DoctrineTransport
             try {
                 $driveTenantContextService->enterTenant($driveTenant);
                 $this->driveDoctrineConnection->bindToActiveScope();
-                $envelopes = $this->getFromActiveScope();
+                $envelopes = $this->getFromActiveScope($driveTenantAdmission);
             } catch (DriveTenantUnavailableException|DBALException|TransportException $tenantFailure) {
                 // the tenant's own database or secrets: its breaker counts it, the other tenants are asked
                 $driveTenantBreakerService->recordFailure($driveTenant);
@@ -265,10 +265,13 @@ class DriveDoctrineTransport extends DoctrineTransport
     }
 
     /**
+     * Multi-tenant: `$driveTenantAdmission` is the fetch admission of the active tenant; the lease of a fetched row
+     * replaces it atomically, or the row goes back when it expired ({@see DriveControlStoreService::attachMessageToLease()}).
+     *
      * @return Envelope[]
      * @throws Throwable
      */
-    protected function getFromActiveScope(): iterable
+    protected function getFromActiveScope(?DriveTenantAdmission $driveTenantAdmission = null): iterable
     {
         $queueName = $this->driveDoctrineConnection->getQueueName();
         $isFailedQueue = $queueName === $this->failedQueueName;
@@ -351,8 +354,18 @@ class DriveDoctrineTransport extends DoctrineTransport
                         $messageId,
                         $identity->uuid,
                         $identity->originUuid,
-                        $driveQueueSettings->getHandleDeadlineSeconds($queueName)
+                        $driveQueueSettings->getHandleDeadlineSeconds($queueName),
+                        true,
+                        $driveTenantAdmission?->admissionId
                     );
+                    if ($attachResult === DriveControlStoreService::ATTACH_RESULT_ADMISSION_EXPIRED) {
+                        // the admission's deadline passed before the attach: this consumer no longer holds the tenant's
+                        // slot, so the row goes back unhandled (no delivery counted) and no lease is written
+                        $this->driveDoctrineConnection->releaseFetchedRow($messageId, $deliveryCount);
+                        $this->closeLeaseQuietly($driveQueueLease, DriveQueueLease::OUTCOME_RELEASED);
+                        $this->logIssue(DriveQueueControlException::withMessage('A row was fetched after its fetch admission expired; it was released unhandled'), ['queue' => $queueName, 'tenant' => (string)$driveTenantAdmission?->tenantId]);
+                        return [];
+                    }
                     if ($attachResult === DriveControlStoreService::ATTACH_RESULT_HELD_BY_LIVE_LEASE) {
                         // another live lease holds the uuid: the row stays as fetched (back after redeliver_timeout,
                         // checked again: REPLAYED once the holder completed, run once more if it failed), never refused

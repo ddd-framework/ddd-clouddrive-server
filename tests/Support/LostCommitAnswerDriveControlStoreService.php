@@ -13,9 +13,9 @@ class LostCommitAnswerDriveControlStoreService extends DriveControlStoreService
 {
     public bool $isLosingCommitAnswers = true;
 
-    public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds, bool $mayReapExpiredLease = true): string
+    public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds, bool $mayReapExpiredLease = true, ?string $admissionId = null): string
     {
-        $attachResult = parent::attachMessageToLease($driveQueueLease, $messageId, $messageUuid, $originUuid, $handleDeadlineSeconds, $mayReapExpiredLease);
+        $attachResult = parent::attachMessageToLease($driveQueueLease, $messageId, $messageUuid, $originUuid, $handleDeadlineSeconds, $mayReapExpiredLease, $admissionId);
         if ($this->isLosingCommitAnswers) {
             // the lease is written, the caller never hears it
             $driveQueueLease->messageId = $driveQueueLease->messageUuid = $driveQueueLease->originUuid = null;

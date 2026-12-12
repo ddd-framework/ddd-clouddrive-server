@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueControlEvent;
+use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
 use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
@@ -142,6 +143,32 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
             ['tenant-a', 'drive_ingest']
         ), 'each is a death of its job');
         $this->assertSame(0, $this->getTenantControlStoreService()->findTenantQueueStates('drive_ingest')->findStateOfTenant('tenant-a')->runningCount, 'the burst is free again');
+    }
+
+    public function testAnAdmissionTurnsIntoTheLeaseOnlyWhileItIsValid(): void
+    {
+        $this->writeFreshHeartbeats(3);
+        $driveControlStoreService = $this->getTenantControlStoreService();
+        $attach = fn (DriveTenantAdmission $driveTenantAdmission, string $messageNumber): string => $this->runInTenant('tenant-a', static function () use ($driveControlStoreService, $driveTenantAdmission, $messageNumber): string {
+            $driveQueueLease = $driveControlStoreService->claimLease('consumer-1', 'drive_ingest', 30);
+            return $driveControlStoreService->attachMessageToLease($driveQueueLease, $messageNumber, '00000000-0000-4000-8000-00000000040' . $messageNumber, '00000000-0000-4000-8000-00000000050' . $messageNumber, 60, true, $driveTenantAdmission->admissionId);
+        });
+        $countLeases = fn (): int => (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.leases WHERE tenant_id = ? AND queue = ? AND closed_at IS NULL', ['tenant-a', 'drive_ingest']);
+        $countAdmissions = fn (): int => (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_admissions');
+
+        $validAdmission = $this->admit('consumer-1');
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ATTACHED, $attach($validAdmission, '1'));
+        $this->assertSame([1, 0], [$countLeases(), $countAdmissions()], 'the admission became the lease in one step');
+
+        $lateAdmission = $this->admit('consumer-2');
+        $this->assertNotNull($lateAdmission);
+        // the fetch took longer than its deadline: another consumer may already hold the slot
+        $this->controlConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_admissions SET deadline = pg_catalog.now() - interval \'1 second\' WHERE admission_id = ?', [$lateAdmission->admissionId]);
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ADMISSION_EXPIRED, $attach($lateAdmission, '2'));
+        $this->assertSame(1, $countLeases(), 'no lease for a row fetched under an expired admission');
+        $this->controlConnection->executeStatement('DELETE FROM ' . static::$controlSchemaName . '.tenant_admissions');
+        $this->assertSame(DriveControlStoreService::ATTACH_RESULT_ADMISSION_EXPIRED, $attach($lateAdmission, '3'), 'nor under one that was removed (expired and reaped as a stall)');
+        $this->assertSame(1, $countLeases());
     }
 
     protected function admit(string $consumerId): ?DriveTenantAdmission

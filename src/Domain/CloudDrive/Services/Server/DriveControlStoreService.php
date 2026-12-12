@@ -156,6 +156,12 @@ class DriveControlStoreService extends Service
     /** {@see attachMessageToLease()}: another live lease holds the uuid: the row is left unhandled (back after `redeliver_timeout`) */
     public const string ATTACH_RESULT_HELD_BY_LIVE_LEASE = 'HELD_BY_LIVE_LEASE';
 
+    /**
+     * Multi-tenant: the fetch admission the row was fetched under expired or was removed before the attach (its holder
+     * no longer holds capacity): no lease is written, the row goes back unhandled
+     */
+    public const string ATTACH_RESULT_ADMISSION_EXPIRED = 'ADMISSION_EXPIRED';
+
     protected ?Connection $controlStoreConnection = null;
 
     protected ?bool $isAvailableMemo = null;
@@ -716,8 +722,13 @@ class DriveControlStoreService extends Service
      * deadline, one whose consumer still has a fresh heartbeat, or one of another row, keeps the uuid: the row is left
      * unhandled, never refused. A taken-over lease is closed before the new one is written: the old worker's writes,
      * sends and ack are fenced from then on ({@see isLeaseLive()}, {@see closeLease()}).
+     *
+     * Multi-tenant: `$admissionId` is the fetch admission the row was fetched under. It is turned into the lease in the
+     * same transaction (deleted while the lease is inserted, so every other admission counts the tenant's slot once,
+     * as an admission before, as a lease after). An admission that expired or was removed meanwhile (its deadline
+     * passed: another consumer may already hold the slot) is {@see ATTACH_RESULT_ADMISSION_EXPIRED}, nothing written.
      */
-    public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds, bool $mayReapExpiredLease = true): string
+    public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, string $originUuid, int $handleDeadlineSeconds, bool $mayReapExpiredLease = true, ?string $admissionId = null): string
     {
         $connection = $this->getConnection();
         $connection->beginTransaction();
@@ -728,6 +739,13 @@ class DriveControlStoreService extends Service
             if ($this->isReplayed($messageUuid, $driveQueueLease->tenantId)) {
                 $connection->commit();
                 return self::ATTACH_RESULT_REPLAYED;
+            }
+            if ($admissionId !== null && $admissionId !== '' && $connection->fetchOne(
+                $this->qualify('DELETE FROM %s.tenant_admissions WHERE admission_id = ? AND tenant_id = ? AND deadline >= pg_catalog.now() RETURNING admission_id'),
+                [$admissionId, $driveQueueLease->tenantId]
+            ) === false) {
+                $connection->rollBack();
+                return self::ATTACH_RESULT_ADMISSION_EXPIRED;
             }
             $admittedAt = time();
             $this->executeControlStatement(
@@ -746,7 +764,7 @@ class DriveControlStoreService extends Service
                 return self::ATTACH_RESULT_HELD_BY_LIVE_LEASE;
             }
             $this->recordDeathOfLease($expiredLeaseId);
-            return $this->attachMessageToLease($driveQueueLease, $messageId, $messageUuid, $originUuid, $handleDeadlineSeconds, false);
+            return $this->attachMessageToLease($driveQueueLease, $messageId, $messageUuid, $originUuid, $handleDeadlineSeconds, false, $admissionId);
         } catch (Throwable $throwable) {
             if ($connection->isTransactionActive()) {
                 $connection->rollBack();
