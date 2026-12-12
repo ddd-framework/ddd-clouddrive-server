@@ -296,7 +296,9 @@ class DriveTenantContextService extends Service
 
     /**
      * Who is told when the enter spends time on the control store (`true`) and back on the tenant's database (`false`):
-     * the consumer's transport reports it to the supervisor, so only the store's claim is the platform's time
+     * the consumer's transport reports it to the supervisor, so the enter's questions to the store (the identity claim,
+     * the trust check's store part) are the platform's time and its statements on the tenant's database (rollbacks
+     * included) the tenant's
      */
     public function setControlStoreTimeReporter(?Closure $controlStoreTimeReporter): void
     {

@@ -178,9 +178,10 @@ class DriveDoctrineTransport extends DoctrineTransport
             }
             // the fetch deadline per tenant: the supervisor kills a fetch that waits on one tenant (its kill names the
             // admission, so it counts for the tenant's breaker), never one that asked many tenants in turn. Entering
-            // the tenant runs statements on its database (its time: its identity, its roles, its direct host, each
-            // bounded by a statement timeout) and claims the identity on the control store: only that claim is the
-            // platform's time, reported by the context service while it runs
+            // the tenant runs statements on its database (its time: its identity, its roles, its direct host, their
+            // rollbacks, each bounded by a statement timeout) and asks the control store (the platform's time: the
+            // identity claim and the trust check's questions to the store), reported query by query by the context
+            // service; after a failed store step the time stays the platform's up to the close
             $this->attributeFetchTo($driveTenantAdmission, false);
             $driveTenantContextService->setControlStoreTimeReporter(fn(bool $isControlStoreTime) => $this->attributeFetchTo($driveTenantAdmission, $isControlStoreTime));
             try {
