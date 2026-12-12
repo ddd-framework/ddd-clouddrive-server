@@ -1,0 +1,55 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
+
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
+
+/**
+ * The multi-tenant job queue end to end (review finding): uploads of two tenants queue their ingests in their own
+ * databases; real consumer processes (no platform database, the control store on its own role) fetch, handle and
+ * acknowledge both, each job under its own tenant, and the control store records each lease under its tenant.
+ */
+class TenantTransportEndToEndTest extends MultiTenantApiTestCase
+{
+    public function testConsumersFetchHandleAndAcknowledgeTheJobsOfTwoTenants(): void
+    {
+        $startedAt = time() - 1;
+        foreach (['tenant-a', 'tenant-b'] as $tenantId) {
+            $driveSpace = $this->createSpaceAs($tenantId, 'space-' . $tenantId);
+            $this->uploadFileAs($tenantId, (int)$driveSpace['id'], 'job.txt', 'job of ' . $tenantId);
+            $this->assertSame(1, $this->countQueuedRows($tenantId), $tenantId . ' queues its ingest in its own database');
+        }
+
+        $consumer = $this->runConsumer('drive_ingest', 2);
+        $this->assertSame(0, $consumer->getExitCode(), $consumer->getOutput() . $consumer->getErrorOutput());
+
+        foreach (['tenant-a', 'tenant-b'] as $tenantId) {
+            $this->assertSame(0, $this->countQueuedRows($tenantId), $tenantId . '\'s job was acknowledged (its row deleted)');
+            $this->assertSame([DriveBlob::STATE_RELEASED], $this->findBlobStates($tenantId), $tenantId . '\'s job was handled in its own database');
+        }
+        $ackedLeasesByTenant = static::openSuperuserConnection('ddd_clouddrive_server_test')->fetchAllKeyValue(
+            'SELECT tenant_id, pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.leases WHERE outcome = \'ACKED\' AND admitted_at >= pg_catalog.to_timestamp(' . $startedAt . ') GROUP BY tenant_id ORDER BY tenant_id'
+        );
+        $this->assertSame(['tenant-a' => 1, 'tenant-b' => 1], array_map('intval', $ackedLeasesByTenant), 'one acknowledged lease per tenant, under its tenant');
+    }
+
+    protected function countQueuedRows(string $tenantId): int
+    {
+        return (int)$this->runInTenant($tenantId, static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT COUNT(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME
+        ));
+    }
+
+    /** @return string[] */
+    protected function findBlobStates(string $tenantId): array
+    {
+        return $this->runInTenant($tenantId, static fn (): array => EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
+            'SELECT "state" FROM "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel::getTableName() . '" ORDER BY "id"'
+        ));
+    }
+}

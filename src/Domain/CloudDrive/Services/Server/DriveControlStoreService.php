@@ -110,6 +110,12 @@ class DriveControlStoreService extends Service
 
     public const array TABLE_NAMES = ['leases', 'deaths', 'replay_ledger', 'kills', 'heartbeats', 'failures'];
 
+    /**
+     * The tables only multi-tenant mode needs (3.0): required there, checked for writers in every mode (a single-tenant
+     * store without them stays available until its next schema apply)
+     */
+    public const array MULTI_TENANT_TABLE_NAMES = ['tenant_queues', 'tenant_databases', 'tenant_breakers'];
+
     /** Leases one prune statement deletes at most */
     public const int LEASE_PRUNE_BATCH_SIZE = 10000;
 
@@ -175,7 +181,7 @@ class DriveControlStoreService extends Service
         try {
             $missingTableCount = (int)$this->getConnection()->fetchOne(
                 'SELECT pg_catalog.count(*) FROM pg_catalog.unnest(CAST(? AS text[])) AS expected(name) WHERE pg_catalog.to_regclass(? || \'.\' || expected.name) IS NULL',
-                ['{' . implode(',', self::TABLE_NAMES) . '}', $this->getSchemaName()]
+                ['{' . implode(',', $this->getRequiredTableNames()) . '}', $this->getSchemaName()]
             );
             $trustBoundaryViolation = $missingTableCount === 0 ? $this->findTrustBoundaryViolation() : null;
             $notWritableReason = $missingTableCount === 0 && $trustBoundaryViolation === null ? $this->findNotWritableReason() : null;
@@ -219,7 +225,7 @@ class DriveControlStoreService extends Service
                 AND pg_catalog.has_table_privilege(? || \'.\' || expected.name, \'UPDATE\')
                 AND pg_catalog.has_table_privilege(? || \'.\' || expected.name, \'DELETE\'))
              ORDER BY expected.name',
-            ['{' . implode(',', self::TABLE_NAMES) . '}', $this->getSchemaName(), $this->getSchemaName(), $this->getSchemaName()]
+            ['{' . implode(',', $this->getRequiredTableNames()) . '}', $this->getSchemaName(), $this->getSchemaName(), $this->getSchemaName()]
         );
         if ($tableNamesWithoutWriteRights !== []) {
             return 'the control role may not INSERT, UPDATE and DELETE ' . $this->getSchemaName() . '.' . implode(', ' . $this->getSchemaName() . '.', $tableNamesWithoutWriteRights);
@@ -556,7 +562,7 @@ class DriveControlStoreService extends Service
         if ($schemaRights !== false && (bool)$schemaRights['may_create']) {
             return "may create objects in the schema {$schemaName}";
         }
-        foreach (self::TABLE_NAMES as $tableName) {
+        foreach ([...self::TABLE_NAMES, ...self::MULTI_TENANT_TABLE_NAMES] as $tableName) {
             $tableRights = $connection->fetchAssociative(
                 'SELECT pg_catalog.pg_has_role(?, class.relowner, \'MEMBER\') AS is_owner,
                         pg_catalog.has_table_privilege(?, class.oid, ?) AS may_write_table,
@@ -649,6 +655,12 @@ class DriveControlStoreService extends Service
             $issuesLogService->logThrowable(DriveQueueControlException::withMessage($warning), LogLevel::WARNING, ['schema' => $this->getSchemaName()], false, IssuesLogService::LOG_MESSAGE_SECTION_MESSENGER);
         } catch (Throwable) {
         }
+    }
+
+    /** @return string[] the tables the store needs in this mode (multi-tenant: also {@see MULTI_TENANT_TABLE_NAMES}) */
+    public function getRequiredTableNames(): array
+    {
+        return DriveTenantContextService::instance()->isMultiTenantMode() ? [...self::TABLE_NAMES, ...self::MULTI_TENANT_TABLE_NAMES] : self::TABLE_NAMES;
     }
 
     /** Forgets the availability memo (tests, after a schema apply) */
