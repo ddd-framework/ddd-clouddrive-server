@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Office renditions and text merges work in multi-tenant mode again, each job in a bubblewrap sandbox of its own
+  (isolation `sandbox`, `DriveConverterIsolationService::runConverterInSandbox()` on Core's
+  `IsolatedProcess::createSandboxed()`): fresh user, pid, ipc, mount, uts, net and cgroup namespaces (loopback only:
+  no socket to clamd, a database or the store), the image and the job's working directory read-only (below the
+  tenant's own temp directory), every write in a tmpfs of the tenant's `limits.renditionScratchBytes` (else
+  `officeRenditions.sandboxScratchBytes`, 256 MiB), the result on standard output with a cap, time, address space,
+  file size, descriptor and process limits, every process ended with the job. The source and result bytes are
+  reserved against the pod's scratch first; a merge in a web process also against the tenant's `webScratchBytes`.
+- Fails closed: a process that cannot run the sandbox (no bubblewrap, no user namespaces, a masked `/proc`; probed
+  once per process, `DriveConverterIsolationService::findSandboxProblem()`) converts and merges nothing: renditions are
+  off there (L2), a render job stores the transient failure `UNAVAILABLE`, merges answer `NOT_MERGEABLE`, L1 names the
+  reason in `converterSandboxProblem` and `drive_renditions_problem` is 1. Never an unsandboxed converter.
+- Single-tenant deployments may choose the sandbox with `officeRenditions.isolation: 'sandbox'`; settings
+  `sandboxScratchBytes`, `sandboxSeccompProgramPath`. Nothing changes for them otherwise.
+- The image ships bubblewrap. Test suite `sandbox` (`tests/Sandbox/run-in-image.sh`, a CI job): isolation between two
+  tenants' jobs (processes, files, secrets, network, IPC), every limit, LibreOffice and git inside the sandbox, and
+  renditions and merges off in a default container.
+
+### Upgrade
+
+- Multi-tenant deployments that want renditions and merges give the `drive_render` consumers and the web pods a
+  runtime that runs the sandbox (Docker: `seccomp=unconfined`, `apparmor=unconfined`, `systempaths=unconfined`;
+  Kubernetes: gVisor, or user namespaces plus `procMount: Unmasked`) and count each job's tmpfs in the pod's memory
+  limit (docs/operations.md › Converter isolation › Sandbox, Rollout › 3.1.0). Without it nothing changes.
+
 ## 3.0.2
 
 ### Changed
