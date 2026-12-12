@@ -32,6 +32,15 @@
   it by default (`officeRenditions.sandboxSeccompProgramPath`): SysV shared memory, message queues and semaphores and
   `memfd_create` are refused in every job, so a job holds no memory beside its limits. Multi-tenant mode refuses the
   sandbox without the program; the runtime probe checks it is in force.
+- Onboarding without a race: `app:drive:schema:apply --tenant=<id>` and `app:drive:store-probe --tenant=<id>` also run
+  for an entry with `enabled: false` (`DriveTenantCommandSubscriber::DISABLED_TENANT_COMMANDS`,
+  `DriveTenantRegistry::findVerifiedTenant()`); a new entry is added disabled, gets its schema and store check, and is
+  enabled afterwards. Every other command, request and job still treats a disabled entry as not served.
+- The `app:drive:schema:apply` dry run names the target database before each block (`-- target database: <database>
+  on <host> (tenant <id>)`, `(the service's database)`, `(the control store, schema <schema>)`;
+  `DriveSchemaApply::buildTargetDatabaseLine()`).
+- A reference Kubernetes deployment of multi-tenant mode: `docs/examples/kubernetes-multi-tenant.yaml` (placeholders
+  only; gVisor for the web and render pods).
 
 ### Changed
 
@@ -46,7 +55,9 @@
   only). Before, another tenant's reservations counted against a tenant's allowance and written bytes counted twice.
   A directory removed while it is measured is no error, and a merge whose reservation fails answers `NOT_MERGEABLE`.
 - `DriveConverterIsolationService::findWritableMountProblem()` also refuses a writable bind that is not bound again
-  read-only.
+  read-only (`--bind`, `--dev-bind`, their `-try` forms, `--bind-fd`, `--overlay`, `--tmp-overlay`).
+- The image's `Base/Database.php` turns `requireActiveScope` on by itself in multi-tenant mode
+  (`CLOUDDRIVE_SERVER_TENANTS_FILE` set); a multi-tenant deployment needs no database file of its own.
 
 ### Deprecated
 
@@ -66,6 +77,14 @@
   program at `/usr/local/lib/clouddrive/converter-sandbox.bpf` (build it with `docker/sandbox-seccomp`), point
   `sandboxSeccompProgramPath` to their own, or set it empty (no filter); otherwise renditions and merges answer
   `UNAVAILABLE` / `NOT_MERGEABLE` and L1 names the reason.
+- Multi-tenant deployments that mounted their own `Base/Database.php` only for `requireActiveScope` can drop it (keep
+  it in sync with the image's file otherwise, the key included).
+- Pod Security `restricted`: the sandbox runs there only under gVisor; the seccomp-profile variant needs
+  `procMount: Unmasked`, which `restricted` does not allow (renditions and merges stay off). Under gVisor
+  `officeRenditions.maxProcesses` counts every process of `www-data` in the pod (docs/operations.md › Converter
+  isolation › Runtime).
+- In multi-tenant mode the web pods need the control store's login too (breakers, identity confirmation), unlike
+  single-tenant web pods. `/readyz` stays 503 while the tenant file holds no verified entry.
 - Requires `mgamadeus/ddd` ^4.3.1 (its sandbox root and `/dev` read-only; the drive keeps the sandbox off on a Core
   that leaves them writable).
 

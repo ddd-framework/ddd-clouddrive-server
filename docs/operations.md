@@ -80,15 +80,18 @@ of 0.5.1.
 Office renditions and text merges work again in multi-tenant mode, each job in a bubblewrap sandbox of its own
 (Converter isolation › Sandbox). The image ships bubblewrap; the sandbox needs mgamadeus/ddd 4.3.1 or later (its
 sandbox root and `/dev` read-only; an older Core keeps the sandbox off). Multi-tenant deployments that want them give
-the web pods (merges run in requests) and the `drive_render` consumers a runtime that allows the sandbox (gVisor, or
-the shipped seccomp profile and an unmasked `/proc`: Sandbox › Runtime) and set `officeRenditions.enabled`; without
+the web pods (their probe decides the rendition offer) and the `drive_render` consumers a runtime that allows the
+sandbox (gVisor, or the shipped seccomp profile and an unmasked `/proc`: Sandbox › Runtime; under Pod Security
+`restricted` only gVisor) and set `officeRenditions.enabled`; without
 that runtime nothing changes: renditions stay off with the reason in L1 (`converterSandboxProblem`) and
 `drive_renditions_problem`, merges keep the conflict. A tenant entry's `limits.renditionScratchBytes` now sizes its
 jobs' tmpfs: count it in the pod's memory limit. Text merges now run under an address-space cap of their own (1 GiB) at
 every isolation level. A rendition reads its source only up to the blob's recorded size and refuses a stored object
 whose size differs (`UNAVAILABLE`, tried again later). A scratch reservation checks the pod's room and, apart, the
 tenant's web budget (another tenant's reservations no longer count against it). Single-tenant deployments are
-otherwise unchanged unless they choose `officeRenditions.isolation: 'sandbox'`.
+otherwise unchanged unless they choose `officeRenditions.isolation: 'sandbox'`. Multi-tenant deployments need no
+database file of their own any more (the image's turns `requireActiveScope` on with a tenant file); a mounted copy
+keeps the key. New tenant entries start with `enabled: false` (Tenants › Onboarding a tenant).
 
 **3.0.0** (multi-tenant mode; single-tenant deployments keep working unchanged, no data move). The schema step adds
 the partial index `drive_messenger_delivered` on the job table, built CONCURRENTLY on a connection of its own to the
@@ -248,7 +251,7 @@ file shows is touched: a file's blob always has a version.
 | `PLATFORM_DB_DEFAULT_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_PASSWORD` | yes | the service's own database, through the transaction pooler where one exists |
 | `PLATFORM_DB_DEFAULT_DIRECT_HOST`, `PLATFORM_DB_DEFAULT_DIRECT_PORT` | yes (Core checks it at boot on PostgreSQL) | the direct (non-pooled) host; the schema job runs there in production. Without a pooler: the same host as above |
 | `PLATFORM_DB_DEFAULT_SERVER_VERSION` | no (`18.0`) | the PostgreSQL server version |
-| `PLATFORM_DB_DRIVE_CONTROL_USER`, `_PASSWORD` | yes (workers, maintenance loop, schema job; from 2.0.0) | the role of the queue's control store (Job queue › Control store role): a secret of its own, a role the application role is not; only a stage of `controlStore.sharedCredentialsStages` runs without it |
+| `PLATFORM_DB_DRIVE_CONTROL_USER`, `_PASSWORD` | yes (workers, maintenance loop, schema job; from 2.0.0; in multi-tenant mode every role, the web pods included: they read the breakers and confirm tenant identities there) | the role of the queue's control store (Job queue › Control store role): a secret of its own, a role the application role is not; only a stage of `controlStore.sharedCredentialsStages` runs without it |
 | `PLATFORM_DB_DRIVE_CONTROL_HOST`, `_PORT`, `_DATABASE` | no | another server or database for the control store; default the direct host and database of `PLATFORM_DB_DEFAULT_*` |
 | `APP_DRIVE_QUEUE_CONSUMER_ID`, `APP_DRIVE_QUEUE_PHASE_FD`, `APP_DRIVE_QUEUE_SCRATCH_DIR` | never set by hand | set by `app:drive:queue:supervise` for its child (consumer id, phase pipe, scratch directory) |
 | `PLATFORM_STORAGE_CLOUDDRIVE_{URL,REGION,BUCKET,ACCESS_KEY_ID,SECRET_ACCESS_KEY}` | yes | the drive bucket; only this service holds its keys |
@@ -635,14 +638,50 @@ cannot: renditions are off in that process (L2 `officeRenditionsEnabled: false`,
 reason in `converterSandboxProblem`, `/metrics` sets `drive_renditions_problem` to 1, a render job that reaches such a
 consumer stores the transient failure `UNAVAILABLE` (tried again after 10 minutes) and logs the reason, and a text
 merge answers `NOT_MERGEABLE` (the client keeps both versions). Never an unsandboxed converter. The probe is made per
-process, so web pods (merges) and `drive_render` consumers (renditions) both need the runtime.
+process.
+
+**Which roles need the runtime:**
+
+| Role | Needs it | Why |
+|---|---|---|
+| `drive_render` consumers | yes | they run the conversions |
+| web | yes | its own probe decides whether a rendition is offered (L2 `officeRenditionsEnabled`, `isRenditionOffered()`) and what L1 `converterSandboxProblem` says: a web pod without the runtime offers no rendition, even where the render consumers could make one. Text merges run in the process that calls `DriveTextMergeService::mergeTexts()`; no route or job of the server calls it in this version, so today merges add nothing to the web's need |
+| `drive_ingest`, `drive_ingest_bulk`, `drive_transfer`, maintenance loop, prober | no | they run no converter |
+
+Moving the decision off the web pods (so that they run under the default runtime) would need the render consumers to
+publish their probe's answer (a row per consumer in the control store with a time to live, read by the web pods for
+L1/L2): a new control-store table, a rule for stale answers, and a rendition offer that follows the consumers
+instead of the pod. Not built.
 
 **Runtime.** bubblewrap needs unprivileged user namespaces, the system calls that build them and a `/proc` it can
 mount. In production give the pods exactly that, and nothing more:
 
-- **Recommended: an isolated runtime.** The render and web pods under gVisor (`runtimeClassName: gvisor`) or a
-  comparable sandboxed runtime: user namespaces and procfs are the runtime's own, the host kernel's attack surface is
-  not reached. Keep `allowPrivilegeEscalation: false`; the sandbox needs no capability.
+- **Recommended: an isolated runtime.** The render and web pods under gVisor (`runtimeClassName: gvisor`, handler
+  `runsc`) or a comparable sandboxed runtime: user namespaces and procfs are the runtime's own, the host kernel's
+  attack surface is not reached. Keep `allowPrivilegeEscalation: false`; the sandbox needs no capability, no
+  `procMount: Unmasked`, no AppArmor change and no runsc flag beyond the defaults. Under gVisor (runsc
+  release-20261207, platform systrap, default flags; checked in a nested `runsc do` on arm64, not in a cluster) the
+  sandbox suite shows: bubblewrap builds its namespaces as the image's `www-data`, the job's network namespace has
+  loopback only, a fresh IPC namespace per job (the next job sees no object of the one before), the read-only root
+  and `/dev`, the seccomp program in force (SysV shared memory and `memfd_create` answer EPERM, the runtime probe
+  passes), the time, file-size and address-space limits, LibreOffice renditions and git merges. Two differences:
+  - **`maxProcesses` counts every process of the uid in the pod.** gVisor counts RLIMIT_NPROC per uid across the
+    whole sandbox (Linux counts it per user namespace), so a job's `prlimit --nproc` also counts PHP-FPM's children,
+    the consumers and every other job of `www-data` in the pod. Set `officeRenditions.maxProcesses` above the pod's
+    own processes (threads count) plus a job's (the default 256 fits a render consumer and a web pod with
+    `pm.max_children` 16); a merge's fixed cap of `DriveTextMergeService::MERGE_SANDBOX_MAX_PROCESSES` (16) is
+    reached in any web pod with more than a few `www-data` processes, so merges answer `NOT_MERGEABLE` there (fail
+    closed; no caller in this version).
+  - `ipcs` lists only semaphores and `/proc/sysvipc` does not exist (gVisor's own IPC view); the isolation itself
+    holds.
+  gVisor ignores the pod's seccomp profile unless runsc runs with `--oci-seccomp` (gVisor's documentation; not
+  checked here): with that flag the RuntimeDefault profile refuses the namespace system calls and the sandbox stays off, so
+  leave it unset for the render and web pods (gVisor's own system-call filter of the sentry stays in force).
+- **Pod Security `restricted`.** Under the `restricted` level the sandbox runs only with the gVisor RuntimeClass
+  (above; `seccompProfile: RuntimeDefault` stays, as `restricted` requires). The other variant needs
+  `procMount: Unmasked`, which `restricted` does not allow (its `Localhost` seccomp and AppArmor profiles alone are
+  admitted, but bubblewrap cannot mount `/proc` under the masked one). Without gVisor the pods run under `restricted`,
+  but renditions and merges stay off (L1 `converterSandboxProblem` names the reason).
 - **Or the shipped seccomp profile:** `docker/seccomp/converter-sandbox.json` is Docker's default profile
   (moby/profiles, the pinned commit in `docker/seccomp/build-converter-sandbox-profile.php`, which rebuilds it) plus
   one rule for `clone`, `unshare`, `mount`, `umount2` and `pivot_root` without CAP_SYS_ADMIN; everything else stays
@@ -672,7 +711,8 @@ mount. In production give the pods exactly that, and nothing more:
   development machine or as a short fallback only, knowing that an exploit of a parser then reaches every system call
   of the kernel.
 
-Check a container: L1 `converterSandboxProblem` is `null`. The suite `tests/Sandbox` (`tests/Sandbox/run-in-image.sh`,
+Check a container: L1 `converterSandboxProblem` is `null` (on a web pod, and in the log of a render consumer: a
+render job on a consumer without the runtime stores `UNAVAILABLE`). The suite `tests/Sandbox` (`tests/Sandbox/run-in-image.sh`,
 in the image's base stage) checks every rule above in a container with the shipped seccomp profile, and that
 renditions and merges are off in a default container and with the profile but a masked `/proc`.
 `tests/Sandbox/run-mutations.sh` breaks each guarantee in a copy of the checkout and expects its test to fail (one line
@@ -1213,8 +1253,13 @@ In multi-tenant mode:
 
 - a credential resolves to exactly one tenant; the request, the command (`--tenant`) or the job enters that tenant
   before any database, store, cache, lock, scratch or token work, and leaves it at the end;
-- nothing runs on the default database: `Base.Database.requireActiveScope` is set for the process (Core's database
-  scopes), so an access outside a tenant fails instead of reaching a database;
+- nothing runs on the default database: `Base.Database.requireActiveScope` is on (Core's database scopes), so an
+  access outside a tenant fails instead of reaching a database. The image's `app/config/app/Base/Database.php` turns
+  it on by itself when `CLOUDDRIVE_SERVER_TENANTS_FILE` is set; a deployment mounts no database file of its own for
+  it. A deployment that does mount its own copy keeps the key (`true`), or every tenant is refused (Start checks);
+- every role holds the control store's login (`PLATFORM_DB_DRIVE_CONTROL_USER` / `_PASSWORD`), the web pods
+  included: they read the breakers and confirm tenant identities on the control store (single-tenant web pods need
+  no control-store login);
 - the single-tenant variables are **refused**: a process that sees any of `PLATFORM_DB_DEFAULT_HOST`, `_DATABASE`,
   `_USER`, `_PASSWORD`, `_DIRECT_HOST`, `_DIRECT_USER`, `_DIRECT_PASSWORD`, `CLOUDDRIVE_SERVER_API_KEYS`,
   `CLOUDDRIVE_CONTEXT_PUBLIC_KEYS` or `CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS` serves no tenant
@@ -1328,19 +1373,26 @@ two tenants reaching one database, or a direct host that reaches another one or 
 
 ### Onboarding a tenant
 
-1. Create the database and its role under the PostgreSQL rules below, and an empty bucket (`app:drive:store-probe
-   --tenant=<id>` checks it once the entry is served).
+1. Create the database and its role under the PostgreSQL rules below, and an empty bucket.
 2. Mount the secret directory `<secretsRoot>/<id>/`.
 3. `app:drive:tenants:fingerprint <id>` prints the entry's `resourceFingerprints` from the mounted secrets (no secret
    is printed).
-4. Add the entry (credential hashes, host id, the host's context public keys, shares, limits). Check the sums of the
-   reservations against the consumers.
+4. Add the entry with **`enabled: false`** (credential hashes, host id, the host's context public keys, shares,
+   limits). Check the sums of the reservations against the consumers. A disabled entry is verified like a served one
+   (secrets, fingerprints, no database or bucket of another entry) but serves nothing: its credentials are unknown,
+   no job of it is fetched.
 5. `app:drive:schema:apply --tenant=<id> --dryRun`, then without `--dryRun` (the tenant's own role on its direct host:
-   tables and the tenant's job table `messenger_messages`).
-6. Only now hand the host its credential and the drive URL. Never let an entry be called before its schema exists:
-   from the reload of step 4 on the entry is served, and every request or job of it fails (and counts for its breaker)
-   until step 5 ran. The host's client needs no change: its tokens carry the tenant
-   (`tn`, docs/api.md › 1.5).
+   tables and the tenant's job table `messenger_messages`; the dry run names the target database of each block:
+   `-- target database: <database> on <host> (tenant <id>)` and `(the control store, schema <schema>)`), then
+   `app:drive:store-probe --tenant=<id>`. These two commands run for a disabled entry
+   (`DriveTenantCommandSubscriber::DISABLED_TENANT_COMMANDS`, `DriveTenantRegistry::findVerifiedTenant()`); every
+   other command treats it as not served. The dry run's header lines: `DriveSchemaApply::buildTargetDatabaseLine()`.
+6. Set `enabled: true`, then hand the host its credential and the drive URL. The host's client needs no change: its
+   tokens carry the tenant (`tn`, docs/api.md › 1.5).
+
+An entry enabled before its schema existed fails every request and job until step 5 ran, and those failures open its
+breaker: after the schema apply, `app:drive:tenants:breaker-reset <id>` closes it at once (otherwise the prober closes
+it after its half-open probe).
 
 Removing a tenant: set `enabled: false` (requests 401, no polling), later remove the entry and add the id to
 `retiredTenantIds`.
@@ -1493,6 +1545,14 @@ SIGKILL 5 s later; the others keep their own deadlines meanwhile. For the other 
 `app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`, `app:drive:tenants:queue-unpause`.
 
 ### Rollout
+
+A reference deployment for Kubernetes (namespace, secrets through External Secrets, tenant file, web, consumers,
+maintenance loop, prober, the platform's own clamd, network policies; placeholders only):
+[`docs/examples/kubernetes-multi-tenant.yaml`](examples/kubernetes-multi-tenant.yaml).
+
+**`/readyz` stays 503 while the tenant file holds no verified entry** (`tenants: []`, or every entry skipped): a web pod
+that can serve nobody takes no traffic, on purpose. Roll the platform out with its first entry (`enabled: false` is
+enough, Onboarding a tenant) or expect the web pods to stay not ready until one is there.
 
 The order of an upgrade in multi-tenant mode: `app:drive:control-store:apply` with the control store's role (the
 platform tables, the tenant tables included; the bootstrap the consumers' trust check needs), then

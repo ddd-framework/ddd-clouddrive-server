@@ -107,7 +107,9 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
 
 - **Mode:** `CLOUDDRIVE_SERVER_TENANTS_FILE` (`DriveTenantRegistryLoader`, JSON or YAML, `clouddrive.tenants/v1`).
   Without it single-tenant, unchanged (cache keys byte-identical). With it the single-tenant variables are refused
-  (`DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES`) and `Base.Database.requireActiveScope` holds.
+  (`DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES`) and `Base.Database.requireActiveScope` holds (the
+  image's `Base/Database.php` sets it from the mode; a mounted copy must keep it). Every role, web included, holds the
+  control store's login. `/readyz` stays 503 while no entry is verified.
 - **Binding:** a credential resolves to one tenant (`DriveServiceCredentials`); `DriveTenantRequestSubscriber` enters
   it before any route work, `DriveTenantCommandSubscriber` for `--tenant` / `--all-tenants`, the transport for a job.
   `DriveTenantContextService::enterTenant()` switches Core's database scope; cache and lock keys
@@ -129,12 +131,17 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
   consumers before web and the maintenance (a 2.1.0 consumer refuses `DriveIngestBlobMessage`; a kernel of your own
   routes it to `drive_ingest`).
 - **Onboarding:** database and role (shared cluster: operations › PostgreSQL between tenant databases), bucket,
-  secret directory, `app:drive:tenants:fingerprint <id>`, the entry, `app:drive:schema:apply --tenant=<id>`, only then
-  the host's credential. A single-tenant deployment moved in: `legacyTokenKeysUntil` with its old token secret in the
+  secret directory, `app:drive:tenants:fingerprint <id>`, the entry with `enabled: false`,
+  `app:drive:schema:apply --tenant=<id>` (dry run first: it names each block's target database) and
+  `app:drive:store-probe --tenant=<id>` (both run for a disabled entry: `DriveTenantCommandSubscriber::DISABLED_TENANT_COMMANDS`),
+  then `enabled: true` and the host's credential; an entry enabled too early: `app:drive:tenants:breaker-reset <id>`
+  after the apply. Reference manifest: `docs/examples/kubernetes-multi-tenant.yaml`. A single-tenant deployment moved in: `legacyTokenKeysUntil` with its old token secret in the
   platform's `token-signing-keys`, queues drained first (operations › Tenants › Moving a single-tenant deployment in).
 - **Scans** only in ingest consumers (`DriveMalwareScannersService::isIngestConsumerProcess()`; K11 / D3 queue
   `DriveIngestBlobMessage` / the ingest, answer `PENDING`); verdicts are outcome only, the scanner's words go to the
-  platform log. Office renditions and text merges are off.
+  platform log. Office renditions and text merges run in a bubblewrap sandbox per job, or not at all: the web pods
+  (their probe decides the offer) and `drive_render` need a runtime for it, under Pod Security `restricted` only
+  gVisor (where `maxProcesses` counts the pod's `www-data` processes; operations › Converter isolation › Runtime).
 - **Process state:** `config/process-state-classification.php`, enforced by `tests/Kernel/ProcessStateInventoryTest.php`;
   a new static or service property needs its entry.
 - **Tests:** `tests/Integration/Tenants/` (`MultiTenantApiTestCase`, stage `test-multi-tenant`; isolation suite with

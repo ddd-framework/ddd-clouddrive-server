@@ -1,0 +1,592 @@
+# Reference deployment of clouddrive-server 3.1 in multi-tenant mode on Kubernetes (docs/operations.md › Tenants).
+# One deployment serves several host deployments as tenants; this file shows one tenant (`tenant-a`). Every value in
+# angle brackets is a placeholder of your platform: secret stores, database hosts, the object store, network ranges.
+#
+#   clouddrive-web       php-fpm + nginx (the image's roles), ClusterIP :8080, no ingress
+#   drive-ingest(-bulk)  consumers that scan: the only callers of the platform's own clamd
+#   drive-render         consumer: Office renditions, each job in a bubblewrap sandbox (Converter isolation › Sandbox)
+#   drive-transfer       consumer
+#   drive-maintain       loop: app:drive:maintain --all-tenants every 900 s
+#   drive-prober         app:drive:tenants:probe (one per deployment: half-open probes of open breakers)
+#   clamd                the platform's own scanner with DisableCache yes (Tenants › Shared malware scanner)
+#
+# Runtime of the converter sandbox: clouddrive-web and drive-render run under the gVisor RuntimeClass (Converter
+# isolation › Runtime: web decides the rendition offer with its own probe, drive-render converts). Without gVisor the
+# namespace may still enforce Pod Security `restricted`, but renditions and merges stay off; the commented variant at
+# drive-render needs `baseline` and a node-local seccomp and AppArmor profile.
+#
+# Secrets are files, never env, except the control store's login and APP_SECRET:
+#   platform  fingerprint-key, token-signing-keys, APP_SECRET: generated once in the cluster
+#   control   PLATFORM_DB_DRIVE_CONTROL_USER / _PASSWORD: every role holds it (web: breakers, identity confirmation)
+#   tenant    <secretsRoot>/<id>/: db/* (pooler for calls, direct host for schema and locks), storage/*, queue/signingKey
+#   tenants   the tenant file, rendered from the hosts' credentials (only their SHA-256 lands in it)
+#
+# Onboarding a tenant (docs/operations.md › Onboarding a tenant): database, role and bucket; its secret directory
+# here; `app:drive:tenants:fingerprint <id>`; the entry with `enabled: false`; `app:drive:schema:apply --tenant=<id>`
+# (dry run first) and `app:drive:store-probe --tenant=<id>`; then `enabled: true` and the host's credential and URL.
+# The web pods stay not ready (/readyz 503) while the tenant file holds no verified entry.
+#
+# Upgrade order (Tenants › Rollout): app:drive:control-store:apply, app:drive:schema:apply --all-tenants, the
+# consumers, then web, drive-maintain and drive-prober.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: clouddrive
+  labels:
+    app.kubernetes.io/part-of: clouddrive-platform
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: default, namespace: clouddrive}
+automountServiceAccountToken: false
+---
+# ---------------------------------------------------------------------------------------------------------------- secrets
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: Password
+metadata: {name: secret-48, namespace: clouddrive}
+spec: {length: 48, digits: 12, symbols: 0, noUpper: false, allowRepeat: true}
+---
+# HMAC key of the resource fingerprints. Changing it needs new resourceFingerprints in every entry in the same reload.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: platform-fingerprint-key, namespace: clouddrive}
+spec:
+  refreshPolicy: CreatedOnce
+  target:
+    name: platform-fingerprint-key
+    creationPolicy: Owner
+    template: {data: {fingerprint-key: "{{ .password }}"}}
+  dataFrom:
+    - sourceRef: {generatorRef: {apiVersion: generators.external-secrets.io/v1alpha1, kind: Password, name: secret-48}}
+---
+# The secret every tenant's token keys are derived from. Rotation: a comma list, new first.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: platform-token-signing-keys, namespace: clouddrive}
+spec:
+  refreshPolicy: CreatedOnce
+  target:
+    name: platform-token-signing-keys
+    creationPolicy: Owner
+    template: {data: {token-signing-keys: "{{ .password }}"}}
+  dataFrom:
+    - sourceRef: {generatorRef: {apiVersion: generators.external-secrets.io/v1alpha1, kind: Password, name: secret-48}}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: platform-env, namespace: clouddrive}
+spec:
+  refreshPolicy: CreatedOnce
+  target:
+    name: platform-env
+    creationPolicy: Owner
+    template: {data: {APP_SECRET: "{{ .password }}"}}
+  dataFrom:
+    - sourceRef: {generatorRef: {apiVersion: generators.external-secrets.io/v1alpha1, kind: Password, name: secret-48}}
+---
+# The control store's own role (Job queue › Control store role). Every role of the platform holds it; no tenant
+# credential reaches the control store.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: control-env, namespace: clouddrive}
+spec:
+  refreshInterval: 1m
+  secretStoreRef: {kind: ClusterSecretStore, name: <database-credential-store>}
+  target: {name: control-env, creationPolicy: Owner}
+  data:
+    - {secretKey: PLATFORM_DB_DRIVE_CONTROL_USER, remoteRef: {key: <control-store-login>, property: username}}
+    - {secretKey: PLATFORM_DB_DRIVE_CONTROL_PASSWORD, remoteRef: {key: <control-store-login>, property: password}}
+---
+# Tenant tenant-a: its own database and login (pooler for the calls, direct host for the schema and the identity
+# check) and its own bucket. Mounted as <secretsRoot>/tenant-a/.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: tenant-tenant-a, namespace: clouddrive}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {kind: ClusterSecretStore, name: <secret-store>}
+  target:
+    name: tenant-tenant-a
+    creationPolicy: Owner
+    template:
+      data:
+        tenant-id: tenant-a
+        db-host: <pooler-host>
+        db-port: "5432"
+        db-database: <tenant-a-database>
+        db-user: <tenant-a-login>
+        db-password: "{{ .dbPassword }}"
+        db-directHost: <primary-host>
+        db-directPort: "5432"
+        storage-url: https://<s3-endpoint>
+        storage-region: <region>
+        storage-bucket: <tenant-a-bucket>
+        storage-pathStyle: "false"
+        storage-accessKeyId: "{{ .storeAccessKey }}"
+        storage-secretAccessKey: "{{ .storeSecretKey }}"
+  data:
+    - {secretKey: dbPassword, remoteRef: {key: <tenant-a-database-secret>, property: password}}
+    - {secretKey: storeAccessKey, remoteRef: {key: <tenant-a-bucket-secret>, property: access_key}}
+    - {secretKey: storeSecretKey, remoteRef: {key: <tenant-a-bucket-secret>, property: secret_key}}
+---
+# MAC key of the tenant's job rows: generated once. Rotation: a comma list (new first), app:drive:queue:resign --tenant.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: tenant-tenant-a-queue, namespace: clouddrive}
+spec:
+  refreshPolicy: CreatedOnce
+  target:
+    name: tenant-tenant-a-queue
+    creationPolicy: Owner
+    template: {data: {signingKey: "{{ .password }}"}}
+  dataFrom:
+    - sourceRef: {generatorRef: {apiVersion: generators.external-secrets.io/v1alpha1, kind: Password, name: secret-48}}
+---
+# ------------------------------------------------------------------------------------------------------------ tenant file
+# The tenant file (Tenants › The tenant file), reloaded by every process within reloadIntervalSeconds. Only the SHA-256
+# of the hosts' credentials lands in it; a rotated credential reaches it within the refresh interval.
+# Sizing: consumers = the replicas below; per queue Σ reserved ≤ consumers − 1, burst ≤ consumers − 1 where
+# consumers > 1; webSlots = pm.max_children 16 − 2.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata: {name: tenants, namespace: clouddrive}
+spec:
+  refreshInterval: 10m
+  secretStoreRef: {kind: ClusterSecretStore, name: <secret-store>}
+  target:
+    name: tenants
+    creationPolicy: Owner
+    template:
+      data:
+        tenants.yaml: |
+          apiVersion: clouddrive.tenants/v1
+          platform:
+            consumers: {drive_ingest: 2, drive_ingest_bulk: 1, drive_render: 1, drive_transfer: 1}
+            webSlots: 14
+            credentials: []
+            retiredTenantIds: []
+            secretsRoot: /var/run/tenant-secrets
+            platformSecretsDirectory: /var/run/platform-secrets
+            reloadIntervalSeconds: 5
+          tenants:
+            - id: tenant-a
+              # false until its schema and store check ran (Onboarding a tenant), then true
+              enabled: false
+              hosts:
+                - hostId: tenant-a
+                  keys:
+                    - {kind: NORMAL, sha256: "{{ .credentialHost | sha256sum }}"}
+                    - {kind: TRANSFER, sha256: "{{ .credentialTransfer | sha256sum }}"}
+                  contextPublicKeys:
+                    - {kid: tenant-a-1, key: "{{ .contextPublicKey }}"}
+              shares:
+                web: {reserved: 2, burst: 10}
+                drive_ingest: {reserved: 1, burst: 1}
+              limits: {maxFileBytes: 268435456, renditionScratchBytes: 1073741824, webScratchBytes: 1073741824, requestsPerMinute: 1200}
+              # printed by `app:drive:tenants:fingerprint tenant-a` in a web pod
+              resourceFingerprints:
+                database: "hmac:<from app:drive:tenants:fingerprint>"
+                directDatabase: "hmac:<from app:drive:tenants:fingerprint>"
+                bucket: "hmac:<from app:drive:tenants:fingerprint>"
+              retiredCredentialFingerprints: []
+              legacyTokenKeysUntil: null
+              sourceStores: []
+  data:
+    - {secretKey: credentialHost, remoteRef: {key: <tenant-a-host-credential>, property: credential}}
+    - {secretKey: credentialTransfer, remoteRef: {key: <tenant-a-transfer-credential>, property: credential}}
+    - {secretKey: contextPublicKey, remoteRef: {key: <tenant-a-context-key>, property: public_key}}
+---
+# ------------------------------------------------------------------------------------------------------------------- web
+# No database file is mounted: the image turns Base.Database.requireActiveScope on by itself when
+# CLOUDDRIVE_SERVER_TENANTS_FILE is set (Tenants › Start checks).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: clouddrive-web, namespace: clouddrive, labels: {app: clouddrive-server, role: web}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: clouddrive-server, role: web}}
+  template:
+    metadata: {labels: {app: clouddrive-server, role: web}}
+    spec:
+      # the converter sandbox's runtime: this pod's probe decides whether renditions are offered
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # stop without cut transfers (Rollout / Upgrade): SIGQUIT, FPM and nginx drain up to 120 s
+      terminationGracePeriodSeconds: 150
+      securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: php
+          image: &image ghcr.io/ddd-framework/ddd-clouddrive-server:3.1.0@sha256:<digest>
+          args: [php-fpm]
+          lifecycle: {preStop: {exec: {command: [sleep, "10"]}}}
+          env: &env
+            - {name: APP_ENV, value: prod}
+            - {name: APP_DEBUG, value: "0"}
+            - {name: CLOUDDRIVE_SERVER_TENANTS_FILE, value: /var/run/clouddrive-tenants/tenants.yaml}
+            - {name: CLOUDDRIVE_SERVER_CLAMD_URL, value: "tcp://clamd.clouddrive.svc.cluster.local:3310"}
+            - {name: CLOUDDRIVE_SERVER_TRUSTED_PROXIES, value: "<pod-cidr>"}
+            - {name: PLATFORM_DB_DEFAULT_SERVER_VERSION, value: "18.0"}
+            - {name: PLATFORM_DB_DRIVE_CONTROL_HOST, value: <primary-host>}
+            - {name: PLATFORM_DB_DRIVE_CONTROL_PORT, value: "5432"}
+            - {name: PLATFORM_DB_DRIVE_CONTROL_DATABASE, value: <control-database>}
+          envFrom: &envFrom [{secretRef: {name: platform-env}}, {secretRef: {name: control-env}}]
+          securityContext: &containerSecurity {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: &mounts
+            - {name: var, mountPath: /srv/clouddrive/app/var}
+            - {name: tmp, mountPath: /tmp}
+            - {name: tenants, mountPath: /var/run/clouddrive-tenants, readOnly: true}
+            - {name: tenant-secrets, mountPath: /var/run/tenant-secrets, readOnly: true}
+            - {name: platform-secrets, mountPath: /var/run/platform-secrets, readOnly: true}
+            - {name: spool, mountPath: /var/lib/clouddrive/spool}
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 1Gi}}
+        - name: nginx
+          image: *image
+          args: [nginx]
+          lifecycle: {preStop: {exec: {command: [sleep, "10"]}}}
+          ports: [{containerPort: 8080, name: http}]
+          # 503 while the tenant file holds no verified entry (Tenants › Rollout)
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 5, timeoutSeconds: 3}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, initialDelaySeconds: 20, periodSeconds: 20, timeoutSeconds: 5, failureThreshold: 4}
+          securityContext: *containerSecurity
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+          resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 256Mi}}
+      volumes: &volumes
+        - {name: var, emptyDir: {sizeLimit: 512Mi}}
+        - {name: tmp, emptyDir: {sizeLimit: 2Gi}}
+        - {name: spool, emptyDir: {sizeLimit: 1152Mi}}     # 16 FPM children × 64 MiB + 10 %
+        - {name: tenants, secret: {secretName: tenants, defaultMode: 0440}}
+        - name: tenant-secrets
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: tenant-tenant-a
+                  items:
+                    - {key: tenant-id, path: tenant-a/tenant-id}
+                    - {key: db-host, path: tenant-a/db/host}
+                    - {key: db-port, path: tenant-a/db/port}
+                    - {key: db-database, path: tenant-a/db/database}
+                    - {key: db-user, path: tenant-a/db/user}
+                    - {key: db-password, path: tenant-a/db/password}
+                    - {key: db-directHost, path: tenant-a/db/directHost}
+                    - {key: db-directPort, path: tenant-a/db/directPort}
+                    - {key: storage-url, path: tenant-a/storage/url}
+                    - {key: storage-region, path: tenant-a/storage/region}
+                    - {key: storage-bucket, path: tenant-a/storage/bucket}
+                    - {key: storage-pathStyle, path: tenant-a/storage/pathStyle}
+                    - {key: storage-accessKeyId, path: tenant-a/storage/accessKeyId}
+                    - {key: storage-secretAccessKey, path: tenant-a/storage/secretAccessKey}
+              - secret:
+                  name: tenant-tenant-a-queue
+                  items: [{key: signingKey, path: tenant-a/queue/signingKey}]
+        - name: platform-secrets
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret: {name: platform-fingerprint-key, items: [{key: fingerprint-key, path: fingerprint-key}]}
+              - secret: {name: platform-token-signing-keys, items: [{key: token-signing-keys, path: token-signing-keys}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: clouddrive-server, namespace: clouddrive}
+spec:
+  selector: {app: clouddrive-server, role: web}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+# ------------------------------------------------------------------------------------------------------------- consumers
+# The image's config/system/workers.yaml: drive_ingest 2, drive_ingest_bulk 1, drive_render 1, drive_transfer 1, the
+# maintenance loop every 900 s; consumer command app:drive:queue:supervise, readiness = the control store check.
+# Replicas = platform.consumers of the tenant file. Each consumer repeats the web pod's env, envFrom, volumes and the
+# php container's mounts (YAML anchors do not cross documents; a templating tool keeps them in one place).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drive-ingest, namespace: clouddrive, labels: {app: clouddrive-server, role: consumer, transport: drive_ingest}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: clouddrive-server, role: consumer, transport: drive_ingest}}
+  template:
+    metadata: {labels: {app: clouddrive-server, role: consumer, transport: drive_ingest}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 600
+      securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: consumer
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.1.0@sha256:<digest>
+          command: [php, app/bin/console, app:drive:queue:supervise, drive_ingest, --limit=50, --timeLimit=3600, --memoryLimit=512M, --sleep=0.2, --no-debug]
+          workingDir: /srv/clouddrive
+          # env, envFrom and volumeMounts: as the web pod's php container
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {exec: {command: [php, app/bin/console, app:drive:queue:check-control-store, --no-debug]}, periodSeconds: 30, timeoutSeconds: 15, failureThreshold: 2}
+          resources: {requests: {cpu: 20m, memory: 160Mi}, limits: {memory: 768Mi}}
+      # volumes: as the web pod's
+---
+# drive_ingest_bulk and drive_transfer: as drive-ingest with their transport (and --limit=20 for drive_transfer).
+# drive-render: the converter sandbox's runtime.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drive-render, namespace: clouddrive, labels: {app: clouddrive-server, role: consumer, transport: drive_render}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: clouddrive-server, role: consumer, transport: drive_render}}
+  template:
+    metadata: {labels: {app: clouddrive-server, role: consumer, transport: drive_render}}
+    spec:
+      # Recommended (works under Pod Security `restricted`): gVisor. No capability, no runsc flag, no procMount.
+      # Leave runsc's --oci-seccomp unset: with it RuntimeDefault refuses the sandbox's namespaces.
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 600
+      securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
+      # Variant without gVisor (needs the namespace at Pod Security `baseline`, not `restricted`): drop runtimeClassName,
+      # load docker/seccomp/converter-sandbox.json and an AppArmor profile allowing mount and pivot_root on the nodes:
+      #   hostUsers: false
+      #   securityContext: {..., seccompProfile: {type: Localhost, localhostProfile: <path>/converter-sandbox.json}}
+      #   containers[].securityContext: {..., procMount: Unmasked, appArmorProfile: {type: Localhost, localhostProfile: <name>}}
+      containers:
+        - name: consumer
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.1.0@sha256:<digest>
+          command: [php, app/bin/console, app:drive:queue:supervise, drive_render, --limit=20, --timeLimit=3600, --memoryLimit=1024M, --scratchRoot=/tmp/drive-render, --no-debug]
+          workingDir: /srv/clouddrive
+          # env, envFrom and volumeMounts: as the web pod's php container
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {exec: {command: [php, app/bin/console, app:drive:queue:check-control-store, --no-debug]}, periodSeconds: 30, timeoutSeconds: 15, failureThreshold: 2}
+          # memory: PHP + addressSpaceBytes in use + the largest tmpfs (renditionScratchBytes) + headroom
+          resources: {requests: {cpu: 20m, memory: 160Mi}, limits: {memory: 2560Mi}}
+      # volumes: as the web pod's
+---
+# Maintenance loop of every tenant (one subprocess per tenant, its share of the 900 s round) and the prober.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drive-maintain, namespace: clouddrive, labels: {app: clouddrive-server, role: loop}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: clouddrive-server, role: loop, loop: drive-maintain}}
+  template:
+    metadata: {labels: {app: clouddrive-server, role: loop, loop: drive-maintain}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 600
+      securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: loop
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.1.0@sha256:<digest>
+          command: [bash, -c, 'while true; do php app/bin/console app:drive:maintain --all-tenants --no-debug; sleep 900; done']
+          workingDir: /srv/clouddrive
+          # env, envFrom and volumeMounts: as the web pod's php container
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 128Mi}, limits: {memory: 768Mi}}
+      # volumes: as the web pod's
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drive-prober, namespace: clouddrive, labels: {app: clouddrive-server, role: loop}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: clouddrive-server, role: loop, loop: drive-prober}}
+  template:
+    metadata: {labels: {app: clouddrive-server, role: loop, loop: drive-prober}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: prober
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.1.0@sha256:<digest>
+          command: [php, app/bin/console, app:drive:tenants:probe, --no-debug]
+          workingDir: /srv/clouddrive
+          # env, envFrom and volumeMounts: as the web pod's php container
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 96Mi}, limits: {memory: 512Mi}}
+      # volumes: as the web pod's
+---
+# ----------------------------------------------------------------------------------------------------------------- clamd
+# The multi-tenant checklist of Tenants › Shared malware scanner: DisableCache yes (no cross-tenant timing), callers =
+# the ingest consumers only (network policy below), egress only to the signature mirror, Σ ingest consumers ≤
+# MaxThreads − 1, one StreamMaxLength for every tenant (each tenant's limits.maxFileBytes at or below it).
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: clamd-config, namespace: clouddrive}
+data:
+  clamd.conf: |
+    Foreground yes
+    LogTime yes
+    DatabaseDirectory /var/lib/clamav
+    TemporaryDirectory /var/tmp/clamd
+    TCPSocket 3310
+    TCPAddr 0.0.0.0
+    # multi-tenant: no scan cache, so a scan never tells a tenant that another one uploaded the same bytes
+    DisableCache yes
+    MaxThreads 4
+    MaxQueue 32
+    MaxConnectionQueueLength 32
+    ReadTimeout 300
+    CommandReadTimeout 30
+    SendBufTimeout 500
+    IdleTimeout 60
+    MaxScanTime 300000
+    StreamMaxLength 256M
+    MaxFileSize 256M
+    MaxScanSize 256M
+    MaxRecursion 16
+    MaxFiles 10000
+    AlertExceedsMax yes
+    AlertEncrypted yes
+    AlertEncryptedArchive yes
+    AlertEncryptedDoc yes
+    ConcurrentDatabaseReload no
+    SelfCheck 3600
+  freshclam.conf: |
+    Foreground yes
+    LogTime yes
+    DatabaseDirectory /var/lib/clamav
+    DatabaseMirror database.clamav.net
+    Checks 12
+    NotifyClamd /etc/clamav/clamd.conf
+    ConnectTimeout 30
+    ReceiveTimeout 60
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: clamd, namespace: clouddrive, labels: {app: clamd}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: clamd}}
+  template:
+    metadata: {labels: {app: clamd}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext: {runAsNonRoot: true, runAsUser: 100, runAsGroup: 101, fsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+      initContainers:
+        - name: freshclam-init
+          image: &clamImage docker.io/clamav/clamav:1.4_base@sha256:<digest>
+          command: [freshclam, --config-file=/etc/clamav/freshclam.conf, --foreground, --stdout]
+          securityContext: &clamSecurity {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: &clamMounts
+            - {name: config, mountPath: /etc/clamav, readOnly: true}
+            - {name: signatures, mountPath: /var/lib/clamav}
+            - {name: scratch, mountPath: /var/tmp/clamd}
+            - {name: tmp, mountPath: /tmp}
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 2Gi}}
+      containers:
+        - name: clamd
+          image: *clamImage
+          command: [clamd, --config-file=/etc/clamav/clamd.conf, --foreground]
+          ports: [{name: clamd, containerPort: 3310}]
+          securityContext: *clamSecurity
+          volumeMounts: *clamMounts
+          resources: {requests: {cpu: 100m, memory: 1Gi}, limits: {memory: 2Gi}}
+          startupProbe:
+            exec: {command: [sh, -c, 'printf "zPING\0" | nc -w 5 127.0.0.1 3310 | grep -q PONG']}
+            periodSeconds: 10
+            timeoutSeconds: 6
+            failureThreshold: 30
+          readinessProbe:
+            exec: {command: [sh, -c, 'printf "zPING\0" | nc -w 5 127.0.0.1 3310 | grep -q PONG']}
+            periodSeconds: 15
+            timeoutSeconds: 6
+          livenessProbe: {tcpSocket: {port: 3310}, periodSeconds: 30, failureThreshold: 4}
+        - name: freshclam
+          image: *clamImage
+          command: [freshclam, --config-file=/etc/clamav/freshclam.conf, --daemon, --foreground, --stdout]
+          securityContext: *clamSecurity
+          volumeMounts: *clamMounts
+          resources: {requests: {cpu: 10m, memory: 96Mi}, limits: {memory: 2Gi}}
+      volumes:
+        - {name: config, configMap: {name: clamd-config}}
+        - {name: signatures, emptyDir: {sizeLimit: 1Gi}}
+        - {name: scratch, emptyDir: {sizeLimit: 2560Mi}}
+        - {name: tmp, emptyDir: {sizeLimit: 64Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: clamd, namespace: clouddrive, labels: {app: clamd}}
+spec:
+  selector: {app: clamd}
+  ports: [{name: clamd, port: 3310, targetPort: clamd}]
+---
+# --------------------------------------------------------------------------------------------------------------- network
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: clouddrive}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Web :8080: the tenants' hosts (their application and worker pods) and, where one exists, a transfer role calling
+# with a TRANSFER key. A new tenant's host namespaces are added here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: web-ingress, namespace: clouddrive}
+spec:
+  podSelector: {matchLabels: {app: clouddrive-server, role: web}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {<host-namespace-label>: <tenant-a-host>}}
+          podSelector: {matchExpressions: [{key: app, operator: In, values: [<host-app-labels>]}]}
+      ports: [{port: 8080, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: clamd-ingress, namespace: clouddrive}
+spec:
+  podSelector: {matchLabels: {app: clamd}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchExpressions: [{key: transport, operator: In, values: [drive_ingest, drive_ingest_bulk]}]}}]
+      ports: [{port: 3310, protocol: TCP}]
+---
+# Every drive pod: DNS, the database namespace (tenant databases, control store), the object store endpoint.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: drive-egress, namespace: clouddrive}
+spec:
+  podSelector: {matchLabels: {app: clouddrive-server}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: <database-namespace>}}}]
+      ports: [{port: 5432, protocol: TCP}]
+    - to: [{ipBlock: {cidr: <object-store-address>/32}}]
+      ports: [{port: 443, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: ingest-egress-clamd, namespace: clouddrive}
+spec:
+  podSelector: {matchExpressions: [{key: transport, operator: In, values: [drive_ingest, drive_ingest_bulk]}]}
+  policyTypes: [Egress]
+  egress:
+    - to: [{podSelector: {matchLabels: {app: clamd}}}]
+      ports: [{port: 3310, protocol: TCP}]
+---
+# clamd: DNS and TCP 443 to the public internet for the signature mirror.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: clamd-egress, namespace: clouddrive}
+spec:
+  podSelector: {matchLabels: {app: clamd}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+      ports: [{port: 443, protocol: TCP}]
