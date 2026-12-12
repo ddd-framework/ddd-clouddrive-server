@@ -41,7 +41,9 @@ docs/api.md › 1.8.
 - feat(tenants): one shared clamd: every scan runs in an ingest consumer (D3 and K11 queue it and answer `PENDING`,
   D3 with `isQueued`), a tenant sees only the outcome; the scanner's words go to the platform log.
 - feat(tenants): `/metrics` with the platform credential is the platform view (registry, breakers, queue facts of the
-  control store; no tenant database asked); with a tenant credential the tenant's own gauges.
+  control store; no tenant database asked), admitted by the shipped gateway for `/metrics` only; with a tenant
+  credential the tenant's own gauges. The gateway answers a tenant waiting for its secrets 503 `TENANT_UNAVAILABLE`
+  with `Retry-After` (its decision: `DriveGatewayAdmission`).
 - feat(tenants): `app:drive:control-store:apply` (the control store's tables with its own role, the platform's
   bootstrap) and `app:drive:tenants:fingerprint` (an entry's `resourceFingerprints`, a retired credential's
   fingerprint; prints no secret) and `app:drive:tenants:breaker-reset` (closes a tenant's breaker after the cause

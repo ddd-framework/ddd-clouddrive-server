@@ -895,7 +895,9 @@ From 2.0.0 the web pod reads no body byte of a call it has not admitted (`docker
    `/workingCopies/blobs/{id}/parts/{n}`).
 3. **Admission** (`auth_request` to the FPM pool `admit`, 4 children, no kernel, no database, 5 s): the credential is
    checked against `CLOUDDRIVE_SERVER_API_KEYS` (401) and a slot of the pod's slot file is reserved. No free slot: 429;
-   the slot file unusable: 503 (`admit` answers 403 with `X-Drive-Refusal`, nginx maps it). The slots are
+   the slot file unusable: 503 (`admit` answers 403 with `X-Drive-Refusal`, nginx maps it). Multi-tenant: the tenant
+   file's credentials; a tenant waiting for its secrets 503 `TENANT_UNAVAILABLE` with `Retry-After: 10`; the platform
+   credential passes for `/metrics` only (the platform view, no reserved slot). The slots are
    `pm.max_children` − 2 of the main pool (14). `/healthz` and `/readyz` bypass the admission and run on a pool of
    their own (`probe`, 2 children, 127.0.0.1:9002): GET or HEAD only (405), no body (413, before any byte is read),
    10 requests a second per source and four at once per pod.
@@ -1274,7 +1276,8 @@ web pod. Blob bytes are copied to scratch for a scan only in ingest consumers.
 
 ### Monitoring
 
-`/metrics` with the platform credential (the file's `platform.credentials`) is the platform view: `drive_up`,
+`/metrics` with the platform credential (the file's `platform.credentials`; through the shipped gateway too) is the
+platform view: `drive_up`,
 `drive_tenants_served`, `drive_tenants_skipped`, `drive_tenant_registry_error`, and per tenant (label `tenant`) only
 the platform's own facts: `drive_tenant_breaker_open`, `drive_tenant_queue_due`, `drive_tenant_jobs_running`; per
 queue `drive_consumers_live` and `drive_consumers_reservation_deficit` (no sample while the control store cannot be

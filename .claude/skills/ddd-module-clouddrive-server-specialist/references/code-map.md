@@ -135,7 +135,9 @@ Tenant parts of other classes:
   one), `DriveRequestSubscriber::TRANSFER_CREDENTIAL_PATH_PREFIX`, `DriveRequestSubscriber::METRICS_PATH`,
   `DriveRequestSubscriber::ATTRIBUTE_TENANT_UNAVAILABLE`; reason codes `DriveReasonCodes::TENANT_UNAVAILABLE`,
   `DriveReasonCodes::TRANSFER_CREDENTIAL`.
-- Gateway: `DriveAdmissionTenantShares` (the web shares for the `admit` pool), `DriveAdmissionSlotFile::isWithinTenantShare()`,
+- Gateway: `DriveGatewayAdmission::admitRequest()` (the `admit` pool's decision: `DriveGatewayAdmissionResult`, the
+  platform credential for `DriveGatewayAdmission::METRICS_PATH` only, `DriveGatewayAdmission::REFUSAL_TENANT_UNAVAILABLE`),
+  `DriveAdmissionTenantShares` (the web shares for the `admit` pool), `DriveAdmissionSlotFile::isWithinTenantShare()`,
   `DriveAdmissionSlotRecords::countHeldByTenant()`, `DriveAdmissionSlotRecords::countInState()`, `DriveTenantRequestRate`
   (`requestsPerMinute`, APCu per pod).
 - Tokens: `DriveContentTokensService::TENANT_CLAIM` (`tn`), `DriveContentTokensService::PLATFORM_SECRET_FILE`

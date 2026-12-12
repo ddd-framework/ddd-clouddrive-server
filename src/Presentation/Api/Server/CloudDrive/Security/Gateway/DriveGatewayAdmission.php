@@ -1,0 +1,82 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Presentation\Api\Server\CloudDrive\Security\Gateway;
+
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
+use DDD\Presentation\Api\Server\CloudDrive\Security\DriveServiceCredentials;
+use Symfony\Component\DependencyInjection\Attribute\Exclude;
+use Throwable;
+
+/**
+ * The decision of the gateway's `admit` pool (`app/gateway/admit.php`; docs/operations.md › Web gateway): plain PHP, no
+ * kernel, no database. The credential is checked against the hashes of `CLOUDDRIVE_SERVER_API_KEYS` (multi-tenant:
+ * the tenant file); a tenant credential is admitted within its tenant's web share and request rate. In multi-tenant
+ * mode a platform credential is admitted for {@see METRICS_PATH} only (the platform view), as the default tenant with
+ * no reserved share. A credential whose entry waits for its secrets is refused {@see REFUSAL_TENANT_UNAVAILABLE}
+ * (503 `TENANT_UNAVAILABLE` with `Retry-After`, docs/api.md › 1.8).
+ */
+#[Exclude]
+class DriveGatewayAdmission
+{
+    public const string METRICS_PATH = '/metrics';
+
+    /** The value of `X-Drive-Refusal` nginx turns into 429 `TOO_MANY_REQUESTS` */
+    public const string REFUSAL_NO_SLOT = '429';
+
+    /** … into 503 `GATEWAY_UNAVAILABLE` (the slot file is unusable) */
+    public const string REFUSAL_GATEWAY_UNAVAILABLE = '503';
+
+    /** … into 503 `TENANT_UNAVAILABLE` with `Retry-After` */
+    public const string REFUSAL_TENANT_UNAVAILABLE = 'tenant';
+
+    /**
+     * The result for one request's server parameters (`HTTP_AUTHORIZATION`, `REQUEST_URI` of the client's request, the
+     * slot file parameters)
+     */
+    public static function admitRequest(array $serverParameters): DriveGatewayAdmissionResult
+    {
+        $authorizationHeader = isset($serverParameters['HTTP_AUTHORIZATION']) ? (string)$serverParameters['HTTP_AUTHORIZATION'] : null;
+        $isMultiTenantMode = DriveTenantRegistryLoader::isMultiTenantMode();
+        try {
+            $driveTenantCredentialMatch = $isMultiTenantMode && static::isMetricsRequest($serverParameters)
+                ? DriveServiceCredentials::resolveAuthorizationHeader($authorizationHeader)
+                : DriveServiceCredentials::verifyAuthorizationHeader($authorizationHeader);
+            $driveTenantRegistry = $isMultiTenantMode ? DriveTenantRegistryLoader::getCurrentRegistry() : null;
+            if ($driveTenantRegistry !== null && !$driveTenantCredentialMatch->isPlatform && $driveTenantRegistry->findServedTenant((string)$driveTenantCredentialMatch->tenantId) === null) {
+                return DriveGatewayAdmissionResult::createUnauthorized();
+            }
+        } catch (DriveTenantUnavailableException) {
+            // the credential's entry waits for its secrets (§2.3)
+            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_TENANT_UNAVAILABLE);
+        } catch (Throwable) {
+            return DriveGatewayAdmissionResult::createUnauthorized();
+        }
+        // the platform view is admitted as the default tenant: no reserved share, only slots no tenant's reservation needs
+        $tenantId = $driveTenantCredentialMatch->isPlatform ? DriveAdmissionSlotFile::DEFAULT_TENANT_ID : (string)$driveTenantCredentialMatch->tenantId;
+        if ($driveTenantRegistry !== null && !$driveTenantCredentialMatch->isPlatform && !DriveTenantRequestRate::countAndCheck(
+            $tenantId,
+            $driveTenantRegistry->findServedTenant($tenantId)?->limits->requestsPerMinute
+        )) {
+            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_NO_SLOT);
+        }
+        try {
+            $driveAdmissionSlotFile = DriveAdmissionSlotFile::fromServerParameters($serverParameters);
+            $admissionId = $driveTenantRegistry === null
+                ? $driveAdmissionSlotFile->admit()
+                : $driveAdmissionSlotFile->admit($tenantId, DriveAdmissionTenantShares::fromRegistry($driveTenantRegistry));
+        } catch (DriveAdmissionUnavailableException) {
+            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_GATEWAY_UNAVAILABLE);
+        }
+        return $admissionId === null ? DriveGatewayAdmissionResult::createRefused(self::REFUSAL_NO_SLOT) : DriveGatewayAdmissionResult::createAdmitted($admissionId);
+    }
+
+    /** Whether the client's request is `GET /metrics` (the path of `REQUEST_URI`, without its query) */
+    public static function isMetricsRequest(array $serverParameters): bool
+    {
+        $requestPath = parse_url((string)($serverParameters['REQUEST_URI'] ?? ''), PHP_URL_PATH);
+        return $requestPath === self::METRICS_PATH;
+    }
+}

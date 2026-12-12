@@ -8,19 +8,18 @@ declare(strict_types=1);
  * the hashes of CLOUDDRIVE_SERVER_API_KEYS (multi-tenant: the tenant file) and reserves a slot in the pod's slot file —
  * multi-tenant within the tenant's web share (reserved, burst; docs/operations.md › Tenants › Shares).
  *
- * 200 + `X-Drive-Admission: <id>` admitted; 401 credential missing or unknown; 403 + `X-Drive-Refusal: 429` (no free
- * slot) or `503` (slot file unusable), which nginx turns into those statuses (only 2xx, 401 and 403 pass
- * `auth_request`). CLI: `php app/gateway/admit.php --init [<path> <slot count> <spool directory>]` empties the spool and writes a fresh
+ * The decision is {@see DriveGatewayAdmission::admitRequest()}: 200 + `X-Drive-Admission: <id>` admitted; 401 credential
+ * missing or unknown; 403 + `X-Drive-Refusal: 429` (no free slot), `503` (slot file unusable) or `tenant` (the tenant
+ * waits for its secrets), which nginx turns into 429, 503 and 503 `TENANT_UNAVAILABLE` (only 2xx, 401 and 403 pass
+ * `auth_request`). Multi-tenant: a platform credential is admitted for `/metrics` only. CLI: `php app/gateway/admit.php --init [<path> <slot count> <spool directory>]` empties the spool and writes a fresh
  * slot file (entrypoint; exit 1 when either fails: the container does not start).
  */
 
-use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveServiceCredentials;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile;
-use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionTenantShares;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionUnavailableException;
-use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveTenantRequestRate;
+use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveGatewayAdmission;
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
@@ -51,40 +50,11 @@ $tenantsFileVariable = getenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME);
 if (is_string($tenantsFileVariable)) {
     $_ENV[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME] ??= $tenantsFileVariable;
 }
-try {
-    $driveTenantCredentialMatch = DriveServiceCredentials::verifyAuthorizationHeader(isset($_SERVER['HTTP_AUTHORIZATION']) ? (string)$_SERVER['HTTP_AUTHORIZATION'] : null);
-    $driveTenantRegistry = DriveTenantRegistryLoader::isMultiTenantMode() ? DriveTenantRegistryLoader::getCurrentRegistry() : null;
-    if ($driveTenantRegistry !== null && $driveTenantRegistry->findServedTenant((string)$driveTenantCredentialMatch->tenantId) === null) {
-        throw new RuntimeException('tenant not served');
-    }
-} catch (DriveTenantUnavailableException) {
-    // the credential's entry waits for its secrets (§2.3): the drive answers 503 TENANT_UNAVAILABLE
-    http_response_code(403);
-    header('X-Drive-Refusal: 503');
-    exit;
-} catch (Throwable) {
-    http_response_code(401);
-    exit;
+$driveGatewayAdmissionResult = DriveGatewayAdmission::admitRequest($_SERVER);
+http_response_code($driveGatewayAdmissionResult->statusCode);
+if ($driveGatewayAdmissionResult->refusal !== null) {
+    header('X-Drive-Refusal: ' . $driveGatewayAdmissionResult->refusal);
 }
-if ($driveTenantRegistry !== null && !DriveTenantRequestRate::countAndCheck(
-    (string)$driveTenantCredentialMatch->tenantId,
-    $driveTenantRegistry->findServedTenant((string)$driveTenantCredentialMatch->tenantId)?->limits->requestsPerMinute
-)) {
-    http_response_code(403);
-    header('X-Drive-Refusal: 429');
-    exit;
+if ($driveGatewayAdmissionResult->admissionId !== null) {
+    header('X-Drive-Admission: ' . $driveGatewayAdmissionResult->admissionId);
 }
-try {
-    $admissionId = $driveTenantRegistry === null
-        ? DriveAdmissionSlotFile::fromServerParameters($_SERVER)->admit()
-        : DriveAdmissionSlotFile::fromServerParameters($_SERVER)->admit((string)$driveTenantCredentialMatch->tenantId, DriveAdmissionTenantShares::fromRegistry($driveTenantRegistry));
-} catch (DriveAdmissionUnavailableException) {
-    $admissionId = false;
-}
-if (!is_string($admissionId)) {
-    http_response_code(403);
-    header('X-Drive-Refusal: ' . ($admissionId === null ? '429' : '503'));
-    exit;
-}
-http_response_code(200);
-header('X-Drive-Admission: ' . $admissionId);
