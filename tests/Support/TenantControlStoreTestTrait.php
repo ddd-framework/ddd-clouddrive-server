@@ -53,7 +53,11 @@ trait TenantControlStoreTestTrait
         $driveControlStoreService->resetConnection();
         $driveControlStoreService->forgetAvailability();
         $driveControlStoreService->applySchema();
-        foreach (['tenant_databases', 'tenant_breakers', 'tenant_queues'] as $tableName) {
+        // the tenants' rows of every table (a test starts without leases, deaths or hints of the one before)
+        foreach ([...DriveControlStoreService::TABLE_NAMES, ...DriveControlStoreService::MULTI_TENANT_TABLE_NAMES] as $tableName) {
+            if (in_array($tableName, ['heartbeats'], true)) {
+                continue;
+            }
             $driveControlStoreService->getConnection()->executeStatement(
                 'DELETE FROM ' . static::$controlSchemaName . ".{$tableName} WHERE tenant_id = ANY(CAST(? AS text[]))",
                 ['{' . implode(',', $tenantIds) . '}']
