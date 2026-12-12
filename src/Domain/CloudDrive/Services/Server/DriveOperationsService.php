@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Symfony\Messenger\WorkerStateReset;
+use DDD\Symfony\Messenger\WorkerStateResetterInterface;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
@@ -30,7 +32,7 @@ use Doctrine\DBAL\DriverManager;
  * @method DriveOperation find(int|string|null $entityId, bool $useEntityRegistrCache = true)
  * @method DriveOperations findAll(?int $offset = null, $limit = null, bool $useEntityRegistryCache = true)
  */
-class DriveOperationsService extends EntitiesService
+class DriveOperationsService extends EntitiesService implements WorkerStateResetterInterface
 {
     public const string DEFAULT_ENTITY_CLASS = DriveOperation::class;
 
@@ -55,6 +57,9 @@ class DriveOperationsService extends EntitiesService
     protected ?int $currentLeaseExtendedAt = null;
 
     protected ?Connection $leaseConnection = null;
+
+    /** The database scope key (scope and generation) the lease connection was opened for; null = no scope */
+    protected ?string $leaseConnectionScopeKey = null;
 
     /**
      * Takes the key for this call (outside any transaction: the RUNNING record commits at once), or answers why not.
@@ -184,11 +189,38 @@ class DriveOperationsService extends EntitiesService
     /** A connection beside the work's (same parameters): its statements commit at once */
     protected function getLeaseConnection(): Connection
     {
+        $activeScopeKey = EntityManagerFactory::getActiveScopeKey();
+        if ($this->leaseConnection !== null && $this->leaseConnectionScopeKey !== $activeScopeKey) {
+            // opened for another database scope or generation (another tenant): never used for this one
+            $this->closeLeaseConnection();
+        }
         if ($this->leaseConnection === null) {
             $workConnection = EntityManagerFactory::getInstance()->getConnection();
             $this->leaseConnection = DriverManager::getConnection($workConnection->getParams(), $workConnection->getConfiguration());
+            $this->leaseConnectionScopeKey = $activeScopeKey;
         }
         return $this->leaseConnection;
+    }
+
+    protected function closeLeaseConnection(): void
+    {
+        try {
+            $this->leaseConnection?->close();
+        } finally {
+            $this->leaseConnection = null;
+            $this->leaseConnectionScopeKey = null;
+        }
+    }
+
+    /**
+     * A new job (and every switch of the database scope, {@see WorkerStateReset}): no running operation, no lease
+     * connection of the previous job's database.
+     */
+    public function resetWorkerStateForNewJob(): void
+    {
+        $this->currentOperation = null;
+        $this->currentLeaseExtendedAt = null;
+        $this->closeLeaseConnection();
     }
 
     /** Deletes records past `expiresAt`; answers how many */
