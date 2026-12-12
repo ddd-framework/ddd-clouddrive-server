@@ -2,7 +2,7 @@
 openapi: 3.1.0
 info:
   title: Cloud drive service (mgamadeus/ddd-clouddrive-server)
-  version: 3.1.0
+  version: 3.2.0
   description: 'The drive service; twin of docs/api.md (the prose rules win on any difference). JSON routes below
     /api/drive are reached server to server by the host with its service credential and a signed call context; byte routes below /drive-content are internal too (bytes always pass the host''s backend) and take the service credential plus the token of their purpose: the delivery token in the query
     parameter `token`, the upload and working-copy tokens in the header X-Drive-Token; callers are the host''s PHP, the host''s nginx (X-Accel-Redirect) and the sandbox

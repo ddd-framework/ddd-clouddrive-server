@@ -3,7 +3,7 @@ name: ddd-module-clouddrive-server-specialist
 description: "Runs/extends mgamadeus/ddd-clouddrive-server, single/multi-tenant: image, clamd, sandboxed renditions/merges (bubblewrap, seccomp), signed job queue, control store, queue supervisor, web gateway, excludedTables, schema:apply first, workers, maintain, reconcile, store-probe, import-0.9/objects, probes, /metrics, pooler, tokens, transfers, scanners, system folders, ZIP, version trash. Use when deploying, upgrading, renditions off in multi-tenant mode, converter sandbox under gVisor, lists 500 after rollout, rotating secrets, new routes/scanners, 401 CONTEXT_*/CREDENTIAL_*, 403 TOKEN_*, 408/411/413/415/429/502 before the body, 409 NODE_LOCKED_BY_TRANSFER/CURSOR_FROM_OTHER_EPOCH, 400 ARCHIVE_LIMIT_EXCEEDED, VERSION_IS_*, NAME_UNSAFE_CHARACTERS, 404 CONTENT_OBJECT_MISSING, rows in drive_failed, consumer killed, nothing fetched (CONTROL_STORE_*), or several hosts (tenant file, onboarding, tenant key prefix in a shared bucket, breaker reset, queue quarantine/unpause, 503 TENANT_UNAVAILABLE, 403 TRANSFER_CREDENTIAL)."
 metadata:
   author: mgamadeus
-  version: 3.1.0
+  version: 3.2.0
   framework: mgamadeus/ddd-clouddrive-server >= 0.1.0
 ---
 
