@@ -26,7 +26,7 @@ class DriveTenantStoragePrefix
     public const int MAX_SEGMENTS = 8;
 
     /** One segment */
-    public const string SEGMENT_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/';
+    public const string SEGMENT_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z/';
 
     /** Why the value is no valid prefix; null when it is one (or empty: no prefix) */
     public static function findProblem(string $value): ?string

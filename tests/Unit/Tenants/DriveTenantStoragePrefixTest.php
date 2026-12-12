@@ -61,6 +61,7 @@ class DriveTenantStoragePrefixTest extends TestCase
             'empty segment' => ['mgn//drive/'],
             'two trailing slashes' => ['mgn//'],
             'dot dot' => ['mgn/../other/'],
+            'line feed before a slash' => ["mgn\n/rest/"],
             'dot' => ['./mgn/'],
             'hidden segment' => ['.mgn/'],
             'space' => ['my drive/'],
