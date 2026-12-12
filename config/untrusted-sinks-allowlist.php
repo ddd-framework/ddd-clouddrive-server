@@ -25,4 +25,10 @@ return [
         'reason' => 'a command run with --all-tenants starts this console again per tenant as an argument array (no shell): '
             . 'the operator\'s own arguments and --tenant=<id> of a tenant id the registry validated',
     ],
+    [
+        'file' => 'src/Symfony/Commands/CloudDrive/DriveTenantsProbe.php',
+        'sink' => 'process',
+        'reason' => 'the prober starts this console again per tenant as an argument array (no shell) with --probeTenant=<id> '
+            . 'of a tenant id the registry validated, under a hard deadline',
+    ],
 ];

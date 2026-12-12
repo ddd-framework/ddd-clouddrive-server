@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Infrastructure\Cache\Cache;
 use Psr\Log\LogLevel;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Infrastructure\Libs\Config;
@@ -41,6 +42,10 @@ use DDD\Symfony\Messenger\WorkerStateReset;
  */
 class DriveTenantContextService extends Service
 {
+    public const string DATABASE_IDENTITY_MEMO_KEY_PREFIX = 'clouddrive.platform.dbidentity.';
+
+    public const int DATABASE_IDENTITY_MEMO_SECONDS = 300;
+
     public const string ISSUES_CONTEXT_TENANT = 'tenant';
 
     public const string TEMPORARY_DIRECTORY_NAME = 'drive';
@@ -241,7 +246,7 @@ class DriveTenantContextService extends Service
         $this->activeTenant = $driveTenant;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, $driveTenant->id);
-        if (!in_array($tenantKey, $this->verifiedDatabaseIdentityTenantKeys, true)) {
+        if (!in_array($tenantKey, $this->verifiedDatabaseIdentityTenantKeys, true) && !$this->isDatabaseIdentityVerifiedInPool($tenantKey)) {
             try {
                 $this->assertDatabaseIdentityOfActiveTenant();
             } catch (\Throwable $throwable) {
@@ -249,6 +254,34 @@ class DriveTenantContextService extends Service
                 throw $throwable;
             }
             $this->verifiedDatabaseIdentityTenantKeys[] = $tenantKey;
+            $this->markDatabaseIdentityVerifiedInPool($tenantKey);
+        }
+    }
+
+    /**
+     * Web workers forget their process state after every request: a verified identity of a tenant generation is kept
+     * in the pool's cache for {@see DATABASE_IDENTITY_MEMO_SECONDS} (platform state; a new generation is checked again).
+     */
+    protected function isDatabaseIdentityVerifiedInPool(string $tenantKey): bool
+    {
+        if (PHP_SAPI === 'cli') {
+            return false;
+        }
+        try {
+            return Cache::instance()->get(self::DATABASE_IDENTITY_MEMO_KEY_PREFIX . $tenantKey) === true;
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    protected function markDatabaseIdentityVerifiedInPool(string $tenantKey): void
+    {
+        if (PHP_SAPI === 'cli') {
+            return;
+        }
+        try {
+            Cache::instance()->set(self::DATABASE_IDENTITY_MEMO_KEY_PREFIX . $tenantKey, true, self::DATABASE_IDENTITY_MEMO_SECONDS);
+        } catch (\Throwable) {
         }
     }
 

@@ -22,6 +22,7 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use Doctrine\DBAL\Connection;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueState;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantQueueStates;
 use Doctrine\DBAL\DriverManager;
@@ -1345,6 +1346,16 @@ class DriveControlStoreService extends Service
                 PRIMARY KEY (system_identifier, database_oid)
             )',
             'CREATE UNIQUE INDEX IF NOT EXISTS tenant_databases_tenant ON %s.tenant_databases (tenant_id)',
+            // multi-tenant (3.0): the breaker of each tenant, authoritative for every pod (web pods mirror it shortly)
+            'CREATE TABLE IF NOT EXISTS %s.tenant_breakers (
+                tenant_id text PRIMARY KEY,
+                failure_count integer NOT NULL DEFAULT 0,
+                window_started_at timestamptz NULL,
+                is_open boolean NOT NULL DEFAULT false,
+                probe_due_at timestamptz NULL,
+                open_count integer NOT NULL DEFAULT 0,
+                changed_at timestamptz NOT NULL DEFAULT pg_catalog.now()
+            )',
             // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
             'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
             'REVOKE ALL ON ALL TABLES IN SCHEMA %s FROM PUBLIC',
@@ -1620,5 +1631,107 @@ class DriveControlStoreService extends Service
             return $tenantId . self::TENANT_DATABASE_MOVED_SUFFIX;
         }
         return (string)$holderTenantId;
+    }
+
+    /**
+     * Multi-tenant: counts a failure of a tenant's own resources. `$threshold` failures within `$windowSeconds` open
+     * the breaker; an open breaker stays open (only the prober's probe closes it). The probe of a breaker that just
+     * opened is due after `$firstProbeSeconds`, doubled per opening in a row up to `$maxProbeSeconds`.
+     */
+    public function recordTenantBreakerFailure(string $tenantId, int $threshold, int $windowSeconds, int $firstProbeSeconds, int $maxProbeSeconds): DriveTenantBreakerState
+    {
+        $row = $this->executeControlStatementReturningRow(
+            'INSERT INTO %s.tenant_breakers AS breaker (tenant_id, failure_count, window_started_at, is_open, probe_due_at, open_count)
+             VALUES (?, 1, pg_catalog.now(), ? <= 1, CASE WHEN ? <= 1 THEN pg_catalog.now() + pg_catalog.make_interval(secs => ?) END, CASE WHEN ? <= 1 THEN 1 ELSE 0 END)
+             ON CONFLICT (tenant_id) DO UPDATE SET
+                failure_count = CASE WHEN breaker.is_open THEN breaker.failure_count
+                    WHEN breaker.window_started_at IS NULL OR breaker.window_started_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?) THEN 1
+                    ELSE breaker.failure_count + 1 END,
+                window_started_at = CASE WHEN breaker.is_open THEN breaker.window_started_at
+                    WHEN breaker.window_started_at IS NULL OR breaker.window_started_at < pg_catalog.now() - pg_catalog.make_interval(secs => ?) THEN pg_catalog.now()
+                    ELSE breaker.window_started_at END,
+                is_open = breaker.is_open OR (COALESCE(breaker.window_started_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?), false) AND breaker.failure_count + 1 >= ?),
+                probe_due_at = CASE WHEN breaker.is_open THEN breaker.probe_due_at
+                    WHEN COALESCE(breaker.window_started_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?), false) AND breaker.failure_count + 1 >= ?
+                    THEN pg_catalog.now() + pg_catalog.make_interval(secs => LEAST(?, ? * pg_catalog.power(2, breaker.open_count)::integer))
+                    ELSE breaker.probe_due_at END,
+                open_count = CASE WHEN NOT breaker.is_open AND COALESCE(breaker.window_started_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?), false) AND breaker.failure_count + 1 >= ?
+                    THEN breaker.open_count + 1 ELSE breaker.open_count END,
+                changed_at = pg_catalog.now()
+             RETURNING tenant_id, failure_count, is_open, pg_catalog.date_part(\'epoch\', probe_due_at)::bigint AS probe_due_at, open_count',
+            [$tenantId, $threshold, $threshold, $firstProbeSeconds, $threshold,
+                $windowSeconds, $windowSeconds, $windowSeconds, $threshold, $windowSeconds, $threshold, $maxProbeSeconds, $firstProbeSeconds, $windowSeconds, $threshold]
+        );
+        return $this->buildTenantBreakerState($row, $tenantId);
+    }
+
+    /**
+     * Multi-tenant: the result of the prober's probe of a tenant. A success closes the breaker (no failures, no
+     * backoff); a failure of an open breaker keeps it open and doubles the time to the next probe.
+     */
+    public function recordTenantBreakerProbe(string $tenantId, bool $isSuccessful, int $firstProbeSeconds, int $maxProbeSeconds): DriveTenantBreakerState
+    {
+        if ($isSuccessful) {
+            $row = $this->executeControlStatementReturningRow(
+                'INSERT INTO %s.tenant_breakers AS breaker (tenant_id) VALUES (?)
+                 ON CONFLICT (tenant_id) DO UPDATE SET failure_count = 0, window_started_at = NULL, is_open = false, probe_due_at = NULL, open_count = 0, changed_at = pg_catalog.now()
+                 RETURNING tenant_id, failure_count, is_open, pg_catalog.date_part(\'epoch\', probe_due_at)::bigint AS probe_due_at, open_count',
+                [$tenantId]
+            );
+            return $this->buildTenantBreakerState($row, $tenantId);
+        }
+        $row = $this->executeControlStatementReturningRow(
+            'UPDATE %s.tenant_breakers AS breaker SET
+                probe_due_at = pg_catalog.now() + pg_catalog.make_interval(secs => LEAST(?, ? * pg_catalog.power(2, breaker.open_count)::integer)),
+                open_count = breaker.open_count + 1, changed_at = pg_catalog.now()
+             WHERE tenant_id = ? AND is_open
+             RETURNING tenant_id, failure_count, is_open, pg_catalog.date_part(\'epoch\', probe_due_at)::bigint AS probe_due_at, open_count',
+            [$maxProbeSeconds, $firstProbeSeconds, $tenantId]
+        );
+        return $row === null ? $this->findTenantBreakerState($tenantId) : $this->buildTenantBreakerState($row, $tenantId);
+    }
+
+    /** Multi-tenant: the breaker of a tenant (closed when the store has no row for it) */
+    public function findTenantBreakerState(string $tenantId): DriveTenantBreakerState
+    {
+        $row = $this->getConnection()->fetchAssociative(
+            $this->qualify('SELECT tenant_id, failure_count, is_open, pg_catalog.date_part(\'epoch\', probe_due_at)::bigint AS probe_due_at, open_count FROM %s.tenant_breakers WHERE tenant_id = ?'),
+            [$tenantId]
+        );
+        return $this->buildTenantBreakerState($row === false ? null : $row, $tenantId);
+    }
+
+    /** @return string[] the tenants whose breaker is open */
+    public function findOpenBreakerTenantIds(): array
+    {
+        return array_map('strval', $this->getConnection()->fetchFirstColumn($this->qualify('SELECT tenant_id FROM %s.tenant_breakers WHERE is_open ORDER BY tenant_id')));
+    }
+
+    /**
+     * One statement in its own transaction (the trusted search path and timeout per transaction) that answers a row
+     *
+     * @param array<int, mixed> $parameters
+     * @return array<string, mixed>|null
+     */
+    protected function executeControlStatementReturningRow(string $sql, array $parameters): ?array
+    {
+        $row = $this->getConnection()->transactional(fn (Connection $connection): array|false => $connection->fetchAssociative($this->qualify($sql), $parameters));
+        return $row === false ? null : $row;
+    }
+
+    /** @param array<string, mixed>|null $row */
+    protected function buildTenantBreakerState(?array $row, string $tenantId): DriveTenantBreakerState
+    {
+        if ($row === null) {
+            return DriveTenantBreakerState::createClosed($tenantId, time());
+        }
+        return new DriveTenantBreakerState(
+            (string)$row['tenant_id'],
+            (bool)$row['is_open'],
+            (int)$row['failure_count'],
+            $row['probe_due_at'] === null ? null : (int)$row['probe_due_at'],
+            (int)$row['open_count'],
+            time()
+        );
     }
 }

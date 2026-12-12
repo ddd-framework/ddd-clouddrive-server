@@ -35,7 +35,7 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     public const string DRIVE_COMMAND_PREFIX = 'app:drive:';
 
-    public const array PLATFORM_COMMANDS = ['app:drive:queue:supervise', 'app:drive:queue:check-control-store'];
+    public const array PLATFORM_COMMANDS = ['app:drive:queue:supervise', 'app:drive:queue:check-control-store', DriveTenantsProbe::COMMAND_NAME];
 
     public const array ALL_TENANTS_COMMANDS = ['app:drive:maintain', 'app:drive:schema:apply', 'app:drive:store-probe', 'app:drive:reconcile'];
 

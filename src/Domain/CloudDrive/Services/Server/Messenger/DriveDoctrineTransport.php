@@ -116,12 +116,8 @@ class DriveDoctrineTransport extends DoctrineTransport
         $driveControlStoreService = $this->getDriveControlStoreService();
         /** @var DriveTenantBreakerService $driveTenantBreakerService */
         $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
-        $openBreakerTenantIds = [];
-        foreach ($driveTenantRegistry->tenants->getElements() as $driveTenant) {
-            if ($driveTenantBreakerService->isOpen($driveTenant)) {
-                $openBreakerTenantIds[] = $driveTenant->id;
-            }
-        }
+        // one read of the store: a tenant whose breaker is open is asked by the prober only, never by a consumer
+        $openBreakerTenantIds = $driveTenantBreakerService->findOpenTenantIds();
         $driveTenantQueueStates = $driveControlStoreService->findTenantQueueStates($queueName);
         foreach (DriveTenantQueueSelector::orderTenantsToAsk($driveTenantRegistry, $driveTenantQueueStates, $queueName, time(), $openBreakerTenantIds) as $tenantId) {
             $driveTenant = $driveTenantRegistry->findServedTenant($tenantId);
