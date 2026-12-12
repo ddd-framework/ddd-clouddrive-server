@@ -2187,15 +2187,18 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * Multi-tenant: the result of the prober's probe of a tenant. A success closes the breaker (no failures, no
-     * backoff); a failure of an open breaker keeps it open and doubles the time to the next probe.
+     * Multi-tenant: the result of the prober's probe of a tenant. A success closes the breaker (no failures); it clears
+     * the backoff only when the probe proved the tenant's database takes writes (`$isWriteProven`): a database that
+     * answers reads but refuses writes (a read-only standby) opens again at the first write, and its next probe then
+     * waits longer, never the first backoff again. A failure of an open breaker keeps it open and doubles the time to
+     * the next probe.
      */
-    public function recordTenantBreakerProbe(string $tenantId, bool $isSuccessful, int $firstProbeSeconds, int $maxProbeSeconds): DriveTenantBreakerState
+    public function recordTenantBreakerProbe(string $tenantId, bool $isSuccessful, int $firstProbeSeconds, int $maxProbeSeconds, bool $isWriteProven = true): DriveTenantBreakerState
     {
         if ($isSuccessful) {
             $row = $this->executeControlStatementReturningRow(
                 'INSERT INTO %s.tenant_breakers AS breaker (tenant_id) VALUES (?)
-                 ON CONFLICT (tenant_id) DO UPDATE SET failure_count = 0, window_started_at = NULL, is_open = false, probe_due_at = NULL, open_count = 0, changed_at = pg_catalog.now()
+                 ON CONFLICT (tenant_id) DO UPDATE SET failure_count = 0, window_started_at = NULL, is_open = false, probe_due_at = NULL, open_count = ' . ($isWriteProven ? '0' : 'breaker.open_count') . ', changed_at = pg_catalog.now()
                  RETURNING tenant_id, failure_count, is_open, pg_catalog.date_part(\'epoch\', probe_due_at)::bigint AS probe_due_at, open_count',
                 [$tenantId]
             );

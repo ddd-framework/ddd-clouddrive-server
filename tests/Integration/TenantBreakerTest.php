@@ -129,6 +129,33 @@ class TenantBreakerTest extends ServerApiTestCase
         $this->assertTrue((new DriveTenantBreakerService())->isOpen($tenantA));
     }
 
+    public function testAProbeOfAReadOnlyDatabaseClosesTheBreakerButKeepsItsBackoff(): void
+    {
+        // review finding: a database that answers reads and refuses writes reset the backoff at every probe, so the
+        // breaker flapped at the first backoff forever
+        $driveTenantBreakerService = new DriveTenantBreakerService();
+        for ($stall = 0; $stall < DriveTenantBreakerService::FAILURE_THRESHOLD; $stall++) {
+            $driveTenantBreakerService->recordStall('tenant-a');
+        }
+        $superuserConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
+        $superuserConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_breakers SET probe_due_at = pg_catalog.now() - interval \'1 second\', open_count = 4 WHERE tenant_id = ?', ['tenant-a']);
+        $driveTenantsProbe = new DeadlineTestDriveTenantsProbe();
+        $driveTenantsProbe->readOnlyTenantIds = ['tenant-a'];
+        $output = new BufferedOutput();
+        $driveTenantsProbe->runRound(8, $output);
+        $this->assertStringContainsString('tenant tenant-a: ok, read-only (backoff kept)', $output->fetch());
+        $breakerRow = $superuserConnection->fetchAssociative('SELECT is_open, open_count FROM ' . static::$controlSchemaName . '.tenant_breakers WHERE tenant_id = ?', ['tenant-a']);
+        $this->assertSame([false, 4], [(bool)$breakerRow['is_open'], (int)$breakerRow['open_count']], 'closed, the backoff kept');
+
+        // opened again by its writes, probed by a write-proven probe: the backoff goes
+        $superuserConnection->executeStatement('UPDATE ' . static::$controlSchemaName . '.tenant_breakers SET is_open = true, probe_due_at = pg_catalog.now() - interval \'1 second\' WHERE tenant_id = ?', ['tenant-a']);
+        \DDD\Infrastructure\Cache\Cache::instance()->delete(DriveTenantBreakerService::buildMirrorKey('tenant-a'));
+        $tenantA = DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a');
+        $this->assertFalse((new DriveTenantBreakerService())->recordProbe($tenantA, true, true)->isOpen);
+        $this->assertSame(0, (int)$superuserConnection->fetchOne('SELECT open_count FROM ' . static::$controlSchemaName . '.tenant_breakers WHERE tenant_id = ?', ['tenant-a']));
+        $superuserConnection->close();
+    }
+
     public function testTheBackoffOfALongOutageNeverOverflows(): void
     {
         $tenantA = DriveTenantContextService::instance()->getRegistry()->findServedTenant('tenant-a');

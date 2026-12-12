@@ -43,6 +43,9 @@ class DriveTenantsProbe extends Command
 
     public const int DEFAULT_PARALLEL = 8;
 
+    /** The exit code of a probe whose tenant database answers but takes no writes (read-only, a standby) */
+    public const int EXIT_CODE_READ_ONLY = 3;
+
     protected function configure(): void
     {
         $this
@@ -117,7 +120,8 @@ class DriveTenantsProbe extends Command
                     continue;
                 }
                 unset($runningProcesses[$tenantId]);
-                $isSuccessful = !$isTimedOut && $process->getExitCode() === Command::SUCCESS;
+                $exitCode = $isTimedOut ? null : $process->getExitCode();
+                $isSuccessful = $exitCode === Command::SUCCESS || $exitCode === self::EXIT_CODE_READ_ONLY;
                 if (!($isHalfOpenProbeByTenantId[$tenantId] ?? false)) {
                     // the hints of a tenant whose breaker is closed: a failure here never opens it (only the tenant's
                     // calls, fetches and acks do); it costs the hints of one round
@@ -125,8 +129,8 @@ class DriveTenantsProbe extends Command
                     continue;
                 }
                 try {
-                    $driveTenantBreakerState = $driveTenantBreakerService->recordProbe($driveTenantsById[$tenantId], $isSuccessful);
-                    $output->writeln(sprintf('tenant %s: %s%s', $tenantId, $isSuccessful ? 'ok' : ($isTimedOut ? 'deadline' : 'failed'), $driveTenantBreakerState->isOpen ? ' (breaker open)' : ''));
+                    $driveTenantBreakerState = $driveTenantBreakerService->recordProbe($driveTenantsById[$tenantId], $isSuccessful, $exitCode === Command::SUCCESS);
+                    $output->writeln(sprintf('tenant %s: %s%s', $tenantId, $isSuccessful ? ($exitCode === self::EXIT_CODE_READ_ONLY ? 'ok, read-only (backoff kept)' : 'ok') : ($isTimedOut ? 'deadline' : 'failed'), $driveTenantBreakerState->isOpen ? ' (breaker open)' : ''));
                 } catch (Throwable $throwable) {
                     // one tenant's bookkeeping never ends the loop: the other tenants' breakers still close
                     $output->writeln(sprintf('<error>tenant %s: the probe result was not recorded (%s)</error>', $tenantId, $throwable::class));
@@ -146,7 +150,8 @@ class DriveTenantsProbe extends Command
 
     /**
      * The subprocess: enters the tenant (identity check), asks its database, sets the work hints of its waiting jobs.
-     * Exit 0 = reachable.
+     * Exit 0 = reachable and takes writes; {@see EXIT_CODE_READ_ONLY} = answers, but read-only (a standby, or
+     * `default_transaction_read_only`): its breaker closes, its backoff stays.
      */
     protected function probeTenantInThisProcess(string $tenantId, OutputInterface $output): int
     {
@@ -158,7 +163,7 @@ class DriveTenantsProbe extends Command
         try {
             $driveTenantContextService->enterTenant($driveTenant);
             $connection = EntityManagerFactory::getInstance()->getConnection();
-            $connection->fetchOne('SELECT 1');
+            $isWritable = (bool)$connection->fetchOne("SELECT NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('transaction_read_only') = 'off'");
             // waiting rows and delivered rows never acknowledged (due again after the redeliver timeout): one-row index
             // lookups per queue, never a scan of a long queue (the probe has a deadline)
             /** @var DriveControlStoreService $driveControlStoreService */
@@ -173,7 +178,7 @@ class DriveTenantsProbe extends Command
                 }
             }
             $driveTenantContextService->leaveTenant();
-            return Command::SUCCESS;
+            return $isWritable ? Command::SUCCESS : self::EXIT_CODE_READ_ONLY;
         } catch (Throwable $throwable) {
             $driveTenantContextService->abandonTenant();
             $output->writeln($throwable::class);

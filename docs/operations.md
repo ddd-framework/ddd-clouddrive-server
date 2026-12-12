@@ -1243,7 +1243,9 @@ php app/bin/console app:drive:tenants:probe            # loops; --rounds=N stops
 Every 30 s it runs each tenant in a subprocess of its own with a 10 s deadline (entering the tenant, asking its
 database, raising the work hints from one indexed row per queue, never a scan). For a tenant whose breaker is open
 this is the half-open probe, run when the backoff is over (30 s doubling to 30 min): a success closes the breaker, a
-failure doubles the backoff. A closed breaker is never opened by the prober; only the tenant's own calls, fetches and
+failure doubles the backoff. The backoff starts over only when the probe found the database taking writes; one that
+answers read-only (a standby, `default_transaction_read_only`) closes the breaker and keeps the backoff, so a database
+that refuses the tenant's writes does not reopen at the first backoff forever. A closed breaker is never opened by the prober; only the tenant's own calls, fetches and
 acks count.
 
 `app:drive:tenants:breaker-reset <id>` (platform command) closes a tenant's breaker at once and clears its failures

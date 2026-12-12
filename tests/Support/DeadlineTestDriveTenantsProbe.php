@@ -16,9 +16,16 @@ class DeadlineTestDriveTenantsProbe extends DriveTenantsProbe
 
     public int $deadlineSeconds = 1;
 
+    /** @var string[] tenant ids whose probe answers read-only ({@see DriveTenantsProbe::EXIT_CODE_READ_ONLY}) */
+    public array $readOnlyTenantIds = [];
+
     protected function createProbeProcess(DriveTenant $driveTenant): Process
     {
-        $process = new Process(in_array($driveTenant->id, $this->hangingTenantIds, true) ? ['sleep', '30'] : ['true']);
+        $process = new Process(match (true) {
+            in_array($driveTenant->id, $this->hangingTenantIds, true) => ['sleep', '30'],
+            in_array($driveTenant->id, $this->readOnlyTenantIds, true) => ['sh', '-c', 'exit ' . DriveTenantsProbe::EXIT_CODE_READ_ONLY],
+            default => ['true'],
+        });
         $process->setTimeout($this->deadlineSeconds);
         return $process;
     }

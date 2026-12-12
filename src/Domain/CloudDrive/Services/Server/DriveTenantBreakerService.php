@@ -132,16 +132,17 @@ class DriveTenantBreakerService extends Service
     /**
      * The prober's half-open probe of an open breaker (plan 3.3.1b, 3.3.5d): a success closes it, a failure backs off.
      * A closed breaker is never opened by a probe (only the tenant's own calls, fetches and acks count) and keeps the
-     * failures they counted.
+     * failures they counted. A success that did not prove the database takes writes keeps the backoff
+     * ({@see DriveControlStoreService::recordTenantBreakerProbe()}).
      */
-    public function recordProbe(DriveTenant $driveTenant, bool $isSuccessful): DriveTenantBreakerState
+    public function recordProbe(DriveTenant $driveTenant, bool $isSuccessful, bool $isWriteProven = true): DriveTenantBreakerState
     {
         $driveControlStoreService = $this->getDriveControlStoreService();
         $currentState = $this->findState($driveTenant->id);
         if (!$currentState->isOpen) {
             return $currentState;
         }
-        $driveTenantBreakerState = $driveControlStoreService->recordTenantBreakerProbe($driveTenant->id, $isSuccessful, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS);
+        $driveTenantBreakerState = $driveControlStoreService->recordTenantBreakerProbe($driveTenant->id, $isSuccessful, self::FIRST_PROBE_SECONDS, self::MAX_PROBE_SECONDS, $isWriteProven);
         $this->rememberState($driveTenantBreakerState);
         return $driveTenantBreakerState;
     }
