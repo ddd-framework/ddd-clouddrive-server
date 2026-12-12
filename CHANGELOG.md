@@ -70,6 +70,9 @@ docs/api.md › 1.8.
   per-job sandbox not wired yet). Single-tenant unchanged.
 - The tenant file is accepted as JSON or YAML (data only).
 - `limits.webScratchBytes` is accepted and read by nothing yet: no web path writes a tenant's bytes to scratch.
+- `scanWaitSeconds` (K11, upload completion) is not waited for in multi-tenant mode: the scan job is sent with the
+  call's transaction, so the consumer sees it only after the answer; the call answers the state reached (`PENDING`,
+  `SCAN_FAILED` while a failed scan is queued again) and the caller reads the blob or version again.
 - The breaker state lives in the control store (not in a cache); a cache only mirrors it. While the control store
   cannot be read, a pod serves on the last state it read for at most `settings.tenants.breakerStaleServingSeconds`
   (default 300 s), then fails closed (every breaker open).
