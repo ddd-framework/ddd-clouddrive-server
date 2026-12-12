@@ -103,6 +103,9 @@ class DriveControlStoreService extends Service
     public const array DEFAULT_SHARED_CREDENTIALS_STAGES = ['dev', 'test', 'local'];
 
     /** The tables of the control store, in creation order */
+    /** {@see claimTenantDatabaseIdentity()}: the tenant holds another database */
+    public const string TENANT_DATABASE_MOVED_SUFFIX = ':moved';
+
     public const array TABLE_NAMES = ['leases', 'deaths', 'replay_ledger', 'kills', 'heartbeats', 'failures'];
 
     /** Leases one prune statement deletes at most */
@@ -1332,6 +1335,16 @@ class DriveControlStoreService extends Service
                 last_served_at timestamptz NULL,
                 PRIMARY KEY (queue, tenant_id)
             )',
+            // multi-tenant (3.0): the server-side identity of each tenant's database, held by exactly one tenant (an
+            // alias host name or a pooler in front of another tenant's database is refused at the first build)
+            'CREATE TABLE IF NOT EXISTS %s.tenant_databases (
+                system_identifier text NOT NULL,
+                database_oid bigint NOT NULL,
+                tenant_id text NOT NULL,
+                claimed_at timestamptz NOT NULL DEFAULT pg_catalog.now(),
+                PRIMARY KEY (system_identifier, database_oid)
+            )',
+            'CREATE UNIQUE INDEX IF NOT EXISTS tenant_databases_tenant ON %s.tenant_databases (tenant_id)',
             // the store is its own role's: nothing through PUBLIC (the trust check refuses any other writer)
             'REVOKE ALL ON SCHEMA %s FROM PUBLIC',
             'REVOKE ALL ON ALL TABLES IN SCHEMA %s FROM PUBLIC',
@@ -1582,5 +1595,30 @@ class DriveControlStoreService extends Service
             ));
         }
         return $driveTenantQueueStates;
+    }
+
+    /**
+     * Multi-tenant: records that the database with this server identity (`system_identifier` of its cluster, its
+     * database OID) is `$tenantId`'s and answers the tenant that holds it — `$tenantId` itself, or another tenant (the
+     * caller then refuses to serve). A tenant holds one database: a second identity for the same tenant (its database
+     * was moved) answers the tenant id with the suffix {@see TENANT_DATABASE_MOVED_SUFFIX}, so the caller refuses too
+     * until the operator removes the old row (docs/operations.md › Tenants › Moving a tenant's database).
+     */
+    public function claimTenantDatabaseIdentity(string $systemIdentifier, int $databaseOid, string $tenantId): string
+    {
+        $connection = $this->getConnection();
+        $connection->executeStatement(
+            $this->qualify('INSERT INTO %s.tenant_databases (system_identifier, database_oid, tenant_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING'),
+            [$systemIdentifier, $databaseOid, $tenantId]
+        );
+        $holderTenantId = $connection->fetchOne(
+            $this->qualify('SELECT tenant_id FROM %s.tenant_databases WHERE system_identifier = ? AND database_oid = ?'),
+            [$systemIdentifier, $databaseOid]
+        );
+        if ($holderTenantId === false) {
+            // the tenant already holds another database (the unique index refused this one)
+            return $tenantId . self::TENANT_DATABASE_MOVED_SUFFIX;
+        }
+        return (string)$holderTenantId;
     }
 }

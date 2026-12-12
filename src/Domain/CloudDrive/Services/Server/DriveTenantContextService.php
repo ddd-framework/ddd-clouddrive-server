@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use Psr\Log\LogLevel;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
@@ -51,6 +52,9 @@ class DriveTenantContextService extends Service
 
     /** The secret files of the active tenant's generation, read and verified once per entry (memory only, never a cache) */
     protected ?DriveTenantSecretFiles $activeTenantSecretFiles = null;
+
+    /** @var string[] `<tenant>@<generation>` whose database identity this process verified */
+    protected array $verifiedDatabaseIdentityTenantKeys = [];
 
     /** @var string|null Why this process cannot run multi-tenant ('' = fine), checked once per registry generation */
     protected ?string $multiTenantConfigurationError = null;
@@ -200,6 +204,59 @@ class DriveTenantContextService extends Service
         $this->activeTenant = $driveTenant;
         $this->activeTenantSecretFiles = null;
         $this->getIssuesLogService()?->setContextValue(self::ISSUES_CONTEXT_TENANT, $driveTenant->id);
+        if (!in_array($tenantKey, $this->verifiedDatabaseIdentityTenantKeys, true)) {
+            try {
+                $this->assertDatabaseIdentityOfActiveTenant();
+            } catch (\Throwable $throwable) {
+                $this->abandonTenant();
+                throw $throwable;
+            }
+            $this->verifiedDatabaseIdentityTenantKeys[] = $tenantKey;
+        }
+    }
+
+    /**
+     * The first time a process enters a tenant generation: the database its connection reaches is identified by the
+     * server (`system_identifier` of the cluster, the database OID), not by configured names, and must be held by
+     * this tenant alone in the control store (§2.3; an alias host name, a pooler or a copied secret that reaches
+     * another tenant's database is refused). A refusal or an unknown identity: 503 `TENANT_UNAVAILABLE` for the
+     * caller, the reason in the issues log.
+     *
+     * @throws DriveTenantUnavailableException
+     */
+    protected function assertDatabaseIdentityOfActiveTenant(): void
+    {
+        $driveTenant = $this->requireActiveTenant();
+        try {
+            $databaseIdentity = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+                'SELECT (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) AS system_identifier,
+                        (SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) AS database_oid'
+            );
+        } catch (\Throwable $throwable) {
+            throw DriveTenantUnavailableException::forCaller();
+        }
+        if (!is_array($databaseIdentity) || ($databaseIdentity['system_identifier'] ?? '') === '' || ($databaseIdentity['database_oid'] ?? null) === null) {
+            throw DriveTenantUnavailableException::forCaller();
+        }
+        /** @var DriveControlStoreService $driveControlStoreService */
+        $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
+        try {
+            $holderTenantId = $driveControlStoreService->claimTenantDatabaseIdentity((string)$databaseIdentity['system_identifier'], (int)$databaseIdentity['database_oid'], $driveTenant->id);
+        } catch (\Throwable $throwable) {
+            // the control store cannot confirm the binding: fail closed
+            throw DriveTenantUnavailableException::forCaller();
+        }
+        if ($holderTenantId !== $driveTenant->id) {
+            $this->getIssuesLogService()?->logThrowable(
+                DriveTenantIsolationException::withMessage(sprintf(
+                    'SECRET_BINDING_MISMATCH: the database of tenant %s is %s (server identity); the tenant is not served.',
+                    $driveTenant->id,
+                    str_ends_with($holderTenantId, DriveControlStoreService::TENANT_DATABASE_MOVED_SUFFIX) ? 'not the one it holds' : 'held by another tenant'
+                )),
+                LogLevel::ERROR
+            );
+            throw DriveTenantUnavailableException::forCaller();
+        }
     }
 
     /**

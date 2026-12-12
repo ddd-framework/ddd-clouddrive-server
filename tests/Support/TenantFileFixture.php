@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Support;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Infrastructure\Libs\Config;
@@ -33,6 +34,11 @@ class TenantFileFixture
 
     /** @var array<string, string> the plain credentials by tenant id (the hash goes into the file) */
     public array $credentialsById = [];
+
+    /** {@see setVerifiedDatabaseIdentityTenantKeys()} */
+    public bool $isDatabaseIdentityAssumedVerified = true;
+
+    protected bool $isMultiTenantProcessInstalled = false;
 
     public function __construct()
     {
@@ -130,6 +136,14 @@ class TenantFileFixture
         putenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME . '=' . $filePath);
         $_ENV[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME] = $_SERVER[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME] = $filePath;
         DriveTenantRegistryLoader::forgetCurrentRegistry();
+        if ($this->isMultiTenantProcessInstalled && $this->isDatabaseIdentityAssumedVerified) {
+            $verifiedKeysProperty = new \ReflectionProperty(DriveTenantContextService::class, 'verifiedDatabaseIdentityTenantKeys');
+            $verifiedTenantKeys = (array)$verifiedKeysProperty->getValue(DriveTenantContextService::instance());
+            foreach (DriveTenantRegistryLoader::getCurrentRegistry()->tenants->getElements() as $driveTenant) {
+                $verifiedTenantKeys[] = $driveTenant->id . '@' . $driveTenant->generation;
+            }
+            $this->setVerifiedDatabaseIdentityTenantKeys($verifiedTenantKeys);
+        }
         return $filePath;
     }
 
@@ -158,13 +172,28 @@ class TenantFileFixture
             unset($_ENV[$variableName], $_SERVER[$variableName]);
         }
         Config::overrideSettingForTest(EntityManagerFactory::REQUIRE_ACTIVE_SCOPE_SETTING, true);
+        $this->isMultiTenantProcessInstalled = true;
         return $this->install();
+    }
+
+    /**
+     * Unit tests reach no tenant database: the server-side identity check of the first entry (a database query) is
+     * taken as passed for the tenants installed. Integration tests set this false and run the real check.
+     *
+     * @param string[] $tenantKeys
+     */
+    public function setVerifiedDatabaseIdentityTenantKeys(array $tenantKeys): void
+    {
+        $verifiedKeysProperty = new \ReflectionProperty(DriveTenantContextService::class, 'verifiedDatabaseIdentityTenantKeys');
+        $verifiedKeysProperty->setValue(DriveTenantContextService::instance(), array_values($tenantKeys));
     }
 
     /** Back to single-tenant mode and removes the files */
     public function uninstall(): void
     {
         DriveTenantContextService::instance()->abandonTenant();
+        $this->setVerifiedDatabaseIdentityTenantKeys([]);
+        $this->isMultiTenantProcessInstalled = false;
         foreach ($this->setAsideEnvironmentValues as $variableName => $value) {
             $_ENV[$variableName] = $_SERVER[$variableName] = $value;
         }
