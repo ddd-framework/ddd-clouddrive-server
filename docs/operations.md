@@ -76,6 +76,22 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.0.0** (multi-tenant mode; single-tenant deployments keep working unchanged, no data move). The schema step adds
+the partial index `drive_messenger_delivered` on the job table, built CONCURRENTLY on a connection of its own to the
+direct host (sends and fetches go on; an older open transaction makes it wait at most 10 s, then the apply warns and
+the next apply builds it). The deployments switch **consumers first**:
+1. `app:drive:schema:apply --dryRun` and `app:drive:schema:apply` with the new image (multi-tenant:
+   `app:drive:control-store:apply` with the control store's role first, then `--all-tenants`).
+2. The `drive_ingest` consumers (and the other consumers) to the new image.
+3. Only then web and the maintenance loop. They send the new job `DriveIngestBlobMessage`, which a 2.1.0 consumer does
+   not know and refuses into `drive_failed`; every other ingest row decodes on both releases (the dispatch an ingest
+   job belongs to travels as a stamp a 2.1.0 consumer drops, and a 2.1.0 row has none), so a consumer of either
+   release runs the jobs already waiting.
+A rollback goes the other way round: web and the maintenance loop back first, the consumers last. A blob job a 2.1.0
+consumer refused stays in `drive_failed` as a refused row (never retried); the maintenance of 3.0.0 sends that blob's
+ingest again once `ingestLostMessageHours` passed. Moving to
+multi-tenant mode: CHANGELOG › 3.0.0 › Host steps and Tenants below.
+
 **2.0.2** (no schema change; `app:drive:schema:apply` is a no-op, but it now runs the stricter trust check): four
 fixes of an external review. Host steps, all before the switch:
 - **The trust check reads the roles PostgreSQL runs the application as** (Job queue › Control store role): every
@@ -1218,9 +1234,9 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   tenant's database and closes the admission as a stall when that alone reached the fetch deadline (phases each under
   the supervisor's deadline, together past it), counted once per admission. A fetch of a tenant that finds the admission
   expired before it attached the row (the row goes back unrun) closes that admission as one stall of the tenant when
-  the tenant's own measured time was the larger share of the admission's whole time (from the request that admitted
-  it, the store's admission transaction included); an expiry the platform's time mostly
-  caused counts for nobody, however often it repeats.
+  the tenant's own measured time was the larger share of the admission's whole lifetime, measured from the request
+  that admitted it (the store's admission transaction, where its deadline starts, counts as the platform's time);
+  an expiry the platform's time mostly caused counts for nobody, however often it repeats.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
   10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); only
   deaths after a pause ended count towards the next (those that caused it, and jobs that were still running and died
@@ -1280,9 +1296,10 @@ grace and 2 s scheduling overhead of each wave; the next run resumes where it st
 by `tenants.allTenantsChildTimeoutSeconds`, which otherwise caps it. Never more than `--parallel` children run at once:
 when the waves do not fit 900 s with 60 s each (with `--parallel=1` more than 13 tenants, 67 s per wave), the round
 takes as long as its waves — tenants ÷ `--parallel`, rounded up, × 67 s — and the command says so in a warning; raise
-`--parallel` to shorten it. Every served tenant runs every round. The tenants start in an order rotated by the round
-(the clock divided by the round's length), so none is always last. A child past its budget gets SIGTERM, all of them
-together, and SIGKILL 5 s later. For the other commands (registry order) the budget is
+`--parallel` to shorten it. Every served tenant runs every round. The tenants start in an order rotated by the round's
+number, counted in the control store (`maintenance_rounds`): each round starts one tenant further, so none is always
+last (a store that cannot count it: a random start). A child past its budget gets SIGTERM at its own deadline and
+SIGKILL 5 s later; the others keep their own deadlines meanwhile. For the other commands (registry order) the budget is
 `tenants.allTenantsChildTimeoutSeconds`. A stopped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
 `app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
 `app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`, `app:drive:tenants:queue-unpause`.
