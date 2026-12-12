@@ -692,11 +692,13 @@ class SystemFoldersTest extends ServerApiTestCase
         $this->assertIsArray($indexRow, 'the index is part of the schema');
         $connection->beginTransaction();
         try {
-            // on the near-empty table of the suite the planner would pick any index on `state`: those are left out
-            // for this plan (dropped inside the transaction, rolled back)
+            // on the near-empty table of the suite the planner would pick any index on `state`, or the primary key
+            // for the order by id (a fresh database without statistics): those are left out for this plan (dropped
+            // inside the transaction, rolled back)
             foreach (['DriveBlobs_idx_state', 'DriveBlobs_idx_sta_exp'] as $otherIndexName) {
                 $connection->executeStatement('DROP INDEX IF EXISTS "' . $otherIndexName . '"');
             }
+            $connection->executeStatement('ALTER TABLE "DriveBlobs" DROP CONSTRAINT "DriveBlobs_pkey" CASCADE');
             $connection->executeStatement('SET LOCAL enable_seqscan = off');
             $plan = implode("\n", $connection->fetchFirstColumn(
                 'EXPLAIN SELECT "blob"."id" FROM "DriveBlobs" "blob" WHERE "blob"."state" = \'RELEASED\' AND NOT ("blob"."scanLimitBytes" IS NOT NULL) ORDER BY "blob"."id" LIMIT 200'
