@@ -37,8 +37,10 @@ use DDD\Symfony\Messenger\WorkerStateReset;
  * Any exception there is an isolation failure: the caller must not work for the tenant (a request answers 500, a
  * consumer exits 70).
  *
- * Every cache and lock key of the drive goes through {@see buildCacheKey()}, every temp file of a tenant's bytes below
- * {@see getTemporaryDirectory()}.
+ * Every tenant cache and lock key of the drive carries {@see buildCacheKey()} (through
+ * {@see DriveMaintenanceService::buildScopeKeyPart()}); platform keys (`clouddrive.platform.…`: breaker, verified
+ * database identities, rates) carry the tenant id where they are about one. Every temp file of a tenant's bytes is
+ * below {@see getTemporaryDirectory()}.
  */
 class DriveTenantContextService extends Service
 {

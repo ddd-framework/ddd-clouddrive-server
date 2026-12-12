@@ -37,6 +37,13 @@ class DriveServerSettingsTest extends TestCase
         'Domain/CloudDrive/Entities/Server/Queue/DriveQueueSettings.php self::SETTINGS_PATH',
     ];
 
+    public function testCappedSettingWithoutAPlatformValueTakesNoTenantValue(): void
+    {
+        $this->assertNull(DriveServerSettings::buildEffectiveValue('maxBytesRead', null, 1000000000));
+        $this->assertSame(500, DriveServerSettings::buildEffectiveValue('maxBytesRead', 500, 1000000000));
+        $this->assertSame(100, DriveServerSettings::buildEffectiveValue('maxBytesRead', 500, 100));
+    }
+
     public function testNoSettingIsReadAroundTheReader(): void
     {
         $sourceDirectory = dirname(__DIR__, 3) . '/src';

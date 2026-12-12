@@ -61,6 +61,9 @@ class DriveTenantRegistryLoader
     public const string REASON_RESERVED_EXCEEDS_WEB_SLOTS = 'RESERVED_EXCEEDS_WEB_SLOTS';
     public const string REASON_NO_HOST = 'NO_HOST';
 
+    /** How far ahead `legacyTokenKeysUntil` may be (the move of one single-tenant deployment, its tokens' lifetime) */
+    public const int MAX_LEGACY_TOKEN_KEYS_SECONDS = 31 * 86400;
+
     /** Seconds a tenant keeps its previous generation while its secrets do not match before the mismatch alerts */
     public const int BINDING_MISMATCH_ALERT_SECONDS = 120;
 
@@ -365,7 +368,9 @@ class DriveTenantRegistryLoader
             return $refuse(self::REASON_INVALID_ENTRY, 'retiredCredentialFingerprints');
         }
         $legacyTokenKeysUntil = static::parseTime($entry['legacyTokenKeysUntil'] ?? null);
-        if (($entry['legacyTokenKeysUntil'] ?? null) !== null && $legacyTokenKeysUntil === null) {
+        if ((($entry['legacyTokenKeysUntil'] ?? null) !== null && $legacyTokenKeysUntil === null)
+            || ($legacyTokenKeysUntil !== null && $legacyTokenKeysUntil > time() + self::MAX_LEGACY_TOKEN_KEYS_SECONDS)) {
+            // a transition window only: at most MAX_LEGACY_TOKEN_KEYS_SECONDS ahead
             return $refuse(self::REASON_INVALID_ENTRY, 'legacyTokenKeysUntil');
         }
         $sourceStores = $entry['sourceStores'] ?? [];
@@ -530,6 +535,14 @@ class DriveTenantRegistryLoader
                         $skip($driveTenant, self::REASON_SHARED_RESOURCE, $fingerprintProperty === 'databaseFingerprint' ? 'database' : 'bucket');
                     }
                 }
+            }
+        }
+        // the legacy token keys come from the platform's single-tenant secret: at most one entry (the deployment that
+        // moved) may accept them; with two or more, none does
+        $legacyTenants = array_filter($driveTenants->getElements(), static fn (DriveTenant $driveTenant): bool => $driveTenant->legacyTokenKeysUntil !== null);
+        if (count($legacyTenants) > 1) {
+            foreach ($legacyTenants as $legacyTenant) {
+                $driveTenants->replace($legacyTenant->withoutLegacyTokenKeys());
             }
         }
         // a hostId in two entries leaves both; a credential hash in two entries (or twice) is dropped everywhere

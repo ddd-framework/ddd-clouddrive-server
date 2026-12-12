@@ -102,6 +102,26 @@ class DriveTenant
     }
 
     /** A copy without the hosts named (a hostId found in two entries leaves both) or without some credential hashes */
+    /** This tenant without the legacy token window ({@see DriveTenantRegistryLoader}: shared by two entries) */
+    public function withoutLegacyTokenKeys(): static
+    {
+        return new static(
+            $this->id,
+            $this->generation,
+            $this->isEnabled,
+            $this->hosts,
+            $this->shares,
+            $this->limits,
+            $this->databaseFingerprint,
+            $this->bucketFingerprint,
+            $this->secretDirectory,
+            $this->secretDigests,
+            $this->settingsOverlay,
+            null,
+            $this->sourceStores
+        );
+    }
+
     public function withHosts(DriveTenantHosts $driveTenantHosts): static
     {
         return new static(

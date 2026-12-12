@@ -808,7 +808,7 @@ class DriveMaintenanceService extends Service
      */
     protected function canCacheHoldLocks(): bool
     {
-        $probeKey = self::INGEST_DISPATCH_LOCK_PREFIX . 'probe.' . bin2hex(random_bytes(8));
+        $probeKey = self::INGEST_DISPATCH_LOCK_PREFIX . static::buildScopeKeyPart() . 'probe.' . bin2hex(random_bytes(8));
         try {
             $cache = $this->getIngestDispatchLockCache();
             $probeToken = $cache->acquireLock($probeKey, 1);
@@ -835,15 +835,18 @@ class DriveMaintenanceService extends Service
     /**
      * The active database scope in a cache key: `''` without a scope (keys unchanged), else 16 hex characters of the
      * scope ({@see EntityManagerFactory::getActiveScopeCacheKeyPrefix()}, hashed: it holds `@` and `|`, which PSR-6
-     * reserves) and `_`.
+     * reserves) and `_`; multi-tenant 16 hex characters of {@see DriveTenantContextService::buildCacheKey()} (tenant
+     * and database identity, the same for every generation).
      */
     public static function buildScopeKeyPart(): string
     {
-        $activeScopeCacheKeyPrefix = EntityManagerFactory::getActiveScopeCacheKeyPrefix();
-        if ($activeScopeCacheKeyPrefix === '' && DriveTenantContextService::instance()->isMultiTenantMode()) {
-            // multi-tenant: a key without a tenant would be shared by every tenant (fail closed, I5)
-            DriveTenantContextService::instance()->requireActiveTenant();
+        $driveTenantContextService = DriveTenantContextService::instance();
+        if ($driveTenantContextService->isMultiTenantMode()) {
+            // multi-tenant: the tenant and its database identity, not its generation (a lock survives a change of
+            // the entry); without a tenant it fails closed (a key shared by every tenant, I5)
+            return substr(sha1($driveTenantContextService->buildCacheKey('')), 0, 16) . '_';
         }
+        $activeScopeCacheKeyPrefix = EntityManagerFactory::getActiveScopeCacheKeyPrefix();
         return $activeScopeCacheKeyPrefix === '' ? '' : substr(sha1($activeScopeCacheKeyPrefix), 0, 16) . '_';
     }
 

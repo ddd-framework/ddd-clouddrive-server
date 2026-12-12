@@ -72,8 +72,9 @@ class DriveServerSettings
     /** The tenant's value of one allowlisted path against the platform's: capped, switched off only, merged */
     public static function buildEffectiveValue(string $allowlistedPath, mixed $platformValue, mixed $overrideValue): mixed
     {
-        if (in_array($allowlistedPath, DriveTenantSettingsAllowlist::CAPPED_SETTINGS, true) && is_numeric($platformValue) && is_int($overrideValue)) {
-            return min((int)$platformValue, $overrideValue);
+        if (in_array($allowlistedPath, DriveTenantSettingsAllowlist::CAPPED_SETTINGS, true)) {
+            // a cap needs the platform's value: without it the tenant's value is not taken (never uncapped)
+            return is_numeric($platformValue) && is_int($overrideValue) ? min((int)$platformValue, $overrideValue) : $platformValue;
         }
         if (in_array($allowlistedPath, DriveTenantSettingsAllowlist::SWITCH_OFF_ONLY_SETTINGS, true)) {
             return (bool)$platformValue && $overrideValue === true;

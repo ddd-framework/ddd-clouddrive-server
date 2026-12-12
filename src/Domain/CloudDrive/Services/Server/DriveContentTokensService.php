@@ -280,6 +280,10 @@ class DriveContentTokensService extends Service
             return null;
         }
         $activeTenant = $this->getDriveTenantContextService()->getActiveTenantIfMultiTenant();
+        if ($activeTenant !== null && (string)static::getCallerHostId() === '') {
+            // multi-tenant: a token is bound to a host of the tenant; a caller without a host reads none (§3.3.4)
+            return null;
+        }
         if ($activeTenant !== null && $isGenuine && ($decodedPayload[self::TENANT_CLAIM] ?? null) !== $activeTenant->id) {
             // a tenant key verifies only a token that names the active tenant (I4)
             return null;

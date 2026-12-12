@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Tests\CloudDriveServer\Unit\Tenants;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
 use DDD\Domain\CloudDrive\Entities\Server\Transactions\DriveAfterCommitWork;
 use DDD\Domain\CloudDrive\Services\Server\DriveAfterCommitService;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
@@ -175,6 +176,35 @@ class DriveTenantRequestPathTest extends TestCase
 
         $this->enterTenantWithHost('tenant-b', 'shared-host-a');
         $this->assertNull($driveContentTokensService->readDeliveryToken($token), 'tenant b never reads a token of tenant a (I4), even with the same host id');
+    }
+
+    public function testCallerWithoutHostReadsNoToken(): void
+    {
+        // review finding: h = null matched a caller without a host
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        /** @var DriveContentTokensService $driveContentTokensService */
+        $driveContentTokensService = DDDService::instance()->getService(DriveContentTokensService::class);
+        $this->enterTenantWithHost('tenant-a', 'host-tenant-a');
+        DriveCallContextService::instance()->getClaims()->hostId = null;
+        $token = $driveContentTokensService->createDeliveryToken(static::buildDeliveryToken());
+        $this->assertNull($driveContentTokensService->readDeliveryToken($token));
+    }
+
+    public function testLockKeysOfATenantStayTheSameAcrossItsGenerations(): void
+    {
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $driveTenantContextService->enterTenant($driveTenantContextService->getRegistry()->findServedTenant('tenant-a'));
+        $firstKeyPart = DriveMaintenanceService::buildScopeKeyPart();
+        $driveTenantContextService->leaveTenant();
+        $this->tenantFileFixture->entriesById['tenant-a']['settings'] = ['maxBytesRead' => 1000];
+        $this->tenantFileFixture->install();
+        $driveTenant = $driveTenantContextService->getRegistry()->findServedTenant('tenant-a');
+        $driveTenantContextService->enterTenant($driveTenant);
+        $this->assertSame($firstKeyPart, DriveMaintenanceService::buildScopeKeyPart(), 'a new generation keeps the locks of the tenant');
+        $driveTenantContextService->leaveTenant();
     }
 
     public function testLegacyTokensAreReadOnlyUntilTheirDeadline(): void

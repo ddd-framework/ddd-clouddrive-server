@@ -173,6 +173,36 @@ class DriveTenantRegistryTest extends TestCase
         $this->assertSame(DriveTenantRegistryLoader::REASON_SHARED_RESOURCE, $registry->skippedEntries->findReasonOfTenant('tenant-b'));
     }
 
+    public function testLegacyTokenWindowIsBoundedAndForOneEntryOnly(): void
+    {
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->entriesById['tenant-a']['legacyTokenKeysUntil'] = time() + 3600;
+        $this->tenantFileFixture->entriesById['tenant-b']['legacyTokenKeysUntil'] = time() + 3600;
+        $this->tenantFileFixture->entriesById['tenant-c']['legacyTokenKeysUntil'] = time() + 400 * 86400;
+        $registry = DriveTenantRegistryLoader::loadFromContent($this->tenantFileFixture->buildFileContent());
+
+        $this->assertSame(DriveTenantRegistryLoader::REASON_INVALID_ENTRY, $registry->skippedEntries->findReasonOfTenant('tenant-c'), 'far beyond a transition');
+        $this->assertNull($registry->findServedTenant('tenant-a')?->legacyTokenKeysUntil, 'two entries: none accepts the legacy keys');
+        $this->assertNull($registry->findServedTenant('tenant-b')?->legacyTokenKeysUntil);
+    }
+
+    public function testSpaceKindsAndTypePoliciesHaveASchema(): void
+    {
+        $this->tenantFileFixture->addTenant('tenant-a');
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->entriesById['tenant-a']['settings'] = ['spaceKinds' => ['project' => ['quotaBytes' => 1000, 'label' => 'Projects']], 'typePolicies' => ['default' => ['allowedFamilies' => ['PDF'], 'shared' => ['maxFileSizeBytes' => 10]]]];
+        $this->tenantFileFixture->entriesById['tenant-b']['settings'] = ['spaceKinds' => ['project' => ['quotaBytes' => -1]]];
+        $this->tenantFileFixture->entriesById['tenant-c']['settings'] = ['typePolicies' => ['default' => ['runs' => 'anything']]];
+        $registry = DriveTenantRegistryLoader::loadFromContent($this->tenantFileFixture->buildFileContent());
+
+        $this->assertSame(['tenant-a'], $registry->tenants->getIds());
+        $this->assertSame(DriveTenantRegistryLoader::REASON_SETTING_NOT_ALLOWED, $registry->skippedEntries->findReasonOfTenant('tenant-b'));
+        $this->assertSame(DriveTenantRegistryLoader::REASON_SETTING_NOT_ALLOWED, $registry->skippedEntries->findReasonOfTenant('tenant-c'));
+    }
+
     public function testRetiredCredentialSkipsTheEntry(): void
     {
         // W-D1
