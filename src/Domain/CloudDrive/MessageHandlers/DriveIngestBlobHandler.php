@@ -41,7 +41,7 @@ class DriveIngestBlobHandler extends AppMessageHandler
                 }
             }
             try {
-                $driveBlobsService->markIngestHandled((int)$message->driveBlobId);
+                $driveBlobsService->markIngestHandled((int)$message->driveBlobId, $message->ingestDispatchedAt);
             } catch (Throwable $throwable) {
                 $this->logShortException($this->getLogger(), "Ingest of drive blob {$message->driveBlobId}: handled stamp", $throwable);
             }

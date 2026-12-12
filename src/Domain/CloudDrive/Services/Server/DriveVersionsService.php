@@ -258,9 +258,11 @@ class DriveVersionsService extends EntitiesService
         }
         if ($async ?? (bool)DriveServerSettings::get('settings.asyncIngest')) {
             $driveBlobId = (int)$driveFileVersion->driveBlobId;
-            $this->getDriveBlobsService()->markIngestDispatched($driveBlobId);
+            $ingestDispatchedAt = $this->getDriveBlobsService()->markIngestDispatched($driveBlobId);
             try {
-                (new DriveIngestVersionMessage((int)$driveFileVersion->id, $isScanned, $workingCopyKey, $isBulk))->dispatch();
+                $driveIngestVersionMessage = new DriveIngestVersionMessage((int)$driveFileVersion->id, $isScanned, $workingCopyKey, $isBulk);
+                $driveIngestVersionMessage->ingestDispatchedAt = $ingestDispatchedAt;
+                $driveIngestVersionMessage->dispatch();
             } catch (Throwable $throwable) {
                 $this->getDriveBlobsService()->markIngestDispatched($driveBlobId, false);
                 throw $throwable;

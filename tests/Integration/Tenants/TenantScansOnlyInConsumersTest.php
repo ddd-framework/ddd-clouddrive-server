@@ -170,6 +170,33 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
         $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', $driveBlobId));
     }
 
+    public function testALateMessageOfAReplacedDispatchDoesNotCompleteTheNewOne(): void
+    {
+        // review finding: a completion was stamped by blob id alone, so a message lost past ingestLostMessageHours that
+        // ran after its replacement was dispatched marked the replacement handled, and another one could be queued
+        $external = $this->callAs('tenant-a', 'PUT', '/api/drive/system/spaces/keys/' . rawurlencode('external:drive:4'), ['spaceKind' => 'externalDrive', 'audience' => 'INTERNAL', 'title' => 'External', 'scopeKeys' => []], static::systemClaims(), 'create-ext-4');
+        $externalSpaceId = (int)static::json($external)['driveSpace']['id'];
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/system/spaces/' . $externalSpaceId . '/blobs', ['sizeBytes' => 3, 'contentType' => 'text/plain', 'fileName' => 'ext.txt'], static::systemClaims(), 'k9-4'))['reservation'];
+        $driveBlobId = (int)$reservation['driveBlobId'];
+        $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', 'ext', ['X-Drive-Token' => (string)$reservation['uploadToken']]);
+        // a dispatch 7 hours ago whose message never came back: lost
+        $lostDispatchedAt = (string)$this->runInTenant('tenant-a', static function () use ($driveBlobId): ?string {
+            EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+                'UPDATE "' . \DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel::getTableName() . '" SET "ingestDispatchedAt" = date_trunc(\'second\', now()) - interval \'7 hours\', "ingestHandledAt" = NULL WHERE "id" = ?',
+                [$driveBlobId]
+            );
+            return DDDService::instance()->getService(DriveBlobsService::class)->findIngestDispatchedAt($driveBlobId);
+        });
+        $this->assertSame(200, $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'ext.txt'], static::systemClaims(), 'k11-lost-1')->getStatusCode());
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'the replacement is queued');
+        $blobsServiceCall = fn (callable $work): mixed => $this->runInTenant('tenant-a', static fn (): mixed => $work(DDDService::instance()->getService(DriveBlobsService::class)));
+        $this->assertFalse($blobsServiceCall(static fn (DriveBlobsService $driveBlobsService): bool => $driveBlobsService->markIngestHandled($driveBlobId, $lostDispatchedAt)), 'the lost message, run late, completes only its own dispatch');
+        $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . $driveBlobId . '/ingest', ['fileName' => 'ext.txt'], static::systemClaims(), 'k11-lost-2');
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'), 'the replacement still waits: no third message');
+        $this->runConsumer('drive_ingest', 1);
+        $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', $driveBlobId), 'the replacement completes it');
+    }
+
     public function testK11WaitsUpToScanWaitSecondsForItsCommittedJob(): void
     {
         // K11 with scanWaitSeconds: the dispatch is committed first, the call waits for the consumer's scan

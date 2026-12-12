@@ -1376,9 +1376,10 @@ class DriveBlobsService extends EntitiesService
     /**
      * Stamps the dispatch of an ingest message for the blob (database time), before the message is sent, and clears
      * the handled stamp of the message before it ({@see addNoPendingIngestMessageCondition()}); `$isDispatched` false
-     * clears the dispatch again when it failed.
+     * clears the dispatch again when it failed. Answers the stamp ({@see findIngestDispatchedAt()}): the message
+     * carries it, so its completion is matched to this dispatch ({@see markIngestHandled()}).
      */
-    public function markIngestDispatched(int $driveBlobId, bool $isDispatched = true): void
+    public function markIngestDispatched(int $driveBlobId, bool $isDispatched = true): ?string
     {
         $repoClass = $this->getEntitySetRepoClassInstance();
         $alias = $repoClass::getBaseModelAlias();
@@ -1391,6 +1392,25 @@ class DriveBlobsService extends EntitiesService
         $queryBuilder
             ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
             ->getQuery()->execute();
+        return $isDispatched ? $this->findIngestDispatchedAt($driveBlobId) : null;
+    }
+
+    /**
+     * The blob's dispatch stamp as stored (`Y-m-d H:i:s`, database time): the dispatch an ingest message belongs to.
+     * Two dispatches never share one while a message waits (a new one needs the last handled, or lost for
+     * `ingestLostMessageHours`).
+     */
+    public function findIngestDispatchedAt(int $driveBlobId): ?string
+    {
+        $repoClass = $this->getEntitySetRepoClassInstance();
+        $alias = $repoClass::getBaseModelAlias();
+        $rows = $repoClass::createQueryBuilder()
+            ->select("{$alias}.ingestDispatchedAt AS ingestDispatchedAt")
+            ->from(DBDriveBlob::BASE_ORM_MODEL, $alias)
+            ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
+            ->getQuery()->getArrayResult();
+        $dispatchedAt = $rows[0]['ingestDispatchedAt'] ?? null;
+        return $dispatchedAt instanceof \DateTimeInterface ? $dispatchedAt->format('Y-m-d H:i:s') : (is_string($dispatchedAt) && $dispatchedAt !== '' ? substr($dispatchedAt, 0, 19) : null);
     }
 
     /**
@@ -1415,7 +1435,10 @@ class DriveBlobsService extends EntitiesService
             return false;
         }
         try {
-            (new DriveIngestBlobMessage($driveBlobId, $fileName))->dispatch();
+            $driveIngestBlobMessage = new DriveIngestBlobMessage($driveBlobId, $fileName);
+            // the message completes only this dispatch: an older one that runs late never marks it handled
+            $driveIngestBlobMessage->ingestDispatchedAt = $this->findIngestDispatchedAt($driveBlobId);
+            $driveIngestBlobMessage->dispatch();
         } catch (Throwable $throwable) {
             $this->markIngestDispatched($driveBlobId, false);
             throw $throwable;
@@ -1481,16 +1504,24 @@ class DriveBlobsService extends EntitiesService
             ->getQuery()->execute();
     }
 
-    /** Stamps that an ingest worker finished a message for the blob (database time; also after a failed ingest) */
-    public function markIngestHandled(int $driveBlobId): void
+    /**
+     * Stamps that an ingest worker finished a message for the blob (database time; also after a failed ingest). A
+     * message that carries its dispatch's stamp (`$ingestDispatchedAt`) completes only that dispatch: an older message
+     * that runs after a newer dispatch replaced it (lost past `ingestLostMessageHours`) leaves the newer one waiting.
+     * A message without one (sent by an earlier release) stamps as before. Answers whether it stamped.
+     */
+    public function markIngestHandled(int $driveBlobId, ?string $ingestDispatchedAt = null): bool
     {
         $repoClass = $this->getEntitySetRepoClassInstance();
         $alias = $repoClass::getBaseModelAlias();
-        $repoClass::createQueryBuilder()
+        $queryBuilder = $repoClass::createQueryBuilder()
             ->update(DBDriveBlob::BASE_ORM_MODEL, $alias)
             ->set("{$alias}.ingestHandledAt", 'CURRENT_TIMESTAMP()')
-            ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId)
-            ->getQuery()->execute();
+            ->andWhere("{$alias}.id = :driveBlobId")->setParameter('driveBlobId', $driveBlobId);
+        if ($ingestDispatchedAt !== null) {
+            $queryBuilder->andWhere("{$alias}.ingestDispatchedAt = :ingestDispatchedAt")->setParameter('ingestDispatchedAt', $ingestDispatchedAt);
+        }
+        return (int)$queryBuilder->getQuery()->execute() > 0;
     }
 
     /**

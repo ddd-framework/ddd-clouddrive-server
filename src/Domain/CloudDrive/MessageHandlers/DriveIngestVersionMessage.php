@@ -36,6 +36,13 @@ class DriveIngestVersionMessage extends AppMessage implements DriveQueueMessageI
     /** @var bool true = an ingest nobody waits for (maintenance, bulk writes): the bulk transport when one is set */
     public bool $isBulk = false;
 
+    /**
+     * The stamp of the dispatch this message belongs to (`Y-m-d H:i:s`): its completion marks only that dispatch
+     * handled ({@see \\DDD\\Domain\\CloudDrive\\Services\\Server\\DriveBlobsService::markIngestHandled()}); null in a message of an
+     * earlier release
+     */
+    public ?string $ingestDispatchedAt = null;
+
     public function __construct(?int $driveFileVersionId = null, bool $isScanned = true, ?string $workingCopyKey = null, bool $isBulk = false)
     {
         parent::__construct();
@@ -81,7 +88,8 @@ class DriveIngestVersionMessage extends AppMessage implements DriveQueueMessageI
             DriveQueueField::int('driveFileVersionId', true),
             DriveQueueField::bool('isScanned'),
             DriveQueueField::string('workingCopyKey', DriveQueueSchema::NAME_MAX_LENGTH, true),
-            DriveQueueField::bool('isBulk')
+            DriveQueueField::bool('isBulk'),
+            DriveQueueField::string('ingestDispatchedAt', 19, true)
         );
     }
 }

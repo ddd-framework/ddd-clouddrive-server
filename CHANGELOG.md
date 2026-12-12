@@ -53,7 +53,10 @@ docs/api.md › 1.8.
   outcome; the scanner's words go to the platform log.
 - fix(scans): a blob without a version whose scan failed (`SCAN_FAILED`, an EXTERNAL space's blob of K9-K11) is
   scanned again: K11 and the maintenance queue its ingest again, once while one waits
-  (`DriveBlobsService::dispatchIngestOfBlobWithoutVersion()`); before, it stayed `SCAN_FAILED` for good.
+  (`DriveBlobsService::dispatchIngestOfBlobWithoutVersion()`); before, it stayed `SCAN_FAILED` for good. An ingest
+  message carries the stamp of its dispatch and completes only that one: a message lost past
+  `ingestLostMessageHours` that runs after its replacement was sent no longer marks the replacement handled (a message
+  of an earlier release, without the stamp, completes as before).
 - feat(tenants): `/metrics` with the platform credential is the platform view (registry, breakers, queue facts of the
   control store; no tenant database asked: `drive_tenant_up`, `drive_tenant_breaker_open`, `drive_queue_paused`,
   `drive_consumers_live`, `drive_consumers_reservation_deficit`, `drive_tenant_bookkeeping_failures_total`, …), admitted by the shipped gateway for `/metrics` only; with a tenant

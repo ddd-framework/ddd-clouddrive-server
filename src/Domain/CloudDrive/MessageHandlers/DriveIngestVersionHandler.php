@@ -31,12 +31,12 @@ class DriveIngestVersionHandler extends AppMessageHandler
     public const string BULK_TRANSPORT = 'drive_ingest_bulk';
 
     /** Stamps `ingestHandledAt` of the blob the message was for; a failing stamp is logged, never thrown */
-    protected function markBlobHandled(int $driveBlobId): void
+    protected function markBlobHandled(int $driveBlobId, ?string $ingestDispatchedAt = null): void
     {
         try {
             /** @var DriveBlobsService $driveBlobsService */
             $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
-            $driveBlobsService->markIngestHandled($driveBlobId);
+            $driveBlobsService->markIngestHandled($driveBlobId, $ingestDispatchedAt);
         } catch (Throwable $throwable) {
             $this->logShortException($this->getLogger(), "Ingest of drive blob {$driveBlobId}: handled stamp", $throwable);
         }
@@ -64,7 +64,7 @@ class DriveIngestVersionHandler extends AppMessageHandler
         } finally {
             // handled, also after a failure: the maintenance may send the blob again (DriveBlob::hasPendingIngestMessage())
             if ($driveBlobId !== null && $driveBlobId > 0) {
-                $this->markBlobHandled($driveBlobId);
+                $this->markBlobHandled($driveBlobId, $message->ingestDispatchedAt);
             }
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }

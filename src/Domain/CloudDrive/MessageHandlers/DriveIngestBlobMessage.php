@@ -23,6 +23,13 @@ class DriveIngestBlobMessage extends AppMessage implements DriveQueueMessageInte
 
     public ?string $fileName = null;
 
+    /**
+     * The stamp of the dispatch this message belongs to (`Y-m-d H:i:s`): its completion marks only that dispatch
+     * handled ({@see \\DDD\\Domain\\CloudDrive\\Services\\Server\\DriveBlobsService::markIngestHandled()}); null in a message of an
+     * earlier release
+     */
+    public ?string $ingestDispatchedAt = null;
+
     public function __construct(?int $driveBlobId = null, ?string $fileName = null)
     {
         parent::__construct();
@@ -36,7 +43,8 @@ class DriveIngestBlobMessage extends AppMessage implements DriveQueueMessageInte
         return DriveQueueSchema::forDriveJob(
             static::class,
             DriveQueueField::int('driveBlobId', true),
-            DriveQueueField::string('fileName', DriveQueueSchema::NAME_MAX_LENGTH, true)
+            DriveQueueField::string('fileName', DriveQueueSchema::NAME_MAX_LENGTH, true),
+            DriveQueueField::string('ingestDispatchedAt', 19, true)
         );
     }
 }
