@@ -69,6 +69,13 @@ use Throwable;
 #[Exclude]
 class DriveDoctrineTransport extends DoctrineTransport
 {
+    /** The admission whose tenant time is measured now, the seconds measured, the start of the open tenant span */
+    protected ?string $measuredAdmissionId = null;
+
+    protected float $measuredTenantSeconds = 0.0;
+
+    protected ?float $tenantSpanStartedAt = null;
+
     protected ?DriveQueueSettings $driveQueueSettings = null;
 
     /** The stamps a failed job carries under its MAC; a worker gets a retried failed job without them */
@@ -238,6 +245,7 @@ class DriveDoctrineTransport extends DoctrineTransport
      */
     protected function attributeFetchTo(DriveTenantAdmission $driveTenantAdmission, bool $isPlatformTime): void
     {
+        $this->measureTenantTimeOfAdmission($driveTenantAdmission, $isPlatformTime);
         $this->getDriveQueueConsumerService()->reportPhase(
             DriveQueueConsumerService::PHASE_FETCH,
             $this->driveDoctrineConnection->getQueueName(),
@@ -247,17 +255,54 @@ class DriveDoctrineTransport extends DoctrineTransport
         );
     }
 
-    /** Closes an admission; a close that fails is logged (the admission then expires and reads as a stall) */
+    /**
+     * Adds up the time a fetch spends on its admission's tenant (the spans reported as the tenant's, never the
+     * platform's), so its close can tell a stall the supervisor never sees: every phase under its deadline, all of
+     * them together past it
+     */
+    protected function measureTenantTimeOfAdmission(DriveTenantAdmission $driveTenantAdmission, bool $isPlatformTime): void
+    {
+        $now = $this->findNowSeconds();
+        if ($this->measuredAdmissionId !== $driveTenantAdmission->admissionId) {
+            $this->measuredAdmissionId = $driveTenantAdmission->admissionId;
+            $this->measuredTenantSeconds = 0.0;
+            $this->tenantSpanStartedAt = null;
+        }
+        if ($this->tenantSpanStartedAt !== null) {
+            $this->measuredTenantSeconds += max(0.0, $now - $this->tenantSpanStartedAt);
+        }
+        $this->tenantSpanStartedAt = $isPlatformTime ? null : $now;
+    }
+
+    /** The clock of the tenant-time measure (seconds, fractions) */
+    protected function findNowSeconds(): float
+    {
+        return microtime(true);
+    }
+
+    /**
+     * Closes an admission; a close that fails is logged. A fetch that spent the whole fetch deadline on the tenant's
+     * database ({@see measureTenantTimeOfAdmission()}) closes it as a stall of the tenant, counted once for its breaker
+     * (N phases each under the supervisor's deadline never escape it); the platform's time is never counted.
+     */
     protected function closeAdmissionLogged(DriveTenantAdmission $driveTenantAdmission): void
     {
+        $isStall = false;
+        if ($this->measuredAdmissionId === $driveTenantAdmission->admissionId) {
+            $this->measureTenantTimeOfAdmission($driveTenantAdmission, true);
+            $isStall = $this->measuredTenantSeconds >= $this->getDriveQueueSettings()->fetchDeadlineSeconds;
+        }
         try {
-            $this->getDriveControlStoreService()->closeTenantAdmission($driveTenantAdmission);
+            if ($isStall) {
+                $this->getDriveControlStoreService()->closeTenantAdmissionAsStall($driveTenantAdmission);
+            } else {
+                $this->getDriveControlStoreService()->closeTenantAdmission($driveTenantAdmission);
+            }
         } catch (Throwable $throwable) {
             $this->logControlFailure('closing the fetch admission of tenant ' . $driveTenantAdmission->tenantId, $throwable);
         }
     }
 
-    /** A hint of the fairness bookkeeping; its failure costs an extra fetch, never a job (logged) */
     /**
      * A hint step that must not fail the fetch or the send: a failure is logged and counted per tenant and operation
      * ({@see DriveControlStoreService::recordBookkeepingFailure()}, `drive_tenant_bookkeeping_failures_total`)

@@ -26,6 +26,17 @@ class HookedDriveDoctrineTransport extends DriveDoctrineTransport
 
     public ?DriveQueueConsumerService $driveQueueConsumerServiceOverride = null;
 
+    /** Seconds the tenant-time clock moves on at each reading (a slow tenant without a slow phase) */
+    public float $secondsPerClockReading = 0.0;
+
+    protected float $clockOffsetSeconds = 0.0;
+
+    protected function findNowSeconds(): float
+    {
+        $this->clockOffsetSeconds += $this->secondsPerClockReading;
+        return parent::findNowSeconds() + $this->clockOffsetSeconds;
+    }
+
     public static function forQueue(string $queueName): static
     {
         return new static(

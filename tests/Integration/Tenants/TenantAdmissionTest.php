@@ -568,6 +568,21 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         }
     }
 
+    public function testAFetchWhoseTenantTimeAddsUpPastTheDeadlineIsAStallAtItsClose(): void
+    {
+        // review finding: every phase under the supervisor's deadline, all together past it: the consumer closed its
+        // own expired admission and no failure was ever counted
+        $this->writeFreshHeartbeats(3);
+        $slowTenantDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $slowTenantDriveDoctrineTransport->secondsPerClockReading = 20.0;
+        $this->assertSame([], [...$slowTenantDriveDoctrineTransport->get()], 'tenant-a has no job');
+        $this->assertSame(1, $this->findBreakerFailureCount('tenant-a'), 'one stall of tenant-a, counted at the close');
+        $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_admissions'), 'closed');
+        $quickDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $this->assertSame([], [...$quickDriveDoctrineTransport->get()]);
+        $this->assertSame(1, $this->findBreakerFailureCount('tenant-a'), 'a quick fetch is no stall');
+    }
+
     protected function isBreakerOpen(string $tenantId): bool
     {
         return (bool)$this->controlConnection->fetchOne('SELECT is_open FROM ' . static::$controlSchemaName . '.tenant_breakers WHERE tenant_id = ?', [$tenantId]);

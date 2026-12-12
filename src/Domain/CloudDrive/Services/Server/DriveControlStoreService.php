@@ -2064,6 +2064,32 @@ class DriveControlStoreService extends Service
         return $chargedTenantId !== false ? (string)$chargedTenantId : null;
     }
 
+    /**
+     * Multi-tenant: closes an admission whose fetch spent the whole fetch deadline on its tenant's database (measured
+     * by the consumer, the platform's time left out) and counts it once as a stall of the tenant
+     * ({@see endTenantAdmission()}; a kill event of the same admission does not count it again)
+     */
+    public function closeTenantAdmissionAsStall(DriveTenantAdmission $driveTenantAdmission): void
+    {
+        if ($driveTenantAdmission->admissionId === '') {
+            return;
+        }
+        $connection = $this->getConnection();
+        $connection->beginTransaction();
+        try {
+            $chargedTenantId = $this->endTenantAdmission($driveTenantAdmission->admissionId, true);
+            if ($chargedTenantId !== null) {
+                $this->recordTenantBreakerFailure($chargedTenantId, DriveTenantBreakerService::FAILURE_THRESHOLD, DriveTenantBreakerService::FAILURE_WINDOW_SECONDS, DriveTenantBreakerService::FIRST_PROBE_SECONDS, DriveTenantBreakerService::MAX_PROBE_SECONDS);
+            }
+            $connection->commit();
+        } catch (Throwable $throwable) {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+            throw $throwable;
+        }
+    }
+
     public function closeTenantAdmission(DriveTenantAdmission $driveTenantAdmission): void
     {
         if ($driveTenantAdmission->admissionId === '') {
