@@ -1059,13 +1059,13 @@ tenants:
     hosts:
       - hostId: host-a               # the iss of the host's call contexts
         keys: [ { kind: NORMAL, sha256: "<hex>" }, { kind: READ_ONLY, sha256: "<hex>" }, { kind: TRANSFER, sha256: "<hex>" } ]
-        contextPublicKeys: [ "<Ed25519 public key, base64>" ]
+        contextPublicKeys: [ { kid: "<key id>", key: "<Ed25519 public key, base64>" } ]   # kid = the header's kid
     shares:
       web: { reserved: 2, burst: 6 }
       drive_ingest: { reserved: 1, burst: 2 }
     limits: { maxFileBytes: 524288000, renditionScratchBytes: 1073741824, webScratchBytes: 1073741824, requestsPerMinute: 600 }
     settings: { accessEventRetentionDays: 30 }      # only the allowlisted keys (DriveTenantSettingsAllowlist)
-    resourceFingerprints: { database: "hmac:…", bucket: "hmac:…" }
+    resourceFingerprints: { database: "hmac:…", directDatabase: "hmac:…", bucket: "hmac:…" }   # app:drive:tenants:fingerprint
     retiredCredentialFingerprints: [ ]
     legacyTokenKeysUntil: null       # moving a single-tenant deployment in: its old tokens are read until then (≤ 31 days)
     sourceStores: [ ]                # named stores app:drive:import-objects may copy from for this tenant
@@ -1125,10 +1125,12 @@ The secrets are files, never environment values, and never named by the tenant f
 
 The control store's role stays in the environment (`PLATFORM_DB_DRIVE_CONTROL_*`), as in single-tenant mode.
 
-**Secrets are bound to the entry:** the database and bucket the files point at must match the entry's
-`resourceFingerprints` (`SECRET_BINDING_MISMATCH` otherwise), so a copied secret directory never serves another
-tenant's database. On its first connection in a process each tenant database is also identified server-side (system
-identifier and database OID); two tenants reaching one database are refused.
+**Secrets are bound to the entry:** the database (through the pooler and on the direct host) and the bucket the files
+point at must match the entry's `resourceFingerprints` (`database`, `directDatabase`, `bucket`;
+`SECRET_BINDING_MISMATCH` otherwise), so a copied secret directory never serves another tenant's database. On its
+first connection in a process each tenant database is also identified server-side (system identifier and database
+OID), on the pooled connection and on a short connection to the direct host, which must reach the same database;
+two tenants reaching one database, or a direct host that reaches another one or does not answer, are refused.
 
 ### Onboarding a tenant
 
@@ -1189,7 +1191,7 @@ acceptable for a tenant, give it its own cluster.
 
 ### Job queue
 
-Each tenant's jobs stay in its own database (`drive_messenger_messages`, signed with its own key); the consumers are
+Each tenant's jobs stay in its own database (table `messenger_messages`, signed with its own key); the consumers are
 shared. A consumer asks one tenant at a time, admitted atomically for all consumers of the queue by the control store
 (`tenant_admissions`): tenants below their `reserved` share first, then by least recently served among those below
 their `burst`; a tenant whose breaker is open, whose queue is paused, or that already holds its burst is not asked.
