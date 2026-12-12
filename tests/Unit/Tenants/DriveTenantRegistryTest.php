@@ -143,6 +143,23 @@ class DriveTenantRegistryTest extends TestCase
         $this->assertSame(DriveTenantRegistryLoader::REASON_SHARED_RESOURCE, $registry->skippedEntries->findReasonOfTenant('tenant-b'));
     }
 
+    public function testTwoSpellingsOfOneBucketAreBothSkipped(): void
+    {
+        // review finding: an omitted region is the client's default region, an endpoint with its default port and a
+        // trailing slash is the same endpoint
+        $this->tenantFileFixture->addTenant('tenant-a', [], ['bucket' => 'shared-bucket', 'url' => 'https://S3.Example.test:443/']);
+        $this->tenantFileFixture->addTenant('tenant-b', [], ['bucket' => 'shared-bucket', 'url' => 'https://s3.example.test', 'region' => 'us-east-1']);
+        $this->tenantFileFixture->addTenant('tenant-c');
+        unlink($this->tenantFileFixture->secretsRoot . '/tenant-a/storage/region');
+        $this->tenantFileFixture->entriesById['tenant-a']['resourceFingerprints']['bucket']
+            = DriveTenantFingerprints::buildBucketFingerprint($this->tenantFileFixture->fingerprintKey, 'https://S3.Example.test:443/', '', 'shared-bucket');
+        $registry = DriveTenantRegistryLoader::loadFromContent($this->tenantFileFixture->buildFileContent());
+
+        $this->assertSame(['tenant-c'], $registry->tenants->getIds());
+        $this->assertSame(DriveTenantRegistryLoader::REASON_SHARED_RESOURCE, $registry->skippedEntries->findReasonOfTenant('tenant-a'));
+        $this->assertSame(DriveTenantRegistryLoader::REASON_SHARED_RESOURCE, $registry->skippedEntries->findReasonOfTenant('tenant-b'));
+    }
+
     public function testRetiredCredentialSkipsTheEntry(): void
     {
         // W-D1

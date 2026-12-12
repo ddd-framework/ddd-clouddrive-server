@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Modules\CloudDriveServer\Tenants;
 
+use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
 /**
@@ -26,9 +27,32 @@ class DriveTenantFingerprints
         return static::buildFingerprint($fingerprintKey, 'database|' . strtolower(trim($host)) . '|' . (int)trim($port) . '|' . trim($database));
     }
 
+    /**
+     * The fingerprint of the bucket the client is built for: the same defaults as the client (an empty region is
+     * {@see ObjectStorageSettings::DEFAULT_REGION}), the endpoint normalised (scheme and host lower case, the default
+     * port of the scheme and trailing slashes dropped), so two spellings of one bucket get one fingerprint.
+     */
     public static function buildBucketFingerprint(string $fingerprintKey, string $endpoint, string $region, string $bucket): string
     {
-        return static::buildFingerprint($fingerprintKey, 'bucket|' . strtolower(rtrim(trim($endpoint), '/')) . '|' . strtolower(trim($region)) . '|' . trim($bucket));
+        $normalizedRegion = strtolower(trim($region));
+        return static::buildFingerprint($fingerprintKey, 'bucket|' . static::normalizeEndpoint($endpoint) . '|'
+            . ($normalizedRegion === '' ? ObjectStorageSettings::DEFAULT_REGION : $normalizedRegion) . '|' . trim($bucket));
+    }
+
+    /** `scheme://host[:port]/path` with scheme and host in lower case, no default port, no trailing slash */
+    public static function normalizeEndpoint(string $endpoint): string
+    {
+        $trimmedEndpoint = trim($endpoint);
+        $endpointParts = parse_url($trimmedEndpoint);
+        if (!is_array($endpointParts) || !isset($endpointParts['host'])) {
+            return strtolower(rtrim($trimmedEndpoint, '/'));
+        }
+        $scheme = strtolower($endpointParts['scheme'] ?? 'https');
+        $port = $endpointParts['port'] ?? null;
+        if (($scheme === 'https' && $port === 443) || ($scheme === 'http' && $port === 80)) {
+            $port = null;
+        }
+        return $scheme . '://' . strtolower($endpointParts['host']) . ($port !== null ? ':' . $port : '') . rtrim($endpointParts['path'] ?? '', '/');
     }
 
     public static function buildCredentialFingerprint(string $fingerprintKey, string $credential): string
