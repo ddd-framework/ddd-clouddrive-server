@@ -61,7 +61,7 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
                 'accessKeyId' => self::S3_ACCESS_KEY,
                 'secretAccessKey' => self::S3_SECRET_KEY,
                 'pathStyle' => 'true',
-            ], static::getHostId($tenantId));
+            ] + (static::getTenantStoragePrefix($tenantId) !== '' ? ['prefix' => static::getTenantStoragePrefix($tenantId)] : []), static::getHostId($tenantId));
             $transferCredential = 'cred-transfer-' . $tenantId . '-' . bin2hex(random_bytes(12));
             $this->transferCredentialsById[$tenantId] = $transferCredential;
             $this->tenantFileFixture->entriesById[$tenantId]['hosts'][0]['keys'][] = ['kind' => 'TRANSFER', 'sha256' => hash('sha256', $transferCredential)];
@@ -91,6 +91,12 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
     public static function getHostId(string $tenantId): string
     {
         return 'host-' . $tenantId;
+    }
+
+    /** The tenant's key prefix in its bucket (`storage/prefix`); '' = none */
+    public static function getTenantStoragePrefix(string $tenantId): string
+    {
+        return '';
     }
 
     public static function getTenantBucket(string $tenantId): string

@@ -62,7 +62,7 @@ class TenantFileFixture
      * Adds a tenant with its secret files.
      *
      * @param array<string, string> $databaseValues host, port, database, user, password, directHost, directPort
-     * @param array<string, string> $storageValues url, region, bucket, accessKeyId, secretAccessKey, pathStyle
+     * @param array<string, string> $storageValues url, region, bucket, accessKeyId, secretAccessKey, pathStyle, prefix (optional)
      * @return string the tenant's NORMAL credential
      */
     public function addTenant(string $tenantId, array $databaseValues = [], array $storageValues = [], ?string $hostId = null): string
@@ -105,7 +105,7 @@ class TenantFileFixture
             'resourceFingerprints' => [
                 'database' => DriveTenantFingerprints::buildDatabaseFingerprint($this->fingerprintKey, $databaseValues['host'], $databaseValues['port'], $databaseValues['database']),
                 'directDatabase' => DriveTenantFingerprints::buildDirectDatabaseFingerprint($this->fingerprintKey, $databaseValues['directHost'], $databaseValues['directPort'], $databaseValues['database']),
-                'bucket' => DriveTenantFingerprints::buildBucketFingerprint($this->fingerprintKey, $storageValues['url'], $storageValues['region'], $storageValues['bucket']),
+                'bucket' => DriveTenantFingerprints::buildBucketFingerprint($this->fingerprintKey, $storageValues['url'], $storageValues['region'], $storageValues['bucket'], $storageValues['prefix'] ?? ''),
             ],
         ];
         return $credential;

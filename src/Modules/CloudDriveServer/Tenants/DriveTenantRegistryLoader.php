@@ -57,6 +57,9 @@ class DriveTenantRegistryLoader
     public const string REASON_DUPLICATE_ID = 'DUPLICATE_ID';
     public const string REASON_SETTING_NOT_ALLOWED = 'SETTING_NOT_ALLOWED';
     public const string REASON_SECRET_BINDING_MISMATCH = 'SECRET_BINDING_MISMATCH';
+
+    /** The tenant's `storage/prefix` is not a valid key prefix ({@see DriveTenantStoragePrefix::findProblem()}) */
+    public const string REASON_INVALID_STORAGE_PREFIX = 'INVALID_STORAGE_PREFIX';
     public const string REASON_CREDENTIAL_RETIRED = 'CREDENTIAL_RETIRED';
     public const string REASON_SHARED_RESOURCE = 'SHARED_RESOURCE';
     public const string REASON_RESERVED_EXCEEDS_CONSUMERS = 'RESERVED_EXCEEDS_CONSUMERS';
@@ -439,6 +442,10 @@ class DriveTenantRegistryLoader
         if (!hash_equals($tenantId, (string)$driveTenantSecretFiles->findValue('tenant-id'))) {
             return $refuseBinding('tenant-id marker');
         }
+        $storagePrefixProblem = DriveTenantStoragePrefix::findProblem((string)$driveTenantSecretFiles->findValue(DriveTenantStoragePrefix::SECRET_FILE_NAME));
+        if ($storagePrefixProblem !== null) {
+            return $refuse(self::REASON_INVALID_STORAGE_PREFIX, $storagePrefixProblem);
+        }
         if ($fingerprintKey === null
             || !hash_equals((string)$resourceFingerprints['database'], (string)DriveTenantFingerprints::buildDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))
             || !hash_equals((string)$resourceFingerprints['directDatabase'], (string)DriveTenantFingerprints::buildDirectDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles))
@@ -465,7 +472,8 @@ class DriveTenantRegistryLoader
             $driveTenantShares,
             $driveTenantLimits,
             (string)$resourceFingerprints['database'],
-            (string)$resourceFingerprints['bucket'],
+            // the bucket alone, whatever the prefix: the rule across entries forbids two entries in one bucket
+            (string)DriveTenantFingerprints::buildBucketFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles, false),
             $secretDirectory,
             $secretDigests,
             $settings,

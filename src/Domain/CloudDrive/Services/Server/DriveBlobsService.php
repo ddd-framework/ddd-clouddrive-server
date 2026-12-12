@@ -48,6 +48,7 @@ use DDD\Infrastructure\ObjectStorage\ObjectStorageUploadedPart;
 use DDD\Domain\Base\Repo\DB\Doctrine\DoctrineEntityRegistry;
 use DDD\Infrastructure\ObjectStorage\StreamingObjectStorage;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantStoragePrefix;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\ObjectStorageService;
 use DDD\Infrastructure\Untrusted\RasterImageDecoder;
@@ -2184,7 +2185,9 @@ class DriveBlobsService extends EntitiesService
 
     /**
      * The settings of the store of the file bytes: single-tenant those of the named store; multi-tenant the active
-     * tenant's bucket and keys (its secret files) with the named store's committed options.
+     * tenant's bucket, keys and key prefix (its secret files, `storage/prefix` optional: every key, listing and sweep
+     * stays below it) with the named store's committed options. The named store's own prefix is not applied to a
+     * tenant's bucket.
      *
      * @throws InternalErrorException
      */
@@ -2198,6 +2201,12 @@ class DriveBlobsService extends EntitiesService
             return $platformSettings;
         }
         $driveTenant = $driveTenantContextService->requireActiveTenant();
+        $storagePrefix = (string)$driveTenantContextService->findTenantSecretValue(DriveTenantStoragePrefix::SECRET_FILE_NAME);
+        $storagePrefixProblem = DriveTenantStoragePrefix::findProblem($storagePrefix);
+        if ($storagePrefixProblem !== null) {
+            // verified when the entry was loaded; a file changed since then is refused, never guessed
+            throw new InternalErrorException('The tenant\'s key prefix is refused: ' . $storagePrefixProblem . '.');
+        }
         return new ObjectStorageSettings(
             name: $platformSettings->name . '-' . $driveTenant->id,
             driver: ObjectStorageSettings::DRIVER_S3,
@@ -2207,7 +2216,7 @@ class DriveBlobsService extends EntitiesService
             accessKey: $driveTenantContextService->findTenantSecretValue('storage/accessKeyId'),
             secretKey: $driveTenantContextService->findTenantSecretValue('storage/secretAccessKey'),
             pathStyle: in_array(strtolower((string)$driveTenantContextService->findTenantSecretValue('storage/pathStyle')), ['1', 'true', 'yes'], true),
-            prefix: '',
+            prefix: DriveTenantStoragePrefix::normalize($storagePrefix),
             timeoutSeconds: $platformSettings->timeoutSeconds,
             maxDurationSeconds: $platformSettings->maxDurationSeconds,
             maxRetries: $platformSettings->maxRetries,

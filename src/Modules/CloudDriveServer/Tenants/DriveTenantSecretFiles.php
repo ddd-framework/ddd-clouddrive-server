@@ -23,10 +23,11 @@ class DriveTenantSecretFiles
         'tenant-id',
         'db/host', 'db/port', 'db/database', 'db/user', 'db/password', 'db/directHost', 'db/directPort',
         'storage/url', 'storage/region', 'storage/bucket', 'storage/accessKeyId', 'storage/secretAccessKey', 'storage/pathStyle',
+        'storage/prefix',
         'queue/signingKey',
     ];
 
-    public const array OPTIONAL_TENANT_FILE_NAMES = ['storage/pathStyle', 'storage/region'];
+    public const array OPTIONAL_TENANT_FILE_NAMES = ['storage/pathStyle', 'storage/region', 'storage/prefix'];
 
     /**
      * @param array<string, string> $contentsByName file contents by name (flat strings; held in memory only)

@@ -8,6 +8,7 @@ use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantFingerprints;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantSecretFiles;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantStoragePrefix;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -62,6 +63,11 @@ class DriveTenantsFingerprint extends Command
             return Command::SUCCESS;
         }
         $driveTenantSecretFiles = DriveTenantSecretFiles::readDirectory(rtrim($driveTenantPlatform->secretsRoot, '/') . '/' . $tenantId, DriveTenantSecretFiles::TENANT_FILE_NAMES);
+        $storagePrefixProblem = DriveTenantStoragePrefix::findProblem((string)$driveTenantSecretFiles->findValue(DriveTenantStoragePrefix::SECRET_FILE_NAME));
+        if ($storagePrefixProblem !== null) {
+            $output->writeln('<error>The tenant\'s key prefix is refused: ' . $storagePrefixProblem . '.</error>');
+            return Command::FAILURE;
+        }
         $databaseFingerprint = DriveTenantFingerprints::buildDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles);
         $directDatabaseFingerprint = DriveTenantFingerprints::buildDirectDatabaseFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles);
         $bucketFingerprint = DriveTenantFingerprints::buildBucketFingerprintOfSecretFiles($fingerprintKey, $driveTenantSecretFiles);
