@@ -1,7 +1,12 @@
 #!/bin/bash
 # Mutation check of the converter sandbox's guarantees (docs/operations.md › Converter isolation › Sandbox): every
-# mutation below breaks one guarantee in a copy of this checkout, and the suite named beside it must fail. Prints one
-# line per mutation (CAUGHT / SURVIVED) and exits 1 when one survived.
+# mutation below breaks one guarantee in a copy of this checkout, and the suite named beside it must fail. First the
+# suites run unmutated (the baseline must pass, else nothing is reported: exit 2). Then one line per mutation:
+#   CAUGHT (assertion)  a test's assertion failed;
+#   CAUGHT (error)      a test ended in an exception of the code under test (PHPUnit "Errors"), no assertion failed;
+#   SURVIVED            every test passed;
+#   EXECUTION ERROR     a suite did not run to its summary (Docker, the image, PHP itself): nothing is known.
+# Exits 1 when a mutation survived, was not applied or ended in an execution error.
 #
 #   tests/Sandbox/run-mutations.sh            # every mutation
 #   tests/Sandbox/run-mutations.sh S2 U4      # only these
@@ -19,7 +24,17 @@ cd "$(dirname "$0")/../.."
 checkout="$PWD"
 copy="$(mktemp -d "${TMPDIR:-/tmp}/clouddrive-mutations.XXXXXX")"
 trap 'rm -rf "$copy"' EXIT
-rsync -a --exclude .git --exclude var "$checkout"/ "$copy"/
+# a link that leaves the checkout (vendor/ or a package linked from elsewhere) is copied as what it points to: a
+# mutation of the copy never reaches the original
+rsync -a --copy-unsafe-links --exclude .git --exclude var "$checkout"/ "$copy"/
+copyRealPath="$(cd "$copy" && pwd -P)"
+while IFS= read -r -d '' linkPath; do
+    linkTarget="$(cd "$(dirname "$linkPath")" && cd "$(dirname "$(readlink "$linkPath")")" 2>/dev/null && pwd -P)"
+    if [[ -z "$linkTarget" || "$linkTarget" != "$copyRealPath"* ]]; then
+        echo "the copy still links outside itself: $linkPath" >&2
+        exit 2
+    fi
+done < <(find "$copy" -type l -print0)
 
 isolation=src/Domain/CloudDrive/Services/Server/DriveConverterIsolationService.php
 renditions=src/Domain/CloudDrive/Services/Server/DriveOfficeRenditionsService.php
@@ -52,6 +67,7 @@ mutations=(
     "S11|the output cap|$isolation|                if (\$writtenBytes + strlen(\$outputChunk) > \$maxOutputBytes) {|                if (false) {|sandbox"
     "S12|no writable mount beside /tmp (Core's remount, the drive's check)|$coreProcess|'--remount-ro', '/dev', '--remount-ro', '/', |@@|sandbox"
     "S13|a spreadsheet is not recalculated on load (no external reference read)|$renditions|        ['/org.openoffice.Office.Calc/Formula/Load', 'ODFRecalcMode', '1'],|        ['/org.openoffice.Office.Calc/Formula/Load', 'ODFRecalcMode', '0'],|sandbox"
+    "S14|the seccomp program holds in every job (no SysV IPC, no memfd)|$isolation|        \$isolatedSandboxSettings->seccompProgramPath = \$driveOfficeRenditionSettings->sandboxSeccompProgramPath;|        \$isolatedSandboxSettings->seccompProgramPath = null;|sandbox"
     "U1|without the sandbox renditions and merges are off|$renditions|            if (\$converterSandboxProblem !== null) {
                 \$driveOfficeRenditionSettings->enabled = false;|            if (false) {
                 \$driveOfficeRenditionSettings->enabled = false;|unit"
@@ -70,9 +86,65 @@ mutations=(
     "U10|a size that differs from the record is refused|$renditions|        if (\$sourceBytes !== \$recordedBytes) {|        if (false) {|unit"
     "U11|a merge runs only with its reservation|$merges|        if (!\$driveTenantContextService->reserveScratchBytes(|        if (false && !\$driveTenantContextService->reserveScratchBytes(|unit"
     "U12|merges get their own address space and process cap|$merges|        \$mergeSettings->addressSpaceBytes = static::MERGE_ADDRESS_SPACE_BYTES;|        // no merge cap|unit"
+    "U13|multi-tenant mode refuses the sandbox without its seccomp program|$isolation|        if (\$sandboxSeccompProgramPath === null && DriveTenantRegistryLoader::isMultiTenantMode()) {|        if (false) {|unit"
+    "U14|bytes written under a reservation count once|$tenants|                \$podHeldBytes += max(\$reservedBytes, \$writtenBytes);|                \$podHeldBytes += \$reservedBytes + \$writtenBytes;|unit"
+    "U15|a tenant's written bytes count once|$tenants|                \$tenantHeldBytes += max(\$tenantReservedBytes, \$tenantWrittenBytesByProcessId[\$processId] ?? 0);|                \$tenantHeldBytes += \$tenantReservedBytes + (\$tenantWrittenBytesByProcessId[\$processId] ?? 0);|unit"
+    "U16|a directory removed while it is measured is no error|$tenants|            if (\$entryStat === false) {
+                continue;|            if (\$entryStat === false) {
+                throw new \\RuntimeException('gone');|unit"
+    "U17|a failing reservation is no merge, not an exception|$merges|        } catch (Throwable \$throwable) {|        } catch (\\LogicException \$throwable) {|unit"
+    "U18|no writable bind beside the allowed ones|$isolation|            if (!in_array(\$writableBindPath, \$allowedWritableBindPaths, true) && |            if (false && !in_array(\$writableBindPath, \$allowedWritableBindPaths, true) && |unit"
 )
 
-survived=0
+# runs a suite in the copy; its output in "$copy/$1.log"
+runSuite() {
+    local logName="$1" suite="$2"
+    if [[ "$suite" == sandbox ]]; then
+        (cd "$copy" && DDD_CLOUDDRIVE_SERVER_SANDBOX_BUILD=0 tests/Sandbox/run-in-image.sh > "$copy/$logName.log" 2>&1)
+    else
+        (cd "$copy" && php vendor/bin/phpunit --testsuite unit --filter "$sandboxUnitTests" --do-not-cache-result > "$copy/$logName.log" 2>&1)
+    fi
+}
+
+# the PHPUnit runs a suite makes (run-in-image.sh: two "renditions off" runs and the sandbox suite)
+expectedSummaryCount() {
+    [[ "$1" == sandbox ]] && echo 3 || echo 1
+}
+
+# CAUGHT (assertion) / CAUGHT (error) / SURVIVED / EXECUTION ERROR from a suite's exit code and log
+classifyRun() {
+    local exitCode="$1" logFile="$2" suite="$3" summaryCount
+    summaryCount="$(grep -cE '^(OK \(|Tests: )' "$logFile")"
+    if grep -qE '^Tests: .*Failures: [1-9]' "$logFile"; then
+        echo "CAUGHT (assertion)"
+    elif grep -qE '^Tests: .*Errors: [1-9]' "$logFile"; then
+        echo "CAUGHT (error)"
+    elif [[ "$exitCode" -eq 0 && "$summaryCount" -eq "$(expectedSummaryCount "$suite")" ]]; then
+        echo "SURVIVED"
+    else
+        echo "EXECUTION ERROR"
+    fi
+}
+
+selectedSuites=()
+for mutation in "${mutations[@]}"; do
+    IFS='|' read -r mutationId _ _ _ _ suite <<< "$(printf '%s' "$mutation" | tr '\n' '\036')"
+    if [[ $# -eq 0 || " $* " =~ " $mutationId " ]]; then
+        selectedSuites+=("$suite")
+    fi
+done
+for suite in $(printf '%s\n' "${selectedSuites[@]+"${selectedSuites[@]}"}" | sort -u); do
+    runSuite "baseline-$suite" "$suite"
+    baselineExitCode=$?
+    if [[ "$(classifyRun "$baselineExitCode" "$copy/baseline-$suite.log" "$suite")" != SURVIVED ]]; then
+        echo "BASELINE FAILED  the unmutated $suite suite does not pass; no mutation is judged:" >&2
+        tail -30 "$copy/baseline-$suite.log" >&2
+        exit 2
+    fi
+    echo "BASELINE passed  ($suite)"
+done
+
+failed=0
 for mutation in "${mutations[@]}"; do
     IFS='|' read -r mutationId guarantee file text replacement suite <<< "$(printf '%s' "$mutation" | tr '\n' '\036')"
     text="$(printf '%s' "$text" | tr '\036' '\n')"
@@ -84,21 +156,14 @@ for mutation in "${mutations[@]}"; do
     cp "$copy/$file" "$copy/$file.original"
     if ! MUTATION_TEXT="$text" MUTATION_REPLACEMENT="$replacement" perl -0pi -e '$count = s/\Q$ENV{MUTATION_TEXT}\E/$ENV{MUTATION_REPLACEMENT}/g; END { exit($count == 1 ? 0 : 3) }' "$copy/$file"; then
         echo "$mutationId NOT APPLIED  $guarantee (the text is not found exactly once in $file)"
-        survived=1
+        failed=1
         mv "$copy/$file.original" "$copy/$file"
         continue
     fi
-    if [[ "$suite" == sandbox ]]; then
-        (cd "$copy" && DDD_CLOUDDRIVE_SERVER_SANDBOX_BUILD=0 tests/Sandbox/run-in-image.sh > "$copy/$mutationId.log" 2>&1)
-    else
-        (cd "$copy" && php vendor/bin/phpunit --testsuite unit --filter "$sandboxUnitTests" --do-not-cache-result > "$copy/$mutationId.log" 2>&1)
-    fi
-    if [[ $? -ne 0 ]]; then
-        echo "$mutationId CAUGHT    $guarantee ($suite)"
-    else
-        echo "$mutationId SURVIVED  $guarantee ($suite)"
-        survived=1
-    fi
+    runSuite "$mutationId" "$suite"
+    result="$(classifyRun $? "$copy/$mutationId.log" "$suite")"
+    echo "$mutationId $result  $guarantee ($suite)"
+    [[ "$result" == CAUGHT* ]] || failed=1
     mv "$copy/$file.original" "$copy/$file"
 done
-exit $survived
+exit $failed
