@@ -1,32 +1,27 @@
-# Knowledge check 3.0.1
+# Knowledge check 3.0.2
 
-Version: 3.0.1
-Since: v3.0.0
+Version: 3.0.2
+Since: v3.0.1
 
 ## Changelog entries
 
-- fix(content): E1 (and the rendition and card checks behind it) for a file never released no longer answers "waits for its scan" when its only version was blocked; the 404 names the outcome from the newest version's blob, never the scanner's words; the C16 card `state` comes from the blob state (a file refused by the type rules is `blocked`, was `pending scan`); the transfer skip `NOT_RELEASED` no longer says "or the scan blocked it". — `docs/api.md` E1 row (the 404 reasons) and `DriveServerFileCard` (C16) row (card states); code-map › `DriveContentGrantsService` (`buildUnreadableBlobReason()`, `findFileCardStateOfUnreadableBlob()`, `CARD_STATE_*`). No host step; a host test that pinned the old text for a blocked file changes with it.
+- chore(deps): requires `mgamadeus/ddd` ^4.3.0; Core empties the scope-bound state of its services on a scope change; the drive sets its tenant label after the switch and keeps no named store, so nothing changes for a deployment. — `CHANGELOG.md` (no host step); the order is Core's rule, taught in Core's `ddd-service-specialist` › `references/database-scopes.md`; the drive's enter path is `DriveTenantContextService` (code-map).
+- `config/process-state-classification.php` leaves Core's service properties to Core's own file; the inventory covers controllers (the drive's keep no state). — SKILL.md › Multi-tenant mode (Process state) points at the classification file; Core's `database-scopes.md` names which properties Core classifies.
+- docs: why the drive keeps Core's per-scope statement timeout unset behind the pooler. — `docs/operations.md` › Tenants › PostgreSQL between tenant databases ("Statement timeouts of a tenant database").
 
 ## New symbols
 
-| Symbol | Declared in | Knowledge |
-|---|---|---|
-| `DriveContentGrantsService::CARD_STATE_BLOCKED` | src/Domain/CloudDrive/Services/Server/DriveContentGrantsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentGrantsService::CARD_STATE_PENDING_SCAN` | src/Domain/CloudDrive/Services/Server/DriveContentGrantsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentGrantsService::CARD_STATE_WRITTEN_BY_THIRD_PARTY` | src/Domain/CloudDrive/Services/Server/DriveContentGrantsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentGrantsService::buildUnreadableBlobReason()` | src/Domain/CloudDrive/Services/Server/DriveContentGrantsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentGrantsService::findFileCardStateOfUnreadableBlob()` | src/Domain/CloudDrive/Services/Server/DriveContentGrantsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+None (no public symbol added since v3.0.1).
 
 ## Knowledge pass
 
-- Checked by: the maintainer session, which did not build the change (built by a separate agent session from a host's report).
-- Checked against code: the reason texts of `buildUnreadableBlobReason()` equal the E1 row; the card states equal the C16 row and the client's documented states (`pending scan`, `blocked`, `written by a third party`; no new state, the client would mint links for it); a pending first version still answers "waits for its scan".
-- Standards (`ddd-standards`): nothing in the diff touches tokens, settings or secrets.
-- Stale knowledge: none left; the transfer skip wording is corrected in code, docs did not quote it.
+- Checked by: the maintainer session, which did not build the change.
+- Checked against code: `enterTenant()` sets the `tenant` context after `setActiveScope()`; no `setObjectStorage()` call in `src/`; the classification file lists no entry Core's file contradicts (the suite loads both).
+- Standards (`ddd-standards`): no setting, secret or token change; the docs tell operators not to set `Base.Database.scopes.<SCOPE>.statementTimeoutSeconds` for tenant scopes.
+- Stale knowledge: none.
 
 ## Trigger questions
 
 | Question | Skill picked |
 |---|---|
-| A host shows "waits for its scan" for an infected file: which reason does the content grant answer? | ddd-module-clouddrive-server-specialist (code-map › DriveContentGrantsService, docs/api.md E1) |
-| Which card state does a file refused by the type rules get? | ddd-module-clouddrive-server-specialist (docs/api.md C16) |
+| Should the drive's tenant scopes use Core's per-scope statement timeout? | ddd-module-clouddrive-server-specialist (docs/operations.md › PostgreSQL between tenant databases) |
