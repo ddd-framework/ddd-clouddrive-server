@@ -158,6 +158,49 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $firstDriveControlStoreService->getConnection()->close();
     }
 
+    public function testADeathWhileTheQueueIsPausedDoesNotCountTowardsTheNextPause(): void
+    {
+        // review finding: a death recorded after the pause began (one that waited for the count's lock, a job still
+        // running when the pause came) counted towards the next pause
+        $this->recordDeath('tenant-a', 'p1');
+        $this->recordDeath('tenant-a', 'p2');
+        $this->recordDeath('tenant-a', 'p3');
+        $this->assertTrue($this->isQueuePaused('tenant-a'), 'three deaths, a pause');
+        $this->recordDeath('tenant-a', 'p4');
+        $this->getTenantControlStoreService()->liftTenantQueuePause('drive_ingest', 'tenant-a');
+        $this->recordDeath('tenant-a', 'p5');
+        $this->recordDeath('tenant-a', 'p6');
+        $this->assertFalse($this->isQueuePaused('tenant-a'), 'two deaths after the pause: the one during it belongs to the first');
+        $this->recordDeath('tenant-a', 'p7');
+        $this->assertTrue($this->isQueuePaused('tenant-a'), 'the third after it pauses again');
+    }
+
+    protected function isQueuePaused(string $tenantId): bool
+    {
+        return (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ? AND queue = ? AND paused_until > pg_catalog.now()', [$tenantId, 'drive_ingest']) > 0;
+    }
+
+    public function testAFetchWhoseAdmissionExpiresBeforeEveryAttachIsAStallAfterThreeInARow(): void
+    {
+        // review finding: tenant time just under the deadline plus the store's time expired the admission at every
+        // poll; the row was released unrun each time and nothing was ever counted
+        $this->writeFreshHeartbeats(3);
+        $alwaysExpiredDriveControlStoreService = new class () extends DriveControlStoreService {
+            public function attachMessageToLease(DriveQueueLease $driveQueueLease, string $messageId, string $messageUuid, ?string $originUuid, int $handleDeadlineSeconds, bool $isFetchAttach = false, ?string $admissionId = null): string
+            {
+                return self::ATTACH_RESULT_ADMISSION_EXPIRED;
+            }
+        };
+        $hookedDriveDoctrineTransport = HookedDriveDoctrineTransport::forQueue('drive_ingest');
+        $hookedDriveDoctrineTransport->driveControlStoreServiceOverride = $alwaysExpiredDriveControlStoreService;
+        $this->runInTenant('tenant-a', fn () => $hookedDriveDoctrineTransport->send(new Envelope(new DriveIngestBlobMessage(987655, 'file.txt'))));
+        for ($poll = 1; $poll <= DriveDoctrineTransport::EXPIRED_ATTACHES_FOR_STALL; $poll++) {
+            $this->runInTenant('tenant-a', fn () => $this->getTenantControlStoreService()->noteTenantQueueWork('drive_ingest', time(), 'tenant-a'));
+            $this->assertSame([], [...$hookedDriveDoctrineTransport->get()], 'released unrun');
+            $this->assertSame($poll === DriveDoctrineTransport::EXPIRED_ATTACHES_FOR_STALL ? 1 : 0, $this->findBreakerFailureCount('tenant-a'), 'counted once, at the third in a row');
+        }
+    }
+
     protected function insertLiveLease(string $tenantId, string $messageId): string
     {
         $leaseId = sprintf('00000000-0000-4000-a000-%012d', random_int(1, 999999999));

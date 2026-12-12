@@ -1212,8 +1212,9 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   the admission expired before it attached the row (the row goes back unrun) 3 times in a row counts that as one
   stall of the tenant; a run of the tenant ends the row.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
-  10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); the
-  deaths that caused a pause do not count towards the next. Other tenants are not affected. An operator who fixed the
+  10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); only
+  deaths after a pause ended count towards the next (those that caused it, and jobs that were still running and died
+  while it ran, do not). Other tenants are not affected. An operator who fixed the
   cause lifts it at once: `app:drive:tenants:queue-unpause <tenantId> <queue>` (platform command; the deaths that
   caused it still never count again).
 - **Work hints:** a sender raises its tenant's hint after its commit; the prober raises the hints of every waiting or

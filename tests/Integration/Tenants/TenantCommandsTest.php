@@ -99,7 +99,7 @@ class TenantCommandsTest extends MultiTenantApiTestCase
         $this->assertSame(0, $unpause->getExitCode(), $unpause->getOutput() . $unpause->getErrorOutput());
         $this->assertStringContainsString('is lifted', $unpause->getOutput());
         $this->assertSame(0, (int)$controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ? AND paused_until > pg_catalog.now()', [$tenantId]), 'no running pause');
-        $this->assertSame(1, (int)$controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ?', [$tenantId]), 'its start stays (the deaths before it never count again)');
+        $this->assertSame(1, (int)$controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ?', [$tenantId]), 'its row stays (the deaths before its end never count again)');
         $controlConnection->close();
         $this->assertSame(1, $this->runConsole(['app:drive:tenants:queue-unpause', $tenantId, 'no_such_queue'])->getExitCode());
     }

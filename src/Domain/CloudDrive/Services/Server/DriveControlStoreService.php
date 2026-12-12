@@ -1396,7 +1396,7 @@ class DriveControlStoreService extends Service
                 SELECT ?, ?, pg_catalog.now(), pg_catalog.now() + pg_catalog.make_interval(secs => ?)
                 WHERE (SELECT pg_catalog.count(*) FROM %s.tenant_queue_deaths death
                        WHERE death.tenant_id = ? AND death.queue = ? AND death.died_at >= pg_catalog.now() - pg_catalog.make_interval(secs => ?)
-                         AND death.died_at > COALESCE((SELECT previous.paused_at FROM %s.tenant_queue_pauses previous WHERE previous.queue = ? AND previous.tenant_id = ?), \'-infinity\')) >= ?
+                         AND death.died_at >= COALESCE((SELECT previous.paused_until FROM %s.tenant_queue_pauses previous WHERE previous.queue = ? AND previous.tenant_id = ?), \'-infinity\')) >= ?
              ON CONFLICT (queue, tenant_id) DO UPDATE SET paused_at = EXCLUDED.paused_at, paused_until = GREATEST(pause.paused_until, EXCLUDED.paused_until)
              RETURNING pg_catalog.date_part(\'epoch\', paused_until)::bigint'),
             [$queueName, $tenantId, self::QUEUE_QUARANTINE_SECONDS, $tenantId, $queueName, $this->getQueueQuarantineWindowSeconds($queueName), $queueName, $tenantId, self::QUEUE_QUARANTINE_DEATHS]
@@ -1422,7 +1422,8 @@ class DriveControlStoreService extends Service
 
     /**
      * Lifts a tenant's quarantine on a queue now (`app:drive:tenants:queue-unpause`, an operator's decision after a
-     * fix): its pause ends, its start stays, so the deaths that caused it still never count towards the next one.
+     * fix): its pause ends now; only deaths after that count towards the next one, never those that caused it or
+     * died while it ran.
      * Answers whether a pause was running.
      */
     public function liftTenantQueuePause(string $queueName, string $tenantId): bool
