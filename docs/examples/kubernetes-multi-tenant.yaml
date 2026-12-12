@@ -9,6 +9,7 @@
 #   drive-maintain       loop: app:drive:maintain --all-tenants every 900 s
 #   drive-prober         app:drive:tenants:probe (one per deployment: half-open probes of open breakers)
 #   clamd                the platform's own scanner with DisableCache yes (Tenants › Shared malware scanner)
+#   clamav-mirror        the signature mirror: the only scanner pod with internet egress, never sees tenant bytes
 #
 # Runtime of the converter sandbox: clouddrive-web and drive-render run under the gVisor RuntimeClass (Converter
 # isolation › Runtime: web decides the rendition offer with its own probe, drive-render converts). Without gVisor the
@@ -453,7 +454,9 @@ data:
     Foreground yes
     LogTime yes
     DatabaseDirectory /var/lib/clamav
-    DatabaseMirror database.clamav.net
+    # the in-namespace mirror below; clamd itself never reaches the internet (PrivateMirror overrides DatabaseMirror,
+    # DNS and ScriptedUpdates)
+    PrivateMirror http://clamav-mirror.clouddrive.svc.cluster.local:8080
     Checks 12
     NotifyClamd /etc/clamav/clamd.conf
     ConnectTimeout 30
@@ -521,6 +524,78 @@ spec:
   selector: {app: clamd}
   ports: [{name: clamd, port: 3310, targetPort: clamd}]
 ---
+# --------------------------------------------------------------------------------------------------- signature mirror
+# The only pod with internet egress of the scanner pair. It downloads whole signature databases (no scripted updates,
+# no test load) into an emptyDir and serves them read-only to clamd on 8080; it never sees tenant bytes. The signature
+# CDN has no fixed addresses, so an address allowlist on clamd cannot replace it. Alternative: an egress proxy that
+# allows only the mirror's hostnames, with clamd's freshclam pointed at it (HTTPProxyServer) and clamd's egress
+# limited to the proxy.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: clamav-mirror-config, namespace: clouddrive}
+data:
+  freshclam.conf: |
+    Foreground yes
+    LogTime yes
+    DatabaseDirectory /mirror
+    DatabaseMirror database.clamav.net
+    ScriptedUpdates no
+    TestDatabases no
+    Checks 12
+    ConnectTimeout 30
+    ReceiveTimeout 60
+  default.conf: |
+    server {
+      listen 8080;
+      root /mirror;
+      autoindex off;
+      location / { limit_except GET HEAD { deny all; } }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: clamav-mirror, namespace: clouddrive, labels: {app: clamav-mirror}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: clamav-mirror}}
+  template:
+    metadata: {labels: {app: clamav-mirror}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, fsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: freshclam
+          image: docker.io/clamav/clamav:1.4_base@sha256:<digest>
+          command: [freshclam, --config-file=/etc/clamav/freshclam.conf, --daemon, --foreground, --stdout]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/clamav/freshclam.conf, subPath: freshclam.conf, readOnly: true}
+            - {name: mirror, mountPath: /mirror}
+            - {name: tmp, mountPath: /tmp}
+          resources: {requests: {cpu: 10m, memory: 96Mi}, limits: {memory: 512Mi}}
+        - name: http
+          image: docker.io/nginxinc/nginx-unprivileged:stable-alpine@sha256:<digest>
+          ports: [{name: http, containerPort: 8080}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf, readOnly: true}
+            - {name: mirror, mountPath: /mirror, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          readinessProbe: {httpGet: {path: /daily.cvd, port: 8080}, periodSeconds: 30}
+          resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 128Mi}}
+      volumes:
+        - {name: config, configMap: {name: clamav-mirror-config}}
+        - {name: mirror, emptyDir: {sizeLimit: 1Gi}}
+        - {name: tmp, emptyDir: {sizeLimit: 64Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: clamav-mirror, namespace: clouddrive, labels: {app: clamav-mirror}}
+spec:
+  selector: {app: clamav-mirror}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
 # --------------------------------------------------------------------------------------------------------------- network
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -578,10 +653,8 @@ spec:
     - to: [{podSelector: {matchLabels: {app: clamd}}}]
       ports: [{port: 3310, protocol: TCP}]
 ---
-# clamd: DNS and TCP 443 to its signature mirror ONLY (operations.md: "clamd has no egress except its signature
-# mirror"). clamd reads tenant uploads; open egress would let a compromised scanner reach any public host. Replace the
-# placeholder with the address of your own signature mirror or of an egress proxy that allows only the mirror's
-# hostnames; a policy on 0.0.0.0/0 is not an acceptable stand-in.
+# clamd: DNS and the in-namespace signature mirror only (operations.md: "clamd has no egress except its signature
+# mirror"). clamd reads tenant uploads; no route to the internet for a compromised scanner.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: clamd-egress, namespace: clouddrive}
@@ -591,7 +664,31 @@ spec:
   egress:
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to: [{podSelector: {matchLabels: {app: clamav-mirror}}}]
+      ports: [{port: 8080, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: clamav-mirror-ingress, namespace: clouddrive}
+spec:
+  podSelector: {matchLabels: {app: clamav-mirror}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: clamd}}}]
+      ports: [{port: 8080, protocol: TCP}]
+---
+# The mirror: DNS and TCP 443 to public addresses (the signature CDN); it never holds tenant bytes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: clamav-mirror-egress, namespace: clouddrive}
+spec:
+  podSelector: {matchLabels: {app: clamav-mirror}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
     - to:
         - ipBlock:
-            cidr: <SIGNATURE_MIRROR_OR_EGRESS_PROXY_IP>/32
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10]
       ports: [{port: 443, protocol: TCP}]
