@@ -487,6 +487,27 @@ class DriveDoctrineTransport extends DoctrineTransport
      *
      * @return iterable<Envelope>
      */
+    /** Multi-tenant: the rows of the active tenant's queue (without a tenant it fails closed) */
+    public function getMessageCount(): int
+    {
+        $this->bindToActiveTenant();
+        return parent::getMessageCount();
+    }
+
+    /** Multi-tenant: the job table of the active tenant's database */
+    public function setup(): void
+    {
+        $this->bindToActiveTenant();
+        parent::setup();
+    }
+
+    /** Multi-tenant: the row of the active tenant (a job keeps its tenant active while it runs) */
+    public function keepalive(Envelope $envelope, ?int $seconds = null): void
+    {
+        $this->bindToActiveTenant();
+        parent::keepalive($envelope, $seconds);
+    }
+
     public function all(?int $limit = null): iterable
     {
         $this->bindToActiveTenant();

@@ -7,6 +7,8 @@ namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantIsolationException;
 use DDD\Tests\CloudDriveServer\Support\MultiTenantApiTestCase;
 
 /**
@@ -36,6 +38,23 @@ class TenantTransportEndToEndTest extends MultiTenantApiTestCase
             'SELECT tenant_id, pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.leases WHERE outcome = \'ACKED\' AND admitted_at >= pg_catalog.to_timestamp(' . $startedAt . ') GROUP BY tenant_id ORDER BY tenant_id'
         );
         $this->assertSame(['tenant-a' => 1, 'tenant-b' => 1], array_map('intval', $ackedLeasesByTenant), 'one acknowledged lease per tenant, under its tenant');
+    }
+
+    public function testTheCountAndSetupOfATransportUseTheActiveTenant(): void
+    {
+        $driveSpace = $this->createSpaceAs('tenant-a', 'space-count');
+        $this->uploadFileAs('tenant-a', (int)$driveSpace['id'], 'c.txt', 'count');
+        // built like the container's transport: before any tenant is entered (an unbound placeholder connection)
+        $driveDoctrineTransport = (new DriveDoctrineTransportFactory())->createTransport('drive-doctrine://default?queue_name=drive_ingest', [], new DriveQueueSerializer());
+        $this->assertSame(1, $this->runInTenant('tenant-a', static fn (): int => $driveDoctrineTransport->getMessageCount()));
+        $this->assertSame(0, $this->runInTenant('tenant-b', static fn (): int => $driveDoctrineTransport->getMessageCount()));
+        $this->runInTenant('tenant-b', static fn () => $driveDoctrineTransport->setup());
+        try {
+            $driveDoctrineTransport->getMessageCount();
+            $this->fail('a count without a tenant must fail closed');
+        } catch (DriveTenantIsolationException) {
+            $this->addToAssertionCount(1);
+        }
     }
 
     protected function countQueuedRows(string $tenantId): int
