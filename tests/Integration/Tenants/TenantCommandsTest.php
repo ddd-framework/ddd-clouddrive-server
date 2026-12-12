@@ -23,6 +23,32 @@ class TenantCommandsTest extends MultiTenantApiTestCase
         $this->assertSame(0, $this->countRows('tenant-a', 'drive_failed'), 'the job table exists again');
     }
 
+    /**
+     * Onboarding: an entry with `enabled: false` gets its schema with `--tenant` before anything can call it; every
+     * other command (and every request or job) still treats it as not served.
+     */
+    public function testSchemaApplyRunsForADisabledEntryAndNothingElseDoes(): void
+    {
+        $this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->executeStatement('DROP TABLE ' . DriveDoctrineTransportFactory::TABLE_NAME));
+        $this->tenantFileFixture->entriesById['tenant-a']['enabled'] = false;
+        $this->tenantFileFixture->install();
+        try {
+            $dryRun = $this->runConsole(['app:drive:schema:apply', '--tenant=tenant-a', '--dryRun', '--no-ansi']);
+            $this->assertSame(0, $dryRun->getExitCode(), $dryRun->getOutput() . $dryRun->getErrorOutput());
+            $this->assertMatchesRegularExpression('/^-- target database: \S+ on \S+ \(tenant tenant-a\)$/m', $dryRun->getOutput(), 'the dry run names the tenant database');
+            $this->assertMatchesRegularExpression('/^-- target database: \S+ on \S+ \(the control store, schema \S+\)$/m', $dryRun->getOutput(), 'and the control store');
+            $apply = $this->runConsole(['app:drive:schema:apply', '--tenant=tenant-a', '--no-ansi']);
+            $this->assertSame(0, $apply->getExitCode(), $apply->getOutput() . $apply->getErrorOutput());
+            $refused = $this->runConsole(['app:drive:queue:discard-failed', '--tenant=tenant-a', '--all', '--no-ansi']);
+            $this->assertNotSame(0, $refused->getExitCode());
+            $this->assertStringContainsString('is not served', $refused->getOutput() . $refused->getErrorOutput());
+        } finally {
+            $this->tenantFileFixture->entriesById['tenant-a']['enabled'] = true;
+            $this->tenantFileFixture->install();
+        }
+        $this->assertSame(0, $this->countRows('tenant-a', 'drive_failed'), 'the job table exists again');
+    }
+
     public function testDiscardFailedWorksOnTheTenantsOwnRows(): void
     {
         foreach (['tenant-a', 'tenant-b'] as $tenantId) {

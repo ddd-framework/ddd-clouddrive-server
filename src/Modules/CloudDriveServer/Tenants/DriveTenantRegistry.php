@@ -108,6 +108,15 @@ class DriveTenantRegistry
     }
 
     /**
+     * A verified entry, enabled or not (an entry skipped by the loader is never one); null for an unknown or skipped
+     * one. Only for the onboarding commands of a disabled entry (schema, store check): nothing else serves it.
+     */
+    public function findVerifiedTenant(string $tenantId): ?DriveTenant
+    {
+        return $this->tenants->findById($tenantId);
+    }
+
+    /**
      * The tenant, host and kind of a credential, or the platform for a platform credential; null when unknown (a
      * skipped or disabled entry's credentials are unknown). Every hash of the file is compared, without an early exit.
      */

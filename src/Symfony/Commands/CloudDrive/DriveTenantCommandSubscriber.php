@@ -79,6 +79,13 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     public const array ALLOWED_MESSENGER_COMMANDS = ['messenger:consume', 'messenger:stop-workers'];
 
+    /**
+     * The onboarding commands: with `--tenant` they also run for an entry with `enabled: false` (verified like a served
+     * one: secrets, fingerprints, no shared database or bucket), so a new entry gets its schema and its store check
+     * before a request or job can reach it (docs/operations.md › Onboarding a tenant). Never with `--all-tenants`.
+     */
+    public const array DISABLED_TENANT_COMMANDS = ['app:drive:schema:apply', 'app:drive:store-probe'];
+
     public const int EXIT_REFUSED = 64;
 
     /** Command prefixes that may reach a database; refused in a multi-tenant process whose configuration is incomplete */
@@ -147,7 +154,10 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             $command->setCode(static fn (): int => $exitCode);
             return;
         }
-        $driveTenant = $driveTenantContextService->getRegistry()->findServedTenant((string)$tenantId);
+        $driveTenantRegistry = $driveTenantContextService->getRegistry();
+        $driveTenant = in_array($commandName, self::DISABLED_TENANT_COMMANDS, true)
+            ? $driveTenantRegistry->findVerifiedTenant((string)$tenantId)
+            : $driveTenantRegistry->findServedTenant((string)$tenantId);
         if ($driveTenant === null) {
             $this->refuse($consoleCommandEvent, sprintf('The tenant "%s" is not served (unknown, disabled or skipped: see app:drive:store-probe and the tenant file).', (string)$tenantId));
             return;

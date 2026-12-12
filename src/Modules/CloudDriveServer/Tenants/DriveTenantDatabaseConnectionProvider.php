@@ -6,6 +6,7 @@ namespace DDD\Modules\CloudDriveServer\Tenants;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\Scopes\DatabaseScopeConnectionProviderInterface;
 use DDD\Domain\Base\Repo\DB\Doctrine\Scopes\DatabaseScopeConnectionValues;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveTenantUnavailableException;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
@@ -49,10 +50,15 @@ class DriveTenantDatabaseConnectionProvider implements DatabaseScopeConnectionPr
         return $databaseScopeConnectionValues;
     }
 
+    /**
+     * The enabled tenant of a scope; a disabled one only while it is the process's active tenant (an onboarding command
+     * entered it: DriveTenantCommandSubscriber::DISABLED_TENANT_COMMANDS)
+     */
     public static function findTenantOfScope(string $scope): ?DriveTenant
     {
+        $activeTenantId = DriveTenantContextService::instance()->getActiveTenant()?->id;
         foreach (DriveTenantRegistryLoader::getCurrentRegistry()->tenants->getElements() as $driveTenant) {
-            if ($driveTenant->isEnabled && $driveTenant->getScope() === $scope) {
+            if (($driveTenant->isEnabled || $driveTenant->id === $activeTenantId) && $driveTenant->getScope() === $scope) {
                 return $driveTenant;
             }
         }

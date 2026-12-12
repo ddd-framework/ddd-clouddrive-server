@@ -14,6 +14,7 @@ use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Repo\DB\Database\Diff\DBTableDiff;
 use DDD\Domain\Common\Services\DatabaseSchemaDiffService;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
@@ -169,6 +170,21 @@ class DriveSchemaApply extends Command
         }
     }
 
+    /**
+     * The header of a dry run's block: which database the statements below go to (`-- target database: <name> on
+     * <host> (<what>)`), so a tenant's run is never mistaken for one on the control store. Names no credential.
+     */
+    public static function buildTargetDatabaseLine(Connection $connection, string $targetDescription): string
+    {
+        $connectionParameters = $connection->getParams();
+        return sprintf(
+            '-- target database: %s on %s (%s)',
+            (string)($connectionParameters['dbname'] ?? '?'),
+            (string)($connectionParameters['host'] ?? '?') . (isset($connectionParameters['port']) ? ':' . $connectionParameters['port'] : ''),
+            $targetDescription
+        );
+    }
+
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         set_time_limit(0);
@@ -187,6 +203,8 @@ class DriveSchemaApply extends Command
         try {
             $ensureStatements = static::buildEnsureStatements($sqlDialect->ddlRenderer()->ensure());
             if ($isDryRun) {
+                $activeTenant = DriveTenantContextService::instance()->getActiveTenant();
+                $output->writeln(static::buildTargetDatabaseLine($connection, $activeTenant !== null ? 'tenant ' . $activeTenant->id : 'the service\'s database'));
                 foreach ($ensureStatements->getElements() as $statement) {
                     $output->writeln(rtrim($statement->sql, "; \n") . ';');
                     $connection->executeStatement($statement->sql);
@@ -266,6 +284,7 @@ class DriveSchemaApply extends Command
             /** @var DriveControlStoreService $driveControlStoreService */
             $driveControlStoreService = DDDService::instance()->getService(DriveControlStoreService::class);
             if ($isDryRun) {
+                $output->writeln(static::buildTargetDatabaseLine($driveControlStoreService->getConnection(), 'the control store, schema ' . $driveControlStoreService->getSchemaName()));
                 $output->writeln('-- the control store of the job queue (schema ' . $driveControlStoreService->getSchemaName() . ', ' . ($driveControlStoreService->hasOwnCredentials() ? 'created by its own role ' . DriveControlStoreService::ENV_PREFIX . 'USER' : 'shared credentials') . ')');
                 foreach ($driveControlStoreService->buildSchemaStatements() as $controlStoreStatement) {
                     $output->writeln(preg_replace('/\s+/', ' ', $controlStoreStatement) . ';');
