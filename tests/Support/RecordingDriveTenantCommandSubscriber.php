@@ -7,6 +7,7 @@ namespace DDD\Tests\CloudDriveServer\Support;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
 use DDD\Symfony\Commands\CloudDrive\DriveTenantCommandSubscriber;
 use Symfony\Component\Console\Output\OutputInterface;
+use Symfony\Component\Process\Process;
 
 /** The command subscriber with the breaker and the children of `--all-tenants` replaced: records what would start */
 class RecordingDriveTenantCommandSubscriber extends DriveTenantCommandSubscriber
@@ -20,9 +21,9 @@ class RecordingDriveTenantCommandSubscriber extends DriveTenantCommandSubscriber
     /** @var array<string, string[]> the command line per tenant, replacing the real one (e.g. one that hangs) */
     public array $commandLinesByTenantId = [];
 
-    public function runChildrenForEveryTenant(OutputInterface $output): int
+    public function runChildrenForEveryTenant(OutputInterface $output, int $parallel = 1, string $commandName = ''): int
     {
-        return $this->runForEveryTenant($output);
+        return $this->runForEveryTenant($output, $parallel, $commandName);
     }
 
     protected function isTenantBreakerOpen(DriveTenant $driveTenant): bool
@@ -30,9 +31,9 @@ class RecordingDriveTenantCommandSubscriber extends DriveTenantCommandSubscriber
         return in_array($driveTenant->id, $this->openBreakerTenantIds, true);
     }
 
-    protected function runTenantChild(array $commandLine, int $timeoutSeconds, OutputInterface $output, string $tenantId): int
+    protected function createTenantChildProcess(array $commandLine, string $tenantId): Process
     {
         $this->startedTenantIds[] = $tenantId;
-        return parent::runTenantChild($this->commandLinesByTenantId[$tenantId] ?? ['true'], $timeoutSeconds, $output, $tenantId);
+        return parent::createTenantChildProcess($this->commandLinesByTenantId[$tenantId] ?? ['true'], $tenantId);
     }
 }

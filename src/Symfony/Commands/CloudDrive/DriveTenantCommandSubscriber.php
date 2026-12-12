@@ -50,6 +50,18 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     public const int DEFAULT_CHILD_TIMEOUT_SECONDS = 3600;
 
+    /** Tenant subprocesses of `--all-tenants` at once: `--parallel=<n>` (default 1, at most {@see MAX_PARALLEL}) */
+    public const string OPTION_PARALLEL = 'parallel';
+
+    public const int MAX_PARALLEL = 16;
+
+    public const string MAINTAIN_COMMAND_NAME = 'app:drive:maintain';
+
+    /** The round of the maintenance loop the tenants' `maintain` children share (§3.3.14) */
+    public const int MAINTENANCE_ROUND_SECONDS = 900;
+
+    public const int MIN_MAINTENANCE_CHILD_SECONDS = 60;
+
     /** The exit code of a tenant's subprocess stopped at its time budget (as `timeout(1)`) */
     public const int EXIT_CHILD_TIMED_OUT = 124;
 
@@ -124,7 +136,7 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
                     return;
                 }
             }
-            $exitCode = $this->runForEveryTenant($consoleCommandEvent->getOutput());
+            $exitCode = $this->runForEveryTenant($consoleCommandEvent->getOutput(), max(1, (int)($input->getOption(self::OPTION_PARALLEL) ?? 1)), $commandName);
             $command->setCode(static fn (): int => $exitCode);
             return;
         }
@@ -165,22 +177,26 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             if (!$inputDefinition->hasOption(self::OPTION_ALL_TENANTS)) {
                 $inputDefinition->addOption(new InputOption(self::OPTION_ALL_TENANTS, null, InputOption::VALUE_NONE, 'Multi-tenant mode: once per served tenant, each in its own process'));
             }
+            if (!$inputDefinition->hasOption(self::OPTION_PARALLEL)) {
+                $inputDefinition->addOption(new InputOption(self::OPTION_PARALLEL, null, InputOption::VALUE_REQUIRED, 'Multi-tenant mode, with --all-tenants: tenant processes at once', '1'));
+            }
         }
         $input->bind($command->getDefinition());
     }
 
     /**
-     * One process per served tenant with the same arguments and `--tenant=<id>`; the worst exit code. A process never
-     * serves two tenants, so nothing of one tenant's run stays in memory for the next. Each subprocess has a time budget
-     * ({@see CHILD_TIMEOUT_SETTING}, default {@see DEFAULT_CHILD_TIMEOUT_SECONDS}): a tenant that hangs is stopped
+     * One process per served tenant with the same arguments and `--tenant=<id>`, at most `--parallel` (default 1) at
+     * once; the worst exit code. A process never serves two tenants, so nothing of one tenant's run stays in memory for
+     * the next. Each subprocess has a time budget ({@see findChildTimeoutSeconds()}): a tenant that hangs is stopped
      * ({@see EXIT_CHILD_TIMED_OUT}) and the next one starts. A tenant whose breaker is open is skipped
-     * ({@see EXIT_TENANT_UNAVAILABLE}): its database or store is known to fail.
+     * ({@see EXIT_TENANT_UNAVAILABLE}): its database or store is known to fail. A child's output is printed whole when
+     * it ends, under its tenant's line, then one summary line per tenant.
      */
-    protected function runForEveryTenant(OutputInterface $output): int
+    protected function runForEveryTenant(OutputInterface $output, int $parallel = 1, string $commandName = ''): int
     {
         $worstExitCode = Command::SUCCESS;
-        $arguments = array_values(array_filter((array)($_SERVER['argv'] ?? []), static fn (mixed $argument): bool => $argument !== '--' . self::OPTION_ALL_TENANTS));
-        $childTimeoutSeconds = (int)(DriveServerSettings::get(self::CHILD_TIMEOUT_SETTING) ?? self::DEFAULT_CHILD_TIMEOUT_SECONDS);
+        $arguments = static::buildChildArguments((array)($_SERVER['argv'] ?? []));
+        $tenantsToRun = [];
         foreach (DriveTenantContextService::instance()->getRegistry()->tenants->getElements() as $driveTenant) {
             if (!$driveTenant->isEnabled) {
                 continue;
@@ -190,10 +206,96 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
                 $worstExitCode = max($worstExitCode, self::EXIT_TENANT_UNAVAILABLE);
                 continue;
             }
-            $output->writeln(sprintf('<info>tenant %s</info>', $driveTenant->id));
-            $worstExitCode = max($worstExitCode, $this->runTenantChild([PHP_BINARY, ...$arguments, '--' . self::OPTION_TENANT . '=' . $driveTenant->id], $childTimeoutSeconds, $output, $driveTenant->id));
+            $tenantsToRun[] = $driveTenant;
+        }
+        $parallel = max(1, min(self::MAX_PARALLEL, $parallel));
+        $childTimeoutSeconds = $this->findChildTimeoutSeconds($commandName, count($tenantsToRun), $parallel);
+        /** @var Process[] $runningProcesses method-local, by tenant id */
+        $runningProcesses = [];
+        /** @var array<string, int> $exitCodesByTenantId method-local */
+        $exitCodesByTenantId = [];
+        while ($tenantsToRun !== [] || $runningProcesses !== []) {
+            while ($tenantsToRun !== [] && count($runningProcesses) < $parallel) {
+                $driveTenant = array_shift($tenantsToRun);
+                $process = $this->createTenantChildProcess([PHP_BINARY, ...$arguments, '--' . self::OPTION_TENANT . '=' . $driveTenant->id], $driveTenant->id);
+                $process->setTimeout(max(1, $childTimeoutSeconds));
+                $process->start();
+                $runningProcesses[$driveTenant->id] = $process;
+            }
+            foreach ($runningProcesses as $tenantId => $process) {
+                $isTimedOut = false;
+                try {
+                    $process->checkTimeout();
+                } catch (ProcessTimedOutException) {
+                    $isTimedOut = true;
+                }
+                if (!$isTimedOut && $process->isRunning()) {
+                    continue;
+                }
+                unset($runningProcesses[$tenantId]);
+                $output->writeln(sprintf('<info>tenant %s</info>', $tenantId));
+                $output->write($process->getOutput() . $process->getErrorOutput());
+                if ($isTimedOut) {
+                    $process->stop(5);
+                    $output->writeln(sprintf('<error>tenant %s stopped after %d s (its time budget)</error>', $tenantId, $childTimeoutSeconds));
+                    $exitCodesByTenantId[$tenantId] = self::EXIT_CHILD_TIMED_OUT;
+                } else {
+                    $exitCodesByTenantId[$tenantId] = (int)$process->getExitCode();
+                }
+                $worstExitCode = max($worstExitCode, $exitCodesByTenantId[$tenantId]);
+            }
+            if ($runningProcesses !== []) {
+                usleep(50000);
+            }
+        }
+        foreach ($exitCodesByTenantId as $tenantId => $exitCode) {
+            $output->writeln(sprintf('tenant %s: exit %d', $tenantId, $exitCode));
         }
         return $worstExitCode;
+    }
+
+    /**
+     * The time budget of one tenant's subprocess: for `app:drive:maintain` its share of one maintenance round
+     * ({@see MAINTENANCE_ROUND_SECONDS} × parallel / tenants, at least {@see MIN_MAINTENANCE_CHILD_SECONDS}; the next
+     * run resumes where it stopped), never above {@see CHILD_TIMEOUT_SETTING} (default
+     * {@see DEFAULT_CHILD_TIMEOUT_SECONDS}), which is the budget of the other commands
+     */
+    public function findChildTimeoutSeconds(string $commandName, int $tenantCount, int $parallel): int
+    {
+        $childTimeoutSeconds = max(1, (int)(DriveServerSettings::get(self::CHILD_TIMEOUT_SETTING) ?? self::DEFAULT_CHILD_TIMEOUT_SECONDS));
+        if ($commandName !== self::MAINTAIN_COMMAND_NAME || $tenantCount < 1) {
+            return $childTimeoutSeconds;
+        }
+        $maintenanceShareSeconds = max(self::MIN_MAINTENANCE_CHILD_SECONDS, intdiv(self::MAINTENANCE_ROUND_SECONDS * max(1, $parallel), $tenantCount));
+        return min($childTimeoutSeconds, $maintenanceShareSeconds);
+    }
+
+    /**
+     * The arguments of the parent for a child: without `--all-tenants` and `--parallel` (both spellings)
+     *
+     * @param string[] $parentArguments
+     * @return string[]
+     */
+    public static function buildChildArguments(array $parentArguments): array
+    {
+        $childArguments = [];
+        $isParallelValueNext = false;
+        foreach ($parentArguments as $argument) {
+            $argument = (string)$argument;
+            if ($isParallelValueNext) {
+                $isParallelValueNext = false;
+                continue;
+            }
+            if ($argument === '--' . self::OPTION_ALL_TENANTS || str_starts_with($argument, '--' . self::OPTION_PARALLEL . '=')) {
+                continue;
+            }
+            if ($argument === '--' . self::OPTION_PARALLEL) {
+                $isParallelValueNext = true;
+                continue;
+            }
+            $childArguments[] = $argument;
+        }
+        return $childArguments;
     }
 
     protected function isTenantBreakerOpen(DriveTenant $driveTenant): bool
@@ -204,23 +306,13 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
     }
 
     /**
-     * One tenant's subprocess within its time budget; its exit code, {@see EXIT_CHILD_TIMED_OUT} when it was stopped
+     * The subprocess of one tenant (an argument array, no shell)
      *
      * @param string[] $commandLine
      */
-    protected function runTenantChild(array $commandLine, int $timeoutSeconds, OutputInterface $output, string $tenantId): int
+    protected function createTenantChildProcess(array $commandLine, string $tenantId): Process
     {
-        $process = new Process($commandLine);
-        $process->setTimeout(max(1, $timeoutSeconds));
-        try {
-            return (int)$process->run(static function (string $type, string $buffer) use ($output): void {
-                $output->write($buffer);
-            });
-        } catch (ProcessTimedOutException) {
-            $process->stop(5);
-            $output->writeln(sprintf('<error>tenant %s stopped after %d s (its time budget)</error>', $tenantId, $timeoutSeconds));
-            return self::EXIT_CHILD_TIMED_OUT;
-        }
+        return new Process($commandLine);
     }
 
     protected function refuse(ConsoleCommandEvent $consoleCommandEvent, string $message): void

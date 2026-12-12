@@ -51,7 +51,8 @@ docs/api.md › 1.8.
   with `Retry-After` (its decision: `DriveGatewayAdmission`).
 - feat(tenants): `app:drive:control-store:apply` (the control store's tables with its own role, the platform's
   bootstrap) and `app:drive:tenants:fingerprint` (an entry's `resourceFingerprints`, a retired credential's
-  fingerprint; prints no secret) and `app:drive:tenants:breaker-reset` (closes a tenant's breaker after the cause
+  fingerprint; prints no secret), `--all-tenants --parallel=<n>` (tenant subprocesses at once; `maintain` children
+  share a 900 s round, at least 60 s each) and `app:drive:tenants:breaker-reset` (closes a tenant's breaker after the cause
   is fixed). The prober half-open-probes only open breakers and never opens a closed one; its hint query reads one
   indexed row per queue (`app:drive:schema:apply` adds the partial index `drive_messenger_delivered`).
 - test: the process-state inventory (`tests/Kernel/ProcessStateInventoryTest.php`,

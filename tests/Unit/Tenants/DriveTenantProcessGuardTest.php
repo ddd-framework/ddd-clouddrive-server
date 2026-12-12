@@ -91,6 +91,32 @@ class DriveTenantProcessGuardTest extends TestCase
         $this->assertSame(DriveTenantCommandSubscriber::EXIT_CHILD_TIMED_OUT, $exitCode);
     }
 
+    public function testAllTenantsRunsUpToParallelTenantsAtOnce(): void
+    {
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $recordingDriveTenantCommandSubscriber->commandLinesByTenantId = ['tenant-a' => ['sleep', '2'], 'tenant-b' => ['sleep', '2'], 'tenant-c' => ['sleep', '2']];
+        $output = new BufferedOutput();
+        $startedAt = microtime(true);
+        $this->assertSame(0, $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant($output, 3));
+        $this->assertLessThan(5, microtime(true) - $startedAt, 'three tenants of 2 s at once, not one after the other');
+        $this->assertSame(['tenant-a', 'tenant-b', 'tenant-c'], $recordingDriveTenantCommandSubscriber->startedTenantIds);
+        $this->assertStringContainsString('tenant tenant-c: exit 0', $output->fetch(), 'a summary line per tenant');
+    }
+
+    public function testTheMaintenanceRoundIsSharedByTheTenants(): void
+    {
+        $driveTenantCommandSubscriber = new DriveTenantCommandSubscriber();
+        $this->assertSame(300, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3, 1), '900 s / 3 tenants');
+        $this->assertSame(600, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 3, 2), 'two at once: twice the share');
+        $this->assertSame(60, $driveTenantCommandSubscriber->findChildTimeoutSeconds(DriveTenantCommandSubscriber::MAINTAIN_COMMAND_NAME, 100, 1), 'at least 60 s');
+        $this->assertSame(DriveTenantCommandSubscriber::DEFAULT_CHILD_TIMEOUT_SECONDS, $driveTenantCommandSubscriber->findChildTimeoutSeconds('app:drive:schema:apply', 3, 1), 'the other commands: the setting');
+        $this->assertSame(['bin/console', 'app:drive:maintain', '--dryRun'], DriveTenantCommandSubscriber::buildChildArguments(['bin/console', 'app:drive:maintain', '--all-tenants', '--parallel', '4', '--dryRun']));
+        $this->assertSame(['bin/console', 'app:drive:maintain'], DriveTenantCommandSubscriber::buildChildArguments(['bin/console', '--parallel=4', 'app:drive:maintain', '--all-tenants']));
+    }
+
     public function testTheControlStoreIsBootstrappedWithoutATenant(): void
     {
         // review finding: schema:apply enters a tenant, which needs the control store table it is to create

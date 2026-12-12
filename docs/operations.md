@@ -1097,7 +1097,7 @@ Platform settings of multi-tenant mode (the drive's settings file, `tenants`; ne
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `tenants.allTenantsChildTimeoutSeconds` | 3600 | the time one tenant's subprocess of an `--all-tenants` run may take; then it is stopped (exit 124) and the next tenant starts |
+| `tenants.allTenantsChildTimeoutSeconds` | 3600 | the time one tenant's subprocess of an `--all-tenants` run may take (for `maintain` the smaller of this and its share of the round, Commands); then it is stopped (exit 124) and the next tenant starts |
 | `tenants.breakerStaleServingSeconds` | 300 | how long a pod serves on the last breaker state it read while the control store cannot be read (Breaker and prober) |
 
 ### Reload
@@ -1236,8 +1236,11 @@ and backoff, after the cause is fixed; web pods follow within the mirror lifetim
 ### Commands
 
 Tenant commands take `--tenant=<id>` (required in multi-tenant mode) or `--all-tenants` (`maintain`, `schema:apply`,
-`store-probe`, `reconcile`: one subprocess per tenant, one failing tenant does not stop the next; the destructive
-options are refused there). Platform commands enter no tenant: `app:drive:queue:supervise`,
+`store-probe`, `reconcile`: one subprocess per tenant, at most `--parallel=<n>` at once (default 1, at most 16), one
+failing tenant does not stop the next; each child's output is printed when it ends, then one `tenant <id>: exit <n>`
+line per tenant; the destructive options are refused there). Each child has a time budget: for `maintain` its share
+of one 900 s round (900 s × parallel / tenants, at least 60 s; the next run resumes where it stopped), for the others
+`tenants.allTenantsChildTimeoutSeconds`, which also caps the `maintain` share. A stopped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
 `app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
 `app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`.
 
