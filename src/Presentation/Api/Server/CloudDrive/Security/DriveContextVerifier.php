@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive\Security;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveScopeGrant;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
@@ -182,7 +183,7 @@ class DriveContextVerifier
     /** @return array{audience: string, maxLifetimeSeconds: int, clockSkewSeconds: int, registrationThresholdBytes: int} */
     public static function getSettings(): array
     {
-        $contextSettings = Config::get('CloudDrive.Server.settings.contexts');
+        $contextSettings = DriveServerSettings::get('settings.contexts');
         return [
             'audience' => (string)($contextSettings['audience'] ?? 'clouddrive-service'),
             'maxLifetimeSeconds' => (int)($contextSettings['maxLifetimeSeconds'] ?? 60),

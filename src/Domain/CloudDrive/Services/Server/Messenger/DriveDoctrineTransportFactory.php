@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Infrastructure\Libs\Config;
 use Symfony\Component\Messenger\Exception\InvalidArgumentException;
@@ -61,7 +62,7 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
      */
     public static function findMaxDeliveries(): int
     {
-        $maxDeliveries = Config::get('CloudDrive.Server.settings.jobs.maxDeliveries');
+        $maxDeliveries = DriveServerSettings::get('settings.jobs.maxDeliveries');
         return is_numeric($maxDeliveries) ? max(0, (int)$maxDeliveries) : static::DEFAULT_MAX_DELIVERIES;
     }
 

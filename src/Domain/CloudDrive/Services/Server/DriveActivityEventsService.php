@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\DDDBundle;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Activities\DriveActivityEvent;
@@ -250,7 +251,7 @@ class DriveActivityEventsService extends EntitiesService
 
     protected function hasRecentAccess(DriveNode $driveNode, ?int $driveFileVersionId, string $eventType, ?string $actorPrincipalKey): bool
     {
-        $dedupSeconds = Config::get('CloudDrive.Server.settings.accessEventDedupSeconds');
+        $dedupSeconds = DriveServerSettings::get('settings.accessEventDedupSeconds');
         $dedupSeconds = is_numeric($dedupSeconds) ? (int)$dedupSeconds : static::DEFAULT_ACCESS_EVENT_DEDUP_SECONDS;
         if ($dedupSeconds <= 0) {
             return false;

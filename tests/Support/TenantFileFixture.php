@@ -136,6 +136,9 @@ class TenantFileFixture
     /** @var array<string, string> the single-tenant variables put aside by {@see installMultiTenantProcess()} */
     protected array $setAsideEnvironmentValues = [];
 
+    /** @var array<string, string> the same variables of the process environment (getenv), restored only where they were */
+    protected array $setAsideProcessEnvironmentValues = [];
+
     /**
      * Installs the file and makes this process a multi-tenant one: `requireActiveScope` on, the single-tenant variables
      * (database, credentials, context keys, token secrets) put aside until {@see uninstall()}.
@@ -143,7 +146,11 @@ class TenantFileFixture
     public function installMultiTenantProcess(): string
     {
         foreach (DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES as $variableName) {
-            $value = getenv($variableName);
+            $processValue = getenv($variableName);
+            if (is_string($processValue)) {
+                $this->setAsideProcessEnvironmentValues[$variableName] = $processValue;
+            }
+            $value = $_ENV[$variableName] ?? $_SERVER[$variableName] ?? null;
             if (is_string($value)) {
                 $this->setAsideEnvironmentValues[$variableName] = $value;
             }
@@ -159,10 +166,13 @@ class TenantFileFixture
     {
         DriveTenantContextService::instance()->abandonTenant();
         foreach ($this->setAsideEnvironmentValues as $variableName => $value) {
-            putenv($variableName . '=' . $value);
             $_ENV[$variableName] = $_SERVER[$variableName] = $value;
         }
+        foreach ($this->setAsideProcessEnvironmentValues as $variableName => $value) {
+            putenv($variableName . '=' . $value);
+        }
         $this->setAsideEnvironmentValues = [];
+        $this->setAsideProcessEnvironmentValues = [];
         Config::resetSettingOverridesForTest();
         putenv(DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME);
         unset($_ENV[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME], $_SERVER[DriveTenantRegistryLoader::TENANTS_FILE_ENV_NAME]);

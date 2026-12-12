@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\TypePolicies\DriveTypePolicy;
 use DDD\Infrastructure\Libs\Config;
@@ -22,7 +23,7 @@ class DriveTypePoliciesService extends Service
 
     public function buildTypePolicyForSpace(DriveSpace $driveSpace, string $audience): DriveTypePolicy
     {
-        $typePolicies = Config::get('CloudDrive.Server.typePolicies');
+        $typePolicies = DriveServerSettings::get('typePolicies');
         $typePolicies = is_array($typePolicies) ? $typePolicies : [];
         $kindSettings = $typePolicies[$driveSpace->spaceKind ?? DriveSpace::DEFAULT_SPACE_KIND] ?? $typePolicies[DriveSpace::DEFAULT_SPACE_KIND] ?? [];
         $kindSettings = is_array($kindSettings) ? $kindSettings : [];

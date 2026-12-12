@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveArchiveToken;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveDeliveryToken;
@@ -222,7 +223,7 @@ class DriveContentTokensService extends Service
 
     public function getContentPathPrefix(): string
     {
-        return rtrim((string)(Config::get('CloudDrive.Server.settings.transfer.contentPathPrefix') ?? '/drive-content'), '/');
+        return rtrim((string)(DriveServerSettings::get('settings.transfer.contentPathPrefix') ?? '/drive-content'), '/');
     }
 
     /**
@@ -407,7 +408,7 @@ class DriveContentTokensService extends Service
     /** @return array{maxTokenLength: int, maxFileNameLength: int} */
     protected function getTokenSettings(): array
     {
-        $tokenSettings = Config::get('CloudDrive.Server.settings.tokens');
+        $tokenSettings = DriveServerSettings::get('settings.tokens');
         return [
             'maxTokenLength' => (int)($tokenSettings['maxTokenLength'] ?? 4096),
             'maxFileNameLength' => (int)($tokenSettings['maxFileNameLength'] ?? 255),

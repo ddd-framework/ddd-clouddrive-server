@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Entities\Server\Renditions;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Renditions\DriveOfficeRenditionSettings as ClientDriveOfficeRenditionSettings;
 use DDD\Infrastructure\Libs\Config;
 
@@ -44,7 +45,7 @@ class DriveOfficeRenditionSettings extends ClientDriveOfficeRenditionSettings
 
     public static function fromConfig(): static
     {
-        $renditionsConfig = Config::get('CloudDrive.Server.settings.officeRenditions');
+        $renditionsConfig = DriveServerSettings::get('settings.officeRenditions');
         return static::fromArray(is_array($renditionsConfig) ? $renditionsConfig : []);
     }
 

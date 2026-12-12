@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Entities\Server\Spaces;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Server\DriveServerEntityTrait;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Domain\CloudDrive\Services\Server\DriveSpaceScopeKeysService;
@@ -64,7 +65,7 @@ class DriveSpace extends ClientDriveSpace
     /** One setting of the space's kind, read from the service's `CloudDrive.Server.spaceKinds` */
     public function getSpaceKindSetting(string $settingName, mixed $defaultValue = null): mixed
     {
-        $spaceKinds = Config::get('CloudDrive.Server.spaceKinds');
+        $spaceKinds = DriveServerSettings::get('spaceKinds');
         $spaceKinds = is_array($spaceKinds) ? $spaceKinds : [];
         return $spaceKinds[$this->spaceKind ?? self::DEFAULT_SPACE_KIND][$settingName]
             ?? $spaceKinds[self::DEFAULT_SPACE_KIND][$settingName]

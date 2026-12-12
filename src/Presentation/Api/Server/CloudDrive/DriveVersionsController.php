@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersions;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
@@ -174,7 +175,7 @@ class DriveVersionsController extends DriveServiceController
         if (!$driveFileVersion instanceof DriveFileVersion || (int)$driveFileVersion->driveNodeId !== (int)$driveNode->id) {
             throw new NotFoundException('The file has no released version.');
         }
-        $ceiling = (int)(Config::get('CloudDrive.Server.settings.maxBytesRead') ?? self::DEFAULT_MAX_BYTES_READ);
+        $ceiling = (int)(DriveServerSettings::get('settings.maxBytesRead') ?? self::DEFAULT_MAX_BYTES_READ);
         $maxBytes = max(1, min($ceiling, $requestDto->maxBytes ?? $ceiling));
         // 404 `CONTENT_TOO_LARGE` above maxBytes, 404 `CONTENT_OBJECT_MISSING` when the store lacks the content
         $contentBytes = $driveVersionsService->readVersionContent($driveNode, $driveFileVersion, $maxBytes);

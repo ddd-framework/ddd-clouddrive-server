@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSpaceKindSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSpaceKindSettingsList;
@@ -62,7 +63,7 @@ class DriveServiceStatusController extends DriveServiceController
         $responseDto->bulkIngestBacklog = static::countWaitingMessages(DriveIngestVersionHandler::BULK_TRANSPORT);
         $responseDto->renditionsEnabled = $driveOfficeRenditionsService->getSettings()->enabled;
         $responseDto->renditionRoutingProblem = $responseDto->renditionsEnabled ? $driveOfficeRenditionsService->findRenditionRoutingProblem() : null;
-        $warningMinutes = (int)(Config::get('CloudDrive.Server.settings.preparedTransferWarningMinutes') ?? 60);
+        $warningMinutes = (int)(DriveServerSettings::get('settings.preparedTransferWarningMinutes') ?? 60);
         foreach ($driveTransfersService->findTransfersPreparedLongerThan($warningMinutes)->getElements() as $driveTransfer) {
             $responseDto->staleTransferIds[] = (int)$driveTransfer->id;
         }
@@ -79,14 +80,14 @@ class DriveServiceStatusController extends DriveServiceController
         $responseDto = new DriveServiceSettingsResponseDto();
         $responseDto->partBytes = $driveTransferSettings->partBytes;
         $responseDto->singlePartMaxBytes = $driveTransferSettings->singlePartMaxBytes;
-        $responseDto->multipartThresholdBytes = (int)(Config::get('CloudDrive.Server.settings.multipartThresholdBytes') ?? 0);
-        $responseDto->workingCopyExcludedNames = array_values(array_map('strval', (array)(Config::get('CloudDrive.Server.settings.workingCopyExcludedNames') ?? [])));
+        $responseDto->multipartThresholdBytes = (int)(DriveServerSettings::get('settings.multipartThresholdBytes') ?? 0);
+        $responseDto->workingCopyExcludedNames = array_values(array_map('strval', (array)(DriveServerSettings::get('settings.workingCopyExcludedNames') ?? [])));
         $responseDto->systemFolders = DriveSystemFolderSettingsList::fromConfig();
         $driveOfficeRenditionSettings = $driveOfficeRenditionsService->getSettings();
         $responseDto->officeRenditionsEnabled = $driveOfficeRenditionSettings->enabled;
         $responseDto->officeRenditionMaxSourceBytes = $driveOfficeRenditionSettings->maxSourceBytes;
         $responseDto->spaceKinds = new DriveSpaceKindSettingsList();
-        $spaceKinds = (array)(Config::get('CloudDrive.Server.spaceKinds') ?? []);
+        $spaceKinds = (array)(DriveServerSettings::get('spaceKinds') ?? []);
         $defaultKind = (array)($spaceKinds['default'] ?? []);
         foreach ($spaceKinds as $kindName => $kindSettings) {
             $kindSettings = array_replace($defaultKind, (array)$kindSettings);

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeBulkSkipWithCode;
@@ -129,7 +130,7 @@ class DriveSpaceTransfersService extends Service
         $driveTransfer->onBehalfOfPrincipalKey = $driveCallContextService->getOnBehalfOfPrincipalKey();
         $driveTransfer->audience = $this->getDriveSpacesService()->getCurrentAudience();
         $driveTransfer = $this->getDriveTransfersService()->storeTransfer($driveTransfer);
-        if ($async ?? (bool)Config::get('CloudDrive.Server.settings.asyncTransfer')) {
+        if ($async ?? (bool)DriveServerSettings::get('settings.asyncTransfer')) {
             // dispatched in the caller's transaction (Doctrine transport in the same database, docs/api.md 4.1)
             (new DriveSpaceTransferMessage((int)$driveTransfer->id))->dispatch();
             return $this->buildResultOfTransfer($driveTransfer);

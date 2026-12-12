@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentTokensService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
@@ -197,7 +198,7 @@ class DriveQueueSerializer implements SerializerInterface, MessageTypeAwareSeria
     /** `CloudDrive.Server.settings.queue.maxRowBytes`: the largest row a consumer reads (default 64 KiB) */
     public static function findMaxRowBytes(): int
     {
-        $maxRowBytes = Config::get('CloudDrive.Server.settings.queue.maxRowBytes');
+        $maxRowBytes = DriveServerSettings::get('settings.queue.maxRowBytes');
         return is_numeric($maxRowBytes) && (int)$maxRowBytes > 0 ? (int)$maxRowBytes : self::DEFAULT_MAX_ROW_BYTES;
     }
 

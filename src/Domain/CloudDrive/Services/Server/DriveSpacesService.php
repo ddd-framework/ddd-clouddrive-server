@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Spaces\DriveSpaceEnsureResult;
 use DDD\Domain\Base\Services\EntitiesService;
@@ -622,7 +623,7 @@ class DriveSpacesService extends EntitiesService implements WorkerStateResetterI
         if ($displayGroup === null || $displayGroup === '') {
             return PHP_INT_MAX;
         }
-        $spaceKinds = Config::get('CloudDrive.Server.spaceKinds');
+        $spaceKinds = DriveServerSettings::get('spaceKinds');
         $rank = 0;
         foreach (is_array($spaceKinds) ? array_keys($spaceKinds) : [] as $spaceKind) {
             if (strtoupper((string)$spaceKind) === $displayGroup) {

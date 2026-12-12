@@ -181,16 +181,17 @@ class DriveTenantRequestPathTest extends TestCase
     public function testTransferCredentialIsAcceptedFromTheEnvironmentSingleTenant(): void
     {
         $transferCredential = 'test-credential-transfer-' . bin2hex(random_bytes(6));
-        $previousValue = getenv(DriveServiceCredentials::ENV_NAME);
-        putenv(DriveServiceCredentials::ENV_NAME . '=' . $previousValue . ',test-host:TRANSFER:' . hash('sha256', $transferCredential));
-        $_ENV[DriveServiceCredentials::ENV_NAME] = getenv(DriveServiceCredentials::ENV_NAME);
+        $previousEnvValue = $_ENV[DriveServiceCredentials::ENV_NAME] ?? null;
+        $previousServerValue = $_SERVER[DriveServiceCredentials::ENV_NAME] ?? null;
+        $_ENV[DriveServiceCredentials::ENV_NAME] = $_SERVER[DriveServiceCredentials::ENV_NAME]
+            = $previousEnvValue . ',test-host:TRANSFER:' . hash('sha256', $transferCredential);
         try {
             $driveTenantCredentialMatch = DriveServiceCredentials::verifyAuthorizationHeader('Bearer ' . $transferCredential);
             $this->assertSame(DriveCallClaims::CREDENTIAL_TRANSFER, $driveTenantCredentialMatch->kind);
             $this->assertNull($driveTenantCredentialMatch->tenantId);
         } finally {
-            putenv(DriveServiceCredentials::ENV_NAME . '=' . $previousValue);
-            $_ENV[DriveServiceCredentials::ENV_NAME] = (string)$previousValue;
+            $_ENV[DriveServiceCredentials::ENV_NAME] = $previousEnvValue;
+            $_SERVER[DriveServiceCredentials::ENV_NAME] = $previousServerValue;
         }
     }
 

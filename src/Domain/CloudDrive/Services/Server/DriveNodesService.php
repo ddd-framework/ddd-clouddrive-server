@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
@@ -1825,7 +1826,7 @@ class DriveNodesService extends EntitiesService
     /** `CloudDrive.Server.settings.adminLinkTemplate`, null when unset or empty */
     public function getAdminLinkTemplate(): ?string
     {
-        $adminLinkTemplate = Config::get('CloudDrive.Server.settings.adminLinkTemplate');
+        $adminLinkTemplate = DriveServerSettings::get('settings.adminLinkTemplate');
         return is_string($adminLinkTemplate) && trim($adminLinkTemplate) !== '' ? trim($adminLinkTemplate) : null;
     }
 
@@ -2249,7 +2250,7 @@ class DriveNodesService extends EntitiesService
     /** True for a name configured as a system folder (`work`, `.agent`) at the root */
     public function isSystemFolderName(string $name): bool
     {
-        $systemFolders = Config::get('CloudDrive.Server.settings.systemFolders');
+        $systemFolders = DriveServerSettings::get('settings.systemFolders');
         return is_array($systemFolders) && array_key_exists($name, $systemFolders);
     }
 

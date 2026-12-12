@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\MessageHandlers;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Entities\MessageHandlers\AppMessage;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueField;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSchema;
@@ -70,7 +71,7 @@ class DriveIngestVersionMessage extends AppMessage implements DriveQueueMessageI
     /** The transport of bulk ingests when `CloudDrive.Server.settings.bulkIngestTransport` is on; null = the message's routing */
     public static function findBulkTransportName(): ?string
     {
-        return Config::get('CloudDrive.Server.settings.bulkIngestTransport') === true ? DriveIngestVersionHandler::BULK_TRANSPORT : null;
+        return DriveServerSettings::get('settings.bulkIngestTransport') === true ? DriveIngestVersionHandler::BULK_TRANSPORT : null;
     }
 
     public static function getQueueSchema(): DriveQueueSchema

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceNotFoundException;
@@ -249,7 +250,7 @@ class DriveVersionsService extends EntitiesService
      */
     public function ingestVersion(DriveFileVersion $driveFileVersion, bool $isScanned = true, ?string $workingCopyKey = null, ?bool $async = null, bool $isBulk = false): void
     {
-        if ($async ?? (bool)Config::get('CloudDrive.Server.settings.asyncIngest')) {
+        if ($async ?? (bool)DriveServerSettings::get('settings.asyncIngest')) {
             $driveBlobId = (int)$driveFileVersion->driveBlobId;
             $this->getDriveBlobsService()->markIngestDispatched($driveBlobId);
             try {

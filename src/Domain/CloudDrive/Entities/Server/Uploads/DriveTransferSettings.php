@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Entities\Server\Uploads;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Uploads\DriveTransferSettings as ClientDriveTransferSettings;
 use DDD\Infrastructure\Libs\Config;
 
@@ -16,7 +17,7 @@ class DriveTransferSettings extends ClientDriveTransferSettings
 {
     public static function fromConfig(): static
     {
-        $transferConfig = Config::get('CloudDrive.Server.settings.transfer');
+        $transferConfig = DriveServerSettings::get('settings.transfer');
         $transferConfig = is_array($transferConfig) ? $transferConfig : [];
         $driveTransferSettings = new static();
         $driveTransferSettings->partBytes = max(self::MIN_PART_BYTES, (int)($transferConfig['partBytes'] ?? self::DEFAULT_PART_BYTES));

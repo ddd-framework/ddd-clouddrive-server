@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Entities\Server\Archives;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Entities\ValueObject;
 use DDD\Infrastructure\Libs\Config;
 
@@ -37,9 +38,9 @@ class DriveArchiveSettings extends ValueObject
 
     public static function fromConfig(): static
     {
-        $archivesConfig = Config::get('CloudDrive.Server.settings.archives');
+        $archivesConfig = DriveServerSettings::get('settings.archives');
         $archivesConfig = is_array($archivesConfig) ? $archivesConfig : [];
-        $transferConfig = Config::get('CloudDrive.Server.settings.transfer');
+        $transferConfig = DriveServerSettings::get('settings.transfer');
         $transferConfig = is_array($transferConfig) ? $transferConfig : [];
         $driveArchiveSettings = new static();
         $driveArchiveSettings->maxFiles = max(1, (int)($archivesConfig['maxFiles'] ?? self::DEFAULT_MAX_FILES));

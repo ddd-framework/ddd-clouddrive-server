@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentDelivery;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
@@ -138,7 +139,7 @@ class DriveContentGrantsService extends Service
         $driveDeliveryToken->principalKey = $driveCallContextService->getPrincipalKey();
         $driveDeliveryToken->onBehalfOfPrincipalKey = $driveCallContextService->getOnBehalfOfPrincipalKey();
         $driveDeliveryToken->audience = $this->getDriveSpacesService()->getCurrentAudience();
-        $lifetimeSeconds = (int)(Config::get('CloudDrive.Server.settings.transfer.deliveryTokenLifetimeSeconds') ?? 60);
+        $lifetimeSeconds = (int)(DriveServerSettings::get('settings.transfer.deliveryTokenLifetimeSeconds') ?? 60);
         $driveDeliveryToken->expiresAt = time() + max(1, $lifetimeSeconds);
         return $driveDeliveryToken;
     }

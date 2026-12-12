@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Entities\Server\Settings;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Entities\ObjectSet;
 use DDD\Infrastructure\Libs\Config;
 
@@ -22,7 +23,7 @@ class DriveSystemFolderSettingsList extends ObjectSet
      */
     public static function fromConfig(): static
     {
-        $systemFolders = Config::get('CloudDrive.Server.settings.systemFolders');
+        $systemFolders = DriveServerSettings::get('settings.systemFolders');
         return static::fromSystemFoldersConfig(is_array($systemFolders) ? $systemFolders : []);
     }
 

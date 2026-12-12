@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Repo\DB\Server\WorkingCopies\DBDriveWorkingCopyModel;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Services\EntitiesService;
@@ -261,7 +262,7 @@ class DriveWorkingCopiesService extends EntitiesService
         $driveWorkingCopyToken->driveBlobId = (int)$driveUploadReservation->driveBlobId;
         $driveWorkingCopyToken->principalKey = DriveCallContextService::instance()->getPrincipalKey();
         $driveWorkingCopyToken->operations = [DriveWorkingCopyToken::OPERATION_PUT_STAGED];
-        $driveWorkingCopyToken->expiresAt = time() + max(60, (int)(Config::get('CloudDrive.Server.settings.uploadUrlLifetimeSeconds') ?: 3600));
+        $driveWorkingCopyToken->expiresAt = time() + max(60, (int)(DriveServerSettings::get('settings.uploadUrlLifetimeSeconds') ?: 3600));
         $driveStagedBlobUpload->workingCopyToken = $driveContentTokensService->createWorkingCopyToken($driveWorkingCopyToken);
         $driveStagedBlobUpload->expiresAt = DateTime::fromTimestamp($driveWorkingCopyToken->expiresAt);
         return $driveStagedBlobUpload;
@@ -537,7 +538,7 @@ class DriveWorkingCopiesService extends EntitiesService
 
     public function isExcludedPath(string $path): bool
     {
-        $excludedNames = Config::get('CloudDrive.Server.settings.workingCopyExcludedNames');
+        $excludedNames = DriveServerSettings::get('settings.workingCopyExcludedNames');
         $excludedNames = is_array($excludedNames) ? array_flip($excludedNames) : [];
         foreach (explode('/', $path) as $pathSegment) {
             if (isset($excludedNames[$pathSegment])) {

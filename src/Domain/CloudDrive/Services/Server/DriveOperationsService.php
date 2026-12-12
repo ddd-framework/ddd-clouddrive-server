@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueLeaseLostException;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Services\EntitiesService;
@@ -200,11 +201,11 @@ class DriveOperationsService extends EntitiesService
 
     public function getLeaseSeconds(): int
     {
-        return max(1, (int)(Config::get('CloudDrive.Server.settings.operations.leaseSeconds') ?? 300));
+        return max(1, (int)(DriveServerSettings::get('settings.operations.leaseSeconds') ?? 300));
     }
 
     public function getRetentionDays(): int
     {
-        return max(1, (int)(Config::get('CloudDrive.Server.settings.operations.retentionDays') ?? 7));
+        return max(1, (int)(DriveServerSettings::get('settings.operations.retentionDays') ?? 7));
     }
 }
