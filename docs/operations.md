@@ -76,6 +76,49 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.2.0** (no schema change, `app:drive:schema:apply` is a no-op; an image step, optional tenant steps): a key prefix
+per tenant (Tenants › Secrets layout › Key prefix), the sandbox's seccomp program also refuses new user namespaces,
+mgamadeus/ddd 4.3.2 creates the sandbox's network namespace with `unshare` (Converter isolation › Sandbox). What an
+operator of a 3.1.x deployment changes:
+1. **Image** 3.2.0 for every role, in the order of Tenants › Rollout (multi-tenant) or Binding order (single-tenant).
+   Its program refuses new user namespaces and the runtime probe requires that; the image ships util-linux 2.38
+   (`unshare --map-user` needs 2.36.1; the image build fails below it). A kernel of your own outside the image needs
+   util-linux 2.36.1 or later where the sandbox runs.
+2. **Own seccomp program** (only where `officeRenditions.sandboxSeccompProgramPath` points to a program of your own):
+   rebuild it from `docker/sandbox-seccomp` (or add its user-namespace rules) before the switch; otherwise the probe
+   refuses it and renditions and merges stay off (L1 `converterSandboxProblem` names the reason).
+3. **Tenants without a prefix:** nothing to do; their bucket fingerprint and keys stay as they are.
+4. **Check:** L1 `converterSandboxProblem` is `null` on a web pod, `drive_renditions_problem` is 0. Under gVisor the
+   sandbox's loopback is up (its own; no route, nothing of the host reachable), on runc it is down: both are expected.
+
+**Adding a prefix to an existing tenant** whose bucket also holds the owner's other (non-drive) data, so that every
+listing, sweep and multipart abort of the drive stays below the prefix (at the bucket's root `app:drive:maintain` aborts every
+multipart upload of the whole bucket older than `unfinishedUploadExpiryHours`, the owner's included). Nothing is moved by the drive: the operator copies the
+drive's objects to the prefix under the same relative keys.
+1. Choose the prefix (strict form, Secrets layout › Key prefix; e.g. `owner/drive/`); no object of the owner may lie
+   below it already.
+2. Set the entry **`enabled: false`** and roll the tenant file out: requests answer 401, no job of the tenant is
+   fetched, the maintenance skips it. Give the jobs already running time to end (the longest job's deadline); the rows
+   still queued stay in the tenant's job table and run after step 7. An upload in progress is lost (its PENDING blob
+   is swept later; the client sends it again).
+3. Copy the drive's objects inside the bucket, `<key>` → `<prefix><key>`, keeping each key's remainder unchanged: the
+   space folders `<space id>/…` (numeric first segment: blobs, their `.pdf`/marker/`.sanitized.svg` neighbours,
+   `<space id>/uploads/…`) and `pending/…`; `_probe/…` need not be copied. Use a server-side copy (e.g.
+   `aws s3 cp --recursive` or `rclone copy` with filters that match only these keys) and compare object counts and sizes
+   of source and target. Unfinished multipart uploads cannot be copied: they are lost like the uploads of step 2.
+4. Write `storage/prefix` into the tenant's secret directory (`<secretsRoot>/<id>/storage/prefix`).
+5. `app:drive:tenants:fingerprint <id>` prints the new `resourceFingerprints.bucket` (the prefix is part of it); put it
+   into the entry (until then the entry is skipped with `SECRET_BINDING_MISMATCH`). The database fingerprints do not
+   change.
+6. `app:drive:store-probe --tenant=<id>` (runs for the disabled entry): the probe writes and deletes below the prefix.
+7. Set `enabled: true`; open a few files, a rendition and a download of the tenant, then watch the tenant's errors
+   (a read of a file not copied answers `CONTENT_OBJECT_MISSING`).
+8. Only then delete the drive's old objects at the bucket's root (the keys copied in step 3; never the owner's other
+   data). The drive no longer reads, lists or sweeps them.
+
+Moving a tenant from one prefix to another follows the same steps (copy `<old prefix><key>` → `<new prefix><key>`).
+Single-tenant deployments use the named store's `Common.ObjectStorage.stores.clouddrive.prefix` as before.
+
 **3.1.0** (no schema change, `app:drive:schema:apply` is a no-op; an image and a pod step for multi-tenant mode):
 Office renditions and text merges work again in multi-tenant mode, each job in a bubblewrap sandbox of its own
 (Converter isolation › Sandbox). What an operator of a 3.0.x multi-tenant deployment changes:
@@ -590,8 +633,9 @@ tenants' jobs, the sandbox does not. Per job:
   no capability, no new user namespace inside. The net namespace has no address and no route: no socket to clamd,
   a tenant database, the control store, the store or anything else. Core (mgamadeus/ddd 4.3.2) creates it with
   `unshare --user --map-user --map-group --net` before bubblewrap (util-linux 2.36.1 or later; the image build
-  checks it), loopback stays down; only where `unshare` cannot does bubblewrap create it (`--unshare-net`, loopback
-  up). The mount check reads the arguments of the mode Core chose for the job
+  checks it): loopback down on runc, up under gVisor (the new namespace's own loopback, which gVisor brings up by
+  itself); either way no route and nothing of the host reachable. Only where `unshare` cannot, and never under gVisor,
+  does bubblewrap create it (`--unshare-net`, loopback up, 127.0.0.1 only). The mount check reads the arguments of the mode Core chose for the job
   (`DriveConverterIsolationService::buildSandboxBubblewrapArguments()`, both modes in the availability check:
   `DriveConverterIsolationService::SANDBOX_NETWORK_NAMESPACE_MODES`). The ipc namespace dies with the job: no SysV
   object or POSIX queue reaches the next job. Every process of the job ends with its PID namespace (one that left its
@@ -1419,7 +1463,7 @@ prefix plus the drive's key.
   bucket fingerprint (until then `SECRET_BINDING_MISMATCH`), and the drive then finds none of its objects below the
   new prefix: every read of an existing file fails. Copy the objects to the new prefix first (the same relative keys),
   or treat it as a new tenant. A tenant without a prefix stays as it is; adding one later is such a
-  change.
+  change (the steps: Rollout / Upgrade › 3.2.0 › Adding a prefix to an existing tenant).
 
 ### Onboarding a tenant
 

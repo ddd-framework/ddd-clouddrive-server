@@ -8,7 +8,7 @@
   tenant below it in its bucket (blobs, renditions, upload attempts, multipart uploads), and every listing, sweep,
   store probe and deletion stays below it, so a bucket may hold the owner's other data beside the drive
   (`DriveTenantStoragePrefix`). Strict form (segments of letters, digits, `.`, `_`, `-`, no leading slash, no empty,
-  `.` or `..` segment, at most `DriveTenantStoragePrefix::MAX_SEGMENTS` segments and
+  `.` or `..` segment, nothing else inside a segment (a line feed included), at most `DriveTenantStoragePrefix::MAX_SEGMENTS` segments and
   `DriveTenantStoragePrefix::MAX_BYTES` bytes, the trailing slash added); anything else skips the entry with the new
   reason `DriveTenantRegistryLoader::REASON_INVALID_STORAGE_PREFIX`. The prefix is part of the bucket fingerprint
   (`DriveTenantFingerprints::buildBucketFingerprint()`, `app:drive:tenants:fingerprint`); a tenant without one keeps
@@ -24,7 +24,8 @@
   job's namespaces before the program applies.
 
 - Requires `mgamadeus/ddd` ^4.3.2: the sandbox's network namespace is created by `unshare --user --net` before
-  bubblewrap (loopback down, no address, no route; bubblewrap's `--unshare-net` only where `unshare` cannot), which
+  bubblewrap (no route and nothing of the host reachable; loopback down on runc, up under gVisor, which brings up the
+  new namespace's own loopback; bubblewrap's `--unshare-net` only where `unshare` cannot, never under gVisor), which
   also runs under gVisor. The mount check reads the arguments of the mode Core chose for each job
   (`DriveConverterIsolationService::buildSandboxBubblewrapArguments()`); the image build requires util-linux 2.36.1
   (`unshare --map-user`).
@@ -33,6 +34,9 @@
 
 - Nothing to change for tenants without a prefix. Changing a tenant's prefix later is changing its store: it needs
   the new bucket fingerprint, and nothing is moved (docs/operations.md › Tenants › Secrets layout › Key prefix).
+  Adding a prefix to an existing tenant whose bucket also holds other data of the owner: the operator's steps
+  (disable, copy the drive's objects below the prefix, `storage/prefix`, new fingerprint, store probe, enable, then
+  delete the old copies) in docs/operations.md › Rollout / Upgrade › 3.2.0.
 - An installation that points `officeRenditions.sandboxSeccompProgramPath` to a program of its own rebuilds it from
   `docker/sandbox-seccomp` (or adds the user-namespace rules): the probe refuses a program that allows them, and
   renditions and merges stay off (L1 names the reason). The image's program needs nothing.

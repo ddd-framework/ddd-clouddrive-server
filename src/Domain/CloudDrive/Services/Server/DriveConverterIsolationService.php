@@ -42,8 +42,8 @@ use Symfony\Component\Process\ExecutableFinder;
  *
  * - SANDBOX (isolation `sandbox`, forced in multi-tenant mode): a bubblewrap sandbox of its own per job (Core's
  *   {@see IsolatedProcess::createSandboxed()}): fresh user, pid, ipc, mount, uts, net and cgroup namespaces (a network
- *   namespace without an address or a route, loopback down where Core creates it with `unshare --net`, so no socket to
- *   clamd, a database or the store), no capability, the image's system directories and
+ *   namespace without a route, created by Core with `unshare --net`: loopback down on runc, up under gVisor (its own);
+ *   either way no socket to clamd, a database or the store), no capability, the image's system directories and
  *   the job's working directory read-only, nothing else of the host; every write lands in the sandbox's tmpfs of
  *   `sandboxScratchBytes` (a tenant's `limits.renditionScratchBytes`); file size, descriptors and processes are capped
  *   by `prlimit` inside it, time and address space outside it. The result leaves on standard output only, into a file

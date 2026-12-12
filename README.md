@@ -18,14 +18,15 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
   limits, 411 / 413 / 415 / 429, a minimum body rate); file, descriptor and process limits on the converter, text merges
   through it: [docs/operations.md](docs/operations.md) › Job queue, Web gateway, Timeouts, Converter isolation.
 - **Multi-tenant mode (3.0.0):** one deployment serves several host deployments, each with its own database, bucket
-  and keys, chosen by a tenant file (`CLOUDDRIVE_SERVER_TENANTS_FILE`). A credential resolves to exactly one tenant;
+  and keys (from 3.2.0 optionally below a key prefix of its own in a bucket that holds other data of the same owner,
+  never a second tenant), chosen by a tenant file (`CLOUDDRIVE_SERVER_TENANTS_FILE`). A credential resolves to exactly one tenant;
   every database access, object key, cache and lock key, scratch path and token is bound to it, and a process without
   an active tenant fails closed. Shared consumers with per-tenant shares, a breaker and prober per tenant, one shared
   clamd with outcome-only verdicts. Without the file the service runs single-tenant as before:
   [docs/operations.md](docs/operations.md) › Tenants, [docs/api.md](docs/api.md) › 1.8.
 - **Converter sandbox (3.1.0):** Office renditions (LibreOffice) and text merges (`git merge-file`) run each in a
-  bubblewrap sandbox of their own (no network, read-only root, a tmpfs per job, a seccomp program refusing SysV IPC
-  and memfd), forced in multi-tenant mode; where the pod's runtime cannot run it, nothing converts (fail closed). The
+  bubblewrap sandbox of their own (no network, read-only root, a tmpfs per job, a seccomp program refusing SysV IPC,
+  memfd and, from 3.2.0, new user namespaces), forced in multi-tenant mode; where the pod's runtime cannot run it, nothing converts (fail closed). The
   web and render pods need gVisor or the shipped seccomp profile with an unmasked `/proc`:
   [docs/operations.md](docs/operations.md) › Converter isolation › Sandbox; a Kubernetes reference:
   [docs/examples/kubernetes-multi-tenant.yaml](docs/examples/kubernetes-multi-tenant.yaml).
@@ -42,9 +43,11 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
   from config only, the read-only converter sandbox), `mgamadeus/ddd-clouddrive` 1.0 or 2.0 (its entity classes)
 - PostgreSQL 15 or later, built with ICU (the service's own database; the database owner role is enough, no
   superuser; the primary, not a standby); a transaction pooler such as PgBouncer is supported
-- an S3-compatible bucket for the service alone (`app:drive:store-probe` checks it)
+- an S3-compatible bucket for the service alone, or a key prefix of its own in a bucket of the same owner (the named
+  store's `prefix` single-tenant, a tenant's `storage/prefix` multi-tenant; `app:drive:store-probe` checks it)
 - clamd beside the service (not in the image)
-- for Office renditions: LibreOffice (in the image)
+- for Office renditions: LibreOffice; for the converter sandbox bubblewrap and util-linux 2.36.1 or later (all in the
+  image)
 
 ## Running the image
 
@@ -91,7 +94,9 @@ not fenced). 2.1.0 changes no table. 3.0.0 adds the partial index `drive_messeng
 consumers **before** web and the maintenance loop (a 2.1.0 consumer refuses the new job `DriveIngestBlobMessage`; a
 kernel of your own routes it to `drive_ingest`); multi-tenant mode runs `app:drive:control-store:apply` first, then
 the apply with `--all-tenants`. 3.1.0 changes no table: renditions and merges in multi-tenant mode need the sandbox runtime on the web and
-`drive_render` pods, and new tenant entries start disabled. [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue, › Tenants.
+`drive_render` pods, and new tenant entries start disabled. 3.2.0 changes no table: a program of your own at
+`officeRenditions.sandboxSeccompProgramPath` is rebuilt (it must refuse new user namespaces), and a tenant prefix added
+to an existing bucket needs its objects copied first (operations › Rollout / Upgrade › 3.2.0). [docs/operations.md](docs/operations.md) › Rollout / Upgrade, › Job queue, › Tenants.
 
 The variables of `drive.env` (database, bucket, API keys, context public keys, token signing keys, clamd, trusted
 proxies) and their formats are in [docs/operations.md](docs/operations.md) › Environment of the service and › Keys and

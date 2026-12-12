@@ -127,7 +127,7 @@ class DriveConverterSandboxTest extends TestCase
         $this->assertFalse($probeResult['secretReadable'], 'no tenant secret');
         $this->assertFalse($probeResult['hostConnected'], 'no socket to anything of the host (clamd, a database, the store)');
         $this->assertFalse($probeResult['externalConnected']);
-        $this->assertSame(0, $probeResult['routeCount'], 'loopback only, no route');
+        $this->assertSame(0, $probeResult['routeCount'], 'no route (loopback down on runc, up under gVisor: its own)');
         $this->assertFalse($probeResult['jobWritable'], 'the job directory is read-only for the converter');
         $this->assertFileDoesNotExist($jobWorkingDirectory . '/written-by-the-converter');
         $this->assertSame([], $probeResult['writableMounts'], 'no writable mount beside /tmp: the root and /dev are read-only, /dev/shm has no tmpfs of its own');
