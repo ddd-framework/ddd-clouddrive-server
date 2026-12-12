@@ -1660,7 +1660,9 @@ One clamd serves every tenant. Before the first tenant goes live, and after ever
       NetworkPolicy: no web pod, no render pod, no other namespace. In multi-tenant mode every scan runs in an ingest
       consumer. A rescan from the web is queued (docs/api.md D3), and a scan attempted in a web process is refused and
       recorded as FAILED.
-- [ ] clamd has no egress except its signature mirror.
+- [ ] clamd has no egress except its signature mirror. The signature CDN has no fixed addresses: run an in-namespace
+      mirror (freshclam with `ScriptedUpdates no` + a read-only HTTP server; clamd `PrivateMirror`) as the only pod with
+      internet egress, or an egress proxy limited to the mirror hostnames (`docs/examples/kubernetes-multi-tenant.yaml`).
 - [ ] Σ live ingest consumers (`drive_ingest` + `drive_ingest_bulk`) ≤ clamd `MaxThreads` − 1, so a scan never waits
       for a thread.
 - [ ] `StreamMaxLength` and the scan limits are the same for every tenant. A tenant's `maxFileBytes` above the
