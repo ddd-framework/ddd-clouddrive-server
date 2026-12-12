@@ -92,7 +92,7 @@ docs/api.md › 1.8.
 
 Single-tenant deployments: none beyond the routing line for a kernel of your own (BREAKING above). The schema apply
 and control store apply of every release stay as they are; this release's `app:drive:schema:apply` adds the partial
-index `drive_messenger_delivered` on the job table, built CONCURRENTLY (sends and fetches go on; an older open
+index `drive_messenger_delivered` on the job table, built CONCURRENTLY on a connection of its own to the direct host (sends and fetches go on; an older open
 transaction makes it wait at most 10 s, then the apply warns and the next apply builds it; the hint query works
 without it, slower).
 

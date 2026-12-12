@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
 use LogicException;
+use DDD\Domain\Base\Repo\DB\Dialect\Postgres\PdoPgSqlDriver;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Infrastructure\Libs\Config;
 use DateTimeImmutable;
 use Doctrine\DBAL\Connection as DBALConnection;
+use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Types\Types;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 use Symfony\Component\Messenger\Bridge\Doctrine\Transport\Connection;
@@ -29,6 +32,12 @@ class DriveDoctrineConnection extends Connection
 
     /** The longest wait of the delivered index's concurrent build for older transactions ({@see ensureDeliveredIndex()}) */
     public const int DELIVERED_INDEX_LOCK_TIMEOUT_SECONDS = 10;
+
+    /** PostgreSQL's `lock_not_available`: a `lock_timeout` ran out */
+    public const string SQLSTATE_LOCK_NOT_AVAILABLE = '55P03';
+
+    /** The connect timeout of {@see openDirectConnectionOfActiveScope()} */
+    public const int DIRECT_CONNECT_TIMEOUT_SECONDS = 5;
 
     public const string DELIVERY_COUNT_HEADER = 'X-Drive-Delivery-Count';
 
@@ -103,43 +112,84 @@ class DriveDoctrineConnection extends Connection
     }
 
     /**
-     * Creates the index of {@see buildDeliveredIndexStatement()} outside any transaction (CONCURRENTLY cannot run in
-     * one); an invalid index a failed earlier build left (IF NOT EXISTS would keep it) is dropped first. A concurrent
-     * build waits for every older open transaction of the database: it waits at most `$lockTimeoutSeconds` and answers
-     * false (the queries work without it). Its unfinished index is dropped when that can be done without waiting as
-     * well; else it stays invalid (not used, kept up to date by writes) until the next apply rebuilds it. True: the index
-     * is there and valid.
-     *
-     * @throws LogicException inside a transaction
+     * Creates the index of {@see buildDeliveredIndexStatement()} on a connection of its own to the active scope's direct
+     * host ({@see openDirectConnectionOfActiveScope()}: past the pooler, so its session setting stays in its session),
+     * closed afterwards; never on the pooled connection. CONCURRENTLY: sends and fetches go on while it is built. An
+     * invalid index a failed earlier build left (IF NOT EXISTS would keep it) is dropped first. The build waits for
+     * every older open transaction of the database: at most `$lockTimeoutSeconds` (`lock_timeout` of that session).
+     * Null: the index is there and valid. Else why it is not (the queries work without it): the wait, or the
+     * database's own error. Its unfinished index is dropped when that can be done without waiting as well; else it
+     * stays invalid (not used, kept up to date by writes) until the next apply rebuilds it.
      */
-    public static function ensureDeliveredIndex(DBALConnection $connection, string $tableName, int $lockTimeoutSeconds = self::DELIVERED_INDEX_LOCK_TIMEOUT_SECONDS): bool
+    public static function ensureDeliveredIndex(string $tableName, int $lockTimeoutSeconds = self::DELIVERED_INDEX_LOCK_TIMEOUT_SECONDS): ?string
     {
-        if ($connection->isTransactionActive()) {
-            throw new LogicException('The delivered index is built CONCURRENTLY: never inside a transaction.');
-        }
-        // 1 valid, 0 invalid, no row: none
-        $validity = $connection->fetchOne('SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [self::DELIVERED_INDEX_NAME]);
-        if ($validity !== false && (int)$validity === 1) {
-            return true;
-        }
-        $previousLockTimeout = (string)$connection->fetchOne('SHOW lock_timeout');
-        $connection->executeStatement('SELECT pg_catalog.set_config(\'lock_timeout\', ?, false)', [max(1, $lockTimeoutSeconds) . 's']);
+        $directConnection = static::openDirectConnectionOfActiveScope();
         try {
-            if ($validity !== false) {
-                $connection->executeStatement('DROP INDEX CONCURRENTLY IF EXISTS ' . self::DELIVERED_INDEX_NAME);
+            // 1 valid, 0 invalid, no row: none
+            $validity = $directConnection->fetchOne('SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [self::DELIVERED_INDEX_NAME]);
+            if ($validity !== false && (int)$validity === 1) {
+                return null;
             }
-            $connection->executeStatement(static::buildDeliveredIndexStatement($tableName));
-            return true;
-        } catch (\Doctrine\DBAL\Exception $exception) {
-            // an older transaction kept the build waiting: the unfinished index goes again if it can at once
+            $directConnection->executeStatement(sprintf("SET lock_timeout = '%ds'", max(1, $lockTimeoutSeconds)));
             try {
-                $connection->executeStatement('DROP INDEX CONCURRENTLY IF EXISTS ' . self::DELIVERED_INDEX_NAME);
-            } catch (\Doctrine\DBAL\Exception) {
+                if ($validity !== false) {
+                    $directConnection->executeStatement('DROP INDEX CONCURRENTLY IF EXISTS ' . self::DELIVERED_INDEX_NAME);
+                }
+                $directConnection->executeStatement(static::buildDeliveredIndexStatement($tableName));
+                return null;
+            } catch (\Doctrine\DBAL\Exception $exception) {
+                // the unfinished index goes again if it can at once
+                try {
+                    $directConnection->executeStatement('DROP INDEX CONCURRENTLY IF EXISTS ' . self::DELIVERED_INDEX_NAME);
+                } catch (\Doctrine\DBAL\Exception) {
+                }
+                $sqlState = $exception instanceof \Doctrine\DBAL\Exception\DriverException ? (string)$exception->getSQLState() : '';
+                return $sqlState === self::SQLSTATE_LOCK_NOT_AVAILABLE
+                    ? sprintf('an open transaction kept its concurrent build waiting past %d s', max(1, $lockTimeoutSeconds))
+                    : $exception::class . ': ' . $exception->getMessage();
             }
-            return false;
         } finally {
-            $connection->executeStatement('SELECT pg_catalog.set_config(\'lock_timeout\', ?, false)', [$previousLockTimeout]);
+            $directConnection->close();
         }
+    }
+
+    /**
+     * A new connection to the active database scope's direct (non-pooled) host, as Core's named locks open theirs:
+     * the scope provider's `directHost` / `directPort` (a tenant's `db/directHost`), else
+     * `PLATFORM_DB_<SCOPE>_DIRECT_HOST` / `_DIRECT_PORT`; never the pooled port. The caller closes it.
+     *
+     * @throws LogicException when the scope has no direct host
+     */
+    public static function openDirectConnectionOfActiveScope(): DBALConnection
+    {
+        $scope = EntityManagerFactory::getActiveScope() ?? EntityManagerFactory::SCOPE_DEFAULT;
+        $generation = EntityManagerFactory::getActiveScopeGeneration();
+        $host = EntityManagerFactory::getDirectHostOfScope($scope, $generation);
+        if ($host === null || $host === '') {
+            throw new LogicException(EntityManagerFactory::getEnvName($scope, 'DIRECT_HOST') . ' is required: the delivered index is built past the pooler.');
+        }
+        $databaseScopeConnectionValues = EntityManagerFactory::getScopeConnectionValues($scope, $generation);
+        if ($databaseScopeConnectionValues !== null) {
+            $connectionParams = [
+                'driver' => 'pdo_pgsql',
+                'host' => $host,
+                'port' => $databaseScopeConnectionValues->directPort ?? 5432,
+                'user' => $databaseScopeConnectionValues->user,
+                'password' => $databaseScopeConnectionValues->password,
+                'dbname' => $databaseScopeConnectionValues->database,
+            ];
+        } else {
+            $connectionParams = [
+                'driver' => 'pdo_pgsql',
+                'host' => $host,
+                'port' => (int)(Config::getEnv(EntityManagerFactory::getEnvName($scope, 'DIRECT_PORT')) ?: 5432),
+                'user' => (string)Config::getEnv(EntityManagerFactory::getEnvName($scope, 'USER')),
+                'password' => (string)Config::getEnv(EntityManagerFactory::getEnvName($scope, 'PASSWORD')),
+                'dbname' => (string)Config::getEnv(EntityManagerFactory::getEnvName($scope, 'DATABASE')),
+            ];
+        }
+        $connectionParams[PdoPgSqlDriver::PARAM_CONNECT_TIMEOUT_SECONDS] = self::DIRECT_CONNECT_TIMEOUT_SECONDS;
+        return DriverManager::getConnection(EntityManagerFactory::getDialect()->connectionParams($connectionParams));
     }
 
     public function get(int $maxRowBytes = DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES): ?array

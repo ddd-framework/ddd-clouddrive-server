@@ -1319,39 +1319,37 @@ class QueueControlTest extends ServerApiTestCase
     {
         // review finding: the index was built blocking inside the apply; a failed CONCURRENTLY build leaves an invalid one
         $connection = $this->getDatabaseConnection();
+        $lockTimeoutBefore = (string)$connection->fetchOne('SHOW lock_timeout');
         $this->assertStringContainsString('CREATE INDEX CONCURRENTLY', DriveDoctrineConnection::buildDeliveredIndexStatement(DriveDoctrineTransportFactory::TABLE_NAME));
-        DriveDoctrineConnection::ensureDeliveredIndex($connection, DriveDoctrineTransportFactory::TABLE_NAME);
+        DriveDoctrineConnection::ensureDeliveredIndex(DriveDoctrineTransportFactory::TABLE_NAME);
         $connection->executeStatement('UPDATE pg_catalog.pg_index SET indisvalid = false WHERE indexrelid = pg_catalog.to_regclass(?)', [DriveDoctrineConnection::DELIVERED_INDEX_NAME]);
-        DriveDoctrineConnection::ensureDeliveredIndex($connection, DriveDoctrineTransportFactory::TABLE_NAME);
+        DriveDoctrineConnection::ensureDeliveredIndex(DriveDoctrineTransportFactory::TABLE_NAME);
         $this->assertTrue((bool)$connection->fetchOne('SELECT indisvalid FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [DriveDoctrineConnection::DELIVERED_INDEX_NAME]), 'rebuilt valid');
         // an older open transaction keeps a concurrent build waiting: bounded, nothing invalid stays behind
         $connection->executeStatement('DROP INDEX IF EXISTS ' . DriveDoctrineConnection::DELIVERED_INDEX_NAME);
+        // another failure is named as itself, not as the wait
+        $this->assertStringContainsString('no_such_table', (string)DriveDoctrineConnection::ensureDeliveredIndex('no_such_table'));
         $otherConnection = \Doctrine\DBAL\DriverManager::getConnection($connection->getParams());
         $otherConnection->beginTransaction();
         $otherConnection->fetchOne('SELECT count(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME);
         $startedAt = microtime(true);
         try {
-            $this->assertFalse(DriveDoctrineConnection::ensureDeliveredIndex($connection, DriveDoctrineTransportFactory::TABLE_NAME, 1), 'not built while the transaction is open');
+            $this->assertSame('an open transaction kept its concurrent build waiting past 1 s', DriveDoctrineConnection::ensureDeliveredIndex(DriveDoctrineTransportFactory::TABLE_NAME, 1), 'not built while the transaction is open, said so');
         } finally {
             $otherConnection->rollBack();
             $otherConnection->close();
         }
         $this->assertLessThan(10, microtime(true) - $startedAt, 'the wait is bounded');
-        $this->assertTrue(DriveDoctrineConnection::ensureDeliveredIndex($connection, DriveDoctrineTransportFactory::TABLE_NAME), 'built once the transaction ended (an unfinished one replaced)');
+        $this->assertNull(DriveDoctrineConnection::ensureDeliveredIndex(DriveDoctrineTransportFactory::TABLE_NAME), 'built once the transaction ended (an unfinished one replaced)');
         $this->assertSame(1, (int)$connection->fetchOne('SELECT CASE WHEN indisvalid THEN 1 ELSE 0 END FROM pg_catalog.pg_index WHERE indexrelid = pg_catalog.to_regclass(?)', [DriveDoctrineConnection::DELIVERED_INDEX_NAME]));
-        $connection->beginTransaction();
-        try {
-            $this->expectException(\LogicException::class);
-            DriveDoctrineConnection::ensureDeliveredIndex($connection, DriveDoctrineTransportFactory::TABLE_NAME);
-        } finally {
-            $connection->rollBack();
-        }
+        // the pooled connection's session is never touched (review finding: set_config on a pooled connection)
+        $this->assertSame($lockTimeoutBefore, (string)$connection->fetchOne('SHOW lock_timeout'));
     }
 
     public function testTheNextDueTimeIsReadFromOneIndexedRowAndNeverLate(): void
     {
         $connection = $this->getDatabaseConnection();
-        DriveDoctrineConnection::ensureDeliveredIndex($connection, DriveDoctrineTransportFactory::TABLE_NAME);
+        DriveDoctrineConnection::ensureDeliveredIndex(DriveDoctrineTransportFactory::TABLE_NAME);
         $this->assertNull(DriveDoctrineConnection::findNextDueAtOfQueue($connection, DriveDoctrineTransportFactory::TABLE_NAME, self::QUEUE_NAME, 3600));
         $insert = "INSERT INTO messenger_messages (body, headers, queue_name, created_at, available_at, delivered_at) VALUES ('x', '{}', ?, now(), ?, ?)";
         $connection->executeStatement($insert, [self::QUEUE_NAME, '2030-01-01 00:00:00', null]);

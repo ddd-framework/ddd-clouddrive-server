@@ -256,8 +256,9 @@ class DriveSchemaApply extends Command
             } else {
                 $messengerConnection->setup();
                 // the next-due query of the hints reads one delivered row (3.0); built CONCURRENTLY, outside a transaction
-                if (!DriveDoctrineConnection::ensureDeliveredIndex(EntityManagerFactory::getInstance()->getConnection(), DriveDoctrineTransportFactory::TABLE_NAME)) {
-                    $symfonyStyle->warning('The index ' . DriveDoctrineConnection::DELIVERED_INDEX_NAME . ' was not built: an open transaction kept its concurrent build waiting. The queue works without it (slower next-due queries); run the apply again.');
+                $deliveredIndexFailure = DriveDoctrineConnection::ensureDeliveredIndex(DriveDoctrineTransportFactory::TABLE_NAME);
+                if ($deliveredIndexFailure !== null) {
+                    $symfonyStyle->warning('The index ' . DriveDoctrineConnection::DELIVERED_INDEX_NAME . ' was not built (' . $deliveredIndexFailure . '). The queue works without it (slower next-due queries); run the apply again.');
                 }
                 $symfonyStyle->text('Messenger table ' . DriveDoctrineTransportFactory::TABLE_NAME . ' ready.');
             }
