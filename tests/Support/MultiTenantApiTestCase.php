@@ -193,6 +193,17 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
      */
     public function runConsumer(string $queueName, int $limit, int $timeLimitSeconds = 20): Process
     {
+        return $this->runConsole(['messenger:consume', $queueName, '--limit=' . $limit, '--time-limit=' . $timeLimitSeconds, '--no-ansi', '-vv'], $timeLimitSeconds + 60);
+    }
+
+    /**
+     * A console command as its own process in multi-tenant mode (the tenant file, the control store and the stage of
+     * this suite, no platform database). Answers the process (ended).
+     *
+     * @param string[] $arguments
+     */
+    public function runConsole(array $arguments, int $timeoutSeconds = 120): Process
+    {
         $environment = ['APP_STAGE' => self::STAGE];
         foreach ($_ENV as $variableName => $value) {
             if (is_string($value)) {
@@ -202,15 +213,9 @@ abstract class MultiTenantApiTestCase extends ServerApiTestCase
         foreach (DriveTenantContextService::REFUSED_ENVIRONMENT_VARIABLES as $refusedVariableName) {
             $environment[$refusedVariableName] = false;
         }
-        $consumer = new Process(
-            [PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', 'messenger:consume', $queueName, '--limit=' . $limit, '--time-limit=' . $timeLimitSeconds, '--no-ansi', '-vv'],
-            null,
-            $environment,
-            null,
-            $timeLimitSeconds + 60
-        );
-        $consumer->run();
-        return $consumer;
+        $process = new Process([PHP_BINARY, '-d', 'memory_limit=1G', dirname(__DIR__, 2) . '/app/bin/console', ...$arguments], null, $environment, null, $timeoutSeconds);
+        $process->run();
+        return $process;
     }
 
     /** Runs a closure inside a tenant (its database, store and keys) and leaves it */

@@ -151,17 +151,22 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
         DriveTenantContextService::instance()->abandonTenant();
     }
 
-    /** The options on the command's definition, the input bound again (the application ignored them on its first bind) */
+    /**
+     * The options on the command's definition, the input bound again (the application ignored them on its first bind).
+     * Also on its native definition: `Command::run()` merges the application's definition into a new one built from
+     * the native one and binds the input again, which would drop options added to the merged one only.
+     */
     protected function addTenantOptions(Command $command, InputInterface $input): void
     {
-        $inputDefinition = $command->getDefinition();
-        if (!$inputDefinition->hasOption(self::OPTION_TENANT)) {
-            $inputDefinition->addOption(new InputOption(self::OPTION_TENANT, null, InputOption::VALUE_REQUIRED, 'Multi-tenant mode: the tenant to run for'));
+        foreach ([$command->getNativeDefinition(), $command->getDefinition()] as $inputDefinition) {
+            if (!$inputDefinition->hasOption(self::OPTION_TENANT)) {
+                $inputDefinition->addOption(new InputOption(self::OPTION_TENANT, null, InputOption::VALUE_REQUIRED, 'Multi-tenant mode: the tenant to run for'));
+            }
+            if (!$inputDefinition->hasOption(self::OPTION_ALL_TENANTS)) {
+                $inputDefinition->addOption(new InputOption(self::OPTION_ALL_TENANTS, null, InputOption::VALUE_NONE, 'Multi-tenant mode: once per served tenant, each in its own process'));
+            }
         }
-        if (!$inputDefinition->hasOption(self::OPTION_ALL_TENANTS)) {
-            $inputDefinition->addOption(new InputOption(self::OPTION_ALL_TENANTS, null, InputOption::VALUE_NONE, 'Multi-tenant mode: once per served tenant, each in its own process'));
-        }
-        $input->bind($inputDefinition);
+        $input->bind($command->getDefinition());
     }
 
     /**

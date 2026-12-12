@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\Messenger;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader;
 use Doctrine\DBAL\DriverManager;
@@ -92,9 +93,10 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
             'queue_name' => $queueName,
             'redeliver_timeout' => (int)($options['redeliver_timeout'] ?? $query['redeliver_timeout'] ?? 3600),
             'auto_setup' => false,
-        ], DriveTenantRegistryLoader::isMultiTenantMode()
+        ], DriveTenantRegistryLoader::isMultiTenantMode() && DriveTenantContextService::instance()->getActiveTenant() === null
             // multi-tenant: no connection before a tenant is entered (the transport binds the tenant's at every use);
-            // a placeholder that cannot connect anywhere, so a use without a tenant fails
+            // a placeholder that cannot connect anywhere, so a use without a tenant fails. A command run for one tenant
+            // (`--tenant`: schema:apply, retry-failed, discard-failed) gets that tenant's connection.
             ? DriverManager::getConnection(['driver' => 'pdo_pgsql', 'host' => self::UNBOUND_HOST])
             : EntityManagerFactory::getInstance()->getConnection());
     }

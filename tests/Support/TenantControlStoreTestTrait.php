@@ -121,7 +121,7 @@ trait TenantControlStoreTestTrait
     {
         $roleName = static::getTenantRoleName($tenantId);
         $databaseName = static::getTenantDatabaseName($tenantId);
-        if (!in_array($tenantId, static::$preparedTenantDatabaseIds, true)) {
+        if (!in_array($tenantId, static::$preparedTenantDatabaseIds, true) || !static::hasJobTable($databaseName)) {
             $superuserConnection = static::openSuperuserConnection('ddd_clouddrive_server_test');
             static::ensureRole($superuserConnection, $roleName, "LOGIN PASSWORD 'drive-mt-{$tenantId}-test' NOSUPERUSER NOCREATEROLE NOCREATEDB");
             if ($superuserConnection->fetchOne('SELECT 1 FROM pg_catalog.pg_database WHERE datname = ?', [$databaseName]) === false) {
@@ -171,7 +171,23 @@ trait TenantControlStoreTestTrait
         foreach ($connection->fetchFirstColumn("SELECT quote_ident(sequencename) FROM pg_catalog.pg_sequences WHERE schemaname = 'public'") as $sequenceName) {
             $connection->executeStatement("ALTER SEQUENCE {$sequenceName} OWNER TO {$roleName}");
         }
+        // the framework's functions (ddd_now, …): the tenant role's, as when its own schema:apply created them
+        $functionSignatures = $connection->fetchFirstColumn(
+            "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = 'public' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')"
+        );
+        foreach ($functionSignatures as $functionSignature) {
+            $connection->executeStatement("ALTER FUNCTION {$functionSignature} OWNER TO {$roleName}");
+        }
         $connection->close();
+    }
+
+    protected static function hasJobTable(string $databaseName): bool
+    {
+        $connection = static::openSuperuserConnection($databaseName);
+        $hasJobTable = $connection->fetchOne('SELECT pg_catalog.to_regclass(?) IS NOT NULL', [DriveDoctrineTransportFactory::TABLE_NAME]);
+        $connection->close();
+        return (bool)$hasJobTable;
     }
 
     protected static function openSuperuserConnection(string $databaseName): Connection
