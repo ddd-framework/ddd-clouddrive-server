@@ -1,0 +1,633 @@
+{
+    "generatedBy": "ddd-server-messages build — keys generated from src/, hints written by hand and kept",
+    "format": 1,
+    "package": "mgamadeus/ddd-clouddrive-server",
+    "scanDirectories": [],
+    "excludedFiles": [],
+    "keys": [
+        {
+            "key": "A drive space needs the audience INTERNAL or SHARED.",
+            "text": "A drive space needs the audience INTERNAL or SHARED.",
+            "hint": "Create the space again with the audience INTERNAL or SHARED; other audiences are not allowed for new spaces.",
+            "origins": [
+                "DriveSpacesService::createSpace"
+            ]
+        },
+        {
+            "key": "A folder has no bytes.",
+            "text": "A folder has no bytes.",
+            "hint": "Ask for the bytes of a file, not of a folder; open the folder to list its files instead.",
+            "origins": [
+                "DriveVersionsController::getDriveNodeBytes"
+            ]
+        },
+        {
+            "key": "A quota or a largest file is 0 (the default of the space's kind) or more.",
+            "text": "A quota or a largest file is 0 (the default of the space's kind) or more.",
+            "hint": "Send a quota and a largest file size of 0 or more bytes; 0 keeps the default of the space's kind.",
+            "origins": [
+                "DriveSpacesService::updateSpaceLimits",
+                "DriveSpacesService::updateSpaceSettings"
+            ]
+        },
+        {
+            "key": "A scope key is a string.",
+            "text": "A scope key is a string.",
+            "hint": "Send every scope key as a text value; numbers, lists or objects are not accepted as scope keys.",
+            "origins": [
+                "DriveSpaceScopeKeysService::normalizeScopeKeys"
+            ]
+        },
+        {
+            "key": "A search needs words or a filter.",
+            "text": "A search needs words or a filter.",
+            "hint": "Type at least one word to search for, or choose a filter such as a type, a size or a date.",
+            "origins": [
+                "DriveSearchService::searchReadableSpaces"
+            ]
+        },
+        {
+            "key": "A search over several spaces takes no folder.",
+            "text": "A search over several spaces takes no folder.",
+            "hint": "Leave out the folder when searching several spaces, or search one space to look inside a folder.",
+            "origins": [
+                "DriveNodesService::findNodesOfSpacesByListQuery"
+            ]
+        },
+        {
+            "key": "A size is zero or more bytes.",
+            "text": "A size is zero or more bytes.",
+            "hint": "Send a size filter of zero bytes or more; a negative size cannot match any file.",
+            "origins": [
+                "DriveNodesService::applySearchFilters"
+            ]
+        },
+        {
+            "key": "A space of the transfer no longer exists.",
+            "text": "A space of the transfer no longer exists.",
+            "hint": "A space was deleted while the transfer was prepared; reload the spaces and start the transfer again.",
+            "origins": [
+                "DriveSpaceTransfersService::prepareTransfer"
+            ]
+        },
+        {
+            "key": "A spaceKey is 1-191 characters.",
+            "text": "A spaceKey is 1-191 characters.",
+            "hint": "Choose a spaceKey of 1 to 191 characters; shorten a longer key or fill in an empty one.",
+            "origins": [
+                "DriveSpacesService::ensureSpaceByKey"
+            ]
+        },
+        {
+            "key": "A transfer moves nodes of exactly one space.",
+            "text": "A transfer moves nodes of exactly one space.",
+            "hint": "Pick files and folders from one space only, and start a separate transfer for each other space.",
+            "origins": [
+                "DriveSpaceTransfersService::requireTransferSpaces"
+            ]
+        },
+        {
+            "key": "Archive not found or expired: prepare it again.",
+            "text": "Archive not found or expired: prepare it again.",
+            "hint": "The archive is no longer kept; prepare the archive again and download it soon after it is ready.",
+            "origins": [
+                "DriveArchivesService::buildArchiveResponse",
+                "DriveArchivesService::requireArchiveOfCaller"
+            ]
+        },
+        {
+            "key": "At most 100 references.",
+            "text": "At most 100 references.",
+            "hint": "Ask for at most 100 file references per call; split a longer list into several calls.",
+            "origins": [
+                "DriveNodesController::findDriveFileCards"
+            ]
+        },
+        {
+            "key": "Content for people is granted for DOWNLOAD, INLINE, THUMBNAIL or RENDITION.",
+            "text": "Content for people is granted for DOWNLOAD, INLINE, THUMBNAIL or RENDITION.",
+            "hint": "Ask for DOWNLOAD, INLINE, THUMBNAIL or RENDITION when granting content to people; other kinds are not allowed.",
+            "origins": [
+                "DriveContentGrantsService::resolveReadableVersion"
+            ]
+        },
+        {
+            "key": "Every change names its path.",
+            "text": "Every change names its path.",
+            "hint": "Give every staged change the path of its file in the working copy, then send the changes again.",
+            "origins": [
+                "DriveWorkingCopiesController::stageDriveWorkingCopyChanges"
+            ]
+        },
+        {
+            "key": "Folder not found.",
+            "text": "Folder not found.",
+            "hint": "The folder was deleted or you cannot see it; reload the list and choose an existing folder.",
+            "origins": [
+                "DriveNodesService::buildListQueryBuilder",
+                "DriveNodesService::findFolderSubtreeIds",
+                "DriveNodesService::findNodesByListQuery",
+                "DriveNodesService::findUploaders"
+            ]
+        },
+        {
+            "key": "Name driveSpaceIds, spaceKeys, scopeKeys or spaceKind.",
+            "text": "Name driveSpaceIds, spaceKeys, scopeKeys or spaceKind.",
+            "hint": "Name at least one of driveSpaceIds, spaceKeys, scopeKeys or spaceKind to say which spaces you mean.",
+            "origins": [
+                "DriveSpacesController::findSpacesOfQuery"
+            ]
+        },
+        {
+            "key": "No nodes given.",
+            "text": "No nodes given.",
+            "hint": "Select at least one file or folder before starting the action, then try again.",
+            "origins": [
+                "DriveNodeCopiesService::normalizeCopyNodeIds",
+                "DriveNodesService::normalizeBulkNodeIds"
+            ]
+        },
+        {
+            "key": "No released blob of the space has this SHA-256.",
+            "text": "No released blob of the space has this SHA-256.",
+            "hint": "Upload the content first; no released file of this space has this SHA-256 checksum yet.",
+            "origins": [
+                "DriveUploadsController::findDriveReleasedBlob"
+            ]
+        },
+        {
+            "key": "No such working copy.",
+            "text": "No such working copy.",
+            "hint": "The working copy was closed or never existed; open a new working copy and stage the changes there.",
+            "origins": [
+                "DriveWorkingCopiesController::requireFound"
+            ]
+        },
+        {
+            "key": "Only a JPEG, PNG, GIF or WebP image has a thumbnail.",
+            "text": "Only a JPEG, PNG, GIF or WebP image has a thumbnail.",
+            "hint": "Thumbnails exist only for JPEG, PNG, GIF and WebP images; show a file icon for other files instead.",
+            "origins": [
+                "DriveContentGrantsService::resolveContentDelivery"
+            ]
+        },
+        {
+            "key": "Only a file can be copied.",
+            "text": "Only a file can be copied.",
+            "hint": "Choose a file to copy; folders are copied with the copy action for files and folders.",
+            "origins": [
+                "DriveUploadsController::copyDriveFile"
+            ]
+        },
+        {
+            "key": "Only a file has content.",
+            "text": "Only a file has content.",
+            "hint": "Open a file to read its content; a folder has no content of its own, only the files inside it.",
+            "origins": [
+                "DriveContentGrantsService::resolveReadableVersion"
+            ]
+        },
+        {
+            "key": "Only a live file has versions to put in the trash or take back.",
+            "text": "Only a live file has versions to put in the trash or take back.",
+            "hint": "Restore the file from the trash first; versions can be trashed or taken back only on a live file.",
+            "origins": [
+                "DriveVersionsService::buildTrashRefusalAfterChange",
+                "DriveVersionsService::requireVersionOfLiveFile"
+            ]
+        },
+        {
+            "key": "Only a live file has versions to restore.",
+            "text": "Only a live file has versions to restore.",
+            "hint": "Restore the file from the trash first; only a live file can have one of its versions restored.",
+            "origins": [
+                "DriveVersionsService::restoreVersion"
+            ]
+        },
+        {
+            "key": "Only a released blob can be copied.",
+            "text": "Only a released blob can be copied.",
+            "hint": "Wait until the upload is checked and released, then copy it; an unreleased upload cannot be copied.",
+            "origins": [
+                "DriveSystemBlobsController::copyDriveBlob"
+            ]
+        },
+        {
+            "key": "Parent folder not found.",
+            "text": "Parent folder not found.",
+            "hint": "The parent folder was deleted or you cannot see it; reload and create the folder in an existing one.",
+            "origins": [
+                "DriveNodesController::createDriveFolder"
+            ]
+        },
+        {
+            "key": "SVG could not be cleaned",
+            "text": "SVG could not be cleaned",
+            "hint": "The SVG file could not be cleaned of unsafe parts; save it again in a drawing program or upload a PNG.",
+            "origins": [
+                "DriveSvgSanitizerService"
+            ]
+        },
+        {
+            "key": "Target folder not found in the target space.",
+            "text": "Target folder not found in the target space.",
+            "hint": "The target folder was deleted or is not in the target space; reload and choose another target folder.",
+            "origins": [
+                "DriveBulkAndTransfersController::findTransferTargetFolder",
+                "DriveSpaceTransfersService::requireTargetFolder"
+            ]
+        },
+        {
+            "key": "Target folder not found.",
+            "text": "Target folder not found.",
+            "hint": "The target folder was deleted or you cannot see it; reload the list and choose another target folder.",
+            "origins": [
+                "DriveBulkAndTransfersController::moveDriveNodes",
+                "DriveNodeCopiesService::copyNodes",
+                "DriveUploadsController::findTargetFolder"
+            ]
+        },
+        {
+            "key": "The blob is not released.",
+            "text": "The blob is not released.",
+            "hint": "Wait until the upload is checked and released before reading or delivering its content.",
+            "origins": [
+                "DriveSystemBlobsController::createDriveBlobDelivery",
+                "DriveSystemBlobsController::getDriveBlobContent"
+            ]
+        },
+        {
+            "key": "The body does not match the announced Content-MD5.",
+            "text": "The body does not match the announced Content-MD5.",
+            "hint": "The body changed on the way; send the upload again with the Content-MD5 of the exact bytes sent.",
+            "origins": [
+                "DriveBlobsService::writeUploadContent"
+            ]
+        },
+        {
+            "key": "The content is not released.",
+            "text": "The content is not released.",
+            "hint": "Wait until the upload is checked and released before asking for its PDF rendition.",
+            "origins": [
+                "DriveOfficeRenditionsService::requestRenditionOfBlob"
+            ]
+        },
+        {
+            "key": "The content of the version is gone.",
+            "text": "The content of the version is gone.",
+            "hint": "The stored content of this version is no longer there; upload the file again to restore its content.",
+            "origins": [
+                "DriveVersionsController::rescanDriveFileVersion"
+            ]
+        },
+        {
+            "key": "The content of this link is not released.",
+            "text": "The content of this link is not released.",
+            "hint": "Try again later: the content behind this link is still being checked and is not released yet.",
+            "origins": [
+                "DriveContentStreamsService::resolveDeliveryOfBlobToken"
+            ]
+        },
+        {
+            "key": "The cursor is \"<txid>:<id>\" as a previous page answered it.",
+            "text": "The cursor is \"<txid>:<id>\" as a previous page answered it.",
+            "hint": "Send the cursor exactly as the previous page answered it, or leave it out to start from the beginning.",
+            "origins": [
+                "DriveFeedCursor::fromString"
+            ]
+        },
+        {
+            "key": "The export has no `tables` object.",
+            "text": "The export has no `tables` object.",
+            "hint": "Export the data again; the export file must contain a `tables` object with the exported tables.",
+            "origins": [
+                "DriveLegacyImportService::parseBundleJson"
+            ]
+        },
+        {
+            "key": "The export is no JSON object.",
+            "text": "The export is no JSON object.",
+            "hint": "Check the export file: it must be one JSON object; export the data again if the file is damaged.",
+            "origins": [
+                "DriveLegacyImportService::parseBundleJson"
+            ]
+        },
+        {
+            "key": "The file has no released version.",
+            "text": "The file has no released version.",
+            "hint": "Wait until an upload of this file is checked and released, or upload a new version of the file.",
+            "origins": [
+                "DriveVersionsController::getDriveNodeBytes"
+            ]
+        },
+        {
+            "key": "The file is in the trash.",
+            "text": "The file is in the trash.",
+            "hint": "Restore the file from the trash to see its previews, or choose a file that is not in the trash.",
+            "origins": [
+                "DriveBlobDerivativesService::resolveDerivativeDelivery"
+            ]
+        },
+        {
+            "key": "The file of this content link no longer exists.",
+            "text": "The file of this content link no longer exists.",
+            "hint": "The file was deleted after the link was made; reload the file list and open the file anew.",
+            "origins": [
+                "DriveContentStreamsService::resolveDeliveryOfNodeToken"
+            ]
+        },
+        {
+            "key": "The file of this preview no longer exists.",
+            "text": "The file of this preview no longer exists.",
+            "hint": "The file was deleted after the preview link was made; reload the file list and open it anew.",
+            "origins": [
+                "DriveContentStreamsService::streamDerivativeOfToken"
+            ]
+        },
+        {
+            "key": "The node is no folder.",
+            "text": "The node is no folder.",
+            "hint": "Choose a folder; free names are looked up inside a folder, not inside a file.",
+            "origins": [
+                "DriveNodesController::findDriveFreeName"
+            ]
+        },
+        {
+            "key": "The numbered copy name template holds %number%.",
+            "text": "The numbered copy name template holds %number%.",
+            "hint": "Put %number% into the numbered copy name template, where the number of the copy belongs.",
+            "origins": [
+                "DriveNodeCopiesService::requireCopyNameTemplates"
+            ]
+        },
+        {
+            "key": "The request has no body.",
+            "text": "The request has no body.",
+            "hint": "Send the content as the body of the request; an empty request cannot be stored as an upload.",
+            "origins": [
+                "DriveBlobsService::requireSeekableStream"
+            ]
+        },
+        {
+            "key": "The size of an upload cannot be negative.",
+            "text": "The size of an upload cannot be negative.",
+            "hint": "Reserve the upload with the real size of the file in bytes, which is zero or more.",
+            "origins": [
+                "DriveBlobsService::reserveUpload"
+            ]
+        },
+        {
+            "key": "The source has no such released version.",
+            "text": "The source has no such released version.",
+            "hint": "Reload the file's versions and pick one that is released; this version is not available for copying.",
+            "origins": [
+                "DriveUploadsController::copyDriveFile"
+            ]
+        },
+        {
+            "key": "The space is full: this upload would exceed its quota.",
+            "text": "The space is full: this upload would exceed its quota.",
+            "hint": "Free space by deleting or emptying the trash, or ask an administrator to raise the space's quota.",
+            "origins": [
+                "DriveBlobsService::reserveUpload"
+            ]
+        },
+        {
+            "key": "The target is no live folder of this space.",
+            "text": "The target is no live folder of this space.",
+            "hint": "Choose a folder of this space that is not in the trash as the target of the move.",
+            "origins": [
+                "DriveNodesService::moveNodes"
+            ]
+        },
+        {
+            "key": "The target is the same space: move inside it instead.",
+            "text": "The target is the same space: move inside it instead.",
+            "hint": "Moving within one space is a move, not a transfer; use the move action inside the space.",
+            "origins": [
+                "DriveSpaceTransfersService::requireTransferSpaces"
+            ]
+        },
+        {
+            "key": "The target space is full: the copy would exceed its quota.",
+            "text": "The target space is full: the copy would exceed its quota.",
+            "hint": "Free space in the target space, or ask an administrator to raise its quota, then copy again.",
+            "origins": [
+                "DriveBlobsService::copyBlobIntoSpace"
+            ]
+        },
+        {
+            "key": "The upload belongs to another space, or the target is no folder.",
+            "text": "The upload belongs to another space, or the target is no folder.",
+            "hint": "Upload the file into this space again and pick a folder (not a file) as its place.",
+            "origins": [
+                "DriveVersionsService::writeUploadedFile"
+            ]
+        },
+        {
+            "key": "The upload has not arrived in the store yet.",
+            "text": "The upload has not arrived in the store yet.",
+            "hint": "Wait until every byte of the upload has been sent, then complete the upload again.",
+            "origins": [
+                "DriveBlobsService::completeLockedUpload"
+            ]
+        },
+        {
+            "key": "The upload is no longer open.",
+            "text": "The upload is no longer open.",
+            "hint": "Reserve a new upload and send the parts again; this upload was completed or has expired.",
+            "origins": [
+                "DriveSystemBlobsController::createDriveBlobParts"
+            ]
+        },
+        {
+            "key": "The version is no version of this file.",
+            "text": "The version is no version of this file.",
+            "hint": "Use the version that belongs to this file; reload the file's versions and pick one of them.",
+            "origins": [
+                "DriveContentGrantsService::resolveReadableVersion"
+            ]
+        },
+        {
+            "key": "This file has no PDF rendition (yet).",
+            "text": "This file has no PDF rendition (yet).",
+            "hint": "Wait a little and try again: the PDF rendition of this file is not made yet or cannot be made.",
+            "origins": [
+                "DriveContentGrantsService::resolveContentDelivery",
+                "DriveContentStreamsService::resolveDeliveryOfBlobToken"
+            ]
+        },
+        {
+            "key": "This file has no PDF rendition.",
+            "text": "This file has no PDF rendition.",
+            "hint": "Download the original file instead; a PDF rendition exists only for office documents.",
+            "origins": [
+                "DriveOfficeRenditionsService::requestRendition",
+                "DriveOfficeRenditionsService::requestRenditionOfBlob"
+            ]
+        },
+        {
+            "key": "This file has no preview (yet).",
+            "text": "This file has no preview (yet).",
+            "hint": "Wait a little and try again: the preview of this file is being made or cannot be made.",
+            "origins": [
+                "DriveBlobDerivativesService::resolveDerivativeDelivery"
+            ]
+        },
+        {
+            "key": "This upload is complete or gone; reserve a new one.",
+            "text": "This upload is complete or gone; reserve a new one.",
+            "hint": "Reserve a new upload and send the content again; this upload was completed or removed.",
+            "origins": [
+                "DriveBlobsService::requireOpenUpload"
+            ]
+        },
+        {
+            "key": "This upload is gone; reserve a new one.",
+            "text": "This upload is gone; reserve a new one.",
+            "hint": "Reserve a new upload and send the content again; this upload expired or was removed.",
+            "origins": [
+                "DriveBlobsService::completeLockedUpload"
+            ]
+        },
+        {
+            "key": "This upload is sent in one request: PUT the content to …/content.",
+            "text": "This upload is sent in one request: PUT the content to …/content.",
+            "hint": "Send the whole content with one PUT to the upload's …/content address instead of in parts.",
+            "origins": [
+                "DriveBlobsService::writeUploadPart"
+            ]
+        },
+        {
+            "key": "Upload not found.",
+            "text": "Upload not found.",
+            "hint": "The upload was completed, expired or never existed; reserve a new upload and send the content.",
+            "origins": [
+                "DriveUploadsController::requireBlob"
+            ]
+        },
+        {
+            "key": "Version not found.",
+            "text": "Version not found.",
+            "hint": "The version was deleted or you cannot see it; reload the file's versions and pick another one.",
+            "origins": [
+                "DriveContentController::findVersionOfNode",
+                "DriveVersionsController::requireVersionOfNode",
+                "DriveVersionsController::rescanDriveFileVersion",
+                "DriveVersionsController::restoreDriveFileVersion"
+            ]
+        },
+        {
+            "key": "a name must be valid UTF-8",
+            "text": "a name must be valid UTF-8",
+            "hint": "Rename the file or folder using valid UTF-8 text; the name contains bytes that are no valid UTF-8.",
+            "origins": [
+                "DriveNode::findUnsafeNameCharactersReason"
+            ]
+        },
+        {
+            "key": "accountPrincipalKeyPrefix is 1-64 characters without whitespace.",
+            "text": "accountPrincipalKeyPrefix is 1-64 characters without whitespace.",
+            "hint": "Set accountPrincipalKeyPrefix to 1 to 64 characters without spaces, then run the import again.",
+            "origins": [
+                "DriveLegacyImportService::parseBundleJson"
+            ]
+        },
+        {
+            "key": "continuation is the nextContinuation of the previous page.",
+            "text": "continuation is the nextContinuation of the previous page.",
+            "hint": "Send the nextContinuation of the previous page unchanged, or leave it out for the first page.",
+            "origins": [
+                "DriveSearchService::parseContinuation"
+            ]
+        },
+        {
+            "key": "driveNodeIds are node ids separated by commas.",
+            "text": "driveNodeIds are node ids separated by commas.",
+            "hint": "Send driveNodeIds as numeric node ids separated by commas, for example 12,15,20.",
+            "origins": [
+                "DriveNodesController::buildDriveNodeListQuery"
+            ]
+        },
+        {
+            "key": "driveNodeIds names the files and folders of the archive.",
+            "text": "driveNodeIds names the files and folders of the archive.",
+            "hint": "Name the files and folders of the archive in driveNodeIds, then prepare the archive again.",
+            "origins": [
+                "DriveArchivesService::prepareNodeArchive"
+            ]
+        },
+        {
+            "key": "expiresAt is a date-time (ISO 8601).",
+            "text": "expiresAt is a date-time (ISO 8601).",
+            "hint": "Send expiresAt as an ISO 8601 date-time, for example 2026-12-31T23:59:59Z.",
+            "origins": [
+                "DriveUploadsController::parseExpiry"
+            ]
+        },
+        {
+            "key": "expiresBefore is a date-time (ISO 8601).",
+            "text": "expiresBefore is a date-time (ISO 8601).",
+            "hint": "Send expiresBefore as an ISO 8601 date-time, for example 2026-12-31T23:59:59Z.",
+            "origins": [
+                "DriveSystemBlobsController::queryExpiredDriveNodes"
+            ]
+        },
+        {
+            "key": "its content is gone",
+            "text": "its content is gone",
+            "hint": "This version cannot be restored because its stored content is gone; restore another version.",
+            "origins": [
+                "DriveVersionsService::findRestoreRefusalReason"
+            ]
+        },
+        {
+            "key": "orderDirection is asc or desc.",
+            "text": "orderDirection is asc or desc.",
+            "hint": "Send orderDirection as asc for ascending or desc for descending order, or leave it out.",
+            "origins": [
+                "DriveNodesController::buildDriveNodeListQuery"
+            ]
+        },
+        {
+            "key": "resolution \"both\" needs a valid file name for your version",
+            "text": "resolution \"both\" needs a valid file name for your version",
+            "hint": "Give your version a valid file name when keeping both versions, then commit the change again.",
+            "origins": [
+                "DriveWorkingCopiesService::commitEntry"
+            ]
+        },
+        {
+            "key": "scopeKeys is answered only in a SYSTEM call (POST /system/spaces/query).",
+            "text": "scopeKeys is answered only in a SYSTEM call (POST /system/spaces/query).",
+            "hint": "Leave out scopeKeys here; they are answered only by the system call POST /system/spaces/query.",
+            "origins": [
+                "DriveSpacesController::queryDriveSpaces"
+            ]
+        },
+        {
+            "key": "sha256 is 64 hex characters.",
+            "text": "sha256 is 64 hex characters.",
+            "hint": "Send sha256 as the 64 hexadecimal characters of the file's SHA-256 checksum.",
+            "origins": [
+                "DriveUploadsController::findDriveReleasedBlob"
+            ]
+        },
+        {
+            "key": "spaceAnchors is a list.",
+            "text": "spaceAnchors is a list.",
+            "hint": "Send spaceAnchors as a list in the export file, then run the import again.",
+            "origins": [
+                "DriveLegacyImportService::parseBundleJson"
+            ]
+        },
+        {
+            "key": "the server is in recovery (a read-only standby)",
+            "text": "the server is in recovery (a read-only standby)",
+            "hint": "Writes are refused while the database is a read-only standby; point the service at the primary database.",
+            "origins": [
+                "DriveControlStoreService::findNotWritableReason"
+            ]
+        }
+    ]
+}
