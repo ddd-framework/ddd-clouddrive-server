@@ -291,6 +291,24 @@ class QueueSupervisorTest extends ServerApiTestCase
         $this->assertStringContainsString('time limit exceeded', $loggedDeath['stderrTail'], 'the standard error passed through and its tail kept');
     }
 
+    public function testTheStandardErrorTailOfADeathIsTheDyingJobsOnly(): void
+    {
+        $scriptedChildDriveQueueSupervise = $this->createSupervisor([
+            'STDERR php: time limit exceeded by an earlier job that ended fine',
+            DriveQueuePhaseReport::create('FETCH', self::QUEUE_NAME, null, time() + 30)->toLine(),
+            DriveQueuePhaseReport::create('HANDLE', self::QUEUE_NAME, '00000000-0000-4000-8000-0000000000e2', time() + 300)->toLine(),
+            'STDERR PHP Fatal error:  Allowed memory size of 1073741824 bytes exhausted',
+        ]);
+        $scriptedChildDriveQueueSupervise->childSleepSeconds = 0;
+        $scriptedChildDriveQueueSupervise->childExitCode = 255;
+        (new CommandTester($scriptedChildDriveQueueSupervise))->execute($this->buildSupervisorArguments());
+        $this->assertCount(1, $scriptedChildDriveQueueSupervise->loggedDeaths);
+        $loggedDeath = $scriptedChildDriveQueueSupervise->loggedDeaths[0];
+        $this->assertSame(DriveQueueSupervise::DEATH_CAUSE_PHP_FATAL, $loggedDeath['cause'], 'the earlier job\'s line does not colour the cause');
+        $this->assertStringNotContainsString('earlier job', $loggedDeath['stderrTail']);
+        $this->assertStringContainsString('Allowed memory size', $loggedDeath['stderrTail']);
+    }
+
     public function testAKillAtADeadlineIsLoggedWithTheDeadlineThatFired(): void
     {
         $scriptedChildDriveQueueSupervise = $this->createSupervisor([DriveQueuePhaseReport::create('FETCH', self::QUEUE_NAME, null, time() + 1)->toLine()]);

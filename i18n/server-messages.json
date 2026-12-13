@@ -139,6 +139,14 @@
             ]
         },
         {
+            "key": "Name the failure reason codes of the derivatives to retry (e.g. RENDER_PROCESS_DIED)",
+            "text": "Name the failure reason codes of the derivatives to retry (e.g. RENDER_PROCESS_DIED)",
+            "hint": "An operator ran the command that retries failed previews without --reason; name at least one failure reason code of the previews to retry.",
+            "origins": [
+                "DriveBlobDerivativesService::retryFailedDerivatives"
+            ]
+        },
+        {
             "key": "No nodes given.",
             "text": "No nodes given.",
             "hint": "Select at least one file or folder before starting the action, then try again.",

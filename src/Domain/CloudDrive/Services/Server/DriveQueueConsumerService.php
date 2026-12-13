@@ -61,12 +61,6 @@ class DriveQueueConsumerService extends Service
     /** The lease of the job in hand (from the transport's fetch until its ack) */
     protected ?string $currentLeaseId = null;
 
-    /**
-     * How often the job in hand (its `originUuid`) took a consumer down before this delivery, as the transport counted
-     * at the attach (0 for a first delivery); reset with every lease
-     */
-    protected int $currentJobDeathCount = 0;
-
     /** @var string[] Leases an attach may have written before its commit answer was lost; closed before the next fetch */
     protected array $possiblyWrittenLeaseIds = [];
 
@@ -106,22 +100,6 @@ class DriveQueueConsumerService extends Service
     public function setCurrentLeaseId(?string $leaseId): void
     {
         $this->currentLeaseId = $leaseId;
-        $this->currentJobDeathCount = 0;
-    }
-
-    /** Sets the deaths of the job in hand before this delivery (the transport, after the attach) */
-    public function setCurrentJobDeathCount(int $deathCount): void
-    {
-        $this->currentJobDeathCount = max(0, $deathCount);
-    }
-
-    /**
-     * How often the job in hand took a consumer down before this delivery (0: a first delivery, or no job in hand). A
-     * handler whose work a dead process left half done (rows it claimed) can tell a redelivery after a death by it.
-     */
-    public function getCurrentJobDeathCount(): int
-    {
-        return $this->currentLeaseId !== null ? $this->currentJobDeathCount : 0;
     }
 
     /**

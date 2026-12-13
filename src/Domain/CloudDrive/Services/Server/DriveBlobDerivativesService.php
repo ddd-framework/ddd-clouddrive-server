@@ -20,6 +20,7 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivative;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivatives;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineConnection;
 use DDD\Infrastructure\Base\DateTime\DateTime;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Exceptions\ForbiddenException;
@@ -106,6 +107,12 @@ class DriveBlobDerivativesService extends EntitiesService
 
     public const int DEFAULT_MAX_SOURCE_PIXELS = 50000000;
 
+    /**
+     * @var int Default of `derivatives.maxJpegSourcePixels`: the cap of a JPEG decoded shrunk on load (libjpeg decodes it
+     * at 1/2 to 1/8, so its cost follows the reduced size: 200 MP phone modes and 61 MP cameras get previews)
+     */
+    public const int DEFAULT_MAX_JPEG_SOURCE_PIXELS = 200000000;
+
     public const int DEFAULT_URL_WINDOW_SECONDS = 3600;
 
     public const int DEFAULT_BACKFILL_RATE_PER_MINUTE = 20;
@@ -120,13 +127,31 @@ class DriveBlobDerivativesService extends EntitiesService
      */
     public const int DEFAULT_MAX_PROCESS_DEATHS = 2;
 
+    /**
+     * @var string How a PENDING or RUNNING row keeps the deaths of its render processes (`failureDetail`
+     * `process deaths: <n>`, no schema step): counted when a stale RUNNING row is found, read by
+     * {@see countProcessDeathsOfDetail()}
+     */
+    public const string PROCESS_DEATHS_DETAIL_PREFIX = 'process deaths: ';
+
+    /**
+     * @var int A PENDING row whose render process died waits this long before the maintenance sends a new job: the dead
+     * job's own queue row comes back first (after `redeliver_timeout` 3600 s, behind fresh rows for at most
+     * {@see DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS}), and a death of that redelivery never counts again
+     * towards the tenant's quarantine; a new job's would
+     */
+    public const int PROCESS_DEATH_RESEND_SECONDS = 3600 + DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS;
+
     /** @var int ImageMagick threads of a picture's decode and scaling (a CPU-starved pod gains nothing from more) */
     public const int RENDER_THREAD_LIMIT = 1;
 
     /** @var int The minutes between two maintenance runs (the loop's 900 s): the backfill sends ratePerMinute times this */
     public const int MAINTENANCE_INTERVAL_MINUTES = 15;
 
-    /** @var int A RUNNING row older than this lost its job (a killed worker) and goes back to PENDING */
+    /**
+     * @var int A RUNNING row older than this lost its job (a killed worker: one process death) and goes back to PENDING;
+     * far above any handle deadline, so a row a live job holds is never taken
+     */
     public const int RUNNING_STALE_SECONDS = 1800;
 
     /** @var int Priority of a derivative requested by a release (a person waits) */
@@ -286,6 +311,28 @@ class DriveBlobDerivativesService extends EntitiesService
         return (int)(DriveServerSettings::get('settings.derivatives.maxSourcePixels') ?? self::DEFAULT_MAX_SOURCE_PIXELS);
     }
 
+    /**
+     * `derivatives.maxJpegSourcePixels` (200 M): the cap of a JPEG that is decoded shrunk on load (a long edge of at
+     * least twice the PREVIEW edge); never below `maxSourcePixels`. Other formats and smaller JPEGs keep `maxSourcePixels`.
+     */
+    public function getMaxJpegSourcePixels(): int
+    {
+        return max($this->getMaxSourcePixels(), (int)(DriveServerSettings::get('settings.derivatives.maxJpegSourcePixels') ?? self::DEFAULT_MAX_JPEG_SOURCE_PIXELS));
+    }
+
+    /**
+     * The process deaths a row's `failureDetail` records ({@see PROCESS_DEATHS_DETAIL_PREFIX}); 0 for any other text
+     * (a row of an older release counts from 0)
+     */
+    public static function countProcessDeathsOfDetail(?string $failureDetail): int
+    {
+        if ($failureDetail === null || !str_starts_with($failureDetail, self::PROCESS_DEATHS_DETAIL_PREFIX)) {
+            return 0;
+        }
+        $deathsText = substr($failureDetail, strlen(self::PROCESS_DEATHS_DETAIL_PREFIX));
+        return ctype_digit($deathsText) ? (int)$deathsText : 0;
+    }
+
     /** `derivatives.urlWindowSeconds`: the longest a browser may keep a derivative (1 h at most) */
     public function getUrlWindowSeconds(): int
     {
@@ -360,17 +407,12 @@ class DriveBlobDerivativesService extends EntitiesService
             $this->deleteDerivativesOfBlob($driveBlobId, $driveBlob instanceof DriveBlob ? (string)$driveBlob->storageKey : null);
             return;
         }
-        // a redelivery after its consumer died: the rows the dead process claimed are taken over, or FAILED once the
-        // job died derivatives.maxProcessDeaths times (a poison picture ends here, never in another death)
-        $jobDeathCount = $this->getDriveQueueConsumerService()->getCurrentJobDeathCount();
+        // rows a dead process left RUNNING (stale: no live job holds one) count one death each and are taken over, or
+        // FAILED at derivatives.maxProcessDeaths (a poison picture ends here, never in another death)
         $takenOverKinds = [];
-        if ($jobDeathCount > 0) {
-            if ($jobDeathCount >= $this->getMaxProcessDeaths()) {
-                if ($this->failKindsLeftByDeadProcess($driveBlobId, $jobDeathCount) !== []) {
-                    return;
-                }
-            } else {
-                $takenOverKinds = $this->takeOverKindsLeftByDeadProcess($driveBlobId);
+        foreach ($this->recordDeathsOfStaleRunningRows($driveBlobId, DriveBlobDerivative::STATE_RUNNING)->getElements() as $driveBlobDerivative) {
+            if ($driveBlobDerivative->state === DriveBlobDerivative::STATE_RUNNING) {
+                $takenOverKinds[] = (string)$driveBlobDerivative->kind;
             }
         }
         $claimedKinds = array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, [...$takenOverKinds, ...$this->claimPendingKindsOfBlob($driveBlobId)]));
@@ -402,48 +444,67 @@ class DriveBlobDerivativesService extends EntitiesService
     }
 
     /**
-     * The RUNNING rows of a blob that the dead predecessor of the job in hand claimed, claimed again (one attempt more)
+     * Records one process death on each RUNNING row older than {@see RUNNING_STALE_SECONDS} (its job's process died: no
+     * live job holds a row that long), of one blob or of all: a row at `derivatives.maxProcessDeaths` deaths is FAILED
+     * `RENDER_PROCESS_DIED` (released, never tried again; a warning logged), any other goes to `$stateAfterDeath` with
+     * its deaths in `failureDetail` ({@see PROCESS_DEATHS_DETAIL_PREFIX}): RUNNING (taken over by the job in hand, one
+     * attempt more) or PENDING (the maintenance). One statement, so each death counts once whichever path sees it.
      *
-     * @return string[] the kinds taken over
+     * @return DriveBlobDerivatives the rows changed: `id`, `driveBlobId`, `kind`, `state` after the death, `failureDetail`
      */
-    protected function takeOverKindsLeftByDeadProcess(int $driveBlobId): array
+    protected function recordDeathsOfStaleRunningRows(?int $driveBlobId, string $stateAfterDeath): DriveBlobDerivatives
     {
-        $takenOverRows = EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
-            'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "attempts" = "attempts" + 1, "updated" = NOW()
-             WHERE "driveBlobId" = ? AND "variant" = ? AND "state" = ? RETURNING "kind"',
-            [$driveBlobId, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_RUNNING]
-        );
-        return array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, array_map('strval', $takenOverRows)));
-    }
-
-    /**
-     * The RUNNING rows of a blob whose job took its consumer down `$jobDeathCount` times: FAILED `RENDER_PROCESS_DIED`
-     * (released, never tried again) and a warning logged
-     *
-     * @return string[] the kinds FAILED
-     */
-    protected function failKindsLeftByDeadProcess(int $driveBlobId, int $jobDeathCount): array
-    {
-        $failedRows = EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
-            'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(),
-                    "generatorVersion" = ?, "updated" = NOW()
-             WHERE "driveBlobId" = ? AND "variant" = ? AND "state" = ? RETURNING "kind"',
+        $tableName = DBDriveBlobDerivativeModel::getTableName();
+        $maxProcessDeaths = $this->getMaxProcessDeaths();
+        $deathsExpression = 'COALESCE(CAST(substring(d."failureDetail" COLLATE "C" from \'^' . self::PROCESS_DEATHS_DETAIL_PREFIX . '([0-9]{1,9})$\') AS integer), 0) + 1';
+        $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
+            'WITH "stale" AS (
+                SELECT d."id", ' . $deathsExpression . ' AS "deaths" FROM "' . $tableName . '" d
+                WHERE d."state" = ? AND d."variant" = ? AND d."updated" < NOW() - make_interval(secs => ?)' . ($driveBlobId !== null ? ' AND d."driveBlobId" = ?' : '') . '
+                ORDER BY d."id" LIMIT ' . self::MAINTENANCE_BATCH_ROWS . ' FOR UPDATE SKIP LOCKED
+             )
+             UPDATE "' . $tableName . '" t SET
+                "state" = CASE WHEN "stale"."deaths" >= CAST(? AS integer) THEN CAST(? AS varchar) ELSE CAST(? AS varchar) END,
+                "failureReasonCode" = CASE WHEN "stale"."deaths" >= CAST(? AS integer) THEN CAST(? AS varchar) ELSE NULL END,
+                "failureDetail" = CASE WHEN "stale"."deaths" >= CAST(? AS integer)
+                    THEN \'the render process died \' || "stale"."deaths" || \' times on this file (see the supervisor\'\'s death log line)\'
+                    ELSE CAST(? AS varchar) || "stale"."deaths" END,
+                "failedAt" = CASE WHEN "stale"."deaths" >= CAST(? AS integer) THEN NOW() ELSE NULL END,
+                "generatorVersion" = CASE WHEN "stale"."deaths" >= CAST(? AS integer) THEN CAST(? AS integer) ELSE t."generatorVersion" END,
+                "attempts" = t."attempts" + CASE WHEN "stale"."deaths" < CAST(? AS integer) AND CAST(? AS varchar) = CAST(? AS varchar) THEN 1 ELSE 0 END,
+                "updated" = NOW()
+             FROM "stale" WHERE t."id" = "stale"."id" AND t."state" = ?
+             RETURNING t."id", t."driveBlobId", t."kind", t."state", t."failureDetail"',
             [
-                DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
-                sprintf('the render process died %d times on this file (see the supervisor\'s death log line)', $jobDeathCount),
-                self::GENERATOR_VERSION, $driveBlobId, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_RUNNING,
+                DriveBlobDerivative::STATE_RUNNING, DriveBlobDerivative::VARIANT_WEBP, self::RUNNING_STALE_SECONDS, ...($driveBlobId !== null ? [$driveBlobId] : []),
+                $maxProcessDeaths, DriveBlobDerivative::STATE_FAILED, $stateAfterDeath,
+                $maxProcessDeaths, DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
+                $maxProcessDeaths, self::PROCESS_DEATHS_DETAIL_PREFIX,
+                $maxProcessDeaths,
+                $maxProcessDeaths, self::GENERATOR_VERSION,
+                $maxProcessDeaths, $stateAfterDeath, DriveBlobDerivative::STATE_RUNNING,
+                DriveBlobDerivative::STATE_RUNNING,
             ]
         );
-        $failedKinds = array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, array_map('strval', $failedRows)));
-        if ($failedKinds !== []) {
-            DDDService::instance()->getLogger()->warning('[CloudDrive] previews of a blob FAILED: its render process died repeatedly', [
-                'driveBlobId' => $driveBlobId,
-                'deaths' => $jobDeathCount,
-                'failureReasonCode' => DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
-                'kinds' => implode(',', $failedKinds),
-            ]);
+        $driveBlobDerivatives = new DriveBlobDerivatives();
+        foreach ($rows as $row) {
+            $driveBlobDerivative = new DriveBlobDerivative();
+            $driveBlobDerivative->id = (int)$row['id'];
+            $driveBlobDerivative->driveBlobId = (int)$row['driveBlobId'];
+            $driveBlobDerivative->kind = (string)$row['kind'];
+            $driveBlobDerivative->state = (string)$row['state'];
+            $driveBlobDerivative->failureDetail = $row['failureDetail'] !== null ? (string)$row['failureDetail'] : null;
+            $driveBlobDerivatives->add($driveBlobDerivative);
+            if ($driveBlobDerivative->state === DriveBlobDerivative::STATE_FAILED) {
+                DDDService::instance()->getLogger()->warning('[CloudDrive] preview of a blob FAILED: its render process died repeatedly', [
+                    'driveBlobId' => $driveBlobDerivative->driveBlobId,
+                    'kind' => $driveBlobDerivative->kind,
+                    'deaths' => $maxProcessDeaths,
+                    'failureReasonCode' => DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
+                ]);
+            }
         }
-        return $failedKinds;
+        return $driveBlobDerivatives;
     }
 
     /**
@@ -678,16 +739,19 @@ class DriveBlobDerivativesService extends EntitiesService
             if ($width < 1 || $height < 1) {
                 throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_UNDECODABLE, 'the picture has no size');
             }
-            if ($width * $height > $this->getMaxSourcePixels()) {
-                throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_TOO_MANY_PIXELS, sprintf('%d x %d pixels, at most %d', $width, $height, $this->getMaxSourcePixels()));
-            }
             $largestLongEdge = $this->getLargestKindLongEdge();
+            $jpegDecodeSizeHint = $rasterImageInfo->format === RasterImageDecoder::FORMAT_JPEG ? static::buildJpegDecodeSizeHint($width, $height, $largestLongEdge) : null;
+            // a JPEG shrunk on load costs what its reduced size costs: its own, higher cap
+            $maxPixels = $jpegDecodeSizeHint !== null ? $this->getMaxJpegSourcePixels() : $this->getMaxSourcePixels();
+            if ($width * $height > $maxPixels || max($width, $height) > RasterImageDecoder::MAX_SIDE_PIXELS) {
+                throw DriveDerivativeSourceException::withReason(
+                    DriveBlobDerivative::FAILURE_TOO_MANY_PIXELS,
+                    sprintf('%d x %d pixels, at most %d (and %d per side)', $width, $height, $maxPixels, RasterImageDecoder::MAX_SIDE_PIXELS)
+                );
+            }
             $imagick = new Imagick();
-            if ($rasterImageInfo->format === RasterImageDecoder::FORMAT_JPEG) {
-                $jpegDecodeSizeHint = static::buildJpegDecodeSizeHint($width, $height, $largestLongEdge);
-                if ($jpegDecodeSizeHint !== null) {
-                    $imagick->setOption('jpeg:size', $jpegDecodeSizeHint);
-                }
+            if ($jpegDecodeSizeHint !== null) {
+                $imagick->setOption('jpeg:size', $jpegDecodeSizeHint);
             }
             $this->applyRenderResourceLimits();
             RasterImageDecoder::readFirstFrameOfFile($filePath, $imagick);
@@ -1090,20 +1154,11 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $tableName = DBDriveBlobDerivativeModel::getTableName();
-        // a stale RUNNING row's last attempt died with its process: FAILED once it had maxProcessDeaths attempts
-        $processDiedRows = (int)$connection->executeStatement(
-            'UPDATE "' . $tableName . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(), "updated" = NOW()
-             WHERE "state" = ? AND "updated" < NOW() - make_interval(secs => ?) AND "attempts" >= ?',
-            [
-                DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
-                sprintf('%d attempts ended without a result, the last with its render process gone', $this->getMaxProcessDeaths()),
-                DriveBlobDerivative::STATE_RUNNING, self::RUNNING_STALE_SECONDS, $this->getMaxProcessDeaths(),
-            ]
-        );
-        $connection->executeStatement(
-            'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = NOW() WHERE "state" = ? AND "updated" < NOW() - make_interval(secs => ?)',
-            [DriveBlobDerivative::STATE_PENDING, DriveBlobDerivative::STATE_RUNNING, self::RUNNING_STALE_SECONDS]
-        );
+        // a stale RUNNING row's job died with its process: one death recorded, PENDING again or FAILED at maxProcessDeaths
+        $processDiedRows = 0;
+        foreach ($this->recordDeathsOfStaleRunningRows(null, DriveBlobDerivative::STATE_PENDING)->getElements() as $driveBlobDerivative) {
+            $processDiedRows += $driveBlobDerivative->state === DriveBlobDerivative::STATE_FAILED ? 1 : 0;
+        }
         $maxAttempts = max(1, (int)(DriveServerSettings::get('settings.derivatives.maxAttempts') ?? self::DEFAULT_MAX_ATTEMPTS));
         $driveBlobDerivativesMaintenance->exhaustedRows = (int)$connection->executeStatement(
             'UPDATE "' . $tableName . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(), "updated" = NOW()
@@ -1112,9 +1167,10 @@ class DriveBlobDerivativesService extends EntitiesService
         ) + $processDiedRows;
         $resendSeconds = max(60, (int)(DriveServerSettings::get('settings.derivatives.pendingResendSeconds') ?? self::DEFAULT_PENDING_RESEND_SECONDS));
         $driveBlobIds = $connection->fetchFirstColumn(
-            'SELECT "driveBlobId" FROM "' . $tableName . '" WHERE "state" = ? AND "updated" < NOW() - make_interval(secs => ?)
+            'SELECT "driveBlobId" FROM "' . $tableName . '" WHERE "state" = ?
+                AND "updated" < NOW() - make_interval(secs => CASE WHEN "failureDetail" COLLATE "C" LIKE ? THEN CAST(? AS integer) ELSE CAST(? AS integer) END)
              GROUP BY "driveBlobId" ORDER BY MAX("priority") DESC, MAX("attempts") ASC, MIN("updated") LIMIT ' . self::MAINTENANCE_BATCH_ROWS,
-            [DriveBlobDerivative::STATE_PENDING, $resendSeconds]
+            [DriveBlobDerivative::STATE_PENDING, self::PROCESS_DEATHS_DETAIL_PREFIX . '%', max($resendSeconds, self::PROCESS_DEATH_RESEND_SECONDS), $resendSeconds]
         );
         foreach ($driveBlobIds as $driveBlobId) {
             // the row's time moves on, so the next run waits again before it sends the same blob
@@ -1125,6 +1181,63 @@ class DriveBlobDerivativesService extends EntitiesService
             $this->dispatchDerivationOfBlob((int)$driveBlobId);
         }
         return count($driveBlobIds);
+    }
+
+    /**
+     * FAILED derivatives of the given failure reason codes (also codes an operator set by hand), of the given blobs or of
+     * all, back to PENDING to be made again: attempts 0, failure and death marks cleared, aged past
+     * `pendingResendSeconds`, so the next maintenance sends their jobs (fewest attempts and highest priority first,
+     * {@see MAINTENANCE_BATCH_ROWS} blobs per run). A dry run changes nothing. `app:drive:derivatives:retry-failed`.
+     *
+     * @param string[] $failureReasonCodes at least one
+     * @param int[] $driveBlobIds empty: every blob
+     * @return DriveBlobDerivatives the rows found (`id`, `driveBlobId`, `kind`, `failureReasonCode`), PENDING unless a dry run
+     * @throws BadRequestException without a failure reason code, or with one that is no code
+     */
+    public function retryFailedDerivatives(array $failureReasonCodes, array $driveBlobIds = [], bool $isDryRun = false): DriveBlobDerivatives
+    {
+        $failureReasonCodes = array_values(array_unique(array_filter(array_map('trim', $failureReasonCodes), static fn(string $code): bool => $code !== '')));
+        if ($failureReasonCodes === []) {
+            throw new BadRequestException('Name the failure reason codes of the derivatives to retry (e.g. RENDER_PROCESS_DIED)');
+        }
+        foreach ($failureReasonCodes as $failureReasonCode) {
+            if (preg_match('/^[A-Z][A-Z0-9_]{0,63}$/', $failureReasonCode) !== 1) {
+                throw new BadRequestException(sprintf('"%s" is no failure reason code: upper case letters, digits and underscores, as RENDER_PROCESS_DIED', $failureReasonCode));
+            }
+        }
+        $driveBlobDerivatives = new DriveBlobDerivatives();
+        if (!$this->isAvailable()) {
+            return $driveBlobDerivatives;
+        }
+        $driveBlobIds = array_values(array_unique(array_filter(array_map('intval', $driveBlobIds), static fn(int $driveBlobId): bool => $driveBlobId > 0)));
+        $whereSql = '"state" = ? AND "variant" = ? AND "failureReasonCode" IN (' . implode(', ', array_fill(0, count($failureReasonCodes), '?')) . ')'
+            . ($driveBlobIds !== [] ? ' AND "driveBlobId" IN (' . implode(', ', array_fill(0, count($driveBlobIds), '?')) . ')' : '');
+        $whereParameters = [DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::VARIANT_WEBP, ...$failureReasonCodes, ...$driveBlobIds];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $tableName = DBDriveBlobDerivativeModel::getTableName();
+        if ($isDryRun) {
+            $rows = $connection->fetchAllAssociative('SELECT "id", "driveBlobId", "kind", "failureReasonCode" FROM "' . $tableName . '" WHERE ' . $whereSql . ' ORDER BY "driveBlobId", "kind"', $whereParameters);
+        } else {
+            $resendSeconds = max(60, (int)(DriveServerSettings::get('settings.derivatives.pendingResendSeconds') ?? self::DEFAULT_PENDING_RESEND_SECONDS));
+            $rows = $connection->fetchAllAssociative(
+                'WITH "retried" AS (SELECT "id", "failureReasonCode" FROM "' . $tableName . '" WHERE ' . $whereSql . ' FOR UPDATE)
+                 UPDATE "' . $tableName . '" t SET "state" = ?, "attempts" = 0, "failureReasonCode" = NULL, "failureDetail" = NULL, "failedAt" = NULL,
+                    "updated" = NOW() - make_interval(secs => CAST(? AS integer))
+                 FROM "retried" WHERE t."id" = "retried"."id"
+                 RETURNING t."id", t."driveBlobId", t."kind", "retried"."failureReasonCode"',
+                [...$whereParameters, DriveBlobDerivative::STATE_PENDING, $resendSeconds + 1]
+            );
+        }
+        foreach ($rows as $row) {
+            $driveBlobDerivative = new DriveBlobDerivative();
+            $driveBlobDerivative->id = (int)$row['id'];
+            $driveBlobDerivative->driveBlobId = (int)$row['driveBlobId'];
+            $driveBlobDerivative->kind = (string)$row['kind'];
+            $driveBlobDerivative->state = $isDryRun ? DriveBlobDerivative::STATE_FAILED : DriveBlobDerivative::STATE_PENDING;
+            $driveBlobDerivative->failureReasonCode = (string)$row['failureReasonCode'];
+            $driveBlobDerivatives->add($driveBlobDerivative);
+        }
+        return $driveBlobDerivatives;
     }
 
     /**
@@ -1162,13 +1275,6 @@ class DriveBlobDerivativesService extends EntitiesService
         /** @var DriveBlobsService $driveBlobsService */
         $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
         return $driveBlobsService;
-    }
-
-    public function getDriveQueueConsumerService(): DriveQueueConsumerService
-    {
-        /** @var DriveQueueConsumerService $driveQueueConsumerService */
-        $driveQueueConsumerService = DDDService::instance()->getService(DriveQueueConsumerService::class);
-        return $driveQueueConsumerService;
     }
 
     public function getDriveContentGrantsService(): DriveContentGrantsService

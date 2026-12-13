@@ -58,7 +58,6 @@ return [
         'DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService->$phaseStream' => 'the pipe to the supervisor of this consumer',
         'DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService->$arePredecessorDeathsRecorded' => 'once per consumer process: the deaths of its predecessor (control store, by consumer id)',
         'DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService->$currentLeaseId' => 'the control-store lease of the job in hand, emptied at every fetch before a tenant is asked',
-        'DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService->$currentJobDeathCount' => 'the deaths of the job in hand before its delivery, reset with every lease (read only while a lease is held)',
         'DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService->$possiblyWrittenLeaseIds' => 'control-store lease ids of this consumer, closed by id before its next fetch (no tenant data)',
         'DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService->$*' => 'the tenant selector itself: the active tenant, its secret files and the last entered keys, replaced on every enter and emptied on leave',
         'DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueWorkerSubscriber->$driveQueueSettings' => 'the job-queue settings of the platform',

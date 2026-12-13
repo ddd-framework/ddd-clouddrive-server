@@ -49,8 +49,9 @@ use Throwable;
  * started again at the next record.
  *
  * **Death log.** The child's standard error passes through the supervisor (to its own, unchanged) and its last
- * {@see STDERR_TAIL_BYTES} are kept. A child that ends with another code than 0, or by a signal, is logged at WARNING
- * level (`drive queue consumer died`): exit code, signal, the cause ({@see classifyChildDeath()}: a decoder time limit,
+ * {@see STDERR_TAIL_BYTES} since the child's last FETCH are kept (the job it died on, not its whole life). A child
+ * that ends with another code than 0, or by a signal, is logged at WARNING level (`drive queue consumer died`): exit
+ * code, signal, the cause ({@see classifyChildDeath()}: a decoder time limit,
  * a signal such as the OOM killer's, a PHP fatal error, …), the phase and lease it was in, the job it handled (the
  * child's `JOB` line: message class and ids) and the tail of its standard error. A kill at a deadline is logged the
  * same way with the deadline that fired (`DEADLINE_FETCH`, `DEADLINE_HANDLE`, `DEADLINE_ACK`).
@@ -243,7 +244,10 @@ class DriveQueueSupervise extends Command
                     $driveQueuePhaseReport = DriveQueuePhaseReport::fromLine($phaseLine);
                     if ($driveQueuePhaseReport !== null) {
                         if ($driveQueuePhaseReport->phase === DriveQueueConsumerService::PHASE_FETCH) {
+                            // a new fetch: what the child wrote before belongs to the jobs before (passed on, not kept)
                             $jobDescription = null;
+                            $this->forwardChildStderr($stderrStream, '');
+                            $stderrTail = '';
                         }
                         $phase = $driveQueuePhaseReport->phase;
                         $leaseId = $driveQueuePhaseReport->leaseId;

@@ -8,6 +8,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobDerivativesService;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveDerivativeSourceException;
+use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
 use DDD\Tests\CloudDriveServer\Support\RasterDecodeTestDriveBlobDerivativesService;
 use Imagick;
 use ImagickPixel;
@@ -86,6 +87,33 @@ class DriveBlobRasterDecodeTest extends TestCase
         }
     }
 
+    public function testAJpegShrunkOnLoadHasItsOwnHigherCapOtherPicturesKeepTheirs(): void
+    {
+        $service = new RasterDecodeTestDriveBlobDerivativesService();
+        $service->maxSourcePixels = 1000 * 1000;
+        $service->maxJpegSourcePixels = 40 * 1000 * 1000;
+        $imagick = $service->decodeRasterFileForTest($this->writeJpeg(5000, 3750));
+        $this->assertLessThanOrEqual(2048, max($imagick->getImageWidth(), $imagick->getImageHeight()), '18.75 MP above maxSourcePixels: shrunk on load, under the JPEG cap');
+        $imagick->clear();
+        foreach ([$this->writeJpeg(1200, 900) => 'a JPEG too small to shrink keeps maxSourcePixels', $this->writePng(1200, 900) => 'another format keeps maxSourcePixels'] as $filePath => $message) {
+            $this->assertTooManyPixels($service, $filePath, $message);
+        }
+        $service->maxJpegSourcePixels = 10 * 1000 * 1000;
+        $this->assertTooManyPixels($service, $this->writeJpeg(5000, 3750), 'above the JPEG cap');
+        $service->maxJpegSourcePixels = 400 * 1000 * 1000;
+        $claimedPath = $this->workingDirectory . '/claimed.jpg';
+        file_put_contents($claimedPath, DrivePictureFixtures::buildJpegClaimingSize(20000, 9000));
+        $this->assertTooManyPixels($service, $claimedPath, 'an edge above the decoder\'s side limit, refused from the header');
+    }
+
+    public function testTheProcessDeathsOfARowAreReadFromItsDetail(): void
+    {
+        $this->assertSame(0, DriveBlobDerivativesService::countProcessDeathsOfDetail(null));
+        $this->assertSame(0, DriveBlobDerivativesService::countProcessDeathsOfDetail('5 jobs ended without a result'), 'a row of an older release counts from 0');
+        $this->assertSame(1, DriveBlobDerivativesService::countProcessDeathsOfDetail(DriveBlobDerivativesService::PROCESS_DEATHS_DETAIL_PREFIX . '1'));
+        $this->assertSame(0, DriveBlobDerivativesService::countProcessDeathsOfDetail(DriveBlobDerivativesService::PROCESS_DEATHS_DETAIL_PREFIX . '1x'));
+    }
+
     public function testBytesThatAreNoPictureAreUndecodable(): void
     {
         $filePath = $this->workingDirectory . '/no-picture';
@@ -96,6 +124,23 @@ class DriveBlobRasterDecodeTest extends TestCase
         } catch (DriveDerivativeSourceException $driveDerivativeSourceException) {
             $this->assertSame(DriveBlobDerivative::FAILURE_UNDECODABLE, $driveDerivativeSourceException->failureReasonCode);
         }
+    }
+
+    protected function assertTooManyPixels(RasterDecodeTestDriveBlobDerivativesService $service, string $filePath, string $message): void
+    {
+        try {
+            $service->decodeRasterFileForTest($filePath)->clear();
+            $this->fail($message);
+        } catch (DriveDerivativeSourceException $driveDerivativeSourceException) {
+            $this->assertSame(DriveBlobDerivative::FAILURE_TOO_MANY_PIXELS, $driveDerivativeSourceException->failureReasonCode, $message);
+        }
+    }
+
+    protected function writePng(int $width, int $height): string
+    {
+        $pngPath = $this->workingDirectory . "/picture-{$width}x{$height}.png";
+        file_put_contents($pngPath, DrivePictureFixtures::buildPng($width, $height));
+        return $pngPath;
     }
 
     protected function writeJpeg(int $width, int $height): string

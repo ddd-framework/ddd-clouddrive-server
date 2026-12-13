@@ -9,7 +9,8 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * The supervisor with a scripted child instead of `messenger:consume`: the child writes the given phase lines to the
- * phase pipe and the given text to its standard error, then sleeps (a hanging handler) or exits with the given code.
+ * phase pipe (a line `STDERR <text>` goes to its standard error at that point instead) and the given text to its
+ * standard error, then sleeps (a hanging handler) or exits with the given code.
  * The death log lines it writes are recorded. Its control agent is the reference
  * kernel's console, or a process that never reads its input (`$isControlAgentStalled`, or the first
  * `$stalledControlAgentStarts` agents: a control store that hangs).
@@ -65,7 +66,7 @@ class ScriptedChildDriveQueueSupervise extends AppConsoleDriveQueueSupervise
     protected function buildChildCommand(InputInterface $input, string $transportName): array
     {
         $script = '$phasePipe = fopen("php://fd/" . getenv("APP_DRIVE_QUEUE_PHASE_FD"), "w");'
-            . 'foreach (array_slice($argv, 3) as $phaseLine) { fwrite($phasePipe, $phaseLine . "\n"); fflush($phasePipe); }'
+            . 'foreach (array_slice($argv, 3) as $phaseLine) { if (str_starts_with($phaseLine, "STDERR ")) { usleep(300000); fwrite(STDERR, substr($phaseLine, 7) . "\n"); usleep(300000); continue; } fwrite($phasePipe, $phaseLine . "\n"); fflush($phasePipe); }'
             . 'file_put_contents(getenv("TMPDIR") . "/left-by-child", "x");'
             . 'fwrite(STDERR, (string)getenv("SCRIPTED_CHILD_STDERR"));'
             . 'sleep((int)$argv[1]); exit((int)$argv[2]);';

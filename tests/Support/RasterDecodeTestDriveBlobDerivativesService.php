@@ -9,11 +9,13 @@ use Imagick;
 
 /**
  * The raster decode of {@see DriveBlobDerivativesService} callable from a unit test, with the default kinds and pixel
- * cap (no configuration needed)
+ * caps (no configuration needed)
  */
 class RasterDecodeTestDriveBlobDerivativesService extends DriveBlobDerivativesService
 {
     public ?int $maxSourcePixels = null;
+
+    public ?int $maxJpegSourcePixels = null;
 
     public function decodeRasterFileForTest(string $filePath): Imagick
     {
@@ -28,5 +30,10 @@ class RasterDecodeTestDriveBlobDerivativesService extends DriveBlobDerivativesSe
     public function getMaxSourcePixels(): int
     {
         return $this->maxSourcePixels ?? self::DEFAULT_MAX_SOURCE_PIXELS;
+    }
+
+    public function getMaxJpegSourcePixels(): int
+    {
+        return max($this->getMaxSourcePixels(), $this->maxJpegSourcePixels ?? self::DEFAULT_MAX_JPEG_SOURCE_PIXELS);
     }
 }

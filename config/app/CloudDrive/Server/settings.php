@@ -358,6 +358,9 @@ return [
         // a larger blob or picture gets no derivative (FAILED, never tried again)
         'maxSourceBytes' => 64 * 1024 * 1024,
         'maxSourcePixels' => 50000000,
+        // a JPEG of at least twice the PREVIEW edge is decoded shrunk on load (1/2 to 1/8), so it may be larger: 200 MP
+        // phone modes and 61 MP cameras (never below maxSourcePixels; at most 16384 px per side, the decoder's limit)
+        'maxJpegSourcePixels' => 200000000,
         // PDFs get the kinds from page 1 (pdftoppm, an isolated process; in multi-tenant mode in a sandbox): a larger PDF
         // is skipped (no derivative, no preview fields); never more than ingest.localScratchBytes (the PDF is read whole)
         'maxPdfSourceBytes' => 512 * 1024 * 1024,
@@ -371,9 +374,9 @@ return [
         // a PENDING derivative older than this is sent again by the maintenance (at most maxAttempts jobs)
         'pendingResendSeconds' => 900,
         'maxAttempts' => 5,
-        // a picture whose job took its drive_render consumer down this often (a decoder crash or time limit, the
-        // sandbox's or container's memory) is FAILED RENDER_PROCESS_DIED, never tried again; at most
-        // queue.maxDeathsPerJob - 1 (the job must reach its handler once more to end it)
+        // a picture whose render process died this often (a decoder crash or time limit, the sandbox's or container's
+        // memory; counted on its rows, whichever job died) is FAILED RENDER_PROCESS_DIED, never tried again; at most
+        // queue.maxDeathsPerJob - 1
         'maxProcessDeaths' => 2,
     ],
 ];

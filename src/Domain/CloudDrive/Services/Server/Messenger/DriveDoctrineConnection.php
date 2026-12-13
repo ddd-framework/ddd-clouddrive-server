@@ -58,17 +58,6 @@ class DriveDoctrineConnection extends Connection
     public const int REDELIVERY_DEFERRAL_SECONDS = 3600;
 
     /**
-     * The next available row, size first (docs/operations.md › Job queue): the row is locked with
-     * `FOR UPDATE SKIP LOCKED` (two consumers never wait on one row) and its size is read in SQL; a row above
-     * `$maxRowBytes` is moved raw to `drive_failed` without its body or headers reaching PHP and comes back as
-     * `['id' => …, OVERSIZED_ROW_KEY => bytes]`. Any other row is marked delivered and counted (its headers carry the
-     * new delivery count, the 1.0.3 counter that guards the queue while the control store is missing) in the same
-     * transaction.
-     *
-     * @return array<string, mixed>|null
-     * @throws Throwable
-     */
-    /**
      * The row a fetch takes, locked (`FOR UPDATE SKIP LOCKED`): a redelivered row overdue by
      * {@see REDELIVERY_DEFERRAL_SECONDS}, else the first row never delivered (by `available_at`), else the first row due
      * again after `redeliver_timeout` (by `delivered_at`). Each step reads one row through an index.
@@ -243,6 +232,17 @@ class DriveDoctrineConnection extends Connection
         return DriverManager::getConnection(EntityManagerFactory::getDialect()->connectionParams($connectionParams));
     }
 
+    /**
+     * The next available row, size first (docs/operations.md › Job queue): the row is locked with
+     * `FOR UPDATE SKIP LOCKED` (two consumers never wait on one row) and its size is read in SQL; a row above
+     * `$maxRowBytes` is moved raw to `drive_failed` without its body or headers reaching PHP and comes back as
+     * `['id' => …, OVERSIZED_ROW_KEY => bytes]`. Any other row is marked delivered and counted (its headers carry the
+     * new delivery count, the 1.0.3 counter that guards the queue while the control store is missing) in the same
+     * transaction.
+     *
+     * @return array<string, mixed>|null
+     * @throws Throwable
+     */
     public function get(int $maxRowBytes = DriveQueueSerializer::DEFAULT_MAX_ROW_BYTES): ?array
     {
         $tableName = $this->configuration['table_name'];

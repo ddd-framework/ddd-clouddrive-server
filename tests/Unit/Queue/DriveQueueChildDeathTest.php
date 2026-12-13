@@ -6,7 +6,6 @@ namespace DDD\Tests\CloudDriveServer\Unit\Queue;
 
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueuePhaseReport;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage;
-use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueWorkerSubscriber;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueSupervise;
 use DDD\Tests\CloudDriveServer\Support\MemoryPhaseStreamDriveQueueConsumerService;
@@ -49,17 +48,5 @@ class DriveQueueChildDeathTest extends TestCase
         $lines = explode("\n", trim($driveQueueConsumerService->readWrittenLines()));
         $this->assertSame(['JOB DriveDeriveBlobMessage driveBlobId=42rm-rf', 'JOB DriveDeriveBlobMessage -'], $lines);
         $this->assertNull(DriveQueuePhaseReport::fromLine($lines[0]), 'an old reader ignores it');
-    }
-
-    public function testTheDeathsOfTheJobInHandEndWithItsLease(): void
-    {
-        $driveQueueConsumerService = new DriveQueueConsumerService();
-        $driveQueueConsumerService->setCurrentJobDeathCount(2);
-        $this->assertSame(0, $driveQueueConsumerService->getCurrentJobDeathCount(), 'no job in hand');
-        $driveQueueConsumerService->setCurrentLeaseId('00000000-0000-4000-8000-000000000001');
-        $driveQueueConsumerService->setCurrentJobDeathCount(2);
-        $this->assertSame(2, $driveQueueConsumerService->getCurrentJobDeathCount());
-        $driveQueueConsumerService->setCurrentLeaseId('00000000-0000-4000-8000-000000000002');
-        $this->assertSame(0, $driveQueueConsumerService->getCurrentJobDeathCount(), 'a new lease starts at 0');
     }
 }
