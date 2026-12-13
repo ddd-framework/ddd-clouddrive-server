@@ -224,7 +224,7 @@ the calls; what it can observe:
 |---|---|
 | Tenant | the tenant is the one of the credential: every credential belongs to exactly one tenant, and the call sees only that tenant's database and bucket. An id of another tenant is unknown (404), never a 403 |
 | Credentials | from the tenant file (hashes per host and kind); the environment's `CLOUDDRIVE_SERVER_API_KEYS` is not read. A tenant that is disabled or whose entry is invalid answers 401 like an unknown credential |
-| 429 `REQUEST_RATE_EXCEEDED` | the tenant's `requestsPerMinute` of this pod is used up; `X-Drive-Refusal: rate` and `Retry-After` = the seconds until the next minute. A retry within the minute is refused again: wait the `Retry-After` |
+| 429 `REQUEST_RATE_EXCEEDED` | the tenant's request budget of this pod for the call's class is used up; `X-Drive-Refusal: rate` and `Retry-After` = the seconds until the next minute. A retry within the minute is refused again: wait the `Retry-After`. Three budgets, counted apart: `interactive` (`requestsPerMinute`), `background` (calls with `X-Drive-Call-Class: background`, `backgroundRequestsPerMinute`) and `preview` (a delivery read with `X-Drive-Call-Class: preview` and its E3 sent as `preview`, `previewRequestsPerMinute`): previews and background calls never use up the interactive budget. Each admitted request counts once; a refused request (rate, no free slot) is not counted |
 | 503 `TENANT_UNAVAILABLE` | the tenant exists but cannot be served now: its breaker is open (its database or bucket fails), or its secrets and its entry do not match yet. With `Retry-After: 10`. No data and no detail; retry later |
 | 429 `TOO_MANY_REQUESTS` | the gateway refused the call before its body was read: no free slot in the tenant's web share (`shares.web.burst`); `X-Drive-Refusal: slots`, `Retry-After: 1`. Body `{"error", "reasonCode"}`. 503 `GATEWAY_UNAVAILABLE` when the gateway's slot file cannot be read |
 | Tokens | delivery, upload and working-copy tokens carry the claim `tn` (the tenant) and are signed with a key of that tenant; a token is valid only with a credential of the same tenant and host. A token of another tenant, or one whose `tn` was changed, is refused like a forged one (403 `TOKEN_INVALID`) |
@@ -650,7 +650,8 @@ the THUMBNAIL, TILE and PREVIEW derivatives of a folder page and small content r
 own: its own slots (64 reads at once per pod) and its own FPM pool, independent of the interactive and background
 slots and their reserves, so a page of 30–60 lazy tiles is not refused while people's other calls hold the main
 slots. The read is checked as every delivery read (credential, token, tenant) and counts against the tenant's
-`requestsPerMinute`; one tenant holds at most 75 % of the lane (counted of its slots or the pool's 24 children, whichever is fewer: 18); the lane ends a read after 60 s (meant for small
+preview budget (`previewRequestsPerMinute`, like E3 sent with `X-Drive-Call-Class: preview`; 1.8), not its
+interactive `requestsPerMinute`; one tenant holds at most 75 % of the lane (counted of its slots or the pool's 24 children, whichever is fewer: 18); the lane ends a read after 60 s (meant for small
 reads: a large download goes without the header). On every other route `preview` is an `interactive` call, and a
 delivery read without the header is `interactive` as before (an older client works unchanged, on the main slots).
 The client `mgamadeus/ddd-clouddrive` sends `preview` on previews and thumbnail reads; in `x-accel` mode the host's

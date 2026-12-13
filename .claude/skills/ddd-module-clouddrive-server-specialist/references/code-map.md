@@ -167,7 +167,15 @@ Tenant parts of other classes:
   platform credential for `DriveGatewayAdmission::METRICS_PATH` only, `DriveGatewayAdmission::REFUSAL_TENANT_UNAVAILABLE`),
   `DriveAdmissionTenantShares` (the web shares for the `admit` pool), `DriveAdmissionSlotFile::isWithinTenantShare()`,
   `DriveAdmissionSlotRecords::countHeldByTenant()`, `DriveAdmissionSlotRecords::countInState()`, `DriveTenantRequestRate`
-  (`requestsPerMinute`, APCu per pod). A tenant past its requests of the minute is refused
+  (APCu per pod, three budgets counted apart: `DriveTenantRequestRate::BUDGET_INTERACTIVE` `requestsPerMinute`,
+  `DriveTenantRequestRate::BUDGET_BACKGROUND` `backgroundRequestsPerMinute`, `DriveTenantRequestRate::BUDGET_PREVIEW`
+  `previewRequestsPerMinute` (default `DriveTenantRequestRate::DEFAULT_PREVIEW_REQUESTS_PER_MINUTE`); the budget of a
+  request `DriveTenantRequestRate::findBudgetOfServerParameters()` (the preview lane and E3
+  `DriveTenantRequestRate::DELIVERY_ISSUE_PATH` sent as `preview`), its limit
+  `DriveTenantRequestRate::findRequestsPerMinuteOfBudget()`, `DriveTenantRequestRate::countAndCheckOfBudget()`; a
+  request refused for its rate, no free slot or an unusable slot file is not counted (`DriveTenantRequestRate::giveBack()`;
+  `DriveTenantRequestRate::findCountOfMinute()`, `DriveTenantRequestRate::buildCounterKey()`;
+  `DriveTenantLimits::$backgroundRequestsPerMinute`, `DriveTenantLimits::$previewRequestsPerMinute`). A tenant past a budget of the minute is refused
   `DriveGatewayAdmission::REFUSAL_REQUEST_RATE` with `DriveGatewayAdmissionResult::$retryAfterSeconds`
   (`DriveTenantRequestRate::findSecondsUntilNextMinute()`, sent as `X-Drive-Retry-After`): nginx answers 429
   `REQUEST_RATE_EXCEEDED` with `Retry-After` and `X-Drive-Refusal: rate`; no free slot is 429 `TOO_MANY_REQUESTS`

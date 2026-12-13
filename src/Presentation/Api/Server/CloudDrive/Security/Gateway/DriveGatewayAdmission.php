@@ -13,7 +13,8 @@ use Throwable;
 /**
  * The decision of the gateway's `admit` pool (`app/gateway/admit.php`; docs/operations.md › Web gateway): plain PHP, no
  * kernel, no database. The credential is checked against the hashes of `CLOUDDRIVE_SERVER_API_KEYS` (multi-tenant:
- * the tenant file); a tenant credential is admitted within its tenant's web share and request rate. In multi-tenant
+ * the tenant file); a tenant credential is admitted within its tenant's web share and the request budget of the call
+ * ({@see DriveTenantRequestRate}: interactive, background or preview, counted once per admitted request). In multi-tenant
  * mode a platform credential is admitted for {@see METRICS_PATH} only (the platform view), as the default tenant with
  * no reserved share. A credential whose entry waits for its secrets is refused {@see REFUSAL_TENANT_UNAVAILABLE}
  * (503 `TENANT_UNAVAILABLE` with `Retry-After`, docs/api.md › 1.8).
@@ -63,11 +64,15 @@ class DriveGatewayAdmission
         }
         // the platform view is admitted as the default tenant: no reserved share, only slots no tenant's reservation needs
         $tenantId = $driveTenantCredentialMatch->isPlatform ? DriveAdmissionSlotFile::DEFAULT_TENANT_ID : (string)$driveTenantCredentialMatch->tenantId;
-        if ($driveTenantRegistry !== null && !$driveTenantCredentialMatch->isPlatform && !DriveTenantRequestRate::countAndCheck(
-            $tenantId,
-            $driveTenantRegistry->findServedTenant($tenantId)?->limits->requestsPerMinute
-        )) {
-            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_REQUEST_RATE, DriveTenantRequestRate::findSecondsUntilNextMinute());
+        // the tenant's request budget of the call (interactive, background or preview; DriveTenantRequestRate), counted
+        // once and only when the call is admitted: a refusal below gives the count back
+        $requestBudget = DriveTenantRequestRate::findBudgetOfServerParameters($serverParameters);
+        $requestsPerMinute = $driveTenantRegistry !== null && !$driveTenantCredentialMatch->isPlatform
+            ? DriveTenantRequestRate::findRequestsPerMinuteOfBudget($driveTenantRegistry->findServedTenant($tenantId)?->limits, $requestBudget)
+            : null;
+        $countedAt = time();
+        if (!DriveTenantRequestRate::countAndCheckOfBudget($tenantId, $requestBudget, $requestsPerMinute, $countedAt)) {
+            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_REQUEST_RATE, DriveTenantRequestRate::findSecondsUntilNextMinute($countedAt));
         }
         try {
             $driveAdmissionSlotFile = DriveAdmissionSlotFile::fromServerParameters($serverParameters);
@@ -76,9 +81,15 @@ class DriveGatewayAdmission
                 ? $driveAdmissionSlotFile->admitCallOfClass($callClass)
                 : $driveAdmissionSlotFile->admitCallOfClass($callClass, $tenantId, DriveAdmissionTenantShares::fromRegistry($driveTenantRegistry));
         } catch (DriveAdmissionUnavailableException) {
+            DriveTenantRequestRate::giveBack($tenantId, $requestBudget, $requestsPerMinute, $countedAt);
             return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_GATEWAY_UNAVAILABLE);
         }
-        return $admissionId === null ? DriveGatewayAdmissionResult::createRefused(self::REFUSAL_NO_SLOT) : DriveGatewayAdmissionResult::createAdmitted($admissionId);
+        if ($admissionId === null) {
+            // no free slot: the caller retries, and only the attempt that is admitted counts
+            DriveTenantRequestRate::giveBack($tenantId, $requestBudget, $requestsPerMinute, $countedAt);
+            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_NO_SLOT);
+        }
+        return DriveGatewayAdmissionResult::createAdmitted($admissionId);
     }
 
     /** Whether the client's request is `GET /metrics` (the path of `REQUEST_URI`, without its query) */

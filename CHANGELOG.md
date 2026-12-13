@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Previews and background calls no longer use up a tenant's interactive request budget:** every request a tenant
+  sent drew from the one `limits.requestsPerMinute` of the pod, whatever its call class. Since 3.5.1 the preview lane
+  admits a drive screen's tiles at once and the client (2.6.0) reads chat pictures from derivatives too, each preview
+  being two requests (E3 `POST /api/drive/deliveries` and the delivery read); a few screens and galleries beside eight
+  agent conversations used up the minute, and the tenant's tool calls (writes, image edits, sandbox saves) were refused
+  429 `REQUEST_RATE_EXCEEDED` for the rest of it. The admission now counts three budgets apart per tenant and pod
+  (`DriveTenantRequestRate::findBudgetOfServerParameters()`, `countAndCheckOfBudget()`): **preview** (a delivery read
+  of the preview lane and E3 sent with `X-Drive-Call-Class: preview`; `limits.previewRequestsPerMinute`),
+  **background** (`X-Drive-Call-Class: background`; `limits.backgroundRequestsPerMinute`) and **interactive** (every
+  other call, `limits.requestsPerMinute` as before). Credential, token and tenant checks are unchanged; each budget is
+  the tenant's own.
+- **A request counts once, only when admitted:** a request refused for no free slot, for an unusable slot file or for
+  its budget used to keep its count, so a caller retrying a slot refusal (a page of tiles beyond the tenant's share of
+  the preview lane) was counted for every attempt. The count is now given back on every refusal
+  (`DriveTenantRequestRate::giveBack()`). nginx asks the admission once per client request (checked by a test).
+
+### Host / operator
+
+- **New tenant limits** (`limits` of a tenant entry, per pod, optional): `previewRequestsPerMinute` (unset: the larger
+  of 6000 and `requestsPerMinute`; a folder page of 200 tiles is 400 preview requests) and
+  `backgroundRequestsPerMinute` (unset: the value of `requestsPerMinute`, counted apart). A tenant without
+  `requestsPerMinute` stays without limits unless it sets one of the new keys. `docs/operations.md` › Tenants › Limits.
+- **Effective capacity grows:** with only `requestsPerMinute` set, a tenant may now send that many interactive plus as
+  many background requests plus at least 6000 preview requests per minute and pod. The web shares and slots still
+  bound its concurrent load; lower the new keys to keep the old ceiling.
+- **Rollout order for the new keys:** a server up to 3.6.0 refuses a tenant entry whose `limits` holds an unknown key
+  (the tenant is skipped as invalid). Add `previewRequestsPerMinute` / `backgroundRequestsPerMinute` to the tenant
+  file only after every pod (web, consumers, maintenance) runs this release. The defaults need no tenant file change.
+- **Call classes of callers:** `mgamadeus/ddd-clouddrive` sends `background` from workers and commands (agent tool
+  runs in workers included), `interactive` from web requests and `preview` for preview reads. The sandbox runner's
+  transfer proxy forwards the class its caller sends; transfers that send none (saves and restores from inside a
+  sandbox) are interactive.
+- **No schema step, no image or nginx change** (the shipped `docker/nginx.conf` only changes a comment).
+
 ## 3.6.0
 
 ### Added

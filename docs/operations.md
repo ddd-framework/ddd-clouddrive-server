@@ -1370,7 +1370,8 @@ From 2.0.0 the web pod reads no body byte of a call it has not admitted (`docker
    `$drive_slot_reserved_background` (3 each; 0 = no reserve; a reserve is at most half of the slots but one) into the
    FastCGI parameters `DRIVE_SLOT_RESERVED_INTERACTIVE` / `DRIVE_SLOT_RESERVED_BACKGROUND` of the admission and the
    main pool. A 429 for no free slot carries `Retry-After: 1` and `X-Drive-Refusal: slots`. Multi-tenant, from 3.4.0:
-   a tenant past `limits.requestsPerMinute` (Tenants › Limits) is answered 429 `REQUEST_RATE_EXCEEDED` with
+   a tenant past the request budget of the call's class (`limits.requestsPerMinute`, `backgroundRequestsPerMinute`,
+   `previewRequestsPerMinute`: Tenants › Limits) is answered 429 `REQUEST_RATE_EXCEEDED` with
    `X-Drive-Refusal: rate` and `Retry-After` until the next minute (`admit` sends `X-Drive-Refusal: rate` and
    `X-Drive-Retry-After`; nginx reads the latter with `auth_request_set $drive_retry_after` in both main-pool
    locations). `/healthz` and `/readyz` bypass the admission and run on a pool of
@@ -1420,7 +1421,8 @@ parameter `DRIVE_SLOT_LANE preview`; the entrypoint writes it as the main one) a
 of this lane is a read admitted, not a child: reads beyond the 24 children wait a moment in the pool's queue (a GET
 has no body to hold). The lane has no call class reserves and takes none of the main lane's slots; one tenant holds at
 most 75 % of it, counted of its slots or the pool's children, whichever is fewer (`DriveAdmissionSlotFile::PREVIEW_LANE_TENANT_SHARE_PERCENT`, 18 of the shipped 24); the credential, the delivery token and
-the tenant are checked as on every route, and the read counts against the tenant's `requestsPerMinute`. Without the
+the tenant are checked as on every route, and the read counts against the tenant's preview budget
+(`previewRequestsPerMinute`, Tenants › Limits; up to 3.6.0 the interactive `requestsPerMinute`). Without the
 header (an older client) a delivery read is interactive on the main slots, as before; `preview` on any other path is
 interactive. Memory: the pool adds up to 24 children (about 40–80 MiB each for a derivative read); a pod tight on
 memory lowers `pm.max_children` of `preview` (the slots may stay at 64). Alternative considered: serving the immutable
@@ -1562,7 +1564,7 @@ tenants:
     shares:
       web: { reserved: 2, burst: 6 }
       drive_ingest: { reserved: 1, burst: 2 }
-    limits: { maxFileBytes: 524288000, renditionScratchBytes: 1073741824, webScratchBytes: 1073741824, requestsPerMinute: 600 }
+    limits: { maxFileBytes: 524288000, renditionScratchBytes: 1073741824, webScratchBytes: 1073741824, requestsPerMinute: 600, backgroundRequestsPerMinute: 1200, previewRequestsPerMinute: 6000 }
     settings: { accessEventRetentionDays: 30 }      # only the allowlisted keys (DriveTenantSettingsAllowlist)
     resourceFingerprints: { database: "hmac:…", directDatabase: "hmac:…", bucket: "hmac:…" }   # app:drive:tenants:fingerprint
     retiredCredentialFingerprints: [ ]
@@ -1868,10 +1870,27 @@ request ends 429 `TOO_MANY_REQUESTS` before its body is read.
 
 ### Limits
 
-- `limits.requestsPerMinute` is counted per pod at the gateway's admission in APCu; without APCu the limit is not
-  enforced (the web share still bounds the tenant). Above it a request ends 429 `REQUEST_RATE_EXCEEDED` with
-  `X-Drive-Refusal: rate` and `Retry-After` until the next minute (no free slot is `X-Drive-Refusal: slots`); the
-  byte routes (`/drive-content/*`, the sandbox runner's restores included) count against it like every other call.
+- **Request budgets** (counted per pod at the gateway's admission in APCu, one counter per tenant, budget and minute;
+  without APCu no budget is enforced, the web share still bounds the tenant). Every request draws from exactly one
+  budget, by its `X-Drive-Call-Class` (`DriveTenantRequestRate::findBudgetOfServerParameters()`):
+
+  | Budget | Requests | Setting | Unset |
+  |---|---|---|---|
+  | interactive | every call that is neither of the two below (no header, `interactive`, `preview` on any other route) | `limits.requestsPerMinute` | no limit |
+  | background | `X-Drive-Call-Class: background` (workers, commands, agent tool runs of the client) | `limits.backgroundRequestsPerMinute` | `requestsPerMinute` (a counter of its own) |
+  | preview | a delivery read of the preview lane (`GET /drive-content/deliveries` with `preview`) and its issue E3 (`POST /api/drive/deliveries` with `preview`) | `limits.previewRequestsPerMinute` | the larger of 6000 (`DriveTenantRequestRate::DEFAULT_PREVIEW_REQUESTS_PER_MINUTE`) and `requestsPerMinute`; no limit without `requestsPerMinute` |
+
+  Above its budget a request ends 429 `REQUEST_RATE_EXCEEDED` with `X-Drive-Refusal: rate` and `Retry-After` until the
+  next minute (no free slot is `X-Drive-Refusal: slots`); the other budgets are untouched, so a folder page of tiles or
+  a wave of tool runs never refuses a person's calls. **What counts:** each admitted request once. A request refused
+  for its budget, for no free slot (the caller retries) or for an unusable slot file gives its count back; nginx asks
+  the admission once per client request (the internal redirect to the front controller carries no `auth_request`; a
+  host in `x-accel` mode makes one request of the service per delivery). A preview costs two requests (E3 and the
+  delivery: one tile of a folder page of 200 is 2 of the 400), the byte routes (`/drive-content/*`, the sandbox
+  runner's restores and saves included) count like every other call of their class. The content index's embedder
+  backfill and every other consumer job make no gateway request and count against nothing. Sizing: a drive screen
+  loads up to ~200 tiles per folder page (400 preview requests); interactive and background are sized for the calls
+  of the people and the agents of the whole host (every user and worker of one tenant shares them).
 - `limits.maxFileBytes` caps a tenant's file (a space's own maximum is capped by it); the ingest reads at most that
   many bytes from the store.
 - `limits.renditionScratchBytes`: the tmpfs of each of the tenant's rendition jobs (Converter isolation › Sandbox);

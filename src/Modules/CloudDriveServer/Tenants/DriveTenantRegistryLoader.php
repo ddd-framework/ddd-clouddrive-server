@@ -557,7 +557,9 @@ class DriveTenantRegistryLoader
             $limitsData['maxFileBytes'] ?? null,
             $limitsData['renditionScratchBytes'] ?? null,
             $limitsData['webScratchBytes'] ?? null,
-            $limitsData['requestsPerMinute'] ?? null
+            $limitsData['requestsPerMinute'] ?? null,
+            $limitsData['backgroundRequestsPerMinute'] ?? null,
+            $limitsData['previewRequestsPerMinute'] ?? null
         );
     }
 
