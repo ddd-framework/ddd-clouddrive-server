@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Skipped tenant entries in the log, `app:drive:tenants:check`
+
+- **fix(tenants): a skipped entry of the tenant file is logged** (`DriveTenantRegistryLoader`): every load or reload
+  that skips an entry writes a WARNING per entry with the id (or `#<index>`), the reason code and the detail, for a
+  capacity reason the queue and its `platform.consumers` value; a file that does not load is logged too. Once per pod
+  for one set of reasons, not per request (`DriveTenantRegistryLoader::buildLoadWarningLines()`). Before, nothing was
+  logged although `drive_tenants_skipped` pointed at the log.
+- **feat(tenants): `app:drive:tenants:check <file>`** (`DriveTenantsCheck`) checks a tenant file before the rollout:
+  the entries it would serve and every skipped entry with its reason; exit code 1 when one would be skipped.
+- **docs:** operations › Tenants › Skipped entries: `platform.consumers.<queue>` is 1 when not listed, so a share
+  reserving on that queue needs the queue listed first; a skill troubleshooting row.
+
 ### Self-healing sweep that says where it stands, `reindex --now` past a back-off
 
 - **fix(index): the self-healing sweep never holds its cursor on a text budget of 0, and every run names where it

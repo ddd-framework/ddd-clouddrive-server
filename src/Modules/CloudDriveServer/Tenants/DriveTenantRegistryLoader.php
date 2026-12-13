@@ -124,6 +124,7 @@ class DriveTenantRegistryLoader
         $driveTenantRegistry = $fileContent === null
             ? DriveTenantRegistry::createEmpty('The tenant file cannot be read.')
             : static::loadFromContent($fileContent, $tenantsFilePath);
+        static::logLoadWarningsOncePerPod($driveTenantRegistry, $tenantsFilePath);
         if ($driveTenantRegistry->loadError !== null && static::$currentRegistry !== null && static::$currentRegistry->loadError === null) {
             // a reload that cannot read or parse the file keeps the last good registry (also for the next requests)
             static::storeSharedState($tenantsFilePath);
@@ -254,6 +255,90 @@ class DriveTenantRegistryLoader
         static::$currentRegistry = null;
         static::$currentSourceDigest = null;
         static::$currentCheckedAt = 0;
+    }
+
+    /**
+     * The lines that say why a load serves less than the file names: the load error, then one per skipped entry
+     * (id or `#<index>`, reason code, detail; for a capacity reason the queue and its limit). Plain text, no secret:
+     * the logs and `app:drive:tenants:check` print them.
+     *
+     * @return string[]
+     */
+    public static function buildLoadWarningLines(DriveTenantRegistry $driveTenantRegistry): array
+    {
+        $loadWarningLines = [];
+        if ($driveTenantRegistry->loadError !== null) {
+            $loadWarningLines[] = 'tenant file not loaded: ' . $driveTenantRegistry->loadError;
+        }
+        foreach ($driveTenantRegistry->skippedEntries->getElements() as $driveTenantSkippedEntry) {
+            $loadWarningLines[] = 'tenant entry ' . $driveTenantSkippedEntry->tenantIdOrIndex . ' skipped: ' . $driveTenantSkippedEntry->reason
+                . static::describeSkippedEntryDetail($driveTenantSkippedEntry, $driveTenantRegistry->platform);
+        }
+        return $loadWarningLines;
+    }
+
+    protected static function describeSkippedEntryDetail(DriveTenantSkippedEntry $driveTenantSkippedEntry, DriveTenantPlatform $driveTenantPlatform): string
+    {
+        $queueName = $driveTenantSkippedEntry->detail;
+        return match ($driveTenantSkippedEntry->reason) {
+            self::REASON_RESERVED_EXCEEDS_CONSUMERS => sprintf(
+                ', queue %s (platform.consumers.%s is %d, 1 when not listed; the reserved shares of a queue sum to at most consumers - 1)',
+                $queueName, $queueName, $driveTenantPlatform->getConsumersOfQueue($queueName)
+            ),
+            self::REASON_BURST_EXCEEDS_CONSUMERS => sprintf(
+                ', queue %s (platform.consumers.%s is %d; burst is at most consumers - 1)',
+                $queueName, $queueName, $driveTenantPlatform->getConsumersOfQueue($queueName)
+            ),
+            self::REASON_RESERVED_EXCEEDS_WEB_SLOTS => sprintf(', web (platform.webSlots is %d)', $driveTenantPlatform->webSlots),
+            default => $driveTenantSkippedEntry->detail !== '' ? ' (' . $driveTenantSkippedEntry->detail . ')' : '',
+        };
+    }
+
+    /**
+     * Logs {@see buildLoadWarningLines()} as warnings, once per pod for each distinct set of lines: the web pool
+     * claims it in APCu, other processes with a marker file in the temporary directory. A request or a short command
+     * that loads the same file again logs nothing; a changed file or secret that changes the lines logs them again.
+     */
+    protected static function logLoadWarningsOncePerPod(DriveTenantRegistry $driveTenantRegistry, string $tenantsFilePath): void
+    {
+        $loadWarningLines = static::buildLoadWarningLines($driveTenantRegistry);
+        if ($loadWarningLines === []) {
+            return;
+        }
+        $warningsDigest = hash('sha256', $tenantsFilePath . "\n" . implode("\n", $loadWarningLines));
+        if (!static::claimLoadWarnings($warningsDigest)) {
+            return;
+        }
+        foreach ($loadWarningLines as $loadWarningLine) {
+            static::writeLoadWarningLine('WARNING clouddrive tenants: ' . $loadWarningLine);
+        }
+    }
+
+    /** Whether this process is the first of the pod to log the warnings of this digest */
+    protected static function claimLoadWarnings(string $warningsDigest): bool
+    {
+        $claimKey = self::SHARED_STATE_KEY_PREFIX . 'warned.' . $warningsDigest;
+        if (static::isSharedStateAvailable()) {
+            return apcu_add($claimKey, 1, 86400);
+        }
+        $markerPath = static::findLoadWarningsMarkerDirectory() . '/clouddrive-tenants-warned-' . substr($warningsDigest, 0, 32);
+        $markerHandle = @fopen($markerPath, 'x');
+        if ($markerHandle === false) {
+            // already claimed; an unwritable directory logs every time rather than never
+            return !is_file($markerPath);
+        }
+        fclose($markerHandle);
+        return true;
+    }
+
+    protected static function findLoadWarningsMarkerDirectory(): string
+    {
+        return rtrim(sys_get_temp_dir(), '/');
+    }
+
+    protected static function writeLoadWarningLine(string $loadWarningLine): void
+    {
+        error_log($loadWarningLine);
     }
 
     /**

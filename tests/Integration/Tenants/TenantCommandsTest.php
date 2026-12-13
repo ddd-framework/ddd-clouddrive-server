@@ -71,6 +71,23 @@ class TenantCommandsTest extends MultiTenantApiTestCase
         ));
     }
 
+    public function testTheCheckCommandRunsAsAPlatformCommandAndNamesASkippedEntry(): void
+    {
+        [$tenantId] = $this->getTenantIds();
+        $candidateEntriesById = $this->tenantFileFixture->entriesById;
+        $this->tenantFileFixture->entriesById[$tenantId]['shares']['drive_index'] = ['reserved' => 1, 'burst' => 1];
+        $candidateFilePath = sys_get_temp_dir() . '/drive-tenants-candidate-' . bin2hex(random_bytes(6)) . '.json';
+        file_put_contents($candidateFilePath, $this->tenantFileFixture->buildFileContent());
+        $this->tenantFileFixture->entriesById = $candidateEntriesById;
+        try {
+            $check = $this->runConsole(['app:drive:tenants:check', $candidateFilePath, '--no-ansi']);
+        } finally {
+            unlink($candidateFilePath);
+        }
+        $this->assertSame(1, $check->getExitCode(), $check->getOutput() . $check->getErrorOutput());
+        $this->assertStringContainsString('tenant entry ' . $tenantId . ' skipped: RESERVED_EXCEEDS_CONSUMERS, queue drive_index', $check->getOutput());
+    }
+
     public function testTheFingerprintCommandPrintsTheEntrysFingerprintsWithoutASecret(): void
     {
         [$tenantId] = $this->getTenantIds();

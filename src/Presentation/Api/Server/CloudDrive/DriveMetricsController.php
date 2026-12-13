@@ -160,7 +160,7 @@ class DriveMetricsController extends HttpController
         static::addGauge($lines, 'drive_up', 'The service answers (platform view: no tenant database is asked).', [[[], 1]]);
         static::addGauge($lines, 'drive_release_info', 'The release of the running image (label release).', [[['release' => DriveReleaseHeaderSubscriber::getRelease()], 1]]);
         static::addGauge($lines, 'drive_tenants_served', 'Tenants the registry serves.', [[[], count($driveTenantRegistry->tenants->getIds())]]);
-        static::addGauge($lines, 'drive_tenants_skipped', 'Entries of the tenant file that are not served (their reasons are in the log).', [[[], count($driveTenantRegistry->skippedEntries->getElements())]]);
+        static::addGauge($lines, 'drive_tenants_skipped', 'Entries of the tenant file that are not served (a WARNING "tenant entry <id> skipped: <reason>" per entry, once per pod).', [[[], count($driveTenantRegistry->skippedEntries->getElements())]]);
         static::addGauge($lines, 'drive_tenant_registry_error', 'The tenant file could not be read (the last good registry is served).', [[[], $driveTenantRegistry->loadError !== null ? 1 : 0]]);
         /** @var DriveTenantBreakerService $driveTenantBreakerService */
         $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);

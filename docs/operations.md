@@ -1856,6 +1856,24 @@ with it; two entries on one database or one bucket (whatever their key prefixes)
 `BURST_EXCEEDS_CONSUMERS`, `RESERVED_EXCEEDS_WEB_SLOTS`). A tenant that is not served answers 401 like an unknown
 credential.
 
+**`platform.consumers.<queue>` is 1 when the queue is not listed,** so a share with `reserved` ≥ 1 on a queue the
+platform block does not list never fits (Σ reserved ≤ 1 − 1 = 0) and skips its entry (`RESERVED_EXCEEDS_CONSUMERS`).
+List the queue with its live consumer count (at least Σ reserved + 1) in the same file, before or together with the
+first share that reserves on it.
+
+**Every load that skips an entry logs it** as a WARNING, one line per entry with the id (or `#<index>`), the reason code
+and the detail; for a capacity reason the queue and its consumers value: `WARNING clouddrive tenants: tenant entry
+<id> skipped: RESERVED_EXCEEDS_CONSUMERS, queue drive_index (platform.consumers.drive_index is 1, …)`. A file that does
+not load logs `tenant file not loaded: …`. The lines appear once per pod for one set of reasons (the web pool claims
+them in APCu, other processes with a marker file in the temporary directory;
+`DriveTenantRegistryLoader::buildLoadWarningLines()`), not per request; a changed file that changes the reasons logs
+them again.
+
+**Check a file before the rollout:** `app:drive:tenants:check <file>` (`DriveTenantsCheck`) loads it with the same rules, against the secrets
+mounted where its platform block points, and prints the entries it would serve and every entry it would skip with the
+same lines; exit code 1 when one would be skipped or the file does not load. It changes nothing in the running
+processes.
+
 ### Settings
 
 `settings` of an entry overrides only the allowlisted paths (`DriveTenantSettingsAllowlist::ALLOWED_SETTINGS`):
@@ -2115,7 +2133,7 @@ last (a store that cannot count it: a random start). A child past its budget get
 SIGKILL 5 s later; the others keep their own deadlines meanwhile. For the other commands (registry order) the budget is
 `tenants.allTenantsChildTimeoutSeconds`. A stopped child exits 124. Platform commands enter no tenant: `app:drive:queue:supervise`,
 `app:drive:queue:check-control-store`, `app:drive:control-store:apply`, `app:drive:tenants:probe`,
-`app:drive:tenants:fingerprint`, `app:drive:tenants:breaker-reset`, `app:drive:tenants:queue-unpause`.
+`app:drive:tenants:fingerprint`, `app:drive:tenants:check`, `app:drive:tenants:breaker-reset`, `app:drive:tenants:queue-unpause`.
 
 ### Rollout
 
@@ -2815,7 +2833,7 @@ locks every larger upload until step 3.
 | `app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds=600]` | the named files or folders indexed again ahead of every waiting task; `--now` runs their tasks (a named node's PENDING task whatever its attempts and back-off, and the files below a folder, and their vectors) in the command (Content index › Throughput under a backlog). Multi-tenant: `--tenant=<id>` |
 | `app:drive:index:compact-queue [--dryRun] [--limit=100000] [--format=json]` | the `drive_index` queue compacted by hand (3.15.2; every `app:drive:maintain` does it too): undelivered jobs of tasks gone, RUNNING or FAILED deleted, one kept per PENDING task; `--dryRun` counts only (Content index › Throughput under a backlog › Queue compaction) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
-| `app:drive:control-store:apply [--dryRun]`, `app:drive:tenants:probe`, `app:drive:tenants:fingerprint <id>`, `app:drive:tenants:breaker-reset <id>`, `app:drive:tenants:queue-unpause <id> <queue>` | multi-tenant platform commands (Tenants › Commands, Breaker and prober, Job queue); every tenant command takes `--tenant=<id>` or `--all-tenants [--parallel=<n>]` there |
+| `app:drive:control-store:apply [--dryRun]`, `app:drive:tenants:probe`, `app:drive:tenants:fingerprint <id>`, `app:drive:tenants:check <file>`, `app:drive:tenants:breaker-reset <id>`, `app:drive:tenants:queue-unpause <id> <queue>` | multi-tenant platform commands (Tenants › Commands, Breaker and prober, Job queue); every tenant command takes `--tenant=<id>` or `--all-tenants [--parallel=<n>]` there |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
 | `app:drive:backfill-content-types` | one-off type detection of older blobs |
 
