@@ -25,6 +25,7 @@ use DDD\Infrastructure\Exceptions\ForbiddenException;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Exceptions\NotFoundException;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Infrastructure\Untrusted\IsolatedProcess;
 use DDD\Infrastructure\Untrusted\RasterImageDecoder;
 use DDD\Infrastructure\Untrusted\SvgRasterizer;
 use DDD\Infrastructure\Untrusted\UntrustedContentHeaders;
@@ -32,11 +33,17 @@ use DDD\Modules\CloudDriveServer\Exceptions\DriveDerivativeSourceException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use Imagick;
 use InvalidArgumentException;
+use Symfony\Component\Process\Exception\ProcessExceptionInterface;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\ExecutableFinder;
+use Symfony\Component\Process\Process;
 use Throwable;
 
 /**
  * The derivatives of a blob ({@see DriveBlobDerivative}): the WebP pictures of a released picture (JPEG, PNG, GIF,
- * WebP, HEIC through the pinned decoder; SVG sanitised and drawn by rsvg-convert, never by ImageMagick), made in a job
+ * WebP, HEIC through the pinned decoder; SVG sanitised and drawn by rsvg-convert, never by ImageMagick) or of the first
+ * page of a released PDF (drawn by poppler's pdftoppm as an isolated process, never by ImageMagick or Ghostscript; the
+ * PNG it writes read by the pinned decoder), made in a job
  * of the transport `drive_render` after the release ({@see requestDerivativesOfBlob()}), by the maintenance for
  * pictures released before ({@see runMaintenance()}), served by the delivery of a file for a kind
  * ({@see createDerivativeDelivery()}) and deleted with the blob ({@see deleteDerivativesOfBlob()}).
@@ -60,6 +67,32 @@ class DriveBlobDerivativesService extends EntitiesService
 
     /** @var string[] The types whose released blobs get the picture kinds */
     public const array PICTURE_SOURCE_CONTENT_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/heic', 'image/heif', self::SVG_CONTENT_TYPE];
+
+    public const string PDF_CONTENT_TYPE = 'application/pdf';
+
+    /** @var string[] The types whose released blobs get the picture kinds from their first page */
+    public const array PDF_SOURCE_CONTENT_TYPES = [self::PDF_CONTENT_TYPE];
+
+    /** @var string[] Every type whose released blobs get the picture kinds (pictures and PDFs) */
+    public const array DERIVATIVE_SOURCE_CONTENT_TYPES = [...self::PICTURE_SOURCE_CONTENT_TYPES, ...self::PDF_SOURCE_CONTENT_TYPES];
+
+    /** @var int Default of `derivatives.maxPdfSourceBytes`: a larger PDF is skipped (no derivative rows, no job) */
+    public const int DEFAULT_MAX_PDF_SOURCE_BYTES = 512 * 1024 * 1024;
+
+    /** @var int Default of `derivatives.pdfRenderTimeoutSeconds`: the seconds pdftoppm may draw page 1 */
+    public const int DEFAULT_PDF_RENDER_TIMEOUT_SECONDS = 60;
+
+    /** @var string The binary that draws a PDF's first page (poppler-utils) */
+    public const string PDF_RENDER_BINARY = 'pdftoppm';
+
+    /** @var string The PDF's name in the job's working directory (server-generated) */
+    public const string PDF_SOURCE_FILE_NAME = 'source.pdf';
+
+    /** @var string The rendered page's name root in the working directory (`-singlefile` adds `.png`) */
+    public const string PDF_PAGE_FILE_ROOT = 'page';
+
+    /** @var int Bytes of the rendered page's PNG read at most beyond 4 bytes per pixel of the PREVIEW square */
+    public const int PDF_PAGE_PNG_EXTRA_BYTES = 1048576;
 
     /** @var array<string, array{longEdge: int, quality: int}> Defaults of `derivatives.kinds` */
     public const array DEFAULT_KIND_SETTINGS = [
@@ -142,6 +175,30 @@ class DriveBlobDerivativesService extends EntitiesService
         return in_array(UntrustedContentHeaders::normalizeContentType($contentType), self::PICTURE_SOURCE_CONTENT_TYPES, true);
     }
 
+    /** Whether a released blob of this type gets the picture kinds from its first page (a PDF) */
+    public static function isPdfSourceContentType(?string $contentType): bool
+    {
+        return in_array(UntrustedContentHeaders::normalizeContentType($contentType), self::PDF_SOURCE_CONTENT_TYPES, true);
+    }
+
+    /** Whether a released blob of this type gets the picture kinds at all (a picture or a PDF) */
+    public static function isDerivativeSourceContentType(?string $contentType): bool
+    {
+        return in_array(UntrustedContentHeaders::normalizeContentType($contentType), self::DERIVATIVE_SOURCE_CONTENT_TYPES, true);
+    }
+
+    /**
+     * Whether a blob is a source of derivatives: a picture (an oversized one gets FAILED rows, as before), or a PDF
+     * within `derivatives.maxPdfSourceBytes` (a larger PDF is skipped: no rows, no job, no preview fields)
+     */
+    public function isDerivativeSourceBlob(DriveBlob $driveBlob): bool
+    {
+        if (static::isPictureSourceContentType($driveBlob->contentType)) {
+            return true;
+        }
+        return static::isPdfSourceContentType($driveBlob->contentType) && (int)$driveBlob->sizeBytes <= $this->getMaxPdfSourceBytes();
+    }
+
     /** `<blob key>.derivative.<kind>.<variant>`: next to the blob, deleted with it */
     public static function buildStorageKey(string $blobStorageKey, string $kind, string $variant = DriveBlobDerivative::VARIANT_WEBP): string
     {
@@ -177,6 +234,23 @@ class DriveBlobDerivativesService extends EntitiesService
         return (int)(DriveServerSettings::get('settings.derivatives.maxSourceBytes') ?? self::DEFAULT_MAX_SOURCE_BYTES);
     }
 
+    /**
+     * `derivatives.maxPdfSourceBytes` (512 MiB): the largest PDF that gets a preview, never more than the configured
+     * local scratch (`ingest.localScratchBytes`): the PDF is read whole into it before page 1 is drawn
+     */
+    public function getMaxPdfSourceBytes(): int
+    {
+        $maxPdfSourceBytes = (int)(DriveServerSettings::get('settings.derivatives.maxPdfSourceBytes') ?? self::DEFAULT_MAX_PDF_SOURCE_BYTES);
+        $configuredScratchBytes = $this->getDriveBlobsService()->findConfiguredScratchBytes();
+        return $configuredScratchBytes !== null ? min($maxPdfSourceBytes, $configuredScratchBytes) : $maxPdfSourceBytes;
+    }
+
+    /** `derivatives.pdfRenderTimeoutSeconds` (60): the seconds pdftoppm may draw page 1 (at least 1) */
+    public function getPdfRenderTimeoutSeconds(): int
+    {
+        return max(1, (int)(DriveServerSettings::get('settings.derivatives.pdfRenderTimeoutSeconds') ?? self::DEFAULT_PDF_RENDER_TIMEOUT_SECONDS));
+    }
+
     public function getMaxSourcePixels(): int
     {
         return (int)(DriveServerSettings::get('settings.derivatives.maxSourcePixels') ?? self::DEFAULT_MAX_SOURCE_PIXELS);
@@ -189,15 +263,16 @@ class DriveBlobDerivativesService extends EntitiesService
     }
 
     /**
-     * After a blob's release: PENDING rows of the picture kinds and one job, for a released picture whose rows do not
-     * exist yet. Nothing when derivatives are off, the table is missing, the blob is no released picture, or this
+     * After a blob's release: PENDING rows of the picture kinds and one job, for a released picture or PDF whose rows do
+     * not exist yet. Nothing when derivatives are off, the table is missing, the blob is no released picture or PDF
+     * within its limit ({@see isDerivativeSourceBlob()}), or this
      * environment may not write derived objects. Never throws (a failure is logged; the maintenance sends it later).
      * Answers whether a job was sent.
      */
     public function requestDerivativesOfBlob(DriveBlob $driveBlob, int $priority = self::PRIORITY_RELEASE): bool
     {
         try {
-            if ($driveBlob->state !== DriveBlob::STATE_RELEASED || !static::isPictureSourceContentType($driveBlob->contentType)
+            if ($driveBlob->state !== DriveBlob::STATE_RELEASED || !$this->isDerivativeSourceBlob($driveBlob)
                 || !$this->isAvailable() || !$this->getDriveBlobsService()->isDerivedObjectWriteAllowed()
             ) {
                 return false;
@@ -293,6 +368,10 @@ class DriveBlobDerivativesService extends EntitiesService
      */
     protected function deriveClaimedKindsOfBlob(DriveBlob $driveBlob, array $claimedKinds): void
     {
+        if (static::isPdfSourceContentType($driveBlob->contentType)) {
+            $this->deriveClaimedKindsOfPdfBlob($driveBlob, $claimedKinds);
+            return;
+        }
         $sizeBytes = (int)$driveBlob->sizeBytes;
         if ($sizeBytes > $this->getMaxSourceBytes()) {
             throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_SOURCE_TOO_LARGE, sprintf('%d bytes, at most %d are read for a picture', $sizeBytes, $this->getMaxSourceBytes()));
@@ -326,6 +405,168 @@ class DriveBlobDerivativesService extends EntitiesService
                 @unlink($sourceFilePath);
             }
             $driveTenantContextService->releaseScratchBytes();
+        }
+    }
+
+    /**
+     * A PDF's kinds from its first page: the PDF is read into a private working directory (reserved against the pod's
+     * scratch), page 1 drawn by pdftoppm as a PNG of the PREVIEW edge ({@see renderFirstPdfPage()}), the PNG decoded
+     * by the pinned decoder under a pixel cap, every claimed kind stored from it. A PDF that cannot be drawn (encrypted,
+     * damaged, too slow) is FAILED; no pdftoppm, or no sandbox in multi-tenant mode, is NOT_APPLICABLE.
+     *
+     * @param string[] $claimedKinds
+     * @throws DriveDerivativeSourceException the PDF cannot give a picture
+     * @throws InternalErrorException the store or the scratch failed
+     */
+    protected function deriveClaimedKindsOfPdfBlob(DriveBlob $driveBlob, array $claimedKinds): void
+    {
+        $sizeBytes = (int)$driveBlob->sizeBytes;
+        if ($sizeBytes > $this->getMaxPdfSourceBytes()) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_SOURCE_TOO_LARGE, sprintf('%d bytes, at most %d are read for the preview of a PDF', $sizeBytes, $this->getMaxPdfSourceBytes()));
+        }
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $isMultiTenantMode = $driveTenantContextService->isMultiTenantMode();
+        $rendererUnavailabilityReason = $this->findPdfRendererUnavailabilityReason($isMultiTenantMode);
+        if ($rendererUnavailabilityReason !== null) {
+            throw DriveDerivativeSourceException::notApplicable(DriveBlobDerivative::FAILURE_RENDERER_UNAVAILABLE, $rendererUnavailabilityReason);
+        }
+        $driveBlobsService = $this->getDriveBlobsService();
+        if (!$driveTenantContextService->reserveScratchBytes($sizeBytes, $driveBlobsService->findConfiguredScratchBytes() ?? PHP_INT_MAX)) {
+            throw new InternalErrorException(sprintf('Drive blob %d: no local room for the preview of its PDF now.', (int)$driveBlob->id));
+        }
+        $workingDirectory = null;
+        try {
+            $workingDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('derive-pdf');
+            $sourceFilePath = $workingDirectory . '/' . self::PDF_SOURCE_FILE_NAME;
+            $copiedBytes = DriveBlobsService::copyObjectToFileUpTo($driveBlobsService->getObjectStorage(), (string)$driveBlob->storageKey, $sourceFilePath, $sizeBytes);
+            if ($copiedBytes !== $sizeBytes) {
+                throw new InternalErrorException(sprintf('Drive blob %d: the store delivered %s of %d bytes.', (int)$driveBlob->id, $copiedBytes === null ? 'none' : (string)$copiedBytes, $sizeBytes));
+            }
+            $imagick = $this->decodeRenderedPdfPage($this->renderFirstPdfPage($workingDirectory, $isMultiTenantMode));
+            try {
+                $this->storeKindsOfPicture($driveBlob, $imagick, $claimedKinds);
+            } finally {
+                $imagick->clear();
+            }
+        } finally {
+            if ($workingDirectory !== null) {
+                IsolatedProcess::removeWorkingDirectory($workingDirectory);
+            }
+            $driveTenantContextService->releaseScratchBytes();
+        }
+    }
+
+    /**
+     * Why no PDF is drawn here, null when one is: pdftoppm not installed, or multi-tenant mode without a sandbox (a
+     * tenant's PDF is never parsed outside a sandbox of its own, as its text: {@see DriveDocumentTextService})
+     */
+    public function findPdfRendererUnavailabilityReason(bool $isMultiTenantMode): ?string
+    {
+        $binary = $this->getPdfRenderBinary();
+        if (!str_starts_with($binary, '/') && (new ExecutableFinder())->find($binary) === null) {
+            return sprintf('%s (poppler-utils) is not installed: PDFs get no preview here', $binary);
+        }
+        if ($isMultiTenantMode && !IsolatedProcess::isSandboxAvailable()) {
+            return 'no converter sandbox (bubblewrap) in multi-tenant mode: PDFs get no preview here';
+        }
+        return null;
+    }
+
+    /**
+     * Draws page 1 of `source.pdf` in the working directory with `pdftoppm -f 1 -l 1 -png -singlefile -scale-to <PREVIEW
+     * edge>` (argument array, stripped environment, `derivatives.pdfRenderTimeoutSeconds`; in multi-tenant mode in a
+     * sandbox of its own) and answers the path of the PNG it wrote. A failed, killed or timed-out run is the file's
+     * fault: FAILED, never tried again.
+     *
+     * @throws DriveDerivativeSourceException
+     */
+    protected function renderFirstPdfPage(string $workingDirectory, bool $isMultiTenantMode): string
+    {
+        $arguments = [
+            '-q', '-f', '1', '-l', '1', '-png', '-singlefile',
+            '-scale-to', (string)$this->getLongEdgeOfKind(DriveBlobDerivative::KIND_PREVIEW),
+            self::PDF_SOURCE_FILE_NAME, self::PDF_PAGE_FILE_ROOT,
+        ];
+        $timeoutSeconds = $this->getPdfRenderTimeoutSeconds();
+        $process = $this->createPdfRenderProcess($arguments, $workingDirectory, $timeoutSeconds, $isMultiTenantMode);
+        // nothing of the tool's output is kept (a damaged PDF can write a line per object)
+        $process->disableOutput();
+        try {
+            $process->run();
+        } catch (ProcessTimedOutException) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, sprintf('page 1 was not drawn within %d seconds', $timeoutSeconds));
+        } catch (ProcessExceptionInterface $processException) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, 'pdftoppm failed: ' . mb_substr($processException->getMessage(), 0, 300));
+        } finally {
+            if ($process->isRunning()) {
+                $process->stop(0);
+            }
+        }
+        if (!$process->isSuccessful()) {
+            // `timeout` answers 124 (137 after its kill): the time ran out; anything else is a PDF pdftoppm refuses
+            $exitCode = $process->getExitCode();
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, in_array($exitCode, [124, 137], true)
+                ? sprintf('page 1 was not drawn within %d seconds', $timeoutSeconds)
+                : sprintf('pdftoppm ended with exit code %s (encrypted, damaged or no PDF)', (string)$exitCode));
+        }
+        $pagePngPath = $workingDirectory . '/' . self::PDF_PAGE_FILE_ROOT . '.png';
+        if (!is_file($pagePngPath) || is_link($pagePngPath)) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, 'pdftoppm drew no page');
+        }
+        return $pagePngPath;
+    }
+
+    /** The pdftoppm process (in multi-tenant mode in a sandbox of its own), not started */
+    protected function createPdfRenderProcess(array $arguments, string $workingDirectory, int $timeoutSeconds, bool $isMultiTenantMode): Process
+    {
+        if ($isMultiTenantMode) {
+            return IsolatedProcess::createSandboxed($this->getPdfRenderBinary(), $arguments, $workingDirectory, null, $timeoutSeconds)->process;
+        }
+        return IsolatedProcess::create($this->getPdfRenderBinary(), $arguments, $workingDirectory, $timeoutSeconds);
+    }
+
+    /** The binary that draws a PDF's first page */
+    protected function getPdfRenderBinary(): string
+    {
+        return self::PDF_RENDER_BINARY;
+    }
+
+    /**
+     * The PNG pdftoppm wrote, decoded by the pinned decoder: a PNG by its magic bytes, at most 4 bytes per pixel of the
+     * PREVIEW square (plus {@see PDF_PAGE_PNG_EXTRA_BYTES}), its pixels checked from the header first (neither edge
+     * beyond the PREVIEW edge, at most `derivatives.maxSourcePixels`)
+     *
+     * @throws DriveDerivativeSourceException
+     */
+    protected function decodeRenderedPdfPage(string $pagePngPath): Imagick
+    {
+        $longEdge = $this->getLongEdgeOfKind(DriveBlobDerivative::KIND_PREVIEW);
+        $maxPngBytes = 4 * ($longEdge + 1) * ($longEdge + 1) + self::PDF_PAGE_PNG_EXTRA_BYTES;
+        $pngBytes = (int)@filesize($pagePngPath);
+        if ($pngBytes < 1 || $pngBytes > $maxPngBytes) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, sprintf('the drawn page has %d bytes, at most %d are read', $pngBytes, $maxPngBytes));
+        }
+        $imagick = null;
+        try {
+            if (RasterImageDecoder::detectFormatOfFile($pagePngPath) !== RasterImageDecoder::FORMAT_PNG) {
+                throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, 'the drawn page is no PNG');
+            }
+            $pingedImagick = RasterImageDecoder::readFirstFrameOfFile($pagePngPath, null, true);
+            $width = (int)$pingedImagick->getImageWidth();
+            $height = (int)$pingedImagick->getImageHeight();
+            $pingedImagick->clear();
+            $maxPixels = min($this->getMaxSourcePixels(), ($longEdge + 1) * ($longEdge + 1));
+            if ($width < 1 || $height < 1 || max($width, $height) > $longEdge + 1 || $width * $height > $maxPixels) {
+                throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_TOO_MANY_PIXELS, sprintf('the drawn page has %d x %d pixels, at most %d on the long edge and %d in all', $width, $height, $longEdge, $maxPixels));
+            }
+            $imagick = RasterImageDecoder::readFirstFrameOfFile($pagePngPath);
+            return $this->prepareDecodedPicture($imagick);
+        } catch (DriveDerivativeSourceException $driveDerivativeSourceException) {
+            $imagick?->clear();
+            throw $driveDerivativeSourceException;
+        } catch (Throwable $throwable) {
+            $imagick?->clear();
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, $throwable->getMessage());
         }
     }
 
@@ -751,7 +992,10 @@ class DriveBlobDerivativesService extends EntitiesService
         return count($driveBlobIds);
     }
 
-    /** Released pictures without a THUMBNAIL row get their rows and a job; answers the blobs */
+    /**
+     * Released pictures and PDFs (within `derivatives.maxPdfSourceBytes`) without a THUMBNAIL row get their rows and a
+     * job; answers the blobs
+     */
     protected function backfillReleasedPictures(): int
     {
         $ratePerMinute = max(0, (int)(DriveServerSettings::get('settings.derivatives.backfill.ratePerMinute') ?? self::DEFAULT_BACKFILL_RATE_PER_MINUTE));
@@ -761,11 +1005,12 @@ class DriveBlobDerivativesService extends EntitiesService
         }
         $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
             'SELECT "blob"."id", "blob"."driveSpaceId" FROM "' . DBDriveBlobModel::getTableName() . '" "blob"
-             WHERE "blob"."state" = ? AND lower(split_part("blob"."contentType", \';\', 1)) IN (' . implode(', ', array_fill(0, count(self::PICTURE_SOURCE_CONTENT_TYPES), '?')) . ')
+             WHERE "blob"."state" = ? AND lower(split_part("blob"."contentType", \';\', 1)) IN (' . implode(', ', array_fill(0, count(self::DERIVATIVE_SOURCE_CONTENT_TYPES), '?')) . ')
+               AND NOT (lower(split_part("blob"."contentType", \';\', 1)) IN (' . implode(', ', array_fill(0, count(self::PDF_SOURCE_CONTENT_TYPES), '?')) . ') AND "blob"."sizeBytes" > ?)
                AND NOT EXISTS (SELECT 1 FROM "' . DBDriveBlobDerivativeModel::getTableName() . '" "derivative"
                                WHERE "derivative"."driveBlobId" = "blob"."id" AND "derivative"."kind" = ? AND "derivative"."variant" = ?)
              ORDER BY "blob"."id" DESC LIMIT ' . $limit,
-            [DriveBlob::STATE_RELEASED, ...self::PICTURE_SOURCE_CONTENT_TYPES, DriveBlobDerivative::KIND_THUMBNAIL, DriveBlobDerivative::VARIANT_WEBP]
+            [DriveBlob::STATE_RELEASED, ...self::DERIVATIVE_SOURCE_CONTENT_TYPES, ...self::PDF_SOURCE_CONTENT_TYPES, $this->getMaxPdfSourceBytes(), DriveBlobDerivative::KIND_THUMBNAIL, DriveBlobDerivative::VARIANT_WEBP]
         );
         $backfilledBlobs = 0;
         foreach ($rows as $row) {
@@ -789,6 +1034,13 @@ class DriveBlobDerivativesService extends EntitiesService
         /** @var DriveContentGrantsService $driveContentGrantsService */
         $driveContentGrantsService = DDDService::instance()->getService(DriveContentGrantsService::class);
         return $driveContentGrantsService;
+    }
+
+    public function getDriveConverterIsolationService(): DriveConverterIsolationService
+    {
+        /** @var DriveConverterIsolationService $driveConverterIsolationService */
+        $driveConverterIsolationService = DDDService::instance()->getService(DriveConverterIsolationService::class);
+        return $driveConverterIsolationService;
     }
 
     public function getDriveContentTokensService(): DriveContentTokensService

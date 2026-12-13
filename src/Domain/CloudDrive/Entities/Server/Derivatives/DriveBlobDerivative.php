@@ -17,8 +17,8 @@ use Symfony\Component\Validator\Constraints\Length;
 use Symfony\Component\Validator\Constraints\NotNull;
 
 /**
- * A file made from a blob's content and stored next to it: the WebP pictures of a picture (THUMBNAIL 320 px, TILE
- * 960 px, PREVIEW 2048 px on the long edge). It belongs to the content, not to a file: every file that shows the blob
+ * A file made from a blob's content and stored next to it: the WebP pictures of a picture or of a PDF's first page
+ * (THUMBNAIL 320 px, TILE 960 px, PREVIEW 2048 px on the long edge). It belongs to the content, not to a file: every file that shows the blob
  * shows its derivatives, and they go with the blob (purge, a blob that is no longer RELEASED). One row per blob, kind
  * and variant; the job of {@see DriveBlobDerivativesService} fills it. A failure caused by the file (it cannot be
  * decoded, too many pixels) is FAILED with its reason and never tried again; a failure of the environment (the store)
@@ -76,8 +76,11 @@ class DriveBlobDerivative extends Entity
     /** @var string An SVG the sanitiser refuses or the renderer cannot draw */
     public const string FAILURE_SVG_REFUSED = 'SVG_REFUSED';
 
-    /** @var string No SVG renderer in this environment (rsvg-convert with prlimit) */
+    /** @var string No renderer in this environment (SVG: rsvg-convert with prlimit; PDF: pdftoppm, in multi-tenant mode in a sandbox) */
     public const string FAILURE_RENDERER_UNAVAILABLE = 'RENDERER_UNAVAILABLE';
+
+    /** @var string A PDF whose first page pdftoppm cannot draw (encrypted, damaged, not within `derivatives.pdfRenderTimeoutSeconds`) */
+    public const string FAILURE_PDF_UNRENDERABLE = 'PDF_UNRENDERABLE';
 
     /** @var string The job ran out of attempts without an answer (the store kept failing) */
     public const string FAILURE_ATTEMPTS_EXHAUSTED = 'ATTEMPTS_EXHAUSTED';

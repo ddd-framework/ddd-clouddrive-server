@@ -61,4 +61,14 @@ class ImageConfigTest extends TestCase
         $this->assertStringContainsString('PR_SET_CHILD_SUBREAPER', $runnerSource);
         $this->assertStringContainsString('kill(-1, SIGKILL)', $runnerSource);
     }
+
+    public function testTheImageShipsThePdfTools(): void
+    {
+        $dockerfile = (string)file_get_contents(static::DOCKER_DIRECTORY . '/../Dockerfile');
+        $this->assertGreaterThan(0, preg_match_all('/apt-get install -y --no-install-recommends(.*?)&&/s', $dockerfile, $installMatches));
+        $installedPackages = preg_split('/[\s\\\\]+/', implode(' ', $installMatches[1]), -1, PREG_SPLIT_NO_EMPTY);
+        // poppler-utils: pdftotext (the content index) and pdftoppm (the previews of PDFs); bubblewrap for their sandbox
+        $this->assertContains('poppler-utils', $installedPackages);
+        $this->assertContains('bubblewrap', $installedPackages);
+    }
 }

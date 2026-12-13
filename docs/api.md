@@ -871,7 +871,7 @@ stored name. The rule lives in `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` (refu
 the service, the message's escape in `DriveNode::ESCAPED_NAME_CHARACTERS_PATTERN` (the refused characters and the
 joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::findUnsafeNameCharactersReason()`).
 
-### 4.15 Previews of pictures (`previewState`, E3 `derivative`)
+### 4.15 Previews of pictures and PDFs (`previewState`, E3 `derivative`)
 
 - **What:** a released picture (JPEG, PNG, GIF, WebP, HEIC, SVG) gets three WebP pictures, made once per content
   (blob) in a job of the transport `drive_render` after its release: THUMBNAIL (320 px on the long edge), TILE (960)
@@ -879,9 +879,16 @@ joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::fi
   animation; the THUMBNAIL also carries a placeholder (`previewPlaceholder`, a 16-pixel `data:image/webp;base64,…`).
   Raster pictures are decoded by the pinned decoder (`RasterImageDecoder`), an SVG is sanitised and drawn by
   rsvg-convert (`SvgRasterizer`), never by ImageMagick. Sizes and qualities: `derivatives.kinds`.
-- **List items (C1, C3, …) and file cards (C16):** `previewState` is the THUMBNAIL's state (`PENDING` while the job has not run, also
+- **PDFs (3.6.0):** a released PDF (`application/pdf`) gets the same three kinds from its first page: poppler's
+  `pdftoppm -f 1 -l 1 -png -singlefile -scale-to <PREVIEW edge>` as an isolated process (argument array, stripped
+  environment, `derivatives.pdfRenderTimeoutSeconds`; in multi-tenant mode in a sandbox of its own), the PNG read by the
+  pinned decoder under a pixel cap; never ImageMagick or Ghostscript. An encrypted (user password), damaged or too slow
+  PDF is `FAILED` (`PDF_UNRENDERABLE`), never tried again; no pdftoppm, or no sandbox in multi-tenant mode, is
+  `NOT_APPLICABLE`. A PDF larger than `derivatives.maxPdfSourceBytes` (512 MiB, never more than
+  `ingest.localScratchBytes`) is skipped: no job, and its list item and card carry no preview fields.
+- **List items (C1, C3, …) and file cards (C16)** of a released picture or PDF: `previewState` is the THUMBNAIL's state (`PENDING` while the job has not run, also
   before its rows exist; `READY`; `FAILED` = the file cannot give a picture, never tried again; `NOT_APPLICABLE` = no
-  renderer here, e.g. an SVG without rsvg-convert); `previewKinds` the READY kinds; `previewVersionId` the current
+  renderer here, e.g. an SVG without rsvg-convert, a PDF without pdftoppm); `previewKinds` the READY kinds; `previewVersionId` the current
   version they belong to; `previewWidth` / `previewHeight` the largest READY one's size. All null / empty for every
   other file, for a file whose newest version waits, and where the service has no previews (a database without the
   table `DriveBlobDerivatives`).
@@ -893,7 +900,7 @@ joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::fi
 - **Lifecycle:** the previews belong to the content: a purge deletes their objects (`<blob key>.derivative.<kind>.webp`)
   and rows; the maintenance deletes those of a blob that is no longer released, sends lost jobs again (`FAILED` with
   `ATTEMPTS_EXHAUSTED` after `derivatives.maxAttempts`), and backfills released pictures without previews
-  (`derivatives.backfill.ratePerMinute` × 15 per run). A READ_ONLY credential never writes them.
+  (`derivatives.backfill.ratePerMinute` × 15 per run; PDFs from 3.6.0 included). A READ_ONLY credential never writes them.
 
 ### 4.16 Content search (`inContent`, `passage`, `matchedBy`)
 

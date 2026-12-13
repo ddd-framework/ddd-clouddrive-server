@@ -1538,10 +1538,10 @@ class DriveNodesService extends EntitiesService
         $driveOfficeRenditionsService = $this->getDriveOfficeRenditionsService();
         /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
         $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
-        // the previews of the shown pictures: one query for the list (nothing without the derivatives table)
+        // the previews of the shown pictures and PDFs: one query for the list (nothing without the derivatives table)
         $pictureBlobIds = [];
         foreach ($driveBlobsById as $driveBlob) {
-            if ($driveBlob->state === DriveBlob::STATE_RELEASED && DriveBlobDerivativesService::isPictureSourceContentType($driveBlob->contentType)) {
+            if ($driveBlob->state === DriveBlob::STATE_RELEASED && $driveBlobDerivativesService->isDerivativeSourceBlob($driveBlob)) {
                 $pictureBlobIds[] = (int)$driveBlob->id;
             }
         }
@@ -1631,7 +1631,7 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
-     * The preview fields of a released picture's list item from its blob's derivatives: the THUMBNAIL's state (PENDING
+     * The preview fields of a released picture's (or PDF's) list item from its blob's derivatives: the THUMBNAIL's state (PENDING
      * while its rows are not made yet), the READY kinds, the version they belong to, the placeholder and the size of
      * the largest READY one.
      */

@@ -516,7 +516,7 @@ class DriveContentGrantsService extends Service
                     // the inline grant of an SVG is its sanitised copy, or an attachment when none could be made
                     $driveFileCard->hasSanitizedImage = $inlineGrant->isInline
                         && UntrustedContentHeaders::normalizeContentType($inlineGrant->contentType) === self::SVG_CONTENT_TYPE;
-                    $pictureVersion = $this->findReleasedPictureVersionOfFile($driveFileCard, $driveNode);
+                    $pictureVersion = $this->findReleasedPreviewSourceVersionOfFile($driveFileCard, $driveNode);
                     if ($pictureVersion !== null) {
                         $pictureCards[] = $driveFileCard;
                         $pictureVersions[] = $pictureVersion;
@@ -554,6 +554,28 @@ class DriveContentGrantsService extends Service
         }
         $driveBlob = $this->getDriveBlobsService()->find((int)$currentVersion->driveBlobId, false);
         if (!$driveBlob instanceof DriveBlob || $driveBlob->state !== DriveBlob::STATE_RELEASED || !DriveBlobDerivativesService::isPictureSourceContentType($driveBlob->contentType)) {
+            return null;
+        }
+        return $currentVersion;
+    }
+
+    /**
+     * The current version of a readable card whose blob is released and gets previews (a picture, or a PDF within
+     * `derivatives.maxPdfSourceBytes`: {@see DriveBlobDerivativesService::isDerivativeSourceBlob()}); null otherwise
+     */
+    protected function findReleasedPreviewSourceVersionOfFile(DriveServerFileCard $driveServerFileCard, DriveNode $driveNode): ?DriveFileVersion
+    {
+        if ($driveNode->currentVersionId === null || !DriveBlobDerivativesService::isDerivativeSourceContentType($driveServerFileCard->contentType)) {
+            return null;
+        }
+        $currentVersion = $this->getDriveVersionsService()->find((int)$driveNode->currentVersionId, false);
+        if (!$currentVersion instanceof DriveFileVersion) {
+            return null;
+        }
+        $driveBlob = $this->getDriveBlobsService()->find((int)$currentVersion->driveBlobId, false);
+        /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+        $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+        if (!$driveBlob instanceof DriveBlob || $driveBlob->state !== DriveBlob::STATE_RELEASED || !$driveBlobDerivativesService->isDerivativeSourceBlob($driveBlob)) {
             return null;
         }
         return $currentVersion;

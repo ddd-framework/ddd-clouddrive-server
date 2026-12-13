@@ -647,7 +647,7 @@ needs `SETUID` / `SETGID` for the converter uid (Converter isolation).
 
 ## Previews
 
-Released pictures (JPEG, PNG, GIF, WebP, HEIC, SVG) get WebP previews (`docs/api.md` 4.15): THUMBNAIL 320, TILE 960,
+Released pictures (JPEG, PNG, GIF, WebP, HEIC, SVG) and, from 3.6.0, PDFs (page 1) get WebP previews (`docs/api.md` 4.15): THUMBNAIL 320, TILE 960,
 PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in a job of `drive_render`
 (`DriveDeriveBlobMessage`) right after the release; the objects lie next to the blob
 (`<blob key>.derivative.<kind>.webp`), the rows in the table `DriveBlobDerivatives`.
@@ -659,13 +659,25 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   in the image, else SVG previews are NOT_APPLICABLE). A job reads the picture into the consumer's scratch
   (`--scratchRoot`), decodes it once (a JPEG at a reduced size) and needs about 200–400 MB for a 50-megapixel picture
   (`memoryLimit` 1024M of the shipped list is enough). Without a `drive_render` consumer the jobs wait in the queue.
+- **PDFs (3.6.0):** the job reads the whole PDF into the consumer's scratch (reserved like a picture) and draws page 1
+  only with `pdftoppm -f 1 -l 1 -png -singlefile -scale-to 2048` (poppler-utils, in the image since the content
+  index) as an `IsolatedProcess` (argument array, stripped environment, `prlimit --as` 2 GiB where installed); in
+  multi-tenant mode in a bubblewrap sandbox of its own (no sandbox: `NOT_APPLICABLE` `RENDERER_UNAVAILABLE`, as
+  without pdftoppm). Never ImageMagick or Ghostscript. The drawn PNG is read by `RasterImageDecoder` (PNG only, at most
+  2049 px on either edge). The render is capped, not the file: page 1, the edge, `pdfRenderTimeoutSeconds` (60);
+  a PDF that is encrypted, damaged or not drawn in time is FAILED `PDF_UNRENDERABLE`. **CPU:** one render per PDF,
+  typically 0.1–2 s of one core for an office page, up to the timeout for a heavy page (large scans, vector maps);
+  the backfill's rate (`backfill.ratePerMinute`) bounds what existing PDFs cost after the upgrade. A PDF larger than
+  `maxPdfSourceBytes` (512 MiB, at most `ingest.localScratchBytes`) is skipped: no rows, no job, no preview fields;
+  raising the limit lets the backfill pick it up.
 - **Backfill:** `app:drive:maintain` (every 900 s) requests previews for released pictures without them, at most
   `derivatives.backfill.ratePerMinute` × 15 blobs per run (default 20/min = 300 per run, newest first; 0 = off), sends
   jobs again that waited longer than `pendingResendSeconds` (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`), and
   deletes the previews of blobs that are gone or no longer released. FAILED previews (file-caused: `SOURCE_TOO_LARGE`,
-  `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`) are never tried again.
-- **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds`, `maxSourceBytes` (64 MiB),
-  `maxSourcePixels` (50 M), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
+  `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`, `PDF_UNRENDERABLE`) are never tried again.
+- **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds`, `maxSourceBytes` (64 MiB,
+  pictures), `maxPdfSourceBytes` (512 MiB, PDFs; never more than `ingest.localScratchBytes`),
+  `pdfRenderTimeoutSeconds` (60), `maxSourcePixels` (50 M), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
   `pendingResendSeconds`, `maxAttempts`.
 - **READ_ONLY credential:** never requests or makes previews; existing ones are served.
 - **Find the state:** `app:db:read "SELECT state, \"failureReasonCode\", count(*) FROM \"DriveBlobDerivatives\" GROUP BY 1, 2"`.

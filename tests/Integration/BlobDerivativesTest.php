@@ -14,7 +14,10 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Infrastructure\Libs\Config;
+use DDD\Tests\CloudDriveServer\Support\DrivePdfFixtures;
 use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
+use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 
 /**
@@ -22,7 +25,8 @@ use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
  * and a `drive_render` job; the job makes the WebP pictures; the list items carry their state and kinds; E3 with
  * `derivative` delivers them cacheable for the host's window; a trashed file answers 404; a file the decoder refuses is
  * FAILED and never tried again; the maintenance backfills older pictures; the purge deletes objects and rows; a
- * database without the table works as before.
+ * database without the table works as before. A PDF gets the same kinds from its first page (pdftoppm); an encrypted or
+ * broken PDF is FAILED; a PDF over `derivatives.maxPdfSourceBytes` is skipped.
  */
 class BlobDerivativesTest extends ServerApiTestCase
 {
@@ -148,6 +152,106 @@ class BlobDerivativesTest extends ServerApiTestCase
         $this->assertSame([], $this->findDerivativeStates($driveBlobId));
     }
 
+    public function testAReleasedPdfGetsPreviewsOfItsFirstPage(): void
+    {
+        $this->skipWithoutPdfRenderer();
+        $space = $this->createSpace('pdf-previews', ['pdf-previews']);
+        $claims = static::writerClaims('account:3', ['pdf-previews']);
+        $node = $this->uploadFile((int)$space['id'], 'report.pdf', DrivePdfFixtures::buildPdf(612, 792, 3), $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+        $this->assertSame(['PREVIEW' => 'PENDING', 'THUMBNAIL' => 'PENDING', 'TILE' => 'PENDING'], $this->findDerivativeStates($driveBlobId));
+        $this->assertSame(1, $this->countQueuedMessages('drive_render'), 'one job of drive_render');
+        $this->assertSame('PENDING', $this->findListItem((int)$space['id'], 'report.pdf', $claims)['previewState'] ?? null);
+
+        $this->deriveBlob($driveBlobId);
+        $rows = $this->findDerivativeRows($driveBlobId);
+        $this->assertSame(['READY', 'READY', 'READY'], array_column($rows, 'state'));
+        // page 1 of a US letter page drawn at 2048 px on its long edge, then scaled down
+        $this->assertSame([1583, 2048], [(int)$rows['PREVIEW']['width'], (int)$rows['PREVIEW']['height']]);
+        $this->assertSame([742, 960], [(int)$rows['TILE']['width'], (int)$rows['TILE']['height']]);
+        $this->assertSame([247, 320], [(int)$rows['THUMBNAIL']['width'], (int)$rows['THUMBNAIL']['height']]);
+        $this->assertSame('image/webp', $rows['PREVIEW']['contentType']);
+        $this->assertStringStartsWith('data:image/webp;base64,', (string)$rows['THUMBNAIL']['placeholder']);
+
+        $item = $this->findListItem((int)$space['id'], 'report.pdf', $claims);
+        $this->assertSame('READY', $item['previewState'] ?? null);
+        $this->assertSame(['THUMBNAIL', 'TILE', 'PREVIEW'], $item['previewKinds'] ?? null);
+        $this->assertSame((int)$node['currentVersionId'], $item['previewVersionId'] ?? null);
+        $this->assertSame([1583, 2048], [$item['previewWidth'] ?? null, $item['previewHeight'] ?? null]);
+        $card = static::elements(static::json($this->callApi('POST', '/api/drive/cards', ['references' => ['drive/' . $node['id']]], $claims))['cards'])[0] ?? [];
+        $this->assertSame('READY', $card['previewState'] ?? null, 'a PDF card carries its previews like a list item');
+        $this->assertSame(['THUMBNAIL', 'TILE', 'PREVIEW'], $card['previewKinds'] ?? null);
+
+        $delivery = static::json($this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'TILE', 'cacheUntil' => time() + 600], $claims));
+        $stream = $this->callBytes('GET', $delivery['url']);
+        $this->assertSame(200, $stream->getStatusCode());
+        $this->assertSame('image/webp', $stream->headers->get('Content-Type'));
+        $webpBytes = static::body($stream);
+        $this->assertSame(['RIFF', 'WEBP'], [substr($webpBytes, 0, 4), substr($webpBytes, 8, 4)]);
+        $this->assertSame(404, $this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'THUMBNAIL'], static::userClaims('account:8'))->getStatusCode(), 'rights as for a picture');
+
+        // the purge deletes the PDF's previews too
+        $driveBlobsService = $this->getDriveBlobsService();
+        $driveBlob = $driveBlobsService->find($driveBlobId, false);
+        $driveBlobsService->deleteDerivedObjects($driveBlob);
+        foreach (DriveBlobDerivativesService::buildStorageKeysOfBlob((string)$driveBlob->storageKey) as $storageKey) {
+            $this->assertFalse($driveBlobsService->getObjectStorage()->objectExists($storageKey));
+        }
+        $this->assertSame([], $this->findDerivativeStates($driveBlobId));
+    }
+
+    public function testAnEncryptedOrBrokenPdfIsFailedAndNeverTriedAgain(): void
+    {
+        $this->skipWithoutPdfRenderer();
+        $space = $this->createSpace('pdf-broken', ['pdf-broken']);
+        $claims = static::writerClaims('account:3', ['pdf-broken']);
+        foreach (['locked.pdf' => DrivePdfFixtures::buildEncryptedPdf(), 'broken.pdf' => DrivePdfFixtures::buildBrokenPdf()] as $name => $pdfBytes) {
+            $node = $this->uploadFile((int)$space['id'], $name, $pdfBytes, $claims)['driveNode'];
+            $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+            $this->assertCount(3, $this->findDerivativeStates($driveBlobId), $name . ' is a PDF source');
+
+            $this->deriveBlob($driveBlobId);
+            $rows = $this->findDerivativeRows($driveBlobId);
+            $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($rows, 'state'), $name);
+            $this->assertSame(DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE, $rows['THUMBNAIL']['failureReasonCode'], $name);
+
+            $this->deriveBlob($driveBlobId);
+            $this->assertSame(1, (int)$this->findDerivativeRows($driveBlobId)['THUMBNAIL']['attempts'], 'no retry of ' . $name);
+            $item = $this->findListItem((int)$space['id'], $name, $claims);
+            $this->assertSame('FAILED', $item['previewState'] ?? null, $name);
+            $this->assertSame([], $item['previewKinds'] ?? null, $name);
+        }
+    }
+
+    public function testAPdfOverThePdfSourceLimitIsSkipped(): void
+    {
+        $space = $this->createSpace('pdf-large', ['pdf-large']);
+        $claims = static::writerClaims('account:3', ['pdf-large']);
+        $pdfBytes = DrivePdfFixtures::buildPdf();
+        Config::overrideSettingForTest('CloudDrive.Server.settings.derivatives.maxPdfSourceBytes', strlen($pdfBytes) - 1);
+        try {
+            $this->assertSame(strlen($pdfBytes) - 1, $this->getDriveBlobDerivativesService()->getMaxPdfSourceBytes());
+            $node = $this->uploadFile((int)$space['id'], 'large.pdf', $pdfBytes, $claims)['driveNode'];
+            $picture = $this->uploadFile((int)$space['id'], 'small.png', DrivePictureFixtures::buildPng(40, 30), $claims)['driveNode'];
+            $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+            $this->assertSame([], $this->findDerivativeStates($driveBlobId), 'no rows for a PDF over the limit');
+            $this->assertSame(1, $this->countQueuedMessages('drive_render'), 'only the picture has a job');
+            $item = $this->findListItem((int)$space['id'], 'large.pdf', $claims);
+            $this->assertNull($item['previewState'] ?? null, 'no preview fields');
+            $this->assertSame([], $item['previewKinds'] ?? null);
+            $this->assertSame('PENDING', $this->findListItem((int)$space['id'], 'small.png', $claims)['previewState'] ?? null, 'the picture limit is its own');
+            $this->runDerivativesMaintenance();
+            $this->assertSame([], $this->findDerivativeStates($driveBlobId), 'the backfill skips it too');
+            $this->assertNotNull($picture['currentVersionId'] ?? null);
+        } finally {
+            Config::resetSettingOverridesForTest();
+            ServerTestEnvironment::overrideSettings();
+        }
+        // with the default limit the backfill requests it
+        $this->runDerivativesMaintenance();
+        $this->assertSame(['PREVIEW' => 'PENDING', 'THUMBNAIL' => 'PENDING', 'TILE' => 'PENDING'], $this->findDerivativeStates($driveBlobId));
+    }
+
     public function testADatabaseWithoutTheTableWorksAsBefore(): void
     {
         $space = $this->createSpace('legacy', ['legacy']);
@@ -165,6 +269,14 @@ class BlobDerivativesTest extends ServerApiTestCase
             $this->assertSame(404, $this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'THUMBNAIL'], $claims)->getStatusCode());
         } finally {
             $connection->executeStatement('ALTER TABLE "' . $tableName . 'Hidden" RENAME TO "' . $tableName . '"');
+        }
+    }
+
+    protected function skipWithoutPdfRenderer(): void
+    {
+        $unavailabilityReason = $this->getDriveBlobDerivativesService()->findPdfRendererUnavailabilityReason(false);
+        if ($unavailabilityReason !== null) {
+            $this->markTestSkipped($unavailabilityReason);
         }
     }
 

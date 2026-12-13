@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Previews of PDFs:** a released PDF (`application/pdf`) gets the WebP previews THUMBNAIL, TILE and PREVIEW of its
+  first page, like a picture (`docs/api.md` 4.15). The `drive_render` job draws page 1 only with
+  `pdftoppm -f 1 -l 1 -png -singlefile -scale-to <PREVIEW edge>` as an `IsolatedProcess` (argument array, stripped
+  environment, server-generated working directory; in multi-tenant mode in a bubblewrap sandbox of its own, as the
+  PDF text extraction), reads the PNG through Core's `RasterImageDecoder` under a pixel cap and stores the three kinds
+  as for a picture; never ImageMagick or Ghostscript (`DriveBlobDerivativesService::deriveClaimedKindsOfPdfBlob()`,
+  `renderFirstPdfPage()`, `decodeRenderedPdfPage()`, `isDerivativeSourceBlob()`, `isDerivativeSourceContentType()`).
+  An encrypted, damaged or too slow PDF is FAILED with the new reason `PDF_UNRENDERABLE`
+  (`DriveBlobDerivative::FAILURE_PDF_UNRENDERABLE`) and never tried again; no pdftoppm, or no sandbox in multi-tenant
+  mode, is NOT_APPLICABLE `RENDERER_UNAVAILABLE`. List items and file cards carry `previewState`, `previewKinds`,
+  `previewVersionId`, `previewPlaceholder`, `previewWidth`, `previewHeight` for PDFs as well (file cards through
+  `DriveContentGrantsService::findReleasedPreviewSourceVersionOfFile()`; `findReleasedPictureVersionOfFile()` stays);
+  rights and tenant scoping are unchanged. Clients that show a READY TILE for any file type need no change.
+
+### Host / operator
+
+- **New settings** (`CloudDrive.Server.settings.derivatives`): `maxPdfSourceBytes` (512 MiB; never more than
+  `ingest.localScratchBytes`, since the PDF is read whole into the scratch) and `pdfRenderTimeoutSeconds` (60). The
+  render is capped (page 1, 2048 px edge, pixel cap, timeout), not the file: a PDF over `maxPdfSourceBytes` is skipped
+  (no rows, no job, no preview fields), pictures keep `maxSourceBytes` (64 MiB).
+- **Existing PDFs** get their previews from the existing maintenance backfill, `app:drive:maintain` (every 900 s;
+  `derivatives.backfill.ratePerMinute` × 15 blobs per run, 300 by default, newest first); no command to run.
+- **CPU:** one pdftoppm run per PDF on the `drive_render` consumer, typically 0.1–2 s of one core for an office page,
+  up to `pdfRenderTimeoutSeconds` for a heavy page; after the upgrade the backfill's rate bounds the load of existing
+  PDFs (lower `backfill.ratePerMinute` to spread it).
+- **No schema step**, no new consumer. The image already ships `pdftoppm` (poppler-utils, as `pdftotext`); an own image
+  needs poppler-utils, else PDFs are NOT_APPLICABLE.
+
 ## 3.5.1
 
 ### Fixed

@@ -582,6 +582,14 @@
             ]
         },
         {
+            "key": "no converter sandbox (bubblewrap) in multi-tenant mode: PDFs get no preview here",
+            "text": "no converter sandbox (bubblewrap) in multi-tenant mode: PDFs get no preview here",
+            "hint": "Install bubblewrap in the image and allow user namespaces for the drive_render container (docs/operations.md › Converter isolation); until then PDFs stay without previews.",
+            "origins": [
+                "DriveBlobDerivativesService::findPdfRendererUnavailabilityReason"
+            ]
+        },
+        {
             "key": "orderDirection is asc or desc.",
             "text": "orderDirection is asc or desc.",
             "hint": "Send orderDirection as asc for ascending or desc for descending order, or leave it out.",

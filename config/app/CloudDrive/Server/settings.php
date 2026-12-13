@@ -345,7 +345,7 @@ return [
         // the list of what the archive leaves out (blocked, not yet checked …), a text file at the archive's root
         'skippedListFileName' => '_not-included.txt',
     ],
-    // previews of pictures (docs/operations.md › Previews): WebP derivatives made after a picture's release in a
+    // previews of pictures and PDFs (docs/operations.md › Previews): WebP derivatives made after a release in a
     // `drive_render` consumer (THUMBNAIL, TILE, PREVIEW: the long edge in pixels, the WebP quality); a tenant without
     // the table DriveBlobDerivatives works as before (no previews)
     'derivatives' => [
@@ -358,6 +358,11 @@ return [
         // a larger blob or picture gets no derivative (FAILED, never tried again)
         'maxSourceBytes' => 64 * 1024 * 1024,
         'maxSourcePixels' => 50000000,
+        // PDFs get the kinds from page 1 (pdftoppm, an isolated process; in multi-tenant mode in a sandbox): a larger PDF
+        // is skipped (no derivative, no preview fields); never more than ingest.localScratchBytes (the PDF is read whole)
+        'maxPdfSourceBytes' => 512 * 1024 * 1024,
+        // the seconds pdftoppm may draw page 1; past it the preview is FAILED (PDF_UNRENDERABLE), never tried again
+        'pdfRenderTimeoutSeconds' => 60,
         // the longest a host may let a browser keep a derivative (its URL window, Cache-Control max-age)
         'urlWindowSeconds' => 3600,
         // backfill of pictures released before the derivatives (or whose job got lost): blobs per minute of the

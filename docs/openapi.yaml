@@ -4870,7 +4870,7 @@ components:
           - string
           - 'null'
           enum: [PENDING, RUNNING, READY, FAILED, NOT_APPLICABLE, null]
-          description: The previews of a released picture (the THUMBNAIL's state); null for every other file and where the service has no previews (api.md 4.15)
+          description: The previews of a released picture or PDF (page 1; the THUMBNAIL's state); null for every other file, a PDF over derivatives.maxPdfSourceBytes, and where the service has no previews (api.md 4.15)
         previewKinds:
           type: array
           items: {type: string, enum: [THUMBNAIL, TILE, PREVIEW]}
@@ -5511,7 +5511,7 @@ components:
         previewState:
           type: [string, 'null']
           enum: [PENDING, RUNNING, READY, FAILED, NOT_APPLICABLE, null]
-          description: The previews of a released picture, as on DriveNodeListItem (api.md 4.15)
+          description: The previews of a released picture or PDF, as on DriveNodeListItem (api.md 4.15)
         previewKinds:
           type: array
           items: {type: string, enum: [THUMBNAIL, TILE, PREVIEW]}

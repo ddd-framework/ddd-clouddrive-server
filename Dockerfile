@@ -50,7 +50,8 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 # needs user namespaces and an unmasked /proc for it, docs/operations.md › Converter isolation › Sandbox; util-linux
 # 2.36.1 or later: Core creates the sandbox's network namespace with `unshare --map-user`, checked here); file/libmagic
 # for content sniffing; bash for the `web` entrypoint (and the descriptor closing of isolated processes); rsvg-convert
-# (librsvg2-bin) draws the previews of SVG pictures (Core's SvgRasterizer, capped by prlimit)
+# (librsvg2-bin) draws the previews of SVG pictures (Core's SvgRasterizer, capped by prlimit); poppler-utils: pdftotext
+# (content index) and pdftoppm (page 1 of a PDF for its previews)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin bubblewrap librsvg2-bin poppler-utils \
