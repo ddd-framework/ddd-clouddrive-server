@@ -388,6 +388,15 @@ Content index: `DriveIndexProvision` (`app:drive:index:provision`), `DriveIndexR
 (`app:drive:index:text-backfill --reason=NO_TEXT_LAYER [--family=PDF] [--limit] [--dryRun]`,
 `DriveIndexTextBackfill::COMMAND_NAME`, also with `--all-tenants`).
 
+Previews: `DriveRenditionsRetryFailed` (`app:drive:renditions:retry-failed [--reason] [--blob] [--limit] [--dryRun]`,
+`DriveRenditionsRetryFailed::COMMAND_NAME`, `DriveRenditionsRetryFailed::MAX_LISTED_BLOB_IDS`,
+`DriveRenditionsRetryFailed::NO_MARKER`, also with `--all-tenants`) over
+`DriveBlobDerivativesService::retryFailedOfficeRenditions()` (`DriveBlobDerivativesService::DEFAULT_RENDITION_RETRY_LIMIT`;
+blobs from the FAILED `OFFICE_UNCONVERTIBLE` rows or `--blob`, marker deleted by
+`DriveOfficeRenditionsService::deleteFailureMarkerOfBlob()`, rows reset by `retryFailedDerivatives()`, job by
+`dispatchDerivationOfBlob()`) → `DriveOfficeRenditionRetries` of `DriveOfficeRenditionRetry` (`markerReasonCode`,
+`isMarkerDeleted`, `resetDerivativeCount`, `isJobRequested`).
+
 
 `DriveSchemaApply` (`app:drive:schema:apply`; drops `WITHDRAWN_DEVELOPMENT_COLUMNS` of unreleased builds where they exist, `buildWithdrawnColumnDropStatements()`, `executeWithdrawnColumnDrop()` under `WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT`; inside the dry run's transaction behind the savepoint `WITHDRAWN_COLUMN_DROP_SAVEPOINT`, so a lock timeout is reported as itself), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`
 (`app:drive:import-objects`), `DriveReconcile` (`app:drive:reconcile`, `--verifyContent`), `DriveQueueSupervise`

@@ -19,6 +19,7 @@ use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactor
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Symfony\Commands\CloudDrive\DriveDerivativesBackfill;
+use DDD\Symfony\Commands\CloudDrive\DriveRenditionsRetryFailed;
 use DDD\Tests\CloudDriveServer\Support\DrivePdfFixtures;
 use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
@@ -536,6 +537,73 @@ class BlobDerivativesTest extends ServerApiTestCase
         $this->assertSame(['EXCERPT' => 'PENDING'], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$text['currentVersionId'])));
         $this->assertSame([], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$picture['currentVersionId'])));
         $this->assertSame(1, $this->countQueuedMessages('drive_render'));
+    }
+
+    public function testRenditionsRetryFailedConvertsAgainWhatAFailureMarkerBlocked(): void
+    {
+        $this->skipWithoutPdfRenderer();
+        $space = $this->createSpace('rendition-retry', ['rendition-retry']);
+        $claims = static::writerClaims('account:3', ['rendition-retry']);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.enabled', true);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.isolation', 'sameUid');
+        try {
+            $driveBlobsService = $this->getDriveBlobsService();
+            $objectStorage = $driveBlobsService->getObjectStorage();
+            // two documents refused by an earlier setup: markers CONVERSION and NOT_A_DOCUMENT, previews FAILED
+            $blobIdsByReason = [];
+            foreach (['memo.docx' => DriveOfficeRenditionsService::FAILURE_CONVERSION, 'broken.docx' => DriveOfficeRenditionsService::FAILURE_NOT_A_DOCUMENT] as $fileName => $markerReasonCode) {
+                $node = $this->uploadFile((int)$space['id'], $fileName, static::buildDocx($fileName), $claims)['driveNode'];
+                $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+                $driveBlob = $driveBlobsService->find($driveBlobId, false);
+                $objectStorage->putObject(
+                    DriveOfficeRenditionsService::buildFailureMarkerStorageKey((string)$driveBlob->storageKey),
+                    DriveOfficeRenditionMarker::createFailure($markerReasonCode, time() - 86400 * 30)->toStoredJson(),
+                    'application/json'
+                );
+                $this->deriveBlob($driveBlobId);
+                $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($this->findDerivativeRows($driveBlobId), 'state'));
+                $this->assertSame(DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE, $this->findDerivativeRows($driveBlobId)['TILE']['failureReasonCode']);
+                $blobIdsByReason[$markerReasonCode] = $driveBlobId;
+            }
+            $conversionBlobId = $blobIdsByReason[DriveOfficeRenditionsService::FAILURE_CONVERSION];
+            $otherBlobId = $blobIdsByReason[DriveOfficeRenditionsService::FAILURE_NOT_A_DOCUMENT];
+            $conversionBlob = $driveBlobsService->find($conversionBlobId, false);
+            $conversionMarkerKey = DriveOfficeRenditionsService::buildFailureMarkerStorageKey((string)$conversionBlob->storageKey);
+            EntityManagerFactory::getInstance()->getConnection()->executeStatement('DELETE FROM ' . DriveDoctrineTransportFactory::TABLE_NAME);
+
+            // the dry run lists the blobs of the reason and changes nothing
+            $dryRunCommandTester = new CommandTester(new DriveRenditionsRetryFailed());
+            $this->assertSame(Command::SUCCESS, $dryRunCommandTester->execute(['--reason' => ['CONVERSION'], '--dryRun' => true]));
+            $this->assertStringContainsString(sprintf('CONVERSION: 1 blobs would be converted again: %d', $conversionBlobId), $dryRunCommandTester->getDisplay());
+            $this->assertStringNotContainsString('NOT_A_DOCUMENT', $dryRunCommandTester->getDisplay());
+            $this->assertTrue($objectStorage->objectExists($conversionMarkerKey), 'the dry run keeps the marker');
+            $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($this->findDerivativeRows($conversionBlobId), 'state'));
+            $this->assertSame(0, $this->countQueuedMessages('drive_render'));
+
+            // the run: marker deleted, previews PENDING, the job sent; the other reason untouched
+            $commandTester = new CommandTester(new DriveRenditionsRetryFailed());
+            $this->assertSame(Command::SUCCESS, $commandTester->execute(['--reason' => ['CONVERSION']]));
+            $this->assertStringContainsString('1 blobs: 1 failure markers deleted, 3 previews back to PENDING, 1 jobs sent', preg_replace('/\s+/', ' ', $commandTester->getDisplay()));
+            $this->assertFalse($objectStorage->objectExists($conversionMarkerKey));
+            $this->assertSame(['PENDING', 'PENDING', 'PENDING'], array_column($this->findDerivativeRows($conversionBlobId), 'state'));
+            $this->assertSame(0, (int)$this->findDerivativeRows($conversionBlobId)['TILE']['attempts']);
+            $this->assertSame(1, $this->countQueuedMessages('drive_render'));
+            $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($this->findDerivativeRows($otherBlobId), 'state'), 'a reason not named stays FAILED');
+
+            // the job now converts: with the rendition in place (the converter's part) the previews are made
+            $objectStorage->putObject(DriveOfficeRenditionsService::buildRenditionStorageKey((string)$conversionBlob->storageKey), DrivePdfFixtures::buildPdf(595, 842, 1), 'application/pdf');
+            $this->deriveBlob($conversionBlobId);
+            $this->assertSame(['READY', 'READY', 'READY'], array_column($this->findDerivativeRows($conversionBlobId), 'state'));
+
+            // --blob without --reason: any marker; --limit 0 is refused
+            $this->assertSame(Command::SUCCESS, (new CommandTester(new DriveRenditionsRetryFailed()))->execute(['--blob' => [(string)$otherBlobId]]));
+            $this->assertSame(['PENDING', 'PENDING', 'PENDING'], array_column($this->findDerivativeRows($otherBlobId), 'state'));
+            $this->assertSame(Command::FAILURE, (new CommandTester(new DriveRenditionsRetryFailed()))->execute(['--limit' => '0']));
+            $this->assertSame(Command::FAILURE, (new CommandTester(new DriveRenditionsRetryFailed()))->execute(['--reason' => ['conversion; DROP']]));
+        } finally {
+            Config::resetSettingOverridesForTest();
+            ServerTestEnvironment::overrideSettings();
+        }
     }
 
     protected function skipWithoutPdfRenderer(): void

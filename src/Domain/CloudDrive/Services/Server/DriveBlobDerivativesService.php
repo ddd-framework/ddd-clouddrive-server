@@ -17,6 +17,8 @@ use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivatives;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivativesBackfill;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivativesMaintenance;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionRetries;
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionRetry;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
@@ -1592,6 +1594,75 @@ class DriveBlobDerivativesService extends EntitiesService
             $driveBlobDerivatives->add($driveBlobDerivative);
         }
         return $driveBlobDerivatives;
+    }
+
+    /** The most blobs one `app:drive:renditions:retry-failed` run looks at without `--limit` */
+    public const int DEFAULT_RENDITION_RETRY_LIMIT = 500;
+
+    /**
+     * Office documents whose PDF rendition failed before, converted again (`app:drive:renditions:retry-failed`): a
+     * failure marker other than a transient one blocks the conversion for good, and the document's derivatives end
+     * FAILED `OFFICE_UNCONVERTIBLE` ("the PDF rendition failed before") — after a fixed converter, a missing font, an
+     * older setup. The markers cannot be listed cheaply (one object next to each blob), so the blobs come from the
+     * FAILED `OFFICE_UNCONVERTIBLE` rows (oldest blob first, at most `$limit`) or from `$driveBlobIds`. For each blob
+     * whose marker reason is one of `$markerReasonCodes` (empty: any, a blob without a marker included): the marker is
+     * deleted, its FAILED `OFFICE_UNCONVERTIBLE` rows go back to PENDING (attempts 0) and its derivative job is sent
+     * (after `derivatives.office.queueDelaySeconds`). `$isDryRun` reads only.
+     *
+     * @param string[] $markerReasonCodes
+     * @param int[] $driveBlobIds
+     * @throws BadRequestException
+     * @throws InternalErrorException
+     */
+    public function retryFailedOfficeRenditions(array $markerReasonCodes = [], array $driveBlobIds = [], int $limit = self::DEFAULT_RENDITION_RETRY_LIMIT, bool $isDryRun = false): DriveOfficeRenditionRetries
+    {
+        $markerReasonCodes = array_values(array_unique(array_filter(array_map('trim', $markerReasonCodes), static fn(string $code): bool => $code !== '')));
+        foreach ($markerReasonCodes as $markerReasonCode) {
+            if (preg_match('/^[A-Z][A-Z0-9_]{0,63}$/', $markerReasonCode) !== 1) {
+                throw new BadRequestException(sprintf('"%s" is no rendition failure reason code: upper case letters, digits and underscores, as CONVERSION', $markerReasonCode));
+            }
+        }
+        $driveOfficeRenditionRetries = new DriveOfficeRenditionRetries();
+        if (!$this->isAvailable()) {
+            return $driveOfficeRenditionRetries;
+        }
+        $limit = max(1, $limit);
+        $driveBlobIds = array_values(array_unique(array_filter(array_map('intval', $driveBlobIds), static fn(int $driveBlobId): bool => $driveBlobId > 0)));
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $tableName = DBDriveBlobDerivativeModel::getTableName();
+        if ($driveBlobIds === []) {
+            $driveBlobIds = array_map('intval', $connection->fetchFirstColumn(
+                'SELECT "driveBlobId" FROM "' . $tableName . '" WHERE "state" = ? AND "failureReasonCode" = ? GROUP BY "driveBlobId" ORDER BY "driveBlobId" LIMIT ' . $limit,
+                [DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE]
+            ));
+        } else {
+            $driveBlobIds = array_slice($driveBlobIds, 0, $limit);
+        }
+        $driveOfficeRenditionsService = $this->getDriveOfficeRenditionsService();
+        $driveBlobsService = $this->getDriveBlobsService();
+        foreach ($driveBlobIds as $driveBlobId) {
+            $driveBlob = $driveBlobsService->find($driveBlobId, false);
+            if (!$driveBlob instanceof DriveBlob) {
+                continue;
+            }
+            $markerReasonCode = $driveOfficeRenditionsService->findFailureReasonCodeOfBlob($driveBlob);
+            if ($markerReasonCodes !== [] && !in_array($markerReasonCode, $markerReasonCodes, true)) {
+                continue;
+            }
+            $driveOfficeRenditionRetry = new DriveOfficeRenditionRetry();
+            $driveOfficeRenditionRetry->driveBlobId = $driveBlobId;
+            $driveOfficeRenditionRetry->markerReasonCode = $markerReasonCode;
+            $driveOfficeRenditionRetry->resetDerivativeCount = $this->retryFailedDerivatives([DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE], [$driveBlobId], $isDryRun)->count();
+            if (!$isDryRun) {
+                $driveOfficeRenditionRetry->isMarkerDeleted = $markerReasonCode !== null && $driveOfficeRenditionsService->deleteFailureMarkerOfBlob($driveBlob);
+                if ($driveOfficeRenditionRetry->resetDerivativeCount > 0) {
+                    $this->dispatchDerivationOfBlob($driveBlobId, $this->getOfficeQueueDelaySeconds());
+                    $driveOfficeRenditionRetry->isJobRequested = true;
+                }
+            }
+            $driveOfficeRenditionRetries->add($driveOfficeRenditionRetry);
+        }
+        return $driveOfficeRenditionRetries;
     }
 
     /**

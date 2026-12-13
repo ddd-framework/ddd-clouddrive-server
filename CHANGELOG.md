@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- **`app:drive:renditions:retry-failed`** (`DriveRenditionsRetryFailed`,
+  `DriveBlobDerivativesService::retryFailedOfficeRenditions()`): Office documents whose rendition failure marker
+  (`<blob key>.rendition.failed`) blocks them for good — previews FAILED `OFFICE_UNCONVERTIBLE`, "the PDF rendition
+  failed before" — are converted again: the marker is deleted, the FAILED `OFFICE_UNCONVERTIBLE` previews go back to
+  PENDING and the `drive_render` job is sent. The blobs come from those FAILED rows (or `--blob=<id>`), at most
+  `--limit` (500) per run; `--reason=CONVERSION[,TIMEOUT,…]` keeps those whose marker has one of the codes; `--dryRun`
+  lists the blob ids per reason and changes nothing. Multi-tenant: `--tenant=<id>` or `--all-tenants`.
+  **Operator:** for markers written by an older or broken setup, per tenant
+  `app:drive:renditions:retry-failed --tenant=<id> --dryRun`, then the same without `--dryRun` (with `--reason=CONVERSION`
+  to leave documents that are no Office files, `NOT_A_DOCUMENT`, as they are). No schema step.
+
 ### Fixed
 
 - **`app:drive:derivatives:backfill --family=OFFICE` no longer depends on the pod it runs in.** It skipped Office

@@ -528,6 +528,21 @@ class DriveOfficeRenditionsService extends Service
         return $reasonCode !== '' ? $reasonCode : null;
     }
 
+    /**
+     * Deletes the blob's failure marker (`<storageKey>.rendition.failed`), so the next request or derivative job
+     * converts it again; answers whether one was stored
+     */
+    public function deleteFailureMarkerOfBlob(DriveBlob $driveBlob): bool
+    {
+        $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+        $failureMarkerStorageKey = static::buildFailureMarkerStorageKey((string)$driveBlob->storageKey);
+        if (!$objectStorage->objectExists($failureMarkerStorageKey)) {
+            return false;
+        }
+        $objectStorage->deleteObject($failureMarkerStorageKey);
+        return true;
+    }
+
     /** The sentence of a reason code; an unknown code reads as a failed conversion */
     public static function findFailureReason(string $reasonCode): string
     {
