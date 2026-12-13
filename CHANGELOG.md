@@ -18,7 +18,7 @@
   `orderedBy` `MODIFIED` (`DriveSearchService::ORDERED_BY_MODIFIED`). One space: unless the caller chose `orderBy`.
 - **fix: `searchTimings`, `skippedStages` and the other release 2 answer fields reach the host**: the lock held
   `mgamadeus/ddd-clouddrive` 2.10.0, which does not declare them, so the service left them out (the host showed its
-  own stages only). Floor `^2.13`.
+  own stages only). Floor `^2.13.1` (the filter-only search's `orderedBy`, the empty `query` of a space search).
 - **fix: a typo found only by its translation is corrected**: when the typed words found nothing of their own (only
   translation or meaning hits) and each has at least 7 letters (`DriveSearchOutcome::MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS`,
   `DriveSearchOutcome::isLongEnoughToCorrectOverTranslations()`, `DriveContentSearchRun::hasOwnWordHits()`), the
