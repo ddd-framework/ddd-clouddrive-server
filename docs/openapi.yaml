@@ -579,7 +579,7 @@ paths:
       - name: timeZone
         in: query
         required: false
-        description: 'IANA time zone of the reader for the periods and time words (default UTC)'
+        description: 'IANA time zone of the reader for the periods, the time words and (from 3.15.3) the day filters changedSince / changedUntil: whole days of this zone, compared with the stored times in UTC (default UTC)'
         schema:
           type: string
       - name: unreadable
@@ -735,7 +735,7 @@ paths:
       - name: timeZone
         in: query
         required: false
-        description: 'IANA time zone of the reader for the periods and time words (default UTC)'
+        description: 'IANA time zone of the reader for the periods, the time words and (from 3.15.3) the day filters changedSince / changedUntil: whole days of this zone, compared with the stored times in UTC (default UTC)'
         schema:
           type: string
       - name: unreadable
@@ -5169,7 +5169,7 @@ components:
         rankClass:
           type: [string, 'null']
           enum: [EXACT_NAME, NAME_PREFIX, PHRASE, ALL_WORDS, TRANSLATED_WORDS, DESCRIPTION_WORDS, MEANING, SOME_WORDS, null]
-          description: 'Content search: the class of the hit, best first; the answer is ordered by class, then searchScore; from 3.15.2 MEANING hits by meaningSimilarity, highest first (docs/api.md 4.16)'
+          description: 'Content search: the class of the hit, best first; the answer is ordered by class, then searchScore; from 3.15.2 MEANING hits by meaningSimilarity, highest first (a code passage too from 3.15.3; code passages last applies to word hits only) (docs/api.md 4.16)'
         searchScore:
           type: [number, 'null']
           description: 'Content search: the fused score; comparable within one answer'
@@ -7383,7 +7383,7 @@ components:
           description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         isMeaningUncertain:
           type: boolean
-          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise: all lie below the cut (belowCutCount)'
+          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise; below qualityCut.meaningUncertainKeepMinSimilarity (0.48, from 3.15.3) all lie below the cut (belowCutCount), at or above it the hits keep the normal cut and this is a signal only: not the same as no hits, read the items (docs/api.md 4.16.1)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
@@ -7406,6 +7406,12 @@ components:
         meaningPendingFileCount:
           type: [integer, 'null']
           description: 'From 3.15.2 and the client release that declares it: hits of the page whose text passages still wait for their meaning vectors (isMeaningPending per item); null when the index cannot tell (docs/api.md 4.16.1)'
+        contentIndexPendingFileCount:
+          type: [integer, 'null']
+          description: 'From 3.15.3 and mgamadeus/ddd-clouddrive 2.17.0: files of the searched spaces whose index work is owed (a NODE or CONTENT index task PENDING or RUNNING; live files only), also when they are not among the hits; null without the task table or on a failure (docs/api.md 4.16.1)'
+        contentWordsPendingFileCount:
+          type: [integer, 'null']
+          description: 'From 3.15.3 and mgamadeus/ddd-clouddrive 2.17.0: of contentIndexPendingFileCount, the files whose words are not indexed yet (NODE task); null as above (docs/api.md 4.16.1)'
         searchTimings:
           type: [string, 'null']
           description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'
@@ -7481,7 +7487,7 @@ components:
           description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         isMeaningUncertain:
           type: boolean
-          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise: all lie below the cut (belowCutCount)'
+          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise; below qualityCut.meaningUncertainKeepMinSimilarity (0.48, from 3.15.3) all lie below the cut (belowCutCount), at or above it the hits keep the normal cut and this is a signal only: not the same as no hits, read the items (docs/api.md 4.16.1)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
@@ -7504,6 +7510,12 @@ components:
         meaningPendingFileCount:
           type: [integer, 'null']
           description: 'From 3.15.2 and the client release that declares it: hits of the page whose text passages still wait for their meaning vectors (isMeaningPending per item); null when the index cannot tell (docs/api.md 4.16.1)'
+        contentIndexPendingFileCount:
+          type: [integer, 'null']
+          description: 'From 3.15.3 and mgamadeus/ddd-clouddrive 2.17.0: files of the searched spaces whose index work is owed (a NODE or CONTENT index task PENDING or RUNNING; live files only), also when they are not among the hits; null without the task table or on a failure (docs/api.md 4.16.1)'
+        contentWordsPendingFileCount:
+          type: [integer, 'null']
+          description: 'From 3.15.3 and mgamadeus/ddd-clouddrive 2.17.0: of contentIndexPendingFileCount, the files whose words are not indexed yet (NODE task); null as above (docs/api.md 4.16.1)'
         searchTimings:
           type: [string, 'null']
           description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'

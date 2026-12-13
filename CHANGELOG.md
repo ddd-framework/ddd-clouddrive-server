@@ -69,8 +69,12 @@
   an entry runs one index job at a time), then embedder pods and consumers; a troubleshooting row in the skill.
 
 Host notes: nothing to change; a host that set `translationUnderstoodMinSimilarity` keeps its value. A host whose
-screen reads `isMeaningUncertain` as "no hits" shows the hits now when there are any above the cut. Hosts take
-mgamadeus/ddd-clouddrive 2.17.0 to see the new counts.
+screen reads `isMeaningUncertain` as "no hits" shows the hits now when there are any above the cut: it shows the items
+and says "nothing certain found" only when none is above the cut. Hosts take mgamadeus/ddd-clouddrive 2.17.0 to see
+the new answer fields `contentIndexPendingFileCount` and `contentWordsPendingFileCount` (and `meaningPendingFileCount`,
+`isMeaningPending`, a null `isReadByOcr` of 3.15.2). Operators of the multi-tenant mode run the new
+`app:drive:tenants:check <file>` before a rollout of the tenant file. Upgrade steps: docs/operations.md › Rollout /
+Upgrade › 3.15.3.
 
 ## 3.15.2 (2026-12-13)
 

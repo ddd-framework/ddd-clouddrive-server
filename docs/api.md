@@ -948,7 +948,7 @@ order of the items (as every C3 answer).
 | `nameHighlights`, `passageHighlights` | list item (3.8.0) | `{elements: [{start, length}]}` in UTF-16 code units (JavaScript string indices): the whole words of the name / passage that hold a query word (a name also inside a word, from 3 characters); empty when none, null without passage |
 | `pageKind`, `line` | list item (3.8.0) | what `page` counts: `PAGE`, `SLIDE` (presentations), `SHEET` (spreadsheets); the 1-based line where the passage starts in a text without pages |
 | `isBelowCut` | list item (3.8.0) | the hit is below the quality cut (answered only with `includeBelowCut=true`, after every other hit) |
-| `isQualityCutApplied`, `belowCutCount` | C3, C4 answer (3.8.0) | the quality cut ran; the hits it left out. Name hits and hits holding all words (or the phrase) always pass; a meaning-only hit needs `qualityCut.meaningMinScore` (0.32) and at most `qualityCut.meaningRelativeMargin` (0.05) below the best meaning similarity of the search; a hit holding some of the words needs `qualityCut.minWordCoverage` (0.5) of them and at most `qualityCut.maxWordCoverageGap` (0.25) below the best coverage |
+| `isQualityCutApplied`, `belowCutCount` | C3, C4 answer (3.8.0) | the quality cut ran; the hits it left out. Name hits and hits holding all words (or the phrase) always pass; a meaning-only hit needs `qualityCut.meaningMinScore` (0.32) and at most `qualityCut.meaningRelativeMargin` (0.05) below the best meaning similarity of the `MEANING` hits and the hits holding every word (from 3.15.3; before, of any candidate, so a scan holding one word of the query at 0.50 cut the right file at 0.45: `DriveContentSearchService::MEANING_RELATIVE_REFERENCE_RANK_CLASSES`), and the `MEANING` hits above the cut are the closest ones: none above it is less similar than one below it (`DriveContentSearchService::markMeaningCutBySimilarity()`, 3.15.3); a hit holding some of the words needs `qualityCut.minWordCoverage` (0.5) of them and at most `qualityCut.maxWordCoverageGap` (0.25) below the best coverage |
 | `scope` | C3, C4 answer (3.8.0) | where the search looked: `kind` `FOLDER` (`inFolderId`, subfolders included), `SPACE`, `ALL_SPACES` (`spaceCount` when `spaceIds` named them), `CONNECTED_DRIVE`; `driveSpaceId`, `folderNodeId`, `includesSubfolders` |
 | `facets`, `recognizedFilters`, `didYouMean`; per item `furtherMatches` | release 2 (4.16.1) | answered when asked; `facets.spaces` and `facets.periods` stay reserved (null) |
 | `isContentSearchAvailable` | C3, C4 answer | the content was searched; `inContent` is then in `supportedSearchFilters`, not in `unsupportedFilters` |
@@ -1003,7 +1003,9 @@ the `MEANING` hits of every search are ordered by `meaningSimilarity` from 3.15.
 cut, `belowCutCount` names them ("nothing certain found, N weak hits"). From 3.15.3 only while the best similarity is
 below `qualityCut.meaningUncertainKeepMinSimilarity` (0.48): at or above it the hits keep the normal cut and
 `isMeaningUncertain` is true beside hits above the cut (a signal: the files are close to each other), so all places
-no longer hide what one space shows. Beside a file found by its words (name, text,
+no longer hide what one space shows. A screen therefore never reads `isMeaningUncertain` as "no hits": it shows the
+items above the cut when there are any and says "nothing certain found" only when none is left (`belowCutCount` the
+weak ones). Beside a file found by its words (name, text,
 caption, translation, description) a `MEANING` hit stays above the cut only with at least
 `qualityCut.meaningBesideWordsMinShare` (0.9) of the best similarity of those files; when none of them has a
 similarity, only when the meaning hits stand apart as above (0 = off).
