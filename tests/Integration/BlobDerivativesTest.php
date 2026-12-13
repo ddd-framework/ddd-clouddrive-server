@@ -397,6 +397,7 @@ class BlobDerivativesTest extends ServerApiTestCase
         $officeOff = $this->backfill([DriveBlobDerivativesService::SOURCE_FAMILY_OFFICE], true);
         $this->assertSame(0, $officeOff->officeBlobs);
         $this->assertNotNull($officeOff->officeSkippedReason, 'the dry run says why Office documents are left out');
+        $this->assertStringContainsString('officeRenditions.enabled', (string)$officeOff->officeSkippedReason, 'the reason names the switch that is off');
 
         Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.enabled', true);
         Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.isolation', 'sameUid');

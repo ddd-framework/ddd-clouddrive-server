@@ -767,8 +767,10 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   printable line is NOT_APPLICABLE `NO_TEXT`. Cheap: one small read per file.
 - **Backfill command:** `app:drive:derivatives:backfill [--family=PICTURE,PDF,TEXT,OFFICE] [--limit=1000] [--dryRun]`
   requests the previews of released files without them now, newest first, Office documents last (only where
-  renditions are on; else the line `OFFICE skipped: …`); `--dryRun` counts per family and lists blob ids, writes
-  nothing. Multi-tenant: `--tenant=<id>` or `--all-tenants`. The `drive_render` consumers make them.
+  renditions are on; else the line `OFFICE skipped: …` naming the tenant switch that is off,
+  `DriveBlobDerivativesService::findOfficeBackfillSkippedReason()`: only `officeRenditions.enabled` and
+  `derivatives.office.enabled` count, the converter sandbox is checked where the job runs, so the command may run in
+  any pod); `--dryRun` counts per family and lists blob ids, writes nothing. Multi-tenant: `--tenant=<id>` or `--all-tenants`. The `drive_render` consumers make them.
 - **Backfill:** `app:drive:maintain` (every 900 s) requests previews for released pictures, PDFs, text files and (with
   renditions on) Office documents without them, at most
   `derivatives.backfill.ratePerMinute` × 15 blobs per run (default 20/min = 300 per run, newest first; 0 = off), sends

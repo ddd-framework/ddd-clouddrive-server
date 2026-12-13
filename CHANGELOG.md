@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`app:drive:derivatives:backfill --family=OFFICE` no longer depends on the pod it runs in.** It skipped Office
+  documents with "no converter sandbox in multi-tenant mode" when it ran in a pod without the sandbox's runtime (a
+  maintenance pod on the default runtime), although the `drive_render` consumers run the sandbox. It now checks only
+  the tenant's switches (`officeRenditions.enabled`, `derivatives.office.enabled`) and names the one that is off
+  (`DriveBlobDerivativesService::findOfficeBackfillSkippedReason()`); the sandbox is checked where the job runs, and a
+  job whose consumer cannot run it ends NOT_APPLICABLE `OFFICE_RENDITIONS_OFF`, which a later backfill requests again.
+
 ## 3.9.0 (2026-12-13)
 
 ### Host / operator

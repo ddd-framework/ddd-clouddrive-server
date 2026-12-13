@@ -11,6 +11,7 @@ use DDD\Domain\CloudDrive\Entities\Content\DriveContentDelivery;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Renditions\DriveOfficeRendition;
+use DDD\Domain\CloudDrive\Entities\Server\Renditions\DriveOfficeRenditionSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivatives;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivativesBackfill;
@@ -348,6 +349,24 @@ class DriveBlobDerivativesService extends EntitiesService
     public function isOfficePreviewEnabled(): bool
     {
         return $this->isOfficePreviewSwitchedOn() && $this->getDriveOfficeRenditionsService()->getSettings()->enabled;
+    }
+
+    /**
+     * Why a backfill leaves Office documents out, null when it requests them: only the tenant's switches count
+     * (`officeRenditions.enabled`, `derivatives.office.enabled`). Whether the converter sandbox runs is decided where
+     * the job runs (the `drive_render` consumer), not in the process that requests the backfill: a maintenance pod
+     * without the sandbox's runtime requests the jobs all the same, and a consumer whose sandbox cannot run ends them
+     * NOT_APPLICABLE `OFFICE_RENDITIONS_OFF`, which a later backfill requests again.
+     */
+    public function findOfficeBackfillSkippedReason(): ?string
+    {
+        if (!$this->isOfficePreviewSwitchedOn()) {
+            return 'derivatives.office.enabled is false for this tenant: Office documents get no picture';
+        }
+        if (!DriveOfficeRenditionSettings::fromConfig()->enabled) {
+            return 'officeRenditions.enabled is off for this tenant: Office documents get no picture';
+        }
+        return null;
     }
 
     /** `derivatives.office.enabled` (default on): the conversion at upload, where Office renditions are on */
@@ -1594,8 +1613,8 @@ class DriveBlobDerivativesService extends EntitiesService
      * Released blobs of the given source families ({@see SOURCE_FAMILIES}) without their derivatives get PENDING rows
      * and a job, at low priority ({@see PRIORITY_BACKFILL}), newest first, at most `$limit` blobs in all, the families in
      * the order of {@see SOURCE_FAMILIES} (Office documents last, their jobs behind the others by
-     * `derivatives.office.queueDelaySeconds`). Office documents only where Office previews are on
-     * ({@see isOfficePreviewEnabled()}); then also those whose rows ended NOT_APPLICABLE `OFFICE_RENDITIONS_OFF` while
+     * `derivatives.office.queueDelaySeconds`). Office documents only where the tenant's switches allow them
+     * ({@see findOfficeBackfillSkippedReason()}; the converter sandbox is checked where the job runs); then also those whose rows ended NOT_APPLICABLE `OFFICE_RENDITIONS_OFF` while
      * they were off. FAILED rows are never touched. A dry run writes and sends nothing and answers what a real run would
      * request. Nothing without the table, with derivatives off, or where derived objects may not be written (a dry run
      * still counts). `app:drive:derivatives:backfill`.
@@ -1621,9 +1640,12 @@ class DriveBlobDerivativesService extends EntitiesService
             if ($remainingBlobs < 1 || !in_array($sourceFamily, $sourceFamilies, true)) {
                 continue;
             }
-            if ($sourceFamily === self::SOURCE_FAMILY_OFFICE && !$this->isOfficePreviewEnabled()) {
-                $driveBlobDerivativesBackfill->officeSkippedReason = 'Office renditions are off here (officeRenditions.enabled, derivatives.office.enabled, or no converter sandbox in multi-tenant mode)';
-                continue;
+            if ($sourceFamily === self::SOURCE_FAMILY_OFFICE) {
+                $officeBackfillSkippedReason = $this->findOfficeBackfillSkippedReason();
+                if ($officeBackfillSkippedReason !== null) {
+                    $driveBlobDerivativesBackfill->officeSkippedReason = $officeBackfillSkippedReason;
+                    continue;
+                }
             }
             $rows = $this->findBlobsWithoutDerivativesOfSourceFamily($sourceFamily, $remainingBlobs);
             $requestedBlobIds = [];
