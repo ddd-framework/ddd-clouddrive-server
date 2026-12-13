@@ -69,14 +69,14 @@ class TenantFileFixture
     {
         $databaseValues += [
             'host' => '127.0.0.1',
-            'port' => '5436',
+            'port' => ServerTestEnvironment::getPostgresPort(),
             'database' => 'db_' . str_replace('-', '_', $tenantId),
             'user' => 'r_' . str_replace('-', '_', $tenantId),
             'password' => bin2hex(random_bytes(8)),
         ];
         $databaseValues += ['directHost' => $databaseValues['host'], 'directPort' => $databaseValues['port']];
         $storageValues += [
-            'url' => 'http://127.0.0.1:9215',
+            'url' => 'http://127.0.0.1:' . (getenv('DDD_CLOUDDRIVE_SERVER_TEST_S3_PORT') ?: '9215'),
             'region' => 'us-east-1',
             'bucket' => 'b-' . $tenantId,
             'accessKeyId' => 'k' . bin2hex(random_bytes(6)),

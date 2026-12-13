@@ -29,6 +29,11 @@ class ServerTestEnvironment
      */
     public const string POSTGRES_DIRECT_PORT_VARIABLE = 'DDD_CLOUDDRIVE_SERVER_TEST_PG_DIRECT_PORT';
 
+    /** The port of the test pooler (profile `pooler` of tests/Integration/docker-compose.yml) */
+    public const string POOLER_PORT_VARIABLE = 'DDD_CLOUDDRIVE_SERVER_TEST_POOLER_PORT';
+
+    public const string DEFAULT_POOLER_PORT = '5437';
+
     /** The stage of the suites (APP_STAGE): the reference kernel's `app/config/app/@stages/test` */
     public const string STAGE = 'test';
 
@@ -115,7 +120,7 @@ class ServerTestEnvironment
         return (getenv(self::DATABASE_VARIABLE) ?: ($_SERVER[self::DATABASE_VARIABLE] ?? '')) === '1';
     }
 
-    protected static function getPostgresPort(): string
+    public static function getPostgresPort(): string
     {
         return (string)(getenv(self::POSTGRES_PORT_VARIABLE) ?: self::DEFAULT_POSTGRES_PORT);
     }
@@ -124,5 +129,11 @@ class ServerTestEnvironment
     public static function getPostgresDirectPort(): string
     {
         return (string)(getenv(self::POSTGRES_DIRECT_PORT_VARIABLE) ?: self::DEFAULT_POSTGRES_PORT);
+    }
+
+    /** {@see POOLER_PORT_VARIABLE} */
+    public static function getPoolerPort(): string
+    {
+        return (string)(getenv(self::POOLER_PORT_VARIABLE) ?: self::DEFAULT_POOLER_PORT);
     }
 }

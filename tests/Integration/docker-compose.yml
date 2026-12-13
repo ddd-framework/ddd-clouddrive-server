@@ -6,6 +6,8 @@
 #   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml down
 #
 # Port: DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT (default 5436), beside the framework's (5433) and ddd-agents' (5434).
+# A second setup beside it (own compose project) sets its own ports: DDD_CLOUDDRIVE_SERVER_TEST_PG_PORT,
+# DDD_CLOUDDRIVE_SERVER_TEST_POOLER_PORT (default 5437) and DDD_CLOUDDRIVE_SERVER_TEST_S3_PORT (default 9215).
 #
 # Transaction pooler (PgBouncer 1.24) on 5437, to run the whole suite through it:
 #   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml --profile pooler up -d --wait
@@ -41,7 +43,7 @@ services:
       - ./pgbouncer/pgbouncer.ini:/config/pgbouncer.ini:ro
       - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
     ports:
-      - "127.0.0.1:5437:5432"
+      - "127.0.0.1:${DDD_CLOUDDRIVE_SERVER_TEST_POOLER_PORT:-5437}:5432"
     depends_on:
       postgres:
         condition: service_healthy

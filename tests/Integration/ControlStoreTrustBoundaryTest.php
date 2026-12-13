@@ -359,9 +359,9 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
      */
     public function testThePoolerMappedBackendRoleIsCheckedNotTheLoginName(): void
     {
-        $poolerSocket = @fsockopen('127.0.0.1', 5437, $errorCode, $errorMessage, 1.0);
+        $poolerSocket = @fsockopen('127.0.0.1', (int)ServerTestEnvironment::getPoolerPort(), $errorCode, $errorMessage, 1.0);
         if ($poolerSocket === false) {
-            $this->markTestSkipped('Needs the test pooler (tests/Integration/docker-compose.yml, profile pooler, port 5437).');
+            $this->markTestSkipped('Needs the test pooler (tests/Integration/docker-compose.yml, profile pooler, port ' . ServerTestEnvironment::getPoolerPort() . ').');
         }
         fclose($poolerSocket);
         $this->setEnvironment([
@@ -375,9 +375,9 @@ class ControlStoreTrustBoundaryTest extends ServerApiTestCase
         $driveControlStoreService->applySchema();
         $this->setEnvironment([
             'PLATFORM_DB_DEFAULT_HOST' => '127.0.0.1',
-            'PLATFORM_DB_DEFAULT_PORT' => '5437',
+            'PLATFORM_DB_DEFAULT_PORT' => ServerTestEnvironment::getPoolerPort(),
             'PLATFORM_DB_DEFAULT_DIRECT_HOST' => '127.0.0.1',
-            'PLATFORM_DB_DEFAULT_DIRECT_PORT' => '5437',
+            'PLATFORM_DB_DEFAULT_DIRECT_PORT' => ServerTestEnvironment::getPoolerPort(),
             'PLATFORM_DB_DEFAULT_DATABASE' => 'ddd_clouddrive_server_test_mapped',
         ]);
         $driveControlStoreService->resetConnection();
