@@ -15,9 +15,22 @@
   background reserve.
 - A 429 for no free slot carries `Retry-After: 1` (nginx's refusal of the admission and the bind's refusal).
 
-Upgrade: a host that ships its own nginx configuration adds the two maps and the two FastCGI parameters
-(`docker/nginx.conf`); without them the defaults (3 each) apply. The slot file's records grow to 122 bytes; the
-entrypoint writes a fresh file at every start, no step.
+### Host / operator
+
+- **nginx** (`docker/nginx.conf`): two maps in the `http` block, `map $host $drive_slot_reserved_interactive { default 3; }`
+  and `map $host $drive_slot_reserved_background { default 3; }` (the slots each class keeps of the pod's 14; 0 = no
+  reserve for that class, both 0 = the behaviour of 3.2.x; a reserve is capped at half of the slots but one), passed as
+  `fastcgi_param DRIVE_SLOT_RESERVED_INTERACTIVE` / `DRIVE_SLOT_RESERVED_BACKGROUND` in the admission location and in
+  both main-pool locations; the 429 refusal adds `Retry-After: 1`. The shipped image carries all of it; a host that
+  mounts its own nginx configuration adds the maps and the four parameters (without them the defaults, 3 each, apply
+  and the 429 carries no `Retry-After`).
+- **Deploy:** no schema change (`app:drive:schema:apply` is a no-op), an image step only, in the usual binding order.
+  The slot file's records grow from 121 to 122 bytes (the call class); the entrypoint writes a fresh slot file at every
+  start of a pod, so nothing is migrated, and old and new pods never share one.
+- **Callers:** `mgamadeus/ddd-clouddrive` from 2.2.0 sends `X-Drive-Call-Class` (`interactive` from a web request,
+  `background` from a worker or command). An older client sends none: all its calls count as interactive and get 11 of
+  14 slots while the background reserve stays unused; set `$drive_slot_reserved_background` to 0 until the hosts are on
+  the new client if that matters. A proxy in front of the service must pass the header through.
 
 ## 3.2.1
 

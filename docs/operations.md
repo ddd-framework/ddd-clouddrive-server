@@ -78,6 +78,20 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.3.0** (no schema change, `app:drive:schema:apply` is a no-op; an image step only): the web gateway keeps a slot
+reserve per call class (`X-Drive-Call-Class: interactive | background`, Web gateway › 3) and answers a 429 for no free
+slot with `Retry-After: 1`. What an operator changes:
+1. **Image** 3.3.0 for every role, in the binding order above. The slot file's records grow from 121 to 122 bytes;
+   the entrypoint writes a fresh file at every start of a pod, nothing to migrate.
+2. **An nginx configuration of your own** (mounted over the image's): add `map $host $drive_slot_reserved_interactive
+   { default 3; }` and `map $host $drive_slot_reserved_background { default 3; }` and pass them as
+   `fastcgi_param DRIVE_SLOT_RESERVED_INTERACTIVE` / `DRIVE_SLOT_RESERVED_BACKGROUND` in the admission location and
+   both main-pool locations, plus `add_header Retry-After 1 always;` on the 429 refusal (`docker/nginx.conf`).
+   Without the parameters the defaults (3 each) apply.
+3. **Tuning:** 0 turns a class's reserve off (both 0 = 3.2.x). Hosts on a client before ddd-clouddrive 2.2.0 send no
+   header, so every call counts as interactive and may use 11 of 14 slots; set the background reserve to 0 until they
+   send it if those 3 slots are missed. A proxy between host and service must pass `X-Drive-Call-Class` through.
+
 **3.2.1** (no schema change, `app:drive:schema:apply` is a no-op; an image step only): the image runs ImageMagick
 under the allow-list `docker/imagemagick-policy.xml` (installed as `/etc/ImageMagick-6/policy.xml`) instead of
 Debian's default, which refused PostScript, EPS, PDF and XPS only: MVG was decoded, an unpinned read of MSL crashed the
