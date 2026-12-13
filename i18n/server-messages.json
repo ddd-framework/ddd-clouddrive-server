@@ -51,7 +51,7 @@
             "text": "A search over several spaces takes no folder.",
             "hint": "Leave out the folder when searching several spaces, or search one space to look inside a folder.",
             "origins": [
-                "DriveNodesService::findNodesOfSpacesByListQuery"
+                "DriveNodesService::buildSpacesListQueryBuilder"
             ]
         },
         {
@@ -550,6 +550,14 @@
             ]
         },
         {
+            "key": "derivatives.office.enabled is false for this tenant: Office documents get no picture",
+            "text": "derivatives.office.enabled is false for this tenant: Office documents get no picture",
+            "hint": "Reason printed by the operator command app:drive:derivatives:backfill when it leaves Office documents out: the tenant's setting derivatives.office.enabled (a config key, keep it untranslated) is switched off, so Word, Excel and PowerPoint files get no preview picture.",
+            "origins": [
+                "DriveBlobDerivativesService::findOfficeBackfillSkippedReason"
+            ]
+        },
+        {
             "key": "driveNodeIds are node ids separated by commas.",
             "text": "driveNodeIds are node ids separated by commas.",
             "hint": "Send driveNodeIds as numeric node ids separated by commas, for example 12,15,20.",
@@ -611,6 +619,14 @@
             "hint": "status L1 (ocrProblem) for operators: OCR of scanned PDFs needs the bubblewrap sandbox in multi-tenant mode",
             "origins": [
                 "DriveOcrService::findUnavailabilityReason"
+            ]
+        },
+        {
+            "key": "officeRenditions.enabled is off for this tenant: Office documents get no picture",
+            "text": "officeRenditions.enabled is off for this tenant: Office documents get no picture",
+            "hint": "Reason printed by the operator command app:drive:derivatives:backfill when it leaves Office documents out: the tenant's setting officeRenditions.enabled (a config key, keep it untranslated) is off, so Word, Excel and PowerPoint files are not converted and get no preview picture.",
+            "origins": [
+                "DriveBlobDerivativesService::findOfficeBackfillSkippedReason"
             ]
         },
         {

@@ -2189,7 +2189,8 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   a file, and stops starting batches after `maxSecondsPerTaskRun` (60); the vectors made so far are stored next to the
   blob (the file's `.index-embeddings-<profile>.json`), the file's task goes back to `PENDING` with a new job at the
   end of `drive_index` (`DriveIndexTasksService::requeueTask()`), and the other files and tenants get their turns
-  between the slices. With `factsFirst` (default) the file is searchable by name and words after its first job and its
+  between the slices (with `freshFirst` the task waits behind the waiting tasks of its priority and every task of a
+  higher one; without it, behind every job in the queue). With `factsFirst` (default) the file is searchable by name and words after its first job and its
   vectors are owed by a task of scope `CONTENT` (below: Throughput under a backlog); with `factsFirst: false` the index
   is written only when every passage has its vector (no half file is searchable), as up to 3.9.x. `0` indexes a file
   in one job, as before 3.5.1; under a credential that may not write derived objects a file is also indexed in one
@@ -2270,7 +2271,11 @@ the first hours, and a new upload, text or caption indexed within a minute, what
    minute (llama.cpp scales below linear; measure with `app:drive:index:status` before and after).
 2. More throughput = more cores: a second embedder replica (4 CPUs, `num_thread 4`, `OLLAMA_NUM_PARALLEL=1`, the same
    model and settings) behind `PLATFORM_CLOUDDRIVE_EMBEDDER_URL` and `drive_index` with 2 replicas roughly doubles it.
-   More `drive_index` consumers than embedder slots only queue at the embedder.
+   More `drive_index` consumers than embedder slots only queue at the embedder. **More embedder replicas need a
+   matching `drive_index` burst per tenant (burst ≤ consumers − 1):** a tenant without `shares.drive_index` has burst
+   1, so only one index job of that tenant runs at a time, whatever the replicas and consumers; set
+   `shares.drive_index: { reserved: …, burst: 2 }` (or more) in the tenant file, within burst ≤ consumers − 1 (else the
+   entry is skipped, `BURST_EXCEEDS_CONSUMERS`; Skipped entries, above).
 3. `OLLAMA_NUM_PARALLEL=2` adds no throughput; for queries during a backfill prefer a query-only embedder
    (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`, 1–2 CPUs: a query is about 40 tokens).
 4. `embedder.batchSize` 2 keeps the passages a minute and lets a query on the same embedder wait about 2 s instead of
@@ -2303,7 +2308,7 @@ vectors are owed).
 | `embedder.timeoutSeconds` | not set: derived, 8 s per passage of a batch, at least 30 s (64 s for 8) | one call of an index job; a number set here always wins; a batch that times out is sent once more in two halves (30 up to 3.5.0) |
 | `embedder.maxBatchSeconds` | 15 | seconds one index batch may take: the next batch is cut to the measured seconds per passage (at least 1); 0 = by count only |
 | `embedder.queryTimeoutSeconds` | 6 | one attempt of a query vector (3 up to 3.5.0); bounded by `meaningDeadlineMilliseconds` |
-| `maxPassagesPerTaskRun` | 64 | passages one `drive_index` job embeds for one file; the rest in later jobs, queued behind the others; 0 = whole file |
+| `maxPassagesPerTaskRun` | 64 | passages one `drive_index` job embeds for one file; the rest in later jobs, queued again behind the tasks of its priority (`freshFirst`) or the queue; 0 = whole file |
 | `maxSecondsPerTaskRun` | 60 | seconds one job spends embedding (checked between batches); the rest in later jobs; 0 = no limit |
 | `factsFirst` | true | a file's task writes facts and passages by their words at once, its vectors follow in a task of scope `CONTENT`; false = as up to 3.9.x |
 | `freshFirst` | true | a job runs the most urgent waiting task (operator 40, change 20, their vectors 5, backfill 0, its vectors −15); needs the priority column, else the queue's order |
