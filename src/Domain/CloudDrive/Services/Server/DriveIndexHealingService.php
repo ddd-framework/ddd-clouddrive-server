@@ -117,7 +117,6 @@ class DriveIndexHealingService extends Service
         }
         $driveHealSettings = DriveHealSettings::fromConfig();
         $driveIndexHealingState = $this->findHealingState();
-        $driveIndexHealingState->noteCompletedRun();
         DDDService::instance()->deactivateEntityRightsRestrictions();
         try {
             $driveIndexHealing->failedTaskRetries = $this->getDriveIndexTasksService()->retryFailedTasksOfOutsideCauses(
@@ -133,6 +132,10 @@ class DriveIndexHealingService extends Service
                 // went down meanwhile: the rest waits for the next run (the sweep keeps its place)
                 $driveIndexHealing->skippedReason = self::SKIPPED_ENGINE_UNAVAILABLE;
                 $driveIndexHealingState->noteStoppedRun(self::STOP_REASON_ENGINE_UNAVAILABLE, time());
+            }
+            if ($driveIndexHealing->skippedReason === null) {
+                // only a run whose work went through ends a stop streak (a service dropping mid-run builds it)
+                $driveIndexHealingState->noteCompletedRun();
             }
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();

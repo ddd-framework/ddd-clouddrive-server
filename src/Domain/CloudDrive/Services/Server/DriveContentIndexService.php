@@ -668,7 +668,7 @@ class DriveContentIndexService extends Service
     {
         $driveContentIndexSettings = $this->getSettings();
         $this->createContentIndex($driveContentIndexSettings)->provisionCollection($driveContentIndexSettings->dimensions);
-        return $this->getDriveIndexTasksService()->dispatchStaleTasks(0, true);
+        return $this->getDriveIndexTasksService()->dispatchStaleTasks(0, true, 1000, $driveContentIndexSettings->stalePendingTaskMinutes);
     }
 
     /**
@@ -706,7 +706,8 @@ class DriveContentIndexService extends Service
 
     /**
      * Writes a task for every file of every space of the tenant (`$driveSpaceIds` empty) or of the given spaces, and
-     * dispatches the FAILED and RUNNING tasks and the PENDING ones without a waiting job
+     * dispatches the FAILED tasks, the RUNNING ones untouched for `stalePendingTaskMinutes` (a live worker keeps its
+     * task) and the PENDING ones without a waiting job
      * ({@see DriveIndexTasksService::dispatchStaleTasks()}): what the index lacks is filled in, what it holds too much is
      * deleted. The number of files.
      */
@@ -726,7 +727,7 @@ class DriveContentIndexService extends Service
             foreach ($driveSpaceIds as $driveSpaceId) {
                 $fileCount += $this->getDriveIndexTasksService()->writeTasksForFilesOfSpace((int)$driveSpaceId);
             }
-            $this->getDriveIndexTasksService()->dispatchStaleTasks(0, true);
+            $this->getDriveIndexTasksService()->dispatchStaleTasks(0, true, 1000, $this->getSettings()->stalePendingTaskMinutes);
             return $fileCount;
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();

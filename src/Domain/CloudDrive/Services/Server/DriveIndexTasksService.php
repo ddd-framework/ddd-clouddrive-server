@@ -517,9 +517,11 @@ class DriveIndexTasksService extends EntitiesService
      * many as have no job waiting in `drive_index` ({@see countLostPendingJobs()}: every job runs the most urgent waiting
      * task, so a waiting backlog with its jobs queued is not lost). Most urgent first: highest priority, then the
      * longest untouched. A task put back for its back-off ({@see deferTask()}: `updated` ahead) is never taken. At most
-     * `$limit`; the number dispatched.
+     * `$limit`; the number dispatched. `$runningStaleMinutes` (null: `$staleMinutes`) is how long a RUNNING task must
+     * be untouched: reconcile and provision send every waiting task (`$staleMinutes` 0) but never take a task a live
+     * worker is processing.
      */
-    public function dispatchStaleTasks(int $staleMinutes, bool $includeFailed = false, int $limit = 1000): int
+    public function dispatchStaleTasks(int $staleMinutes, bool $includeFailed = false, int $limit = 1000, ?int $runningStaleMinutes = null): int
     {
         if (!$this->isTaskTablePresent()) {
             return 0;
@@ -530,13 +532,15 @@ class DriveIndexTasksService extends EntitiesService
         if ($includeFailed) {
             $states[] = DriveIndexTask::STATE_FAILED;
         }
+        // counted before the reset below: the tasks it sets PENDING get their jobs here, they are not lost ones
+        $lostPendingJobCount = $this->countLostPendingJobs();
         $taskIds = $this->markStaleTasksPending(
             '"state" = ANY(CAST(? AS text[])) AND ("state" = ? OR "updated" < now() - make_interval(mins => ?))',
-            ['{' . implode(',', $states) . '}', $includeFailed ? DriveIndexTask::STATE_FAILED : '-', $staleMinutes],
+            ['{' . implode(',', $states) . '}', $includeFailed ? DriveIndexTask::STATE_FAILED : '-', $runningStaleMinutes ?? $staleMinutes],
             $orderBy,
             $limit
         );
-        $lostPendingCount = min($limit - count($taskIds), $this->countLostPendingJobs());
+        $lostPendingCount = min($limit - count($taskIds), $lostPendingJobCount);
         if ($lostPendingCount > 0) {
             $taskIds = [...$taskIds, ...$this->markStaleTasksPending(
                 '"state" = ? AND "updated" < now() - make_interval(mins => ?)',

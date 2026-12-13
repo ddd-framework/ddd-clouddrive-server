@@ -2362,7 +2362,11 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   sends at most as many jobs as PENDING tasks exceed the undelivered `drive_index` jobs
   (`DriveIndexTasksService::countLostPendingJobs()`; a delayed job of a back-off counts). A backlog whose jobs wait
   behind a slow embedder gets no duplicates. The lost ones go most urgent first: highest `priority`, then the longest
-  untouched (at most 1000 per run). A task put back for its back-off (`updated` ahead) is never taken. The count reads
+  untouched (at most 1000 per run). A task put back for its back-off (`updated` ahead) is never taken. Tasks reset
+  from RUNNING or FAILED get their jobs in the same call and are not counted as lost PENDING ones.
+  `app:drive:index:reconcile` and `provision` take every FAILED and waiting task, but a RUNNING one only when it is
+  untouched for `stalePendingTaskMinutes` (the `$runningStaleMinutes` argument): a task a live worker processes is
+  never reset (up to 3.15.0 they reset every RUNNING task). The count reads
   the package's own job table (`messenger_messages`, transport `drive-doctrine`); without that table every waiting
   task counts as lost (each sent again at most once per `stalePendingTaskMinutes`, the rule up to 3.15.0).
   `app:drive:index:reconcile` and `provision` use the same rule without the wait: every RUNNING and FAILED task, and

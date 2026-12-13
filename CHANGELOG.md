@@ -11,12 +11,18 @@
   minutes. A PENDING task now counts as lost only as far as the PENDING tasks exceed the undelivered `drive_index` jobs
   (a delayed job of a back-off counts); the lost ones go by `priority` (highest first), then the longest untouched; a
   RUNNING task of a dead worker as before. A task waiting for its back-off is never taken. No schema change; without
-  the `priority` column the order is the longest untouched.
+  the `priority` column the order is the longest untouched. The RUNNING and FAILED tasks reset in the same call are
+  not counted as lost PENDING ones (no duplicates for them).
+- **fix(index): reconcile and provision leave a task a live worker processes**: they reset every RUNNING task to
+  PENDING (`dispatchStaleTasks(0, true)`), also one a worker was processing. A RUNNING task is now taken only when
+  untouched for `stalePendingTaskMinutes` (new optional argument `$runningStaleMinutes` of
+  `DriveIndexTasksService::dispatchStaleTasks()`); FAILED and PENDING tasks as before.
 - **feat(index): a stopped self-healing is kept and shown**: a run that stops because the search service does not
   answer is noted in the healing state (`DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE`,
   `DriveIndexHealingState::$lastStoppedReason`, `$lastStoppedAt`, `$stoppedRunCount`, `noteStoppedRun()`,
   `noteCompletedRun()`); `app:drive:index:status` shows `healLastStoppedReason`, `healLastStoppedAt`,
-  `healStoppedRuns`, `/metrics` `drive_index_heal_stopped_runs{reason}` (0 after a run that did its work).
+  `healStoppedRuns`, `/metrics` `drive_index_heal_stopped_runs{reason}` (0 after a run that did its work). Only a
+  run whose work went through ends the streak: a search service dropping during every run builds it.
 - **docs: from 3.14.0 the maintenance loop needs network egress to the search service** (Qdrant) for the self-healing:
   a NetworkPolicy without it logs `content index healing: stopped: the search service does not answer …` every run.
   operations.md (3.14.0 rollout step 5, Content index › Self-healing, Monitoring), the Kubernetes example

@@ -22,6 +22,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Symfony\Commands\CloudDrive\DriveIndexStatus;
+use DDD\Tests\CloudDriveServer\Support\MidRunOutageDriveIndexHealingService;
 use DDD\Tests\CloudDriveServer\Support\OutageDriveContentIndexService;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
@@ -200,6 +201,21 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $this->assertNull($healingState->lastStoppedReason);
         $this->assertSame(0, $healingState->stoppedRunCount);
         $this->assertNotNull($healingState->lastStoppedAt, 'the time of the last stop stays');
+    }
+
+    /** A search service that drops during every run builds the stop streak (it reached the alert of > 2) */
+    public function testASearchServiceDroppingMidRunBuildsTheStopStreak(): void
+    {
+        $midRunOutageDriveIndexHealingService = new MidRunOutageDriveIndexHealingService();
+        for ($run = 1; $run <= 3; $run++) {
+            $driveIndexHealing = DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('maintain'), $midRunOutageDriveIndexHealingService->runHealing(...), false);
+            $this->assertSame(DriveIndexHealingService::SKIPPED_ENGINE_UNAVAILABLE, $driveIndexHealing->skippedReason);
+        }
+        $healingState = $this->getHealingService()->findHealingState();
+        $this->assertSame(DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE, $healingState->lastStoppedReason);
+        $this->assertSame(3, $healingState->stoppedRunCount);
+        $this->assertNull($this->runHealing()->skippedReason);
+        $this->assertSame(0, $this->getHealingService()->findHealingState()->stoppedRunCount);
     }
 
     public function testPointsWithoutAVectorAndNoTaskAreQueuedAndAFileWithoutPointsIsSwept(): void
