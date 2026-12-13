@@ -17,6 +17,7 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\WorkingCopies\DBDriveWorkingCopyEntry;
  * server code never uses `new`.
  */
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_UNIQUE, indexColumns: ['driveWorkingCopyId', 'path'])]
+#[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'driveNodeId'])]
 #[LazyLoadRepo(LazyLoadRepo::DB, DBDriveWorkingCopyEntry::class)]
 class DriveWorkingCopyEntry extends ClientDriveWorkingCopyEntry
 {

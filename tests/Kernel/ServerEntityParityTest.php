@@ -38,6 +38,8 @@ class ServerEntityParityTest extends TestCase
             'DatabaseIndex {"indexType":"FULLTEXT INDEX","indexColumns":["nameFolded"]}',
             'DatabaseIndex {"indexType":"INDEX","indexColumns":["driveSpaceId","createdByPrincipalKey"]}',
         ],
+        // the staged-changes mark of every file list (DriveWorkingCopiesService::findNodeIdsWithStagedChanges); server-only
+        'DDD\Domain\CloudDrive\Entities\Server\WorkingCopies\DriveWorkingCopyEntry' => ['DatabaseIndex {"indexType":"INDEX","indexColumns":["driveSpaceId","driveNodeId"]}'],
     ];
 
     /**

@@ -30,6 +30,12 @@
 
 ### Fixed
 
+- **perf: the staged-changes mark of a file list reads an index.** Every children, search and trash list asks which of
+  its nodes have staged working copy changes (`DriveWorkingCopiesService::findNodeIdsWithStagedChanges()`, by space and
+  node ids); `DriveWorkingCopyEntries` had no index on the node. New index `(driveSpaceId, driveNodeId)` on the entity
+  (`app:drive:schema:apply` adds it; nothing to do by hand). Measured on the children list of 60 pictures with READY
+  previews: 13 statements, the same as for 2 items (no read per item); the new `ChildrenListingQueryCountTest` holds
+  that.
 - **The issue of a preview runs on the preview lane.** A folder page of tiles sends two requests per tile: the issue
   E3 `POST /api/drive/deliveries` and the read `GET /drive-content/deliveries`, both with `X-Drive-Call-Class: preview`.
   Only the read had the preview lane (3.5.1); the issues took the 14 main slots (11 without the background reserve)
