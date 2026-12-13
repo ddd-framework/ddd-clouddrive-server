@@ -24,6 +24,18 @@ class DriveContentSearchPage extends ValueObject
     /** @var string|null Why ({@see DriveQueryEmbedding::SKIPPED_REASON_DEADLINE}, `EMBEDDER_UNAVAILABLE`) */
     public ?string $meaningSkippedReason = null;
 
+    /** @var bool The quality cut ran for this search */
+    public bool $isQualityCutApplied = false;
+
+    /** @var int Hits below the quality cut (left out unless asked for) */
+    public int $belowCutCount = 0;
+
+    /** @var string[] The query's content words (folded): the words a hit's name and passage are highlighted by */
+    public array $queryTokens = [];
+
+    /** @var string The milliseconds of the search's phases, for the log (`embed=… index=… names=… …`) */
+    public string $phaseTimings = '';
+
     public function __construct()
     {
         $this->hits = new DriveContentSearchHits();

@@ -9,6 +9,7 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
+use DDD\Infrastructure\ObjectStorage\ParallelReadableObjectStorage;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
@@ -60,6 +61,49 @@ class DriveDocumentTextService extends Service
             return null;
         }
         return $storedJson !== null ? DriveDocumentText::fromStoredJson($storedJson) : null;
+    }
+
+    /**
+     * The stored texts of several blobs, read together: in one parallel round on a store that reads several objects at
+     * once ({@see ParallelReadableObjectStorage}), else one after another. Blobs without a (readable) stored text are
+     * absent.
+     *
+     * @param DriveBlob[] $driveBlobs
+     * @return array<int, DriveDocumentText> texts keyed by blob id (method-local map)
+     */
+    public function findTextsOfBlobs(array $driveBlobs): array
+    {
+        $blobIdsByTextKey = [];
+        foreach ($driveBlobs as $driveBlob) {
+            if ($driveBlob instanceof DriveBlob && (string)$driveBlob->storageKey !== '') {
+                $blobIdsByTextKey[static::buildTextStorageKey((string)$driveBlob->storageKey)] = (int)$driveBlob->id;
+            }
+        }
+        if ($blobIdsByTextKey === []) {
+            return [];
+        }
+        $storedJsonsByKey = [];
+        try {
+            $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+            if ($objectStorage instanceof ParallelReadableObjectStorage) {
+                $storedJsonsByKey = $objectStorage->getObjectContents(array_keys($blobIdsByTextKey));
+            } else {
+                foreach (array_keys($blobIdsByTextKey) as $textKey) {
+                    $storedJsonsByKey[$textKey] = $objectStorage->getObjectContent((string)$textKey);
+                }
+            }
+        } catch (Throwable) {
+            return [];
+        }
+        $textsByBlobId = [];
+        foreach ($blobIdsByTextKey as $textKey => $driveBlobId) {
+            $storedJson = $storedJsonsByKey[$textKey] ?? null;
+            $driveDocumentText = is_string($storedJson) ? DriveDocumentText::fromStoredJson($storedJson) : null;
+            if ($driveDocumentText !== null) {
+                $textsByBlobId[$driveBlobId] = $driveDocumentText;
+            }
+        }
+        return $textsByBlobId;
     }
 
     /** Asks for a blob's text on `drive_derive` (the job writes the index tasks of its files when it is done) */

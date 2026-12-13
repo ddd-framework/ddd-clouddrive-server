@@ -34,13 +34,32 @@ class DriveSparseTextEncoder
         'mit', 'nach', 'nicht', 'noch', 'nur', 'ob', 'oder', 'ohne', 'sein', 'seine', 'sich', 'sie', 'sind', 'so',
         'uber', 'um', 'und', 'uns', 'unter', 'vom', 'von', 'vor', 'war', 'was', 'wann', 'weil', 'welche', 'wenn', 'wer',
         'werden', 'wie', 'wir', 'wird', 'wo', 'zu', 'zum', 'zur',
+        // German verbs and fillers of questions ("Was gibt es …?", "Wo finde ich …?")
+        'gab', 'geben', 'gibt', 'gibts', 'habe', 'haben', 'hast', 'kannst', 'konnen', 'mochte', 'muss', 'mussen', 'soll',
+        'sollen', 'wurde', 'wurden', 'worden', 'gewesen', 'mein', 'meine', 'meinen', 'meiner', 'dein', 'deine', 'sehr',
+        'mehr', 'viel', 'viele', 'schon', 'immer', 'wieder', 'finde', 'finden', 'zeig', 'zeige',
         // English
         'about', 'all', 'an', 'and', 'any', 'are', 'as', 'at', 'be', 'been', 'but', 'by', 'can', 'did', 'do', 'does',
         'for', 'from', 'had', 'has', 'have', 'he', 'her', 'his', 'how', 'if', 'in', 'into', 'is', 'it', 'its', 'me',
         'my', 'no', 'not', 'of', 'on', 'or', 'our', 'she', 'so', 'than', 'that', 'the', 'their', 'them', 'then',
         'there', 'these', 'they', 'this', 'to', 'was', 'we', 'were', 'what', 'when', 'where', 'which', 'who', 'why',
         'will', 'with', 'you', 'your',
+        'find', 'show', 'get', 'there', 'some',
     ];
+
+    /**
+     * The content words of a search query: folded, without {@see QUERY_STOP_WORDS}, each once, in query order; a query
+     * of function words only keeps its words (a search for "the who" still has words)
+     *
+     * @return string[]
+     */
+    public static function findQueryContentTokens(string $query): array
+    {
+        $stopWords = array_flip(self::QUERY_STOP_WORDS);
+        $tokens = array_values(array_unique(static::tokenize($query)));
+        $contentTokens = array_values(array_filter($tokens, static fn (string $token): bool => !isset($stopWords[$token])));
+        return $contentTokens !== [] ? $contentTokens : $tokens;
+    }
 
     /** The sparse vector of a search query: its words without {@see QUERY_STOP_WORDS} (a function word is no match) */
     public static function encodeQuery(string $query): DriveSparseVector

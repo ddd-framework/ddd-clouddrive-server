@@ -356,7 +356,8 @@ class DriveContentIndexService extends Service
             return new DriveQueryEmbedding();
         }
         $driveTenantContextService = DriveTenantContextService::instance();
-        $querySuffix = $driveContentIndexSettings->getEmbeddingProfileKey() . '.' . sha1($query);
+        // the prefix is part of the key: a changed instruction never answers a vector made with the old one
+        $querySuffix = $driveContentIndexSettings->getEmbeddingProfileKey() . '.' . sha1($driveContentIndexSettings->queryPrefix . "\0" . $query);
         $cacheKey = $driveTenantContextService->buildCacheKey(self::QUERY_VECTOR_CACHE_KEY_PREFIX . $querySuffix);
         $skipCacheKey = $driveTenantContextService->buildCacheKey(self::QUERY_SKIP_CACHE_KEY_PREFIX . $querySuffix);
         try {

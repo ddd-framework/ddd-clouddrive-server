@@ -24,6 +24,31 @@ class DriveContentSearchHit extends ValueObject
     /** Found by the file's facts: its name, path, description or tags ("matched by its description") */
     public const string MATCHED_PART_DESCRIPTION = 'DESCRIPTION';
 
+    /** Rank classes, best first (the client's `DriveNodeListItem::RANK_CLASSES` name the same values) */
+    public const string RANK_CLASS_EXACT_NAME = 'EXACT_NAME';
+
+    public const string RANK_CLASS_NAME_PREFIX = 'NAME_PREFIX';
+
+    public const string RANK_CLASS_PHRASE = 'PHRASE';
+
+    public const string RANK_CLASS_ALL_WORDS = 'ALL_WORDS';
+
+    public const string RANK_CLASS_MEANING = 'MEANING';
+
+    public const string RANK_CLASS_SOME_WORDS = 'SOME_WORDS';
+
+    /** @var string[] */
+    public const array RANK_CLASSES = [
+        self::RANK_CLASS_EXACT_NAME, self::RANK_CLASS_NAME_PREFIX, self::RANK_CLASS_PHRASE, self::RANK_CLASS_ALL_WORDS,
+        self::RANK_CLASS_MEANING, self::RANK_CLASS_SOME_WORDS,
+    ];
+
+    public const string PAGE_KIND_PAGE = 'PAGE';
+
+    public const string PAGE_KIND_SLIDE = 'SLIDE';
+
+    public const string PAGE_KIND_SHEET = 'SHEET';
+
     public int $driveNodeId = 0;
 
     public float $score = 0.0;
@@ -36,6 +61,18 @@ class DriveContentSearchHit extends ValueObject
 
     /** @var string|null Which part of the file the index found (`PASSAGE`, `DESCRIPTION`); null for a name hit */
     public ?string $matchedPart = null;
+
+    /** @var string|null The rank class ({@see RANK_CLASSES}) */
+    public ?string $rankClass = null;
+
+    /** @var bool Below the search's quality cut (answered only when asked for, after the others) */
+    public bool $isBelowCut = false;
+
+    /** @var string|null What {@see $page} counts: PAGE, SLIDE or SHEET */
+    public ?string $pageKind = null;
+
+    /** @var int|null The 1-based line of the passage's start in its page (text files); null when unknown */
+    public ?int $line = null;
 
     public function uniqueKey(): string
     {

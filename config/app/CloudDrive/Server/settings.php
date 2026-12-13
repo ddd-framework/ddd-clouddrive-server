@@ -228,8 +228,10 @@ return [
             // the name the embedder serves: Ollama / llama.cpp want it exactly (qwen3-embedding:0.6b), TEI ignores it
             'model' => 'qwen3-embedding:0.6b',
             'dimensions' => 1024,
-            // put before a query / a passage (Qwen3-Embedding wants the instruction on the query only)
-            'queryPrefix' => "Instruct: Given a search query, retrieve relevant passages from documents\nQuery: ",
+            // put before a query / a passage (Qwen3-Embedding wants the instruction on the query only; worded for a query
+            // in any language, so "auge" reaches a picture described as "eye"). A change needs no re-embedding: only the
+            // query side carries it, and the query vectors are cached per prefix
+            'queryPrefix' => "Instruct: Given a search query in any language, retrieve files whose name, description or text match it\nQuery: ",
             'documentPrefix' => '',
             // whether the texts leave the cluster (a provider): then no passage gets a dense vector (only queries)
             'leavesCluster' => false,
@@ -247,16 +249,30 @@ return [
             'maxBatchSeconds' => 15,
         ],
         // milliseconds the meaning part of a content search may take (the query vector); past it the search answers
-        // by words and name and says so (meaningSkipped, meaningSkippedReason); never an error
-        'meaningDeadlineMilliseconds' => 4000,
-        // a file found only by the meaning of its name, path, description or tags (no passage, no word) needs this
-        // similarity, and is ranked after the hits found by passages, words or name
-        'factsMeaningScoreFloor' => 0.5,
+        // by words and name and says so (meaningSkipped, meaningSkippedReason); never an error. A repeated query is
+        // answered from the cache (10 minutes); the names never wait for it
+        'meaningDeadlineMilliseconds' => 1500,
+        // an extra floor for a file found only by the meaning of its name, path, description or tags (0 = none: the
+        // quality cut decides relative to the best meaning hit). 0.5 up to 3.7.x dropped every one-word cross-language
+        // hit (a one-word query reaches about 0.3 to 0.45 on Qwen3-Embedding-0.6B)
+        'factsMeaningScoreFloor' => 0.0,
         // passages one index job embeds for one file at most; past it the progress is stored next to the blob and the
         // file's task is queued again behind the other jobs, so a large file never holds the queue (0 = whole file)
         'maxPassagesPerTaskRun' => 64,
-        // a dense hit below this cosine similarity is no hit (far-off neighbours never fill the list)
-        'denseScoreThreshold' => 0.35,
+        // the engine's floor of the dense candidates (cosine similarity); the quality cut below decides which of them
+        // are hits
+        'denseScoreThreshold' => 0.25,
+        // the quality cut of a content search: weak hits are left out (counted in belowCutCount, answered with
+        // includeBelowCut=true). Name hits and hits holding all words (or the phrase) always pass. A hit found by
+        // meaning only needs meaningMinScore and at most meaningRelativeMargin below the search's best meaning hit; a hit
+        // holding some of the query's words needs minWordCoverage of them and at most maxWordCoverageGap below the best
+        'qualityCut' => [
+            'enabled' => true,
+            'meaningMinScore' => 0.32,
+            'meaningRelativeMargin' => 0.05,
+            'minWordCoverage' => 0.5,
+            'maxWordCoverageGap' => 0.25,
+        ],
         // passages of about `characters`, overlapping by `overlapPercent`, at most `maxPerFile` per file (the rest of a
         // long file is not indexed)
         'chunk' => ['characters' => 1200, 'overlapPercent' => 15, 'maxPerFile' => 400],

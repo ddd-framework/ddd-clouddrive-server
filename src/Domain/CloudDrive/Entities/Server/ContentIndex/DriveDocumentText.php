@@ -76,11 +76,53 @@ class DriveDocumentText extends ValueObject
         return implode(self::PAGE_SEPARATOR, $this->pageTexts);
     }
 
-    /** The text of a passage by its place (characters of the joined text), cut to at most `$maxCharacters` */
+    /** Characters a passage may reach beyond its place to end on a whole word */
+    public const int PASSAGE_WORD_REACH_CHARACTERS = 40;
+
+    /**
+     * The text of a passage by its place (characters of the joined text), at most `$maxCharacters`, cut at word
+     * boundaries: a word cut by the place's start or end is completed (up to {@see PASSAGE_WORD_REACH_CHARACTERS}) or,
+     * when the passage is full, left out; whitespace collapsed
+     */
     public function findPassage(int $textStart, int $textLength, int $maxCharacters = 600): string
     {
-        $passage = mb_substr($this->getJoinedText(), max(0, $textStart), max(0, min($textLength, $maxCharacters)));
+        $joinedText = $this->getJoinedText();
+        $textStart = max(0, $textStart);
+        $textLength = max(0, min($textLength, $maxCharacters));
+        $reach = self::PASSAGE_WORD_REACH_CHARACTERS;
+        $windowStart = max(0, $textStart - $reach);
+        $window = mb_substr($joinedText, $windowStart, ($textStart - $windowStart) + $textLength + $reach);
+        $leadingContext = mb_substr($window, 0, $textStart - $windowStart);
+        $passage = mb_substr($window, $textStart - $windowStart, $textLength);
+        $trailingContext = mb_substr($window, ($textStart - $windowStart) + $textLength);
+        // the start: complete a word cut in two, else start at the word
+        if ($passage !== '' && preg_match('/^[\p{L}\p{N}]/u', $passage) === 1 && preg_match('/([\p{L}\p{N}]+)$/u', $leadingContext, $leadingWord) === 1) {
+            $passage = $leadingWord[1] . $passage;
+        }
+        // the end: complete a word cut in two while it fits, else drop the cut word
+        if ($passage !== '' && preg_match('/[\p{L}\p{N}]$/u', $passage) === 1 && preg_match('/^([\p{L}\p{N}]+)/u', $trailingContext, $trailingWord) === 1) {
+            if (mb_strlen($passage) + mb_strlen($trailingWord[1]) <= $maxCharacters + $reach) {
+                $passage .= $trailingWord[1];
+            } else {
+                $passage = (string)preg_replace('/[\p{L}\p{N}]+$/u', '', $passage);
+            }
+        }
         return trim((string)preg_replace('/\s+/u', ' ', $passage));
+    }
+
+    /** The 1-based line of a place (characters of the joined text) within its page; null outside the text */
+    public function findLineOfOffset(int $textOffset): ?int
+    {
+        $joinedText = $this->getJoinedText();
+        if ($textOffset < 0 || $textOffset > mb_strlen($joinedText)) {
+            return null;
+        }
+        $textBefore = mb_substr($joinedText, 0, $textOffset);
+        $pageSeparatorPosition = mb_strrpos($textBefore, self::PAGE_SEPARATOR);
+        if ($pageSeparatorPosition !== false) {
+            $textBefore = mb_substr($textBefore, $pageSeparatorPosition + 1);
+        }
+        return substr_count($textBefore, "\n") + 1;
     }
 
     public function toStoredJson(): string

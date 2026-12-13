@@ -9,6 +9,8 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchPage;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchScope;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveTextRanges;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchRequest as ServerDriveSearchRequest;
@@ -78,7 +80,8 @@ class DriveSearchService extends Service
                 $searchedSpaceIds,
                 $includeSystemOfSpaceIds,
                 $offset,
-                $limit
+                $limit,
+                (bool)($driveSearchRequest->includeBelowCut ?? false)
             );
             if ($driveContentSearchPage !== null) {
                 return $this->buildContentSearchResult($driveSearchResult, $driveContentSearchPage, $driveNodeListQuery, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
@@ -131,6 +134,8 @@ class DriveSearchService extends Service
         static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSearchAvailable', $driveContentSearchPage->isMeaningSearchAvailable);
         static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSkipped', $driveContentSearchPage->meaningSkipped);
         static::setPropertyWhenKnown($driveSearchResult, 'meaningSkippedReason', $driveContentSearchPage->meaningSkippedReason);
+        static::setPropertyWhenKnown($driveSearchResult, 'isQualityCutApplied', $driveContentSearchPage->isQualityCutApplied);
+        static::setPropertyWhenKnown($driveSearchResult, 'belowCutCount', $driveContentSearchPage->belowCutCount);
         $hitNodeIds = [];
         foreach ($driveContentSearchPage->hits->getElements() as $driveContentSearchHit) {
             $hitNodeIds[] = $driveContentSearchHit->driveNodeId;
@@ -162,16 +167,46 @@ class DriveSearchService extends Service
             if ($driveContentSearchHit === null) {
                 continue;
             }
-            static::setPropertyWhenKnown($driveNodeListItem, 'passage', $driveContentSearchHit->passage ?? static::buildDescriptionMatchLine($driveContentSearchHit, $driveNodeListItem));
+            $passage = $driveContentSearchHit->passage ?? static::buildDescriptionMatchLine($driveContentSearchHit, $driveNodeListItem);
+            static::setPropertyWhenKnown($driveNodeListItem, 'passage', $passage);
             static::setPropertyWhenKnown($driveNodeListItem, 'page', $driveContentSearchHit->page);
+            static::setPropertyWhenKnown($driveNodeListItem, 'pageKind', $driveContentSearchHit->pageKind);
+            static::setPropertyWhenKnown($driveNodeListItem, 'line', $driveContentSearchHit->line);
             static::setPropertyWhenKnown($driveNodeListItem, 'matchedBy', $driveContentSearchHit->matchedBy);
             static::setPropertyWhenKnown($driveNodeListItem, 'matchedPart', $driveContentSearchHit->matchedPart);
+            static::setPropertyWhenKnown($driveNodeListItem, 'rankClass', $driveContentSearchHit->rankClass);
+            static::setPropertyWhenKnown($driveNodeListItem, 'searchScore', round($driveContentSearchHit->score, 6));
+            static::setPropertyWhenKnown($driveNodeListItem, 'isBelowCut', $driveContentSearchHit->isBelowCut);
+            if (property_exists($driveNodeListItem, 'nameHighlights') && class_exists(DriveTextRanges::class)) {
+                $driveNodeListItem->nameHighlights = DriveTextRanges::findWordRanges((string)$driveNodeListItem->name, $driveContentSearchPage->queryTokens, true);
+                $driveNodeListItem->passageHighlights = $passage !== null ? DriveTextRanges::findWordRanges($passage, $driveContentSearchPage->queryTokens) : null;
+            }
         }
         $driveSearchResult->items = $driveNodeListItems;
         if ($driveContentSearchPage->hasMore) {
             $driveSearchResult->nextContinuation = (string)($offset + $limit);
         }
         return $driveSearchResult;
+    }
+
+    /**
+     * Where a search looked, for its answer (when the installed client knows `scope`): the folder with its subfolders
+     * (`inFolderId`), one space (a connected drive for an external space), or every searched space of ours
+     *
+     * @param int[] $searchedSpaceIds
+     */
+    public static function buildSearchScope(?DriveSpace $driveSpace, ?int $folderNodeId, array $searchedSpaceIds = []): ?object
+    {
+        if (!class_exists(DriveSearchScope::class)) {
+            return null;
+        }
+        if ($driveSpace === null) {
+            return DriveSearchScope::create(DriveSearchScope::KIND_ALL_SPACES, null, null, $searchedSpaceIds !== [] ? count($searchedSpaceIds) : null);
+        }
+        if ($folderNodeId !== null) {
+            return DriveSearchScope::create(DriveSearchScope::KIND_FOLDER, (int)$driveSpace->id, $folderNodeId);
+        }
+        return DriveSearchScope::create($driveSpace->isExternal() ? DriveSearchScope::KIND_CONNECTED_DRIVE : DriveSearchScope::KIND_SPACE, (int)$driveSpace->id);
     }
 
     /**

@@ -13,6 +13,7 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQuery;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
@@ -44,36 +45,52 @@ class DriveContentSearchService extends Service
     /** Characters of a passage shown with a hit */
     public const int PASSAGE_CHARACTERS = 600;
 
+    /** A search slower than this many milliseconds logs its phases (warning) */
+    public const int SLOW_SEARCH_MILLISECONDS = 1000;
+
     /**
      * One page of content search hits in the given spaces, or null when the content search is not available here.
      *
      * @param int[] $driveSpaceIds the searched spaces (the caller reads every one)
      * @param int[] $includeSystemOfSpaceIds the spaces whose system nodes are shown
+     * @param bool $includeBelowCut answer the hits below the quality cut too (after the others, `isBelowCut`)
      */
-    public function searchContentPage(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $offset, int $limit): ?DriveContentSearchPage
+    public function searchContentPage(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $offset, int $limit, bool $includeBelowCut = false): ?DriveContentSearchPage
     {
         $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
         if (!$driveContentIndexSettings->isActive() || trim($query) === '' || $driveSpaceIds === []) {
             return null;
         }
+        $startedAt = hrtime(true);
+        $phaseMilliseconds = [];
         $candidateLimit = max(self::MIN_CANDIDATES, min(self::MAX_CANDIDATES, ($offset + $limit) * 2));
+        $queryTokens = DriveSparseTextEncoder::findQueryContentTokens($query);
+        // the names first: they never wait for the index (a failing index still answers by name, without inContent)
+        $nameRankedNodeIds = $this->findNameRankedNodeIds($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, $candidateLimit);
+        $phaseMilliseconds['names'] = static::findElapsedMilliseconds($startedAt);
         try {
             $driveContentIndexService = $this->getDriveContentIndexService();
             $driveContentIndex = $driveContentIndexService->createContentIndex($driveContentIndexSettings, DriveContentIndexService::SEARCH_ENGINE_TIMEOUT_SECONDS);
-            if (!$driveContentIndex->isAvailable()) {
-                return null;
-            }
             $driveIndexQuery = new DriveIndexQuery();
             $driveIndexQuery->tenantId = $driveContentIndex->getTenantId();
             $driveIndexQuery->driveSpaceIds = array_values(array_map('intval', $driveSpaceIds));
+            $driveIndexQuery->belowFolderNodeId = $driveNodeListQuery->belowFolderNodeId;
             $driveIndexQuery->sparseVector = DriveSparseTextEncoder::encodeQuery($query);
             // one query vector per request, whatever the number of spaces (and cached across calls)
+            $phaseStartedAt = hrtime(true);
             $driveQueryEmbedding = $driveContentIndexService->embedQueryWithinDeadline($query, $driveContentIndexSettings, $driveContentIndexSettings->meaningDeadlineMilliseconds / 1000);
+            $phaseMilliseconds['embed'] = static::findElapsedMilliseconds($phaseStartedAt);
             $driveIndexQuery->denseVector = $driveQueryEmbedding->vector;
             $driveIndexQuery->denseScoreThreshold = $driveContentIndexSettings->denseScoreThreshold;
             $driveIndexQuery->candidateLimit = $candidateLimit;
             $driveIndexQuery->limit = $candidateLimit;
+            $phaseStartedAt = hrtime(true);
             $driveIndexHits = $driveContentIndex->query($driveIndexQuery);
+            // the words each candidate holds (several content words only: one word is held or not)
+            $termCountsByNodeId = count($queryTokens) > 1
+                ? $driveContentIndex->findTermCountsOfNodes($driveIndexQuery, array_map([DriveSparseTextEncoder::class, 'findTermId'], $queryTokens), $candidateLimit)
+                : [];
+            $phaseMilliseconds['index'] = static::findElapsedMilliseconds($phaseStartedAt);
         } catch (DriveContentIndexUnavailableException) {
             return null;
         } catch (Throwable $throwable) {
@@ -84,20 +101,22 @@ class DriveContentSearchService extends Service
         $driveContentSearchPage->isMeaningSearchAvailable = $driveIndexQuery->denseVector !== null;
         $driveContentSearchPage->meaningSkipped = $driveQueryEmbedding->isSkipped();
         $driveContentSearchPage->meaningSkippedReason = $driveQueryEmbedding->skippedReason;
-        $nameRankedNodeIds = $this->findNameRankedNodeIds($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, $candidateLimit);
+        $driveContentSearchPage->queryTokens = $queryTokens;
         $indexHitsByNodeId = [];
         foreach ($driveIndexHits->getElements() as $driveIndexHit) {
             $indexHitsByNodeId[$driveIndexHit->payload->driveNodeId] = $driveIndexHit;
         }
         $fusedScores = static::fuseRanks(array_keys($indexHitsByNodeId), $nameRankedNodeIds, $driveContentIndexSettings->contentWeight, $driveContentIndexSettings->nameWeight);
-        $acceptedNodeIds = $this->findAcceptedNodeIds(array_keys($fusedScores), $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds);
+        $phaseStartedAt = hrtime(true);
+        $acceptedNodesById = $this->findAcceptedNodesById(array_keys($fusedScores), $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds);
         $currentBlobsByNodeId = $this->findCurrentBlobsOfNodes(array_keys($indexHitsByNodeId));
+        $phaseMilliseconds['accept'] = static::findElapsedMilliseconds($phaseStartedAt);
         $nameRankedNodeIdSet = array_flip($nameRankedNodeIds);
-        $orderedHits = [];
-        // files found only by the meaning of their facts (no passage, no word, not by name): after the others
-        $factsMeaningHits = [];
+        $foldedQuery = DriveNode::foldName($query);
+        $candidates = [];
         foreach ($fusedScores as $driveNodeId => $fusedScore) {
-            if (!isset($acceptedNodeIds[$driveNodeId])) {
+            $driveNode = $acceptedNodesById[$driveNodeId] ?? null;
+            if ($driveNode === null) {
                 continue;
             }
             $driveIndexHit = $indexHitsByNodeId[$driveNodeId] ?? null;
@@ -105,33 +124,174 @@ class DriveContentSearchService extends Service
             if ($driveIndexHit !== null && ($currentBlobsByNodeId[$driveNodeId] ?? null)?->id !== $driveIndexHit->payload->driveBlobId) {
                 $driveIndexHit = null;
             }
-            if ($driveIndexHit === null && !isset($nameRankedNodeIdSet[$driveNodeId])) {
+            $isNameHit = isset($nameRankedNodeIdSet[$driveNodeId]);
+            if ($driveIndexHit === null && !$isNameHit) {
                 continue;
             }
-            $isFactsMeaningOnly = !isset($nameRankedNodeIdSet[$driveNodeId]) && static::isFactsMeaningOnlyHit($driveIndexHit);
-            if ($isFactsMeaningOnly && $driveIndexHit->denseScore < $driveContentIndexSettings->factsMeaningScoreFloor) {
+            $wordCoverage = static::findWordCoverage($driveIndexHit, count($queryTokens), $termCountsByNodeId[$driveNodeId] ?? null);
+            $rankClass = static::findRankClass($driveNode, $isNameHit, $driveIndexHit, $foldedQuery, count($queryTokens), $wordCoverage);
+            if ($rankClass === null) {
+                continue;
+            }
+            if (!$isNameHit && static::isFactsMeaningOnlyHit($driveIndexHit) && $driveIndexHit->denseScore < $driveContentIndexSettings->factsMeaningScoreFloor) {
                 continue;
             }
             $driveContentSearchHit = new DriveContentSearchHit();
             $driveContentSearchHit->driveNodeId = $driveNodeId;
             $driveContentSearchHit->score = $fusedScore;
-            $driveContentSearchHit->matchedBy = static::findMatchedBy($driveIndexHit);
+            $driveContentSearchHit->rankClass = $rankClass;
+            $driveContentSearchHit->matchedBy = $isNameHit && in_array($rankClass, [DriveContentSearchHit::RANK_CLASS_EXACT_NAME, DriveContentSearchHit::RANK_CLASS_NAME_PREFIX], true)
+                ? DriveContentSearchHit::MATCHED_BY_NAME
+                : static::findMatchedBy($driveIndexHit);
             $driveContentSearchHit->matchedPart = static::findMatchedPart($driveIndexHit);
-            if ($isFactsMeaningOnly) {
-                $factsMeaningHits[] = [$driveContentSearchHit, $driveIndexHit];
-            } else {
-                $orderedHits[] = [$driveContentSearchHit, $driveIndexHit];
-            }
+            $candidates[] = ['hit' => $driveContentSearchHit, 'indexHit' => $driveIndexHit, 'wordCoverage' => $wordCoverage];
         }
-        $orderedHits = [...$orderedHits, ...$factsMeaningHits];
-        $driveContentSearchPage->hasMore = count($orderedHits) > $offset + $limit;
-        foreach (array_slice($orderedHits, $offset, $limit) as [$driveContentSearchHit, $driveIndexHit]) {
-            if ($driveIndexHit instanceof DriveIndexHit && $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_CONTENT) {
-                $this->addPassage($driveContentSearchHit, $driveIndexHit, $currentBlobsByNodeId[$driveContentSearchHit->driveNodeId]);
+        if ($driveContentIndexSettings->isQualityCutEnabled) {
+            static::markHitsBelowQualityCut($candidates, $driveContentIndexSettings);
+            $driveContentSearchPage->isQualityCutApplied = true;
+        }
+        $rankClassOrder = array_flip(DriveContentSearchHit::RANK_CLASSES);
+        // above the cut first, then by class, then by fused score (the fused order is kept inside a class)
+        $fusedPositions = array_flip(array_keys($fusedScores));
+        usort($candidates, static fn (array $first, array $second): int => [$first['hit']->isBelowCut, $rankClassOrder[$first['hit']->rankClass], $fusedPositions[$first['hit']->driveNodeId]]
+            <=> [$second['hit']->isBelowCut, $rankClassOrder[$second['hit']->rankClass], $fusedPositions[$second['hit']->driveNodeId]]);
+        $orderedHits = [];
+        foreach ($candidates as $candidate) {
+            if ($candidate['hit']->isBelowCut) {
+                $driveContentSearchPage->belowCutCount++;
+                if (!$includeBelowCut) {
+                    continue;
+                }
             }
+            $orderedHits[] = [$candidate['hit'], $candidate['indexHit']];
+        }
+        $driveContentSearchPage->hasMore = count($orderedHits) > $offset + $limit;
+        $pageHits = array_slice($orderedHits, $offset, $limit);
+        $phaseStartedAt = hrtime(true);
+        $this->addPassagesOfPage($pageHits, $currentBlobsByNodeId);
+        $phaseMilliseconds['passages'] = static::findElapsedMilliseconds($phaseStartedAt);
+        foreach ($pageHits as [$driveContentSearchHit]) {
             $driveContentSearchPage->hits->add($driveContentSearchHit);
         }
+        $phaseMilliseconds['total'] = static::findElapsedMilliseconds($startedAt);
+        $driveContentSearchPage->phaseTimings = implode(' ', array_map(static fn (string $phase, int $milliseconds): string => $phase . '=' . $milliseconds, array_keys($phaseMilliseconds), $phaseMilliseconds));
+        $this->logPhaseTimings($driveContentSearchPage, $phaseMilliseconds['total'], count($candidates));
         return $driveContentSearchPage;
+    }
+
+    /**
+     * The rank class of a candidate (best first: {@see DriveContentSearchHit::RANK_CLASSES}); null when it is no hit.
+     * Name hits (the name holds every word of the query): EXACT_NAME when the folded name (or the name without its
+     * extension) is the query, NAME_PREFIX when it starts with it, PHRASE when it holds the query of two words or more
+     * as one phrase, else ALL_WORDS. Index hits: PHRASE when the file's description or tags hold that phrase, ALL_WORDS
+     * when its words cover every content word, MEANING when the meaning found it, else SOME_WORDS.
+     */
+    public static function findRankClass(DriveNode $driveNode, bool $isNameHit, ?DriveIndexHit $driveIndexHit, string $foldedQuery, int $queryTokenCount, float $wordCoverage): ?string
+    {
+        $isMultiWordQuery = str_contains($foldedQuery, ' ');
+        if ($isNameHit) {
+            $foldedName = DriveNode::foldName((string)$driveNode->name);
+            $foldedBaseName = DriveNode::foldName((string)preg_replace('/\.[^.\s]{1,16}$/u', '', (string)$driveNode->name));
+            if ($foldedName === $foldedQuery || $foldedBaseName === $foldedQuery) {
+                return DriveContentSearchHit::RANK_CLASS_EXACT_NAME;
+            }
+            if (str_starts_with($foldedName, $foldedQuery)) {
+                return DriveContentSearchHit::RANK_CLASS_NAME_PREFIX;
+            }
+            if ($isMultiWordQuery && str_contains($foldedName, $foldedQuery)) {
+                return DriveContentSearchHit::RANK_CLASS_PHRASE;
+            }
+            return DriveContentSearchHit::RANK_CLASS_ALL_WORDS;
+        }
+        if ($driveIndexHit === null) {
+            return null;
+        }
+        if ($isMultiWordQuery && $driveIndexHit->isSparseMatch) {
+            $foldedFacts = DriveNode::foldName((string)$driveNode->description . ' ' . str_replace(',', ' ', (string)$driveNode->tags));
+            if (str_contains((string)preg_replace('/[^\p{L}\p{N}]+/u', ' ', $foldedFacts), (string)preg_replace('/[^\p{L}\p{N}]+/u', ' ', $foldedQuery))) {
+                return DriveContentSearchHit::RANK_CLASS_PHRASE;
+            }
+        }
+        if ($driveIndexHit->isSparseMatch && $wordCoverage >= 1.0) {
+            return DriveContentSearchHit::RANK_CLASS_ALL_WORDS;
+        }
+        if ($driveIndexHit->isDenseMatch) {
+            return DriveContentSearchHit::RANK_CLASS_MEANING;
+        }
+        return $driveIndexHit->isSparseMatch ? DriveContentSearchHit::RANK_CLASS_SOME_WORDS : null;
+    }
+
+    /**
+     * The share of the query's content words a hit holds: from the word counts of the index for a query of several
+     * words; for one word, 1 when the words part found the hit, else 0
+     */
+    public static function findWordCoverage(?DriveIndexHit $driveIndexHit, int $queryTokenCount, ?int $termCount): float
+    {
+        if ($driveIndexHit === null || !$driveIndexHit->isSparseMatch) {
+            return 0.0;
+        }
+        if ($queryTokenCount <= 1) {
+            return 1.0;
+        }
+        // a sparse match the word counts did not see (beyond their candidates) holds at least one word
+        return min(1.0, max(1, (int)$termCount) / $queryTokenCount);
+    }
+
+    /**
+     * The quality cut, marked on the candidates (`isBelowCut`): name hits and ALL_WORDS / PHRASE hits always pass; a
+     * MEANING hit needs `meaningMinScore` and at most `meaningRelativeMargin` below the best meaning (similarity) of any
+     * hit of the search; a SOME_WORDS
+     * hit needs `minWordCoverage` and at most `maxWordCoverageGap` below the best word coverage of the search.
+     *
+     * @param array<int, array{hit: DriveContentSearchHit, indexHit: ?DriveIndexHit, wordCoverage: float}> $candidates the
+     *     candidates of one search (method-local working list)
+     */
+    public static function markHitsBelowQualityCut(array $candidates, DriveContentIndexSettings $driveContentIndexSettings): void
+    {
+        $bestMeaningScore = 0.0;
+        $bestWordCoverage = 0.0;
+        foreach ($candidates as $candidate) {
+            $bestWordCoverage = max($bestWordCoverage, $candidate['wordCoverage']);
+            // the best meaning of the whole search, hits found by words too: a weak meaning hit is weak beside them
+            if ($candidate['indexHit'] !== null && $candidate['indexHit']->isDenseMatch) {
+                $bestMeaningScore = max($bestMeaningScore, (float)$candidate['indexHit']->denseScore);
+            }
+        }
+        foreach ($candidates as $candidate) {
+            $driveContentSearchHit = $candidate['hit'];
+            if ($driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
+                $denseScore = $candidate['indexHit']?->denseScore ?? 0.0;
+                $driveContentSearchHit->isBelowCut = $denseScore < $driveContentIndexSettings->meaningMinScore
+                    || $denseScore < $bestMeaningScore - $driveContentIndexSettings->meaningRelativeMargin;
+            } elseif ($driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_SOME_WORDS) {
+                $driveContentSearchHit->isBelowCut = $candidate['wordCoverage'] < max($driveContentIndexSettings->minWordCoverage, $bestWordCoverage - $driveContentIndexSettings->maxWordCoverageGap);
+            }
+        }
+    }
+
+    /** Milliseconds since a `hrtime(true)` start */
+    public static function findElapsedMilliseconds(int|float $startedAtNanoseconds): int
+    {
+        return (int)round((hrtime(true) - $startedAtNanoseconds) / 1_000_000);
+    }
+
+    /**
+     * The phases of a slow search in the log (`[CloudDrive] content search … ms: names=… embed=… index=… accept=…
+     * passages=… total=…`): a warning past {@see SLOW_SEARCH_MILLISECONDS}, else nothing
+     */
+    protected function logPhaseTimings(DriveContentSearchPage $driveContentSearchPage, int $totalMilliseconds, int $candidateCount): void
+    {
+        if ($totalMilliseconds < self::SLOW_SEARCH_MILLISECONDS) {
+            return;
+        }
+        DDDService::instance()->getLogger()->warning(sprintf(
+            '[CloudDrive] content search took %d ms: %s; candidates=%d belowCut=%d meaningSkipped=%s',
+            $totalMilliseconds,
+            $driveContentSearchPage->phaseTimings,
+            $candidateCount,
+            $driveContentSearchPage->belowCutCount,
+            $driveContentSearchPage->meaningSkipped ? 'yes' : 'no'
+        ));
     }
 
     /**
@@ -209,17 +369,17 @@ class DriveContentSearchService extends Service
     }
 
     /**
-     * The candidates PostgreSQL accepts: in the searched spaces, not trashed, system nodes only where shown, matching
-     * the request's filters.
+     * The candidates PostgreSQL accepts, by id: in the searched spaces, not trashed, system nodes only where shown,
+     * matching the request's filters (the folder's subtree included)
      *
      * @param int[] $candidateNodeIds
      * @param int[] $driveSpaceIds
      * @param int[] $includeSystemOfSpaceIds
-     * @return array<int, true> accepted node ids (method-local set)
+     * @return array<int, DriveNode> accepted nodes by id (method-local map)
      */
-    protected function findAcceptedNodeIds(array $candidateNodeIds, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds): array
+    protected function findAcceptedNodesById(array $candidateNodeIds, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds): array
     {
-        $acceptedNodeIds = [];
+        $acceptedNodesById = [];
         foreach (array_chunk($candidateNodeIds, DriveNodeListQuery::MAX_NODE_IDS) as $candidateNodeIdBatch) {
             $acceptListQuery = clone $driveNodeListQuery;
             $acceptListQuery->nameQuery = null;
@@ -227,10 +387,10 @@ class DriveContentSearchService extends Service
             $acceptListQuery->offset = 0;
             $acceptListQuery->limit = count($candidateNodeIdBatch);
             foreach ($this->getDriveNodesService()->findNodesOfSpacesByListQuery($driveSpaceIds, $acceptListQuery, $includeSystemOfSpaceIds)->getElements() as $driveNode) {
-                $acceptedNodeIds[(int)$driveNode->id] = true;
+                $acceptedNodesById[(int)$driveNode->id] = $driveNode;
             }
         }
-        return $acceptedNodeIds;
+        return $acceptedNodesById;
     }
 
     /**
@@ -262,17 +422,51 @@ class DriveContentSearchService extends Service
         return $blobsByNodeId;
     }
 
-    /** The passage of a content hit from the stored text, when it is the text the point was made from */
-    protected function addPassage(DriveContentSearchHit $driveContentSearchHit, DriveIndexHit $driveIndexHit, DriveBlob $driveBlob): void
+    /**
+     * The passages of a page's content hits from the stored texts, read together (one parallel round on a store that
+     * reads several objects at once, {@see DriveDocumentTextService::findTextsOfBlobs()}); a passage only when the stored
+     * text is the one the point was made from. Page, its kind (PAGE, SLIDE, SHEET) and the line where known.
+     *
+     * @param array<int, array{0: DriveContentSearchHit, 1: ?DriveIndexHit}> $pageHits the page's hits (method-local list)
+     * @param array<int, DriveBlob> $currentBlobsByNodeId
+     */
+    protected function addPassagesOfPage(array $pageHits, array $currentBlobsByNodeId): void
     {
-        $driveDocumentText = $this->getDriveDocumentTextService()->findTextOfBlob($driveBlob);
-        if (!$driveDocumentText instanceof DriveDocumentText || !$driveDocumentText->isReady() || $driveDocumentText->textSha256 !== $driveIndexHit->payload->textSha256) {
+        $blobsByNodeId = [];
+        foreach ($pageHits as [$driveContentSearchHit, $driveIndexHit]) {
+            if ($driveIndexHit instanceof DriveIndexHit && $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_CONTENT
+                && isset($currentBlobsByNodeId[$driveContentSearchHit->driveNodeId])) {
+                $blobsByNodeId[$driveContentSearchHit->driveNodeId] = $currentBlobsByNodeId[$driveContentSearchHit->driveNodeId];
+            }
+        }
+        if ($blobsByNodeId === []) {
             return;
         }
-        $passage = $driveDocumentText->findPassage((int)$driveIndexHit->payload->textStart, (int)$driveIndexHit->payload->textLength, self::PASSAGE_CHARACTERS);
-        $driveContentSearchHit->passage = $passage !== '' ? $passage : null;
-        // a page only where the document has pages (a text file is one page)
-        $driveContentSearchHit->page = count($driveDocumentText->pageTexts) > 1 ? $driveIndexHit->payload->page : null;
+        $documentTextsByBlobId = $this->getDriveDocumentTextService()->findTextsOfBlobs(array_values($blobsByNodeId));
+        foreach ($pageHits as [$driveContentSearchHit, $driveIndexHit]) {
+            $driveBlob = $blobsByNodeId[$driveContentSearchHit->driveNodeId] ?? null;
+            $driveDocumentText = $driveBlob !== null ? ($documentTextsByBlobId[(int)$driveBlob->id] ?? null) : null;
+            if (!$driveDocumentText instanceof DriveDocumentText || !$driveDocumentText->isReady() || $driveDocumentText->textSha256 !== $driveIndexHit->payload->textSha256) {
+                continue;
+            }
+            $passage = $driveDocumentText->findPassage((int)$driveIndexHit->payload->textStart, (int)$driveIndexHit->payload->textLength, self::PASSAGE_CHARACTERS);
+            $driveContentSearchHit->passage = $passage !== '' ? $passage : null;
+            // a page only where the document has pages (a text file is one page)
+            $hasPages = count($driveDocumentText->pageTexts) > 1;
+            $driveContentSearchHit->page = $hasPages ? $driveIndexHit->payload->page : null;
+            $driveContentSearchHit->pageKind = $driveContentSearchHit->page !== null ? static::findPageKind($driveIndexHit->payload->family) : null;
+            $driveContentSearchHit->line = !$hasPages ? $driveDocumentText->findLineOfOffset((int)$driveIndexHit->payload->textStart) : null;
+        }
+    }
+
+    /** What the pages of a family's text are: SLIDE (presentations), SHEET (spreadsheets), else PAGE */
+    public static function findPageKind(?string $family): string
+    {
+        return match ($family) {
+            'PRESENTATION' => DriveContentSearchHit::PAGE_KIND_SLIDE,
+            'SPREADSHEET' => DriveContentSearchHit::PAGE_KIND_SHEET,
+            default => DriveContentSearchHit::PAGE_KIND_PAGE,
+        };
     }
 
     protected function getDriveContentIndexService(): DriveContentIndexService

@@ -134,6 +134,7 @@ class DriveNodesController extends DriveServiceController
                 $responseDto->supportedSearchFilters = array_values(array_unique([...$supportedSearchFilters, DriveSearchRequest::FILTER_IN_CONTENT]));
                 $responseDto->unsupportedFilters = $driveSearchResult->unsupportedFilters;
                 static::copyContentSearchFlags($driveSearchResult, $responseDto);
+                DriveSearchService::setPropertyWhenKnown($responseDto, 'scope', DriveSearchService::buildSearchScope($driveSpace, $requestDto->inFolderId));
                 return $responseDto;
             }
         }
@@ -143,6 +144,7 @@ class DriveNodesController extends DriveServiceController
             $responseDto->items = $driveNodesService->buildListItems($responseDto->driveNodes, $driveSpace);
             $responseDto->supportedSearchFilters = $supportedSearchFilters;
             $responseDto->unsupportedFilters = $driveSearchService->findUnsupportedFilters($driveSearchRequest);
+            DriveSearchService::setPropertyWhenKnown($responseDto, 'scope', DriveSearchService::buildSearchScope($driveSpace, null));
             return $responseDto;
         }
         $driveNodeListQuery->isRecursive = true;
@@ -151,6 +153,7 @@ class DriveNodesController extends DriveServiceController
         $responseDto->nextContinuation = $responseDto->nextCursor;
         $responseDto->supportedSearchFilters = $supportedSearchFilters;
         $responseDto->unsupportedFilters = $driveSearchService->findUnsupportedFilters($driveSearchRequest);
+        DriveSearchService::setPropertyWhenKnown($responseDto, 'scope', DriveSearchService::buildSearchScope($driveSpace, $requestDto->inFolderId));
         return $responseDto;
     }
 
@@ -171,6 +174,7 @@ class DriveNodesController extends DriveServiceController
         $responseDto->unsupportedFilters = $driveSearchResult->unsupportedFilters;
         $responseDto->isCut = $driveSearchResult->isCut;
         static::copyContentSearchFlags($driveSearchResult, $responseDto);
+        DriveSearchService::setPropertyWhenKnown($responseDto, 'scope', DriveSearchService::buildSearchScope(null, null, $requestDto->getSpaceIds()));
         return $responseDto;
     }
 
@@ -180,7 +184,7 @@ class DriveNodesController extends DriveServiceController
      */
     protected static function copyContentSearchFlags(DriveSearchResult $driveSearchResult, object $responseDto): void
     {
-        $answerNamesByResultName = ['isContentSearchAvailable' => 'isContentSearchAvailable', 'isMeaningSearchAvailable' => 'isMeaningSearchAvailable', 'isMeaningSkipped' => 'meaningSkipped', 'meaningSkippedReason' => 'meaningSkippedReason'];
+        $answerNamesByResultName = ['isContentSearchAvailable' => 'isContentSearchAvailable', 'isMeaningSearchAvailable' => 'isMeaningSearchAvailable', 'isMeaningSkipped' => 'meaningSkipped', 'meaningSkippedReason' => 'meaningSkippedReason', 'isQualityCutApplied' => 'isQualityCutApplied', 'belowCutCount' => 'belowCutCount'];
         foreach ($answerNamesByResultName as $resultName => $answerName) {
             if (property_exists($driveSearchResult, $resultName)) {
                 DriveSearchService::setPropertyWhenKnown($responseDto, $answerName, $driveSearchResult->{$resultName});

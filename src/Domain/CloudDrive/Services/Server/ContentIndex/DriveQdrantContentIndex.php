@@ -139,6 +139,81 @@ class DriveQdrantContentIndex implements DriveContentIndex
         return static::fuseRankings($denseRanking, $sparseRanking, $driveIndexQuery->limit, $this->tenantId);
     }
 
+    public function findTermCountsOfNodes(DriveIndexQuery $driveIndexQuery, array $termIds, int $candidateLimit): array
+    {
+        $termIds = array_values(array_unique(array_map('intval', $termIds)));
+        if ($termIds === []) {
+            return [];
+        }
+        $filter = $this->buildQueryFilter($driveIndexQuery);
+        $searches = [];
+        foreach ($termIds as $termId) {
+            $searches[] = [
+                'query' => ['indices' => [$termId], 'values' => [1.0]], 'using' => self::SPARSE_VECTOR_NAME, 'filter' => $filter,
+                'limit' => max(1, $candidateLimit), 'with_payload' => ['tenantId', 'driveNodeId'],
+            ];
+        }
+        $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/query/batch', ['searches' => $searches]);
+        $termCountsByNodeId = [];
+        foreach (is_array($answer['result'] ?? null) ? $answer['result'] : [] as $termResult) {
+            $nodeIdsOfTerm = [];
+            foreach (is_array($termResult['points'] ?? null) ? $termResult['points'] : [] as $point) {
+                $payload = is_array($point['payload'] ?? null) ? $point['payload'] : [];
+                // the second fence: a point of another tenant never counts
+                if (($payload['tenantId'] ?? null) !== $this->tenantId || (int)($payload['driveNodeId'] ?? 0) <= 0) {
+                    continue;
+                }
+                $nodeIdsOfTerm[(int)$payload['driveNodeId']] = true;
+            }
+            foreach (array_keys($nodeIdsOfTerm) as $driveNodeId) {
+                $termCountsByNodeId[$driveNodeId] = ($termCountsByNodeId[$driveNodeId] ?? 0) + 1;
+            }
+        }
+        return $termCountsByNodeId;
+    }
+
+    public function countPointsWithoutDenseVector(?string $kind = null): int
+    {
+        $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/count', [
+            'filter' => $this->buildWithoutDenseVectorFilter($kind), 'exact' => true,
+        ]);
+        return (int)($answer['result']['count'] ?? 0);
+    }
+
+    public function findSpaceIdsOfNodesWithoutDenseVector(int $limit): array
+    {
+        $spaceIdsByNodeId = [];
+        $nextOffset = null;
+        do {
+            $body = ['filter' => $this->buildWithoutDenseVectorFilter(null), 'limit' => 256, 'with_payload' => ['tenantId', 'driveNodeId', 'driveSpaceId'], 'with_vector' => false];
+            if ($nextOffset !== null) {
+                $body['offset'] = $nextOffset;
+            }
+            $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/scroll', $body);
+            foreach (is_array($answer['result']['points'] ?? null) ? $answer['result']['points'] : [] as $point) {
+                $payload = is_array($point['payload'] ?? null) ? $point['payload'] : [];
+                if (($payload['tenantId'] ?? null) === $this->tenantId && (int)($payload['driveNodeId'] ?? 0) > 0) {
+                    $spaceIdsByNodeId[(int)$payload['driveNodeId']] = (int)($payload['driveSpaceId'] ?? 0);
+                }
+            }
+            $nextOffset = $answer['result']['next_page_offset'] ?? null;
+        } while ($nextOffset !== null && count($spaceIdsByNodeId) < $limit);
+        return array_slice($spaceIdsByNodeId, 0, max(0, $limit), true);
+    }
+
+    /**
+     * The filter of the tenant's points without the dense vector (Qdrant 1.13 or later: `has_vector`), optionally of
+     * one kind
+     *
+     * @return array<string, mixed> engine filter (method-local wire shape)
+     */
+    protected function buildWithoutDenseVectorFilter(?string $kind): array
+    {
+        $filter = $this->buildTenantFilter($kind !== null ? [['key' => 'kind', 'match' => ['value' => $kind]]] : []);
+        $filter['must_not'] = [['has_vector' => self::DENSE_VECTOR_NAME]];
+        return $filter;
+    }
+
     public function getTenantId(): string
     {
         return $this->tenantId;
@@ -218,6 +293,11 @@ class DriveQdrantContentIndex implements DriveContentIndex
                 $range['lte'] = $driveIndexQuery->modifiedTo;
             }
             $mustConditions[] = ['key' => 'modifiedAt', 'range' => $range];
+        }
+        if ($driveIndexQuery->belowFolderNodeId !== null) {
+            // a search below a folder: only the points of files in its subtree, so the folder's files are not lost
+            // among the best points of the whole space
+            $mustConditions[] = ['key' => 'ancestorNodeIds', 'match' => ['any' => [(int)$driveIndexQuery->belowFolderNodeId]]];
         }
         $filter = $this->buildTenantFilter($mustConditions);
         if ($driveIndexQuery->excludedNodeIds !== []) {

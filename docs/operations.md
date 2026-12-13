@@ -2157,10 +2157,10 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   indexed in one job.
 - **Query vectors on a lane of their own:** a search embeds its query once per request (whatever the number of spaces),
   with one attempt and never a retry, within `embedder.queryTimeoutSeconds` (6 s) and the meaning deadline
-  `meaningDeadlineMilliseconds` (4000; the smaller of the two bounds the call). Past the deadline the search answers by
+  `meaningDeadlineMilliseconds` (1500 from 3.8.0, 4000 before; the smaller of the two bounds the call). Past the deadline the search answers by
   words and names with `meaningSkipped` and `meaningSkippedReason` `DEADLINE`, never an error; the same query then
-  skips the meaning for 30 s (no pile of query requests at a busy embedder). A query vector is cached 600 s per tenant
-  and query.
+  skips the meaning for 30 s (no pile of query requests at a busy embedder). A query vector is cached 600 s per tenant,
+  query and query prefix.
 - **Keep queries responsive during a backfill:** Ollama with `OLLAMA_NUM_PARALLEL=2` (a query runs beside a batch;
   `docs/examples/kubernetes-content-index.yaml`), or a second, query-only embedder for the web pods:
   `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (the query vectors go there, the index jobs keep
@@ -2169,6 +2169,18 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   query vectors compare with the stored passage vectors. Another model, dimension or quantisation is another vector
   space and silently ruins the meaning ranking; the prefixes (`queryPrefix`, `documentPrefix`) are applied by the
   service, not the embedder.
+
+- **Points without meaning vectors:** `app:drive:index:fill-missing-vectors [--dryRun] [--limit=10000]
+  [--format=json]` counts the tenant's points without a dense vector (`factsPointsWithoutVector`,
+  `contentPointsWithoutVector`) and writes an index task for every file that has one (`queuedFiles`), so its points
+  get their vectors: after an embedder was added to a tenant that indexed words only, or after an embedder outage.
+  Needs Qdrant 1.13 or later (`has_vector`); without a document embedder it counts only. Multi-tenant: `--tenant=<id>`
+  or `--all-tenants`.
+- **Embedder and one-word queries across languages:** Qwen3-Embedding-0.6B is multilingual, but a single German word
+  against an English description stays weak (measured: "auge" to pictures described as "eye" 0.30–0.36, to an unrelated
+  note 0.32; "eye" to them 0.54–0.56). The quality cut keeps such hits near the best meaning but cannot tell them from
+  noise. `qwen3-embedding:4b` separates them (same queries: 0.48–0.50 against at most 0.35); it is another embedding
+  profile (`embedder.model`, `dimensions` 2560): reindex with `app:drive:index:reconcile` after the change.
 
 **Settings** (`CloudDrive.Server.settings.contentIndex`, per tenant through the tenant file: `contentIndex.enabled`,
 `contentIndex.depthRules`, `contentIndex.defaultDepth`):
@@ -2180,16 +2192,19 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
 | `collectionPrefix` | `drive` | collection of a tenant: `<prefix>_<tenant id>_a` (`default` in single-tenant mode) |
 | `embedder.adapter` | `none` | `openAiCompatible` (or `fake` in tests); `none` = words only |
 | `embedder.model`, `dimensions` | `qwen3-embedding:0.6b`, 1024 | what the embedder serves; a change is a new embedding profile (reindex) |
-| `embedder.queryPrefix` / `documentPrefix` | Qwen3's query instruction / empty | the model's prompt format |
+| `embedder.queryPrefix` / `documentPrefix` | a query instruction for any language / empty | the model's prompt format; a changed `queryPrefix` needs no re-embedding (the query side only; the query vectors are cached per prefix) |
 | `embedder.leavesCluster` | false | an embedder outside the cluster makes no document vectors (a file's text never leaves the cluster) |
 | `embedder.batchSize` | 8 | passages per call of an index job (16 up to 3.5.0) |
 | `embedder.timeoutSeconds` | not set: derived, 8 s per passage of a batch, at least 30 s (64 s for 8) | one call of an index job; a number set here always wins; a batch that times out is sent once more in two halves (30 up to 3.5.0) |
 | `embedder.maxBatchSeconds` | 15 | seconds one index batch may take: the next batch is cut to the measured seconds per passage (at least 1); 0 = by count only |
 | `embedder.queryTimeoutSeconds` | 6 | one attempt of a query vector (3 up to 3.5.0); bounded by `meaningDeadlineMilliseconds` |
 | `maxPassagesPerTaskRun` | 64 | passages one `drive_index` job embeds for one file; the rest in later jobs, queued behind the others; 0 = whole file |
-| `meaningDeadlineMilliseconds` | 4000 | the meaning part of a search; past it: words and names, `meaningSkipped` |
-| `factsMeaningScoreFloor` | 0.5 | a file found only by the meaning of its facts (name, path, description, tags) needs this similarity and comes after the other hits |
-| `denseScoreThreshold` | 0.35 | cosine below which a meaning hit is dropped |
+| `meaningDeadlineMilliseconds` | 1500 (4000 up to 3.7.x) | the meaning part of a search; past it: words and names, `meaningSkipped`; the names never wait for it |
+| `factsMeaningScoreFloor` | 0 (0.5 up to 3.7.x) | an extra floor for a file found only by the meaning of its facts; 0.5 dropped every one-word cross-language hit (Qwen3-Embedding-0.6B gives "auge" against a picture described as "eye" about 0.33) |
+| `denseScoreThreshold` | 0.25 (0.35 up to 3.7.x) | the engine's floor of meaning candidates; the quality cut decides which are hits |
+| `qualityCut.enabled` | true | weak hits are left out and counted (`belowCutCount`); `includeBelowCut=true` answers them marked |
+| `qualityCut.meaningMinScore` / `meaningRelativeMargin` | 0.32 / 0.05 | a meaning-only hit needs this similarity and at most this much below the search's best meaning similarity |
+| `qualityCut.minWordCoverage` / `maxWordCoverageGap` | 0.5 / 0.25 | a hit holding some of the query's content words needs this share and at most this much below the best share |
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
 | `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
 | `maxExtractedTextBytes`, `maxExtractedPages` | 16 MB, 1000 | a PDF's text is read from `pdftotext` up to these (the process is stopped at the byte cap, its error output discarded); the text read so far is kept |

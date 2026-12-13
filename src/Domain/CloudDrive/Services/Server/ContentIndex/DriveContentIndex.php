@@ -41,6 +41,29 @@ interface DriveContentIndex
     /** The best hits (one per node) of a query in the tenant's collection, words and meaning fused by rank */
     public function query(DriveIndexQuery $driveIndexQuery): DriveIndexHits;
 
+    /**
+     * How many of the given words each node holds (one sparse query per word under the query's filters, at most
+     * `$candidateLimit` points per word): node id => number of words found in its points (name, path, description,
+     * tags, text). For the word coverage of a search's rank classes and quality cut; nodes without any word are absent.
+     *
+     * @param int[] $termIds term ids of {@see DriveSparseTextEncoder::findTermId()}
+     * @return int[] word counts keyed by node id
+     */
+    public function findTermCountsOfNodes(DriveIndexQuery $driveIndexQuery, array $termIds, int $candidateLimit): array;
+
+    /**
+     * The points of the tenant without a dense vector (meaning), of one kind (`FACTS`, `CONTENT`) or all kinds: their
+     * count, for `app:drive:index:missing-vectors`
+     */
+    public function countPointsWithoutDenseVector(?string $kind = null): int;
+
+    /**
+     * The files that have a point without a dense vector, at most `$limit` (a repair run writes an index task for each)
+     *
+     * @return int[] the space id of each such file, keyed by its node id
+     */
+    public function findSpaceIdsOfNodesWithoutDenseVector(int $limit): array;
+
     /** The tenant this instance serves */
     public function getTenantId(): string;
 }

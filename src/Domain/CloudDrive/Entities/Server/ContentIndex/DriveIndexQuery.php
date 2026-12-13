@@ -26,6 +26,9 @@ class DriveIndexQuery extends ValueObject
     /** @var int|null Unix seconds: changed on or before */
     public ?int $modifiedTo = null;
 
+    /** @var int|null Only files below this folder (its subtree, by the points' `ancestorNodeIds`); null = the whole spaces */
+    public ?int $belowFolderNodeId = null;
+
     /** @var int[] Nodes already seen (a further round) */
     public array $excludedNodeIds = [];
 

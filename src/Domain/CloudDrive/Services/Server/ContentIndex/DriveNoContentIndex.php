@@ -59,6 +59,21 @@ class DriveNoContentIndex implements DriveContentIndex
         return new DriveIndexHits();
     }
 
+    public function findTermCountsOfNodes(DriveIndexQuery $driveIndexQuery, array $termIds, int $candidateLimit): array
+    {
+        return [];
+    }
+
+    public function countPointsWithoutDenseVector(?string $kind = null): int
+    {
+        return 0;
+    }
+
+    public function findSpaceIdsOfNodesWithoutDenseVector(int $limit): array
+    {
+        return [];
+    }
+
     public function getTenantId(): string
     {
         return $this->tenantId;

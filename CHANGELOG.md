@@ -67,6 +67,46 @@
 - **Clients:** `previewExcerpt` is new on list items and cards (mgamadeus/ddd-clouddrive passes it through); a client
   shows it as text, never as markup. Office pictures reach clients through the existing `previewKinds` / `tileUrl`.
 
+### Search
+
+- **feat: every content search ranks by class and cuts weak hits.** Hits come as `EXACT_NAME` > `NAME_PREFIX` >
+  `PHRASE` > `ALL_WORDS` > `MEANING` > `SOME_WORDS` (`rankClass`, `searchScore`), each with name and passage highlights
+  in UTF-16 ranges, `pageKind` (`PAGE`, `SLIDE`, `SHEET`) and `line`. A meaning-only hit needs
+  `contentIndex.qualityCut.meaningMinScore` (0.32) and at most `meaningRelativeMargin` (0.05) below the best meaning; a
+  hit holding some of the words needs `minWordCoverage` (0.5) and at most `maxWordCoverageGap` (0.25) below the best;
+  the rest is counted (`isQualityCutApplied`, `belowCutCount`) and answered marked only with `includeBelowCut=true`.
+  The answer names its `scope` (`FOLDER` with subfolders, `SPACE`, `ALL_SPACES`, `CONNECTED_DRIVE`). Reserved fields
+  (null): `facets`, `recognizedFilters`, `didYouMean`, `unreadableFileCount`, `meaningMatchText`, `furtherMatches`.
+  docs/api.md 4.16, docs/openapi.yaml.
+- **fix: `inFolderId` narrows the index query.** The content search of a folder asked the index for the best points of
+  the whole space and filtered afterwards, so a folder's files were lost among the others; the query now carries the
+  folder (`ancestorNodeIds`).
+- **fix: one-word queries across languages.** A picture known only by its description ("an eye") is found for "auge":
+  `factsMeaningScoreFloor` 0.5 → 0, `denseScoreThreshold` 0.35 → 0.25, the default `queryPrefix` asks for any
+  language; the quality cut keeps only hits near the best meaning. Query vectors are cached per query prefix.
+- **perf: about 1 s per search.** Names never wait for the index; `meaningDeadlineMilliseconds` 4000 → 1500; the
+  passages of a page are read in one parallel round; function words (`gibt`, `finde`, `show`, …) never count; a search
+  over 1 s logs its phases (`[CloudDrive] content search took …`).
+- **feat: `app:drive:index:fill-missing-vectors [--dryRun] [--limit=10000] [--format=json]`** counts the points
+  without a meaning vector (FACTS and CONTENT) and queues an index task per file holding one.
+
+### Host / operator (search)
+
+1. **No re-embedding** for this release: the prefix change is on the query side only.
+2. **New settings** (`contentIndex`): `qualityCut.enabled` (true), `qualityCut.meaningMinScore` (0.32),
+   `qualityCut.meaningRelativeMargin` (0.05), `qualityCut.minWordCoverage` (0.5), `qualityCut.maxWordCoverageGap`
+   (0.25). Changed defaults: `meaningDeadlineMilliseconds` 1500, `factsMeaningScoreFloor` 0, `denseScoreThreshold`
+   0.25, `embedder.queryPrefix`. A value you set yourself wins: remove an explicit `factsMeaningScoreFloor: 0.5` to get
+   cross-language picture hits.
+3. **Per tenant, once:** `app:drive:index:fill-missing-vectors --dryRun --tenant=<id>` (or `--all-tenants`) shows
+   `factsPointsWithoutVector` / `contentPointsWithoutVector`; when either is above 0 and the embedder answers, run it
+   without `--dryRun` and let the `drive_index` workers drain. Needs Qdrant 1.13 or later.
+4. **Embedder:** Qwen3-Embedding-0.6B keeps working; for clearly separated one-word cross-language hits switch to
+   `qwen3-embedding:4b` (`embedder.model`, `dimensions` 2560; a new embedding profile, full reindex by
+   `app:drive:index:reconcile`). docs/operations.md › Content index.
+5. The answer fields reach clients with mgamadeus/ddd-clouddrive carrying them (the next release after 2.7.0); an
+   older client ignores them.
+
 ## 3.7.2
 
 ### Fixed

@@ -163,6 +163,13 @@ class ContentSearchLaneTest extends ServerApiTestCase
         $query = 'die und der Sommerparty';
 
         Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.factsMeaningScoreFloor', 0.0);
+        if (property_exists(DriveNodeListItem::class, 'isBelowCut')) {
+            // with the quality cut the weak meaning hit (far below the passage hit's meaning) is left out and counted
+            $cutAnswer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode($query), null, $claims));
+            $this->assertSame(['einladung.md'], array_column(static::elements($cutAnswer['items']), 'name'), json_encode($cutAnswer));
+            $this->assertSame(1, $cutAnswer['belowCutCount']);
+        }
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.qualityCut.enabled', false);
         $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode($query), null, $claims));
         $items = static::elements($answer['items']);
         $this->assertSame(['einladung.md', 'img-2041.jpg'], array_column($items, 'name'), 'the facts-only meaning hit after the passage hit: ' . json_encode($answer));

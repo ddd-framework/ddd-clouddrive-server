@@ -74,10 +74,32 @@ class DriveContentIndexSettings extends ValueObject
     public const float DEFAULT_QUERY_EMBEDDER_TIMEOUT_SECONDS = 6.0;
 
     /** Milliseconds the meaning part of a content search may take by default; past it the search answers by words and name */
-    public const int DEFAULT_MEANING_DEADLINE_MILLISECONDS = 4000;
+    public const int DEFAULT_MEANING_DEADLINE_MILLISECONDS = 1500;
 
-    /** A file found only by the meaning of its facts (name, path, description, tags) below this similarity is no hit */
-    public const float DEFAULT_FACTS_MEANING_SCORE_FLOOR = 0.5;
+    /**
+     * An extra floor for a file found only by the meaning of its facts (name, path, description, tags); 0 = none (the
+     * quality cut decides: {@see DEFAULT_MEANING_MIN_SCORE}, {@see DEFAULT_MEANING_RELATIVE_MARGIN}). Was 0.5 up to
+     * 3.7.x: it dropped every one-word cross-language hit (a one-word query reaches about 0.3 to 0.45 on Qwen3-Embedding-0.6B)
+     */
+    public const float DEFAULT_FACTS_MEANING_SCORE_FLOOR = 0.0;
+
+    /** The engine's similarity floor of the dense candidates (lower: the quality cut decides relative to the best) */
+    public const float DEFAULT_DENSE_SCORE_THRESHOLD = 0.25;
+
+    /** Quality cut: a hit found by meaning only needs at least this similarity */
+    public const float DEFAULT_MEANING_MIN_SCORE = 0.32;
+
+    /** Quality cut: a hit found by meaning only is at most this far below the best meaning hit of the search */
+    public const float DEFAULT_MEANING_RELATIVE_MARGIN = 0.05;
+
+    /** Quality cut: a hit holding some, not all, of the query's words holds at least this share of them */
+    public const float DEFAULT_MIN_WORD_COVERAGE = 0.5;
+
+    /** Quality cut: a hit holding some of the query's words is at most this share of words behind the best hit */
+    public const float DEFAULT_MAX_WORD_COVERAGE_GAP = 0.25;
+
+    /** The instruction before a query: Qwen3-Embedding wants it on the query only; worded for any language */
+    public const string DEFAULT_QUERY_PREFIX = "Instruct: Given a search query in any language, retrieve files whose name, description or text match it\nQuery: ";
 
     /** The slot S1 uses (plan: two slots per tenant, `a` and `b`) */
     public const string ACTIVE_SLOT = 'a';
@@ -94,7 +116,7 @@ class DriveContentIndexSettings extends ValueObject
 
     public int $dimensions = 1024;
 
-    public string $queryPrefix = '';
+    public string $queryPrefix = self::DEFAULT_QUERY_PREFIX;
 
     public string $documentPrefix = '';
 
@@ -123,6 +145,21 @@ class DriveContentIndexSettings extends ValueObject
     /** @var float A hit found only by the meaning of a file's facts point needs this similarity (else it is dropped) */
     public float $factsMeaningScoreFloor = self::DEFAULT_FACTS_MEANING_SCORE_FLOOR;
 
+    /** @var bool Whether the quality cut runs (`qualityCut.enabled`, default true): weak hits are left out and counted */
+    public bool $isQualityCutEnabled = true;
+
+    /** @var float `qualityCut.meaningMinScore` */
+    public float $meaningMinScore = self::DEFAULT_MEANING_MIN_SCORE;
+
+    /** @var float `qualityCut.meaningRelativeMargin` */
+    public float $meaningRelativeMargin = self::DEFAULT_MEANING_RELATIVE_MARGIN;
+
+    /** @var float `qualityCut.minWordCoverage` */
+    public float $minWordCoverage = self::DEFAULT_MIN_WORD_COVERAGE;
+
+    /** @var float `qualityCut.maxWordCoverageGap` */
+    public float $maxWordCoverageGap = self::DEFAULT_MAX_WORD_COVERAGE_GAP;
+
     public int $embedderBatchSize = self::DEFAULT_EMBEDDER_BATCH_SIZE;
 
     /**
@@ -131,7 +168,7 @@ class DriveContentIndexSettings extends ValueObject
      */
     public int $maxPassagesPerTaskRun = self::DEFAULT_MAX_PASSAGES_PER_TASK_RUN;
 
-    public float $denseScoreThreshold = 0.35;
+    public float $denseScoreThreshold = self::DEFAULT_DENSE_SCORE_THRESHOLD;
 
     public int $chunkCharacters = 1200;
 
@@ -186,7 +223,7 @@ class DriveContentIndexSettings extends ValueObject
         $settings->embedderAdapter = (string)($embedderConfig['adapter'] ?? self::EMBEDDER_NONE);
         $settings->embedderModel = (string)($embedderConfig['model'] ?? '');
         $settings->dimensions = max(1, (int)($embedderConfig['dimensions'] ?? 1024));
-        $settings->queryPrefix = (string)($embedderConfig['queryPrefix'] ?? '');
+        $settings->queryPrefix = (string)($embedderConfig['queryPrefix'] ?? self::DEFAULT_QUERY_PREFIX);
         $settings->documentPrefix = (string)($embedderConfig['documentPrefix'] ?? '');
         $settings->isEmbedderLeavingCluster = ($embedderConfig['leavesCluster'] ?? false) === true;
         $settings->queryEmbedderTimeoutSeconds = max(0.2, (float)($embedderConfig['queryTimeoutSeconds'] ?? self::DEFAULT_QUERY_EMBEDDER_TIMEOUT_SECONDS));
@@ -200,7 +237,13 @@ class DriveContentIndexSettings extends ValueObject
             ? max(1, (int)$configuredTimeoutSeconds)
             : static::deriveEmbedderTimeoutSeconds($settings->embedderBatchSize);
         $settings->maxPassagesPerTaskRun = max(0, (int)($contentIndexConfig['maxPassagesPerTaskRun'] ?? self::DEFAULT_MAX_PASSAGES_PER_TASK_RUN));
-        $settings->denseScoreThreshold = (float)($contentIndexConfig['denseScoreThreshold'] ?? 0.35);
+        $settings->denseScoreThreshold = (float)($contentIndexConfig['denseScoreThreshold'] ?? self::DEFAULT_DENSE_SCORE_THRESHOLD);
+        $qualityCutConfig = is_array($contentIndexConfig['qualityCut'] ?? null) ? $contentIndexConfig['qualityCut'] : [];
+        $settings->isQualityCutEnabled = ($qualityCutConfig['enabled'] ?? true) !== false;
+        $settings->meaningMinScore = (float)($qualityCutConfig['meaningMinScore'] ?? self::DEFAULT_MEANING_MIN_SCORE);
+        $settings->meaningRelativeMargin = max(0.0, (float)($qualityCutConfig['meaningRelativeMargin'] ?? self::DEFAULT_MEANING_RELATIVE_MARGIN));
+        $settings->minWordCoverage = max(0.0, min(1.0, (float)($qualityCutConfig['minWordCoverage'] ?? self::DEFAULT_MIN_WORD_COVERAGE)));
+        $settings->maxWordCoverageGap = max(0.0, min(1.0, (float)($qualityCutConfig['maxWordCoverageGap'] ?? self::DEFAULT_MAX_WORD_COVERAGE_GAP)));
         $chunkConfig = is_array($contentIndexConfig['chunk'] ?? null) ? $contentIndexConfig['chunk'] : [];
         $settings->chunkCharacters = max(200, (int)($chunkConfig['characters'] ?? 1200));
         $settings->chunkOverlapPercent = max(0, min(50, (int)($chunkConfig['overlapPercent'] ?? 15)));

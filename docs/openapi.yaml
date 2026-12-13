@@ -534,6 +534,12 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: includeBelowCut
+        in: query
+        required: false
+        description: 'Content search: answer the hits below the quality cut too, marked isBelowCut, after the others (docs/api.md 4.16)'
+        schema:
+          type: boolean
       - name: continuation
         in: query
         required: false
@@ -613,6 +619,12 @@ paths:
       - name: inContent
         in: query
         required: false
+        schema:
+          type: boolean
+      - name: includeBelowCut
+        in: query
+        required: false
+        description: 'Content search: answer the hits below the quality cut too, marked isBelowCut, after the others (docs/api.md 4.16)'
         schema:
           type: boolean
       - name: continuation
@@ -4900,6 +4912,61 @@ components:
           type: [string, 'null']
           enum: [WORDS, MEANING, NAME, null]
           description: 'Content search: what found the item'
+        rankClass:
+          type: [string, 'null']
+          enum: [EXACT_NAME, NAME_PREFIX, PHRASE, ALL_WORDS, MEANING, SOME_WORDS, null]
+          description: 'Content search: the class of the hit, best first; the answer is ordered by class, then searchScore'
+        searchScore:
+          type: [number, 'null']
+          description: 'Content search: the fused score; comparable within one answer'
+        nameHighlights:
+          $ref: '#/components/schemas/DriveTextRanges'
+        passageHighlights:
+          $ref: '#/components/schemas/DriveTextRanges'
+        pageKind:
+          type: [string, 'null']
+          enum: [PAGE, SLIDE, SHEET, null]
+          description: 'Content search: what page counts'
+        line:
+          type: [integer, 'null']
+          description: 'Content search: the 1-based line where the passage starts in a text without pages'
+        isBelowCut:
+          type: boolean
+          description: 'Content search: the hit is below the quality cut (only with includeBelowCut=true)'
+        meaningMatchText:
+          type: [string, 'null']
+          description: 'Reserved: the sentence or description word the meaning matched; null in this release'
+        furtherMatches:
+          type: ['object', 'null']
+          description: 'Reserved: further passages of the same file; null in this release'
+    DriveTextRanges:
+      type: ['object', 'null']
+      description: 'Highlight ranges in UTF-16 code units (JavaScript string indices): whole words holding a query word'
+      properties:
+        elements:
+          type: array
+          items:
+            type: object
+            properties:
+              start:
+                type: integer
+              length:
+                type: integer
+    DriveSearchScope:
+      type: ['object', 'null']
+      description: 'Where the search looked (docs/api.md 4.16)'
+      properties:
+        kind:
+          type: string
+          enum: [FOLDER, SPACE, ALL_SPACES, CONNECTED_DRIVE]
+        driveSpaceId:
+          type: [integer, 'null']
+        folderNodeId:
+          type: [integer, 'null']
+        includesSubfolders:
+          type: boolean
+        spaceCount:
+          type: [integer, 'null']
     DriveNodeListItems:
       type: array
       items:
@@ -7014,6 +7081,26 @@ components:
         isMeaningSearchAvailable:
           type: boolean
           description: 'the meaning part answered; false = words and names only'
+        isQualityCutApplied:
+          type: boolean
+          description: 'the quality cut ran (docs/api.md 4.16)'
+        belowCutCount:
+          type: integer
+          description: 'hits the quality cut left out'
+        scope:
+          $ref: '#/components/schemas/DriveSearchScope'
+        facets:
+          type: ['object', 'null']
+          description: 'Reserved: counts per family, space and period; null in this release'
+        recognizedFilters:
+          type: ['object', 'null']
+          description: 'Reserved: filters recognised in the query text; null in this release'
+        didYouMean:
+          type: [string, 'null']
+          description: 'Reserved: a typo suggestion; null in this release'
+        unreadableFileCount:
+          type: [integer, 'null']
+          description: 'Reserved: files of the scope the index cannot read; null in this release'
     DriveFoldersGetResponseDto:
       type: object
       description: The folder tree
@@ -7048,6 +7135,26 @@ components:
         isMeaningSearchAvailable:
           type: boolean
           description: 'the meaning part answered; false = words and names only'
+        isQualityCutApplied:
+          type: boolean
+          description: 'the quality cut ran (docs/api.md 4.16)'
+        belowCutCount:
+          type: integer
+          description: 'hits the quality cut left out'
+        scope:
+          $ref: '#/components/schemas/DriveSearchScope'
+        facets:
+          type: ['object', 'null']
+          description: 'Reserved: counts per family, space and period; null in this release'
+        recognizedFilters:
+          type: ['object', 'null']
+          description: 'Reserved: filters recognised in the query text; null in this release'
+        didYouMean:
+          type: [string, 'null']
+          description: 'Reserved: a typo suggestion; null in this release'
+        unreadableFileCount:
+          type: [integer, 'null']
+          description: 'Reserved: files of the scope the index cannot read; null in this release'
     DriveLocationResolveResponseDto:
       type: object
       description: Where a location points

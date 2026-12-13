@@ -37,9 +37,9 @@ class DriveContentSearchMatchTest extends TestCase
     {
         $settings = DriveContentIndexSettings::fromArray([]);
         $this->assertSame(6.0, $settings->queryEmbedderTimeoutSeconds, 'headroom above a 3 s query');
-        $this->assertSame(4000, $settings->meaningDeadlineMilliseconds);
+        $this->assertSame(1500, $settings->meaningDeadlineMilliseconds, 'the names never wait; about 1 s per search');
         $this->assertSame(15, $settings->embedderMaxBatchSeconds);
-        $this->assertSame(0.5, $settings->factsMeaningScoreFloor);
+        $this->assertSame(0.0, $settings->factsMeaningScoreFloor, 'the quality cut decides relative to the best meaning hit');
         $explicit = DriveContentIndexSettings::fromArray(['meaningDeadlineMilliseconds' => 1500, 'factsMeaningScoreFloor' => 0.7, 'embedder' => ['queryTimeoutSeconds' => 2, 'maxBatchSeconds' => 0]]);
         $this->assertSame(1500, $explicit->meaningDeadlineMilliseconds);
         $this->assertSame(0.7, $explicit->factsMeaningScoreFloor);

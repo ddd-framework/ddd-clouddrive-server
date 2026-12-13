@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration\Search;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItem;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoint;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoints;
@@ -20,8 +23,12 @@ use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Symfony\Commands\CloudDrive\DriveIndexFillMissingVectors;
+use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
 
 /**
  * S1 on a real search service (Qdrant, `DDD_CLOUDDRIVE_SERVER_TEST_QDRANT_URL`) with the fake embedder: a sentence
@@ -296,6 +303,122 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertSame(['cucumbers.md', 'tomatoes.md'], $names);
     }
 
+    public function testAPictureKnownOnlyByItsDescriptionIsFoundAcrossLanguagesBelowTheOpenFolder(): void
+    {
+        // the fake embedder puts "auge" where "eye" is (as a multilingual model does); no prefix words in the vector
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.queryPrefix', '');
+        $space = $this->createSpace('pictures', ['pictures']);
+        $claims = static::writerClaims('account:1', ['pictures']);
+        $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Bilder'], $claims, 'folder-bilder'));
+        $folderId = (int)($folder['driveNode']['id'] ?? 0);
+        $subfolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Makro', 'parentNodeId' => $folderId], $claims, 'folder-makro'));
+        $subfolderId = (int)($subfolder['driveNode']['id'] ?? 0);
+        $this->assertGreaterThan(0, $subfolderId, json_encode($subfolder));
+        $insidePicture = $this->uploadFile((int)$space['id'], 'img-0001.png', DrivePictureFixtures::buildPng(8, 8), $claims, ['folderNodeId' => $subfolderId], 'inside');
+        // the same depth elsewhere (the same number of path words: the same similarity)
+        $otherFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Andere'], $claims, 'folder-andere'));
+        $otherSubfolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Fotos', 'parentNodeId' => (int)$otherFolder['driveNode']['id']], $claims, 'folder-fotos'));
+        $outsidePicture = $this->uploadFile((int)$space['id'], 'img-0002.png', DrivePictureFixtures::buildPng(9, 9), $claims, ['folderNodeId' => (int)$otherSubfolder['driveNode']['id']], 'outside');
+        foreach ([$insidePicture, $outsidePicture] as $picture) {
+            // the description a picture gets from its analysis: English, no word of the query
+            EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "DriveNodes" SET "description" = ? WHERE "id" = ?', ['an eye', (int)$picture['driveNode']['id']]);
+            $this->getIndexTasksService()->writeTask((int)$space['id'], (int)$picture['driveNode']['id']);
+        }
+        $this->runIndexJobs();
+
+        $driveIndexQuery = new DriveIndexQuery();
+        $driveIndexQuery->tenantId = $this->getContentIndexService()->createContentIndex()->getTenantId();
+        $driveIndexQuery->driveSpaceIds = [(int)$space['id']];
+        $driveIndexQuery->sparseVector = DriveSparseTextEncoder::encodeQuery('auge');
+        $driveIndexQuery->limit = 10;
+        $this->assertSame(0, $this->getContentIndexService()->createContentIndex()->query($driveIndexQuery)->count(), 'no word of the query in the pictures: the words part alone finds nothing');
+
+        $answer = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&inFolderId=' . $folderId . '&query=auge', null, $claims));
+        $items = static::elements($answer['items']);
+        $this->assertSame(['img-0001.png'], array_column($items, 'name'), 'the picture below the open folder (a subfolder) only: ' . json_encode($answer));
+        $this->assertSame(DriveContentSearchHit::MATCHED_BY_MEANING, $items[0]['matchedBy']);
+        if (property_exists(DriveNodeListItem::class, 'rankClass')) {
+            $this->assertSame(DriveContentSearchHit::RANK_CLASS_MEANING, $items[0]['rankClass']);
+            $this->assertSame('an eye', $items[0]['passage'], 'its description is its match line');
+            $this->assertSame('FOLDER', $answer['scope']['kind'] ?? null);
+            $this->assertSame($folderId, $answer['scope']['folderNodeId'] ?? null);
+            $this->assertTrue($answer['scope']['includesSubfolders'] ?? null);
+            $this->assertTrue($answer['isQualityCutApplied'] ?? null);
+        }
+        $wholeSpace = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=auge', null, $claims));
+        $this->assertContains('img-0002.png', array_column(static::elements($wholeSpace['items']), 'name'), 'the other picture in the whole space');
+        if (property_exists(DriveSearchRequest::class, 'includeBelowCut')) {
+            $withBelowCut = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&includeBelowCut=true&query=auge', null, $claims));
+            $pictureNames = array_column(static::elements($withBelowCut['items']), 'name');
+            sort($pictureNames);
+            $this->assertSame(['img-0001.png', 'img-0002.png'], $pictureNames, 'both pictures in the whole space (one may lie below the cut)');
+        }
+        $nothing = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=quantenphysik', null, $claims));
+        $this->assertSame([], static::elements($nothing['items']), 'a query nothing is near stays empty');
+    }
+
+    public function testHitsComeInRankClassesAndWeakOnesAreCutAndCounted(): void
+    {
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.queryPrefix', '');
+        if (!property_exists(DriveNodeListItem::class, 'rankClass')) {
+            $this->markTestSkipped('Needs a client that declares the rank fields.');
+        }
+        $space = $this->createSpace('ranks', ['ranks']);
+        $claims = static::writerClaims('account:1', ['ranks']);
+        $this->uploadFile((int)$space['id'], 'notes.md', 'Die Lernkarten liegen im Schrank.', $claims, [], 'notes');
+        $this->uploadFile((int)$space['id'], 'Lernkarten-Biologie.md', 'Zellen und Gewebe.', $claims, [], 'biology');
+        $this->uploadFile((int)$space['id'], 'aktion.md', 'Die Aktion im Frühling: gewinnen Sie Preise.', $claims, [], 'campaign');
+        $this->uploadFile((int)$space['id'], 'wetter.md', 'Frühling kommt bald, sagt Wetterbericht.', $claims, [], 'weather');
+        $this->runIndexJobs();
+
+        $answer = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=Lernkarten', null, $claims));
+        $items = static::elements($answer['items']);
+        $this->assertSame(['Lernkarten-Biologie.md', 'notes.md'], array_column($items, 'name'), json_encode($answer));
+        $this->assertSame(['NAME_PREFIX', 'ALL_WORDS'], array_column($items, 'rankClass'));
+        $this->assertSame([[0, 10]], static::findRanges($items[0]['nameHighlights']));
+        $this->assertSame([[4, 10]], static::findRanges($items[1]['passageHighlights']), 'the word in the passage');
+        $this->assertSame(1, $items[1]['line']);
+
+        $question = 'Was gibt es bei der Aktion im Frühling zu gewinnen?';
+        $cutAnswer = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=' . rawurlencode($question), null, $claims));
+        $this->assertSame(['aktion.md'], array_column(static::elements($cutAnswer['items']), 'name'), 'one word of three is cut: ' . json_encode($cutAnswer));
+        $this->assertGreaterThanOrEqual(1, $cutAnswer['belowCutCount']);
+        $withBelowCut = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&includeBelowCut=true&query=' . rawurlencode($question), null, $claims));
+        $belowCutItems = static::elements($withBelowCut['items']);
+        $this->assertSame('aktion.md', $belowCutItems[0]['name']);
+        $this->assertFalse($belowCutItems[0]['isBelowCut']);
+        $belowCutByName = array_column($belowCutItems, 'isBelowCut', 'name');
+        $this->assertTrue($belowCutByName['wetter.md'] ?? null, 'the cut hits after the others, marked: ' . json_encode($belowCutByName));
+        $this->assertCount($cutAnswer['belowCutCount'] + 1, $belowCutItems);
+
+        $acrossSpaces = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=Lernkarten', null, $claims));
+        $this->assertSame('ALL_SPACES', $acrossSpaces['scope']['kind'] ?? null);
+    }
+
+    public function testPointsWithoutMeaningVectorsAreCountedAndTheirFilesQueued(): void
+    {
+        // indexed while the tenant had no embedder: words only
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.adapter', DriveContentIndexSettings::EMBEDDER_NONE);
+        $space = $this->createSpace('vectors', ['vectors']);
+        $claims = static::writerClaims('account:1', ['vectors']);
+        $this->uploadFile((int)$space['id'], 'pump.md', 'The heat pump in the basement.', $claims, [], 'pump');
+        $this->runIndexJobs();
+        $driveContentIndex = $this->getContentIndexService()->createContentIndex();
+        $this->assertSame(1, $driveContentIndex->countPointsWithoutDenseVector(DriveIndexPointPayload::KIND_FACTS));
+        $this->assertGreaterThan(0, $driveContentIndex->countPointsWithoutDenseVector(DriveIndexPointPayload::KIND_CONTENT));
+
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.adapter', DriveContentIndexSettings::EMBEDDER_FAKE);
+        $dryRunCommandTester = new CommandTester(new DriveIndexFillMissingVectors());
+        $this->assertSame(Command::SUCCESS, $dryRunCommandTester->execute(['--dryRun' => true, '--format' => 'json']));
+        $dryRun = json_decode($dryRunCommandTester->getDisplay(), true);
+        $this->assertSame([1, 0], [$dryRun['factsPointsWithoutVector'], $dryRun['queuedFiles']], $dryRunCommandTester->getDisplay());
+        $commandTester = new CommandTester(new DriveIndexFillMissingVectors());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--format' => 'json']));
+        $this->assertSame(1, json_decode($commandTester->getDisplay(), true)['queuedFiles'], $commandTester->getDisplay());
+        $this->runIndexJobs();
+        $this->assertSame(0, $driveContentIndex->countPointsWithoutDenseVector(), 'every point has its vector now');
+    }
+
     public function testAHitIsCheckedByItsOwnNodeAndAStaleOneIsNotShown(): void
     {
         $space = $this->createSpace('accept', ['accept']);
@@ -408,6 +531,19 @@ class ContentSearchTest extends ServerApiTestCase
         /** @var DriveContentIndexService $driveContentIndexService */
         $driveContentIndexService = DDDService::instance()->getService(DriveContentIndexService::class);
         return $driveContentIndexService;
+    }
+
+    /** @return int[][] the [start, length] of each highlighted range of an answer */
+    protected static function findRanges(?array $driveTextRanges): array
+    {
+        return array_map(static fn (array $range): array => [$range['start'], $range['length']], static::elements($driveTextRanges));
+    }
+
+    protected function getIndexTasksService(): DriveIndexTasksService
+    {
+        /** @var DriveIndexTasksService $driveIndexTasksService */
+        $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+        return $driveIndexTasksService;
     }
 
     protected function getDocumentTextService(): DriveDocumentTextService

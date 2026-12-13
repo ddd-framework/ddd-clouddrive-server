@@ -281,6 +281,35 @@ query's words through `DriveSparseTextEncoder::encodeQuery()` without `DriveSpar
 `DriveContentSearchService::isFactsMeaningOnlyHit()` (on `DriveIndexHit::$denseScore`), the match line
 `DriveSearchService::buildDescriptionMatchLine()`.
 
+Ranking and quality cut (3.8.0): `DriveContentSearchService::searchContentPage()` (with `$includeBelowCut`) ranks the
+names first (never waiting for the index), queries the index below the folder (`DriveIndexQuery::$belowFolderNodeId`,
+the points' `ancestorNodeIds`), counts per hit which content words it holds (`DriveContentIndex::findTermCountsOfNodes()`,
+words from `DriveSparseTextEncoder::findQueryContentTokens()`, `DriveContentSearchService::findWordCoverage()`), sets
+`DriveContentSearchHit::$rankClass` by `DriveContentSearchService::findRankClass()` (`DriveContentSearchHit::RANK_CLASSES`:
+`DriveContentSearchHit::RANK_CLASS_EXACT_NAME`, `DriveContentSearchHit::RANK_CLASS_NAME_PREFIX`,
+`DriveContentSearchHit::RANK_CLASS_PHRASE`, `DriveContentSearchHit::RANK_CLASS_ALL_WORDS`,
+`DriveContentSearchHit::RANK_CLASS_MEANING`, `DriveContentSearchHit::RANK_CLASS_SOME_WORDS`), marks weak hits
+(`DriveContentSearchService::markHitsBelowQualityCut()`, `DriveContentSearchHit::$isBelowCut`; settings
+`DriveContentIndexSettings::$isQualityCutEnabled`, `DriveContentIndexSettings::$meaningMinScore`,
+`DriveContentIndexSettings::$meaningRelativeMargin`, `DriveContentIndexSettings::$minWordCoverage`,
+`DriveContentIndexSettings::$maxWordCoverageGap`, defaults `DriveContentIndexSettings::DEFAULT_MEANING_MIN_SCORE`,
+`DriveContentIndexSettings::DEFAULT_MEANING_RELATIVE_MARGIN`, `DriveContentIndexSettings::DEFAULT_MIN_WORD_COVERAGE`,
+`DriveContentIndexSettings::DEFAULT_MAX_WORD_COVERAGE_GAP`; the engine floor `DriveContentIndexSettings::DEFAULT_DENSE_SCORE_THRESHOLD`,
+the query instruction `DriveContentIndexSettings::DEFAULT_QUERY_PREFIX`), counts them (`DriveContentSearchPage::$isQualityCutApplied`,
+`DriveContentSearchPage::$belowCutCount`), reads the page's passages in one parallel round
+(`DriveContentSearchService::addPassagesOfPage()`, `DriveDocumentTextService::findTextsOfBlobs()`), cut at word
+boundaries (`DriveDocumentText::PASSAGE_WORD_REACH_CHARACTERS`) with page kind (`DriveContentSearchService::findPageKind()`,
+`DriveContentSearchHit::$pageKind`: `DriveContentSearchHit::PAGE_KIND_PAGE`, `DriveContentSearchHit::PAGE_KIND_SLIDE`,
+`DriveContentSearchHit::PAGE_KIND_SHEET`) and line (`DriveDocumentText::findLineOfOffset()`, `DriveContentSearchHit::$line`),
+and logs a slow search (`DriveContentSearchService::SLOW_SEARCH_MILLISECONDS`, `DriveContentSearchService::logPhaseTimings()`,
+`DriveContentSearchService::findElapsedMilliseconds()`,
+`DriveContentSearchPage::$phaseTimings`, `DriveContentSearchPage::$queryTokens`). `DriveSearchService::buildContentSearchResult()`
+sets the client's answer fields (rank class, score, highlights built by the client package's word-range helper, only when the installed client declares them) and
+`DriveSearchService::buildSearchScope()` the answer's scope. Points without dense vectors:
+`DriveContentIndex::countPointsWithoutDenseVector()`, `DriveContentIndex::findSpaceIdsOfNodesWithoutDenseVector()`,
+command `DriveIndexFillMissingVectors` (`app:drive:index:fill-missing-vectors`). Tests: the fake embedder maps a few
+words across languages to one concept (`DriveFakeTextEmbedder::CONCEPT_WORDS`) to prove the dense leg.
+
 Search wiring: the name search (S0) runs on `DriveFoldedName` (DQL `DriveDqlFunctions::FUNCTION_FOLDED_NAME`, the
 expression of the trigram index) through `DriveNodesService::applyFoldedNameContains()`; the content search takes the
 server's `DriveSearchRequest` (`origins`, `belowFolderNodeId` from `inFolderId`,
@@ -339,7 +368,8 @@ control store: `DriveControlStoreUnavailableException::REASON_AUTH_FAILED`, `REA
 
 Content index: `DriveIndexProvision` (`app:drive:index:provision`), `DriveIndexReconcile` (`app:drive:index:reconcile
 [--spaceId]`), `DriveIndexStatus` (`app:drive:index:status [--format=json]`), `DriveIndexDrop`
-(`app:drive:index:drop --confirm`); the first three also with `--all-tenants`.
+(`app:drive:index:drop --confirm`); the first three also with `--all-tenants`; `DriveIndexFillMissingVectors`
+(`app:drive:index:fill-missing-vectors [--dryRun] [--limit]`, also with `--all-tenants`).
 
 
 `DriveSchemaApply` (`app:drive:schema:apply`; drops `WITHDRAWN_DEVELOPMENT_COLUMNS` of unreleased builds where they exist, `buildWithdrawnColumnDropStatements()`, `executeWithdrawnColumnDrop()` under `WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT`; inside the dry run's transaction behind the savepoint `WITHDRAWN_COLUMN_DROP_SAVEPOINT`, so a lock timeout is reported as itself), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`
