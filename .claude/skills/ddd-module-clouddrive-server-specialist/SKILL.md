@@ -1,6 +1,6 @@
 ---
 name: ddd-module-clouddrive-server-specialist
-description: "Runs/extends mgamadeus/ddd-clouddrive-server, single/multi-tenant: image, clamd (scan limit = largest file), sandboxed renditions/merges, signed job queue, control store, web gateway, schema:apply first, workers, maintain, reconcile, probes, /metrics, pooler, tokens, transfers, scanners, system folders, ZIP, version trash, picture and PDF previews, content search (Qdrant, embedder, app:drive:index:*). Use when deploying, upgrading, renditions off (multi-tenant, gVisor), lists 500 after rollout, rotating secrets, new routes/scanners, 401 CONTEXT_*/CREDENTIAL_*, 403 TOKEN_*, 408/411/413/415/429 (no slot, rate)/502 before the body, 503 DATABASE_CONTENTION, 409 NODE_LOCKED_BY_TRANSFER/CURSOR_FROM_OTHER_EPOCH, SCAN_TOO_LARGE, inContent unsupported, previews missing, VERSION_IS_*, NAME_UNSAFE_CHARACTERS, 404 CONTENT_OBJECT_MISSING, rows in drive_failed, nothing fetched (CONTROL_STORE_*), or several hosts (tenant file, onboarding, breaker reset, queue unpause, 503 TENANT_UNAVAILABLE, 403 TRANSFER_CREDENTIAL)."
+description: "Runs/extends mgamadeus/ddd-clouddrive-server, single/multi-tenant: image, clamd (scan limit = largest file), sandboxed renditions/merges, signed job queue, control store, web gateway, schema:apply first, workers, maintain, reconcile, probes, /metrics, pooler, tokens, transfers, scanners, system folders, ZIP, version trash, picture and PDF previews, content search (Qdrant, app:drive:index:*). Use when deploying, upgrading, renditions off (multi-tenant, gVisor), lists 500 after rollout, rotating secrets, new routes/scanners, 401 CONTEXT_*/CREDENTIAL_*, 403 TOKEN_*, 408/411/413/415/429 (slot, rate)/502 before the body, 503 DATABASE_CONTENTION, 409 NODE_LOCKED_BY_TRANSFER/CURSOR_FROM_OTHER_EPOCH, SCAN_TOO_LARGE, inContent unsupported, previews missing, consumers dying, VERSION_IS_*, NAME_UNSAFE_CHARACTERS, 404 CONTENT_OBJECT_MISSING, rows in drive_failed, nothing fetched (CONTROL_STORE_*), or several hosts (tenant file, onboarding, breaker reset, queue unpause, 503 TENANT_UNAVAILABLE, 403 TRANSFER_CREDENTIAL)."
 metadata:
   author: mgamadeus
   version: "3.7.0"
@@ -129,7 +129,7 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
   a supervisor kill on the tenant's database (FETCH, ACK; never the platform's time on the control store,
   `DriveQueuePhaseReport::$isPlatformTime`, the line's `DriveQueuePhaseReport::PLATFORM_TIME_MARK`, `DriveQueueControlEvent::$isPlatformTime`) counts once per admission
   (`tenant_admission_ends`) for the breaker. `DriveTenantBreakerService` + `app:drive:tenants:probe` (one per
-  deployment). Quarantine: 3 job deaths of a tenant on a queue within 3 × (handle deadline + 120 s) + 10 min pause it
+  deployment). Quarantine: 3 job deaths of a tenant on a queue (3.7.1: the first death of each job only) within 3 × (handle deadline + 120 s) + 10 min pause it
   there for 30 min (`drive_queue_paused`), `app:drive:tenants:queue-unpause <id> <queue>` lifts it; breaker: 3
   failures in 60 s, 503 `TENANT_UNAVAILABLE`, probe backoff 30 s to 30 min, `app:drive:tenants:breaker-reset <id>`
   after the fix. Rollout: `app:drive:control-store:apply`, then `app:drive:schema:apply --all-tenants`, then the

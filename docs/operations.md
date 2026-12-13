@@ -688,7 +688,8 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
 - **Workers:** no new consumer. The `drive_render` consumer makes the previews beside the Office renditions (decoding
   through Core's pinned `RasterImageDecoder`; an SVG through `SvgRasterizer`, which needs `rsvg-convert` and `prlimit`
   in the image, else SVG previews are NOT_APPLICABLE). A job reads the picture into the consumer's scratch
-  (`--scratchRoot`), decodes it once (a JPEG at a reduced size) and needs about 200–400 MB for a 50-megapixel picture
+  (`--scratchRoot`), decodes it once (a JPEG of 4096 px or more shrunk on load, › Decode below) and needs at most about 200–400 MB for a
+  50-megapixel picture
   (`memoryLimit` 1024M of the shipped list is enough). Without a `drive_render` consumer the jobs wait in the queue.
 - **PDFs (3.6.0):** the job reads the whole PDF into the consumer's scratch (reserved like a picture) and draws page 1
   only with `pdftoppm -f 1 -l 1 -png -singlefile -scale-to 2048` (poppler-utils, in the image since the content
@@ -728,7 +729,19 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   `RENDER_PROCESS_DIED` and never tried again. The redelivery of a job whose consumer died takes over the rows its dead
   predecessor left RUNNING (one attempt more) and tries again; at the second death it marks them FAILED instead. A
   RUNNING row older than 30 minutes (a job that never came back) goes back to PENDING after one attempt and is FAILED
-  `RENDER_PROCESS_DIED` after `maxProcessDeaths`. The maintenance sends PENDING rows with fewer attempts first.
+  `RENDER_PROCESS_DIED` after `maxProcessDeaths`. The maintenance sends PENDING rows with fewer attempts first. With
+  the shipped `redeliver_timeout` (3600 s) a dead job's row comes back after the 30 minutes, so in practice the
+  maintenance reaches the rows first: it turns them back to PENDING and sends a new job (another `originUuid`, whose
+  death is again a first death for the quarantine), and FAILs them at the next stale RUNNING once `attempts` reached
+  `maxProcessDeaths`. `attempts` counts every claim, also one that ended without a death (a store error).
+- **Upgrade to 3.7.1 and pictures that died before:** a RUNNING row with `attempts` at `maxProcessDeaths` or more, or
+  the redelivery of a job the control store already counted `maxProcessDeaths` deaths for, is FAILED
+  `RENDER_PROCESS_DIED` without another try, although the cause may be the decode fixed in 3.7.1; before 3.7.1 such
+  pictures also ended FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts` jobs, and rows marked FAILED by hand stay
+  FAILED. After every `drive_render` consumer runs 3.7.1 and one `app:drive:maintain` has passed, clear them once:
+  `DELETE FROM "DriveBlobDerivatives" WHERE "state" = 'FAILED' AND "failureReasonCode" IN ('RENDER_PROCESS_DIED',
+  'ATTEMPTS_EXHAUSTED')` in each tenant's database (add the code an operator used by hand, or the blob ids); the backfill
+  (`backfill.ratePerMinute`) sends them again, newest first.
 - **Find and clear poison items:** `app:db:read "SELECT \"driveBlobId\", kind, attempts, \"failureDetail\" FROM
   \"DriveBlobDerivatives\" WHERE \"failureReasonCode\" = 'RENDER_PROCESS_DIED'"`; the death log lines name the blob
   (`job DriveDeriveBlobMessage driveBlobId=<id>`). After a fix (more CPU, a newer image) a picture is tried again by

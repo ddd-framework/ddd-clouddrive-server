@@ -197,7 +197,7 @@ Tenant parts of other classes:
   enter), `DriveControlStoreService::claimTenantDatabaseIdentity()` / `DriveControlStoreService::TENANT_DATABASE_MOVED_SUFFIX`,
   `DriveControlStoreService::findTenantQueueStates()`, `DriveControlStoreService::closeTenantAdmission()`,
   `DriveControlStoreService::noteTenantQueueWork()` / `DriveControlStoreService::noteTenantQueueEmpty()` (work hints),
-  `DriveControlStoreService::QUEUE_QUARANTINE_DEATHS` within `DriveControlStoreService::getQueueQuarantineWindowSeconds()`
+  `DriveControlStoreService::QUEUE_QUARANTINE_DEATHS` first deaths of different jobs (3.7.1: `recordDeathOfLease()` counts a job's repeat deaths for no tenant) within `DriveControlStoreService::getQueueQuarantineWindowSeconds()`
   (3 × (handle deadline + `DriveControlStoreService::QUEUE_QUARANTINE_DEATH_MARGIN_SECONDS`) + `DriveControlStoreService::QUEUE_QUARANTINE_WINDOW_EXTRA_SECONDS`) pause a
   tenant's queue for `DriveControlStoreService::QUEUE_QUARANTINE_SECONDS` (tables `tenant_queue_deaths`,
   `tenant_queue_pauses`), breakers

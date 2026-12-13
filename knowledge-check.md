@@ -1,92 +1,114 @@
-# Knowledge check 3.7.0
+# Knowledge check 3.7.1
 
-Version: 3.7.0
-Since: v3.6.0
+Version: 3.7.1
+Since: v3.7.0
 
 ## Changelog entries
 
-- **Previews and background calls no longer use up a tenant's interactive request budget:** every request a tenant sent drew from the one `limits.requestsPerMinute` of the pod, whatever its call class. Since 3.5.1 the preview lane admits a drive screen's tiles at once and the client (2.6.0) reads chat pictures from derivatives too, each preview being two requests (E3 `POST /api/drive/deliveries` and the delivery read); a few screens and galleries beside eight agent conversations used up the minute, and the tenant's tool calls (writes, image edits, sandbox saves) were refused 429 `REQUEST_RATE_EXCEEDED` for the rest of it. The admission now counts three budgets apart per tenant and pod (`DriveTenantRequestRate::findBudgetOfServerParameters()`, `countAndCheckOfBudget()`): **preview** (a delivery read of the preview lane and E3 sent with `X-Drive-Call-Class: preview`; `limits.previewRequestsPerMinute`), **background** (`X-Drive-Call-Class: background`; `limits.backgroundRequestsPerMinute`) and **interactive** (every other call, `limits.requestsPerMinute` as before). Credential, token and tenant checks are unchanged; each budget is the tenant's own. — `ddd-module-clouddrive-server-specialist` SKILL.md "Web gateway" row ("Request budgets (3.7.0)", renamed from "Unreleased" in this pass; preview lane counts against the preview budget); `references/code-map.md` (`DriveTenantRequestRate` budgets, `findBudgetOfServerParameters()`, `findRequestsPerMinuteOfBudget()`, `countAndCheckOfBudget()`); `docs/operations.md` › Tenants › Limits (budget table) and › Web gateway step 3; `docs/api.md` 1.8 (429 `REQUEST_RATE_EXCEEDED` per class) and the Preview lane paragraph; `DriveTenantLimits` docblock
-- **A request counts once, only when admitted:** a request refused for no free slot, for an unusable slot file or for its budget used to keep its count, so a caller retrying a slot refusal (a page of tiles beyond the tenant's share of the preview lane) was counted for every attempt. The count is now given back on every refusal (`DriveTenantRequestRate::giveBack()`). nginx asks the admission once per client request (checked by a test). — `ddd-module-clouddrive-server-specialist` SKILL.md "Web gateway" row (each admitted request counts once, refusals give their count back); `references/code-map.md` (`DriveTenantRequestRate::giveBack()`, `findCountOfMinute()`, `buildCounterKey()`); `docs/operations.md` › Tenants › Limits ("What counts"); `docker/nginx.conf` header comment (one `auth_request` per client request)
-- **New tenant limits** (`limits` of a tenant entry, per pod, optional): `previewRequestsPerMinute` (unset: the larger of 6000 and `requestsPerMinute`; a folder page of 200 tiles is 400 preview requests) and `backgroundRequestsPerMinute` (unset: the value of `requestsPerMinute`, counted apart). A tenant without `requestsPerMinute` stays without limits unless it sets one of the new keys. `docs/operations.md` › Tenants › Limits. — `docs/operations.md` › Tenants › Limits (table: setting and unset default per budget) and the tenant-file example (`backgroundRequestsPerMinute: 1200, previewRequestsPerMinute: 6000`); `references/code-map.md` (`DriveTenantLimits::$backgroundRequestsPerMinute`, `$previewRequestsPerMinute`, `DriveTenantRequestRate::DEFAULT_PREVIEW_REQUESTS_PER_MINUTE`)
-- **Effective capacity grows:** with only `requestsPerMinute` set, a tenant may now send that many interactive plus as many background requests plus at least 6000 preview requests per minute and pod. The web shares and slots still bound its concurrent load; lower the new keys to keep the old ceiling. — `docs/operations.md` › Rollout / Upgrade › 3.7.0 step 3 (added in this pass) and › Tenants › Limits ("The class is the caller's claim", added in this pass: the ceiling is the sum of the three budgets)
-- **Rollout order for the new keys:** a server up to 3.6.0 refuses a tenant entry whose `limits` holds an unknown key (the tenant is skipped as invalid). Add `previewRequestsPerMinute` / `backgroundRequestsPerMinute` to the tenant file only after every pod (web, consumers, maintenance) runs this release. The defaults need no tenant file change. — `docs/operations.md` › Rollout / Upgrade › 3.7.0 step 2 (added in this pass: add the keys after every pod runs 3.7.0; remove them before a rollback to 3.6.0); README upgrade paragraph (3.7.0 sentence, added in this pass)
-- **Call classes of callers:** `mgamadeus/ddd-clouddrive` sends `background` from workers and commands (agent tool runs in workers included), `interactive` from web requests and `preview` for preview reads. The transfer role of the sandbox broker (`mgamadeus/ddd-agent-sandbox` 3.4.2) sends `background` on a transfer (saves and restores from inside a sandbox) that names no class and keeps a class its caller names; an older broker sends none, so its transfers count as interactive. Release that broker with this server; the order between the two does not matter. — `docs/api.md` Call classes / Preview lane paragraphs (the client's classes); `ddd-module-clouddrive-server-specialist` SKILL.md "Web gateway" row (sandbox broker transfers `background` from ddd-agent-sandbox 3.4.2, corrected in this pass: it said they send no class); `docs/operations.md` › Rollout / Upgrade › 3.7.0 step 4. CHANGELOG line corrected in this pass (it said sandbox transfers stay interactive)
-- **The class is the caller's claim:** a tenant may send any of its calls as `background` (and any delivery read with its E3 issue as `preview`, also a small content read: the lane is not limited to derivatives), moving them into another of its own budgets; it never reaches another tenant's budget or slots, and `preview` counts against the preview budget only on the preview lane and E3 (on every other route it is interactive). Size `backgroundRequestsPerMinute` with that in mind. — `docs/operations.md` › Tenants › Limits ("The class is the caller's claim"); `DriveTenantRequestRate::findBudgetOfServerParameters()` docblock (`preview` on any other route: interactive). Entry added in this pass
-- **No breaking change:** no public or protected signature changed since 3.6.0 except the two optional parameters appended to the `DriveTenantLimits` constructor (`backgroundRequestsPerMinute`, `previewRequestsPerMinute`; positional callers keep working). One behaviour of an existing method: `DriveTenantRequestRate::countAndCheck()` (the interactive budget) no longer keeps the count of a request it refuses. — `docs/operations.md` › Rollout / Upgrade › 3.7.0 heading line; `references/code-map.md` (`DriveTenantLimits`, `DriveTenantRequestRate::countAndCheck()` delegates to the interactive budget). Entry added in this pass after `git diff v3.6.0..HEAD -- src`
-- **No schema step, no nginx or FPM configuration change** (the shipped `docker/nginx.conf` only changes a comment): an image step only (`docs/operations.md` › Rollout / Upgrade › 3.7.0). — `docs/operations.md` › Rollout / Upgrade › 3.7.0 step 1; README upgrade paragraph; `docker/nginx.conf` comment
+- **Ordinary photos no longer kill the `drive_render` consumer.** The preview job set ImageMagick's `jpeg:size` to a 4096 px square. On ImageMagick 6 (the image's), a JPEG with an edge below 4096 px got a scale of 0 and libjpeg answered with a 2× **upscale**: a 12-megapixel phone photo (often under 1 MB) was decoded as 48 megapixels. A 24–48 megapixel photo was decoded whole, and every kind was cut from that full picture. Core's `RasterImageDecoder` gives ImageMagick a 30 s `time` limit on the wall clock. ImageMagick 6 does not throw at that limit: it ends the whole process (`php: time limit exceeded … GetImagePixelCache`, exit code 1), and it counted the decode, every kind and the uploads between them. On a CPU-starved pod (20m requested on a busy node) 1–2 % of ordinary JPEGs passed 30 s and took the consumer with them, 20–80 s after pickup. Those deaths were counted towards the tenant's queue quarantine. Now the job reads the picture's size from its header first (`RasterImageDecoder::probe()`; nothing is decoded above `derivatives.maxSourcePixels`, so a pixel bomb is FAILED `TOO_MANY_PIXELS`). A JPEG of at least 4096 px is shrunk on load to the PREVIEW edge in its own aspect (`buildJpegDecodeSizeHint()`); a smaller one is decoded whole, never enlarged. The picture is scaled once to 2048 px, and every kind is cut from that. ImageMagick's clock starts again before the decode, after it and before each kind, and ImageMagick runs with one thread. On the image, under a 5 % CPU quota: a 12 MP JPEG used to die at 30 s and now finishes, with peak memory down from 580 MB to 280 MB. — `docs/operations.md` › Previews › Decode (3.7.1) and › CPU and the decoder's time limit; `ddd-module-clouddrive-server-specialist` SKILL.md Previews row and the troubleshooting row `DECODER_TIME_LIMIT`; `references/code-map.md` (`DriveBlobDerivativesService::buildJpegDecodeSizeHint()`, `DriveBlobDerivativesService::getLargestKindLongEdge()`, `DriveBlobDerivativesService::RENDER_THREAD_LIMIT`); operations.md › Workers line ("a JPEG at a reduced size" corrected in this pass)
+- **A poison picture ends FAILED, not in a loop of deaths.** When a job's consumer died, its redelivery found the rows RUNNING and did nothing. The rows waited 30 minutes for the maintenance, which sent a new job that died again (up to `maxAttempts`). Now the redelivery takes over the rows its dead predecessor left RUNNING and tries once more. At `derivatives.maxProcessDeaths` deaths it marks them FAILED `RENDER_PROCESS_DIED` and releases them. The maintenance also marks a stale RUNNING row FAILED `RENDER_PROCESS_DIED` once it has had `maxProcessDeaths` attempts, and it resends rows with fewer attempts first. — `docs/operations.md` › Previews › Poison pictures (in this pass: with the shipped `redeliver_timeout` 3600 s the maintenance reaches the stale rows first; `attempts` counts every claim); `ddd-module-clouddrive-server-specialist` SKILL.md troubleshooting row (FAILED codes incl. `RENDER_PROCESS_DIED`); `references/code-map.md` (`DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED`, `DriveQueueConsumerService::getCurrentJobDeathCount()` / `setCurrentJobDeathCount()`, `DriveBlobDerivativesService::getMaxProcessDeaths()`)
+- **A job that dies again never quarantines its tenant's lane.** Only the first death of a job (`originUuid`) counts towards the tenant's queue quarantine (3 deaths in the window). Repeats are bounded by `queue.maxDeathsPerJob` and by the handler's own limit. Three different jobs that die still pause the tenant; a job the maintenance sends again for the same picture is another job, and its first death counts. — `docs/operations.md` › Job queue › Quarantine; `ddd-module-clouddrive-server-specialist` SKILL.md quarantine sentence and troubleshooting row ("3 deaths of different jobs"); `references/code-map.md` quarantine entry (first deaths, added in this pass). CHANGELOG entry extended in this pass: a job the maintenance resends is another job
+- **After a quarantine, the lane does not start with the job that caused it.** A queue row delivered before (its consumer died) now goes behind the rows never delivered. After 3600 s past its `redeliver_timeout` it goes first again, so a backlog never starves it (`DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS`). — `docs/operations.md` › Job queue › After a pause; `ddd-module-clouddrive-server-specialist` SKILL.md Poison jobs row (`DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS`)
+- **Death log line:** the supervisor (`app:drive:queue:supervise`) logs every child that ends with a code other than 0 or by a signal at WARNING: `[CloudDrive] drive queue consumer died: consumer …, queue …, cause …, exit code …, signal …, phase …, lease …, job DriveDeriveBlobMessage driveBlobId=<id>`, with the tail of the child's standard error in its context (`stderrTail`). The causes are `DECODER_TIME_LIMIT`, `KILLED` (SIGKILL: OOM killer, sandbox or container memory), `SIGNAL`, `PHP_FATAL`, `CONSUMER_ENDED` and `EXIT`. A kill at a deadline is logged too, with `DEADLINE_FETCH`, `DEADLINE_HANDLE`, `DEADLINE_ACK` or `DEADLINE_IDLE`. The child's standard error still reaches the pod log unchanged. Heartbeats are written by the supervisor, not the child, so a busy decode never makes one stale. — `docs/operations.md` › Job queue › Death log (3.7.1); `ddd-module-clouddrive-server-specialist` SKILL.md troubleshooting rows; `references/code-map.md` (`DriveQueueSupervise::classifyChildDeath()`, the `DEATH_CAUSE_*` constants, `STDERR_TAIL_*`, `sanitizeLogText()`, `DriveQueueConsumerService::reportJobSubject()`, `DriveQueueWorkerSubscriber::describeJobSubject()`); skill description gained "consumers dying" in this pass
+- **New setting** `CloudDrive.Server.settings.derivatives.maxProcessDeaths` (default 2; at most `queue.maxDeathsPerJob` − 1): the deaths after which a picture's previews are FAILED `RENDER_PROCESS_DIED`. — `docs/operations.md` › Previews › Settings (`maxProcessDeaths`); `config/app/CloudDrive/Server/settings.php` comment; `references/code-map.md` (`DriveBlobDerivativesService::DEFAULT_MAX_PROCESS_DEATHS`)
+- **CPU for `drive_render`:** request at least 500m (`docs/operations.md` › Resources, the Kubernetes example now does). A picture's decode step must finish within ImageMagick's 30 s on the wall clock. — `docs/operations.md` › Resources table and › Previews › CPU; `docs/examples/kubernetes-multi-tenant.yaml` (drive_render request 500m / 768Mi with comment)
+- **Find poison items:** `app:db:read "SELECT \"driveBlobId\", kind, attempts, \"failureDetail\" FROM \"DriveBlobDerivatives\" WHERE \"failureReasonCode\" = 'RENDER_PROCESS_DIED'"`. **Clear one** after a fix (more CPU, this release): delete its rows, `DELETE FROM "DriveBlobDerivatives" WHERE "driveBlobId" = <id>`, and the next `app:drive:maintain` backfills it. Pictures that died before this release need a reset after the rollout: before 3.7.1 they ended FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts` jobs (or were marked FAILED by hand), and a row still RUNNING with `attempts` at `maxProcessDeaths`, or the redelivery of a job that already died that often, is FAILED `RENDER_PROCESS_DIED` by 3.7.1 without another try. Once every `drive_render` consumer runs 3.7.1 and one `app:drive:maintain` has passed, delete them once in each tenant's database: `DELETE FROM "DriveBlobDerivatives" WHERE "state" = 'FAILED' AND "failureReasonCode" IN ('RENDER_PROCESS_DIED', 'ATTEMPTS_EXHAUSTED')` (plus a code set by hand); the backfill sends them again (`docs/operations.md` › Previews › Upgrade to 3.7.1). A tenant paused now can be lifted with `app:drive:tenants:queue-unpause <tenantId> drive_render`. — `docs/operations.md` › Previews › Find and clear poison items and › Upgrade to 3.7.1 and pictures that died before (added in this pass: the reset after the rollout, incl. `ATTEMPTS_EXHAUSTED` and codes set by hand, per tenant database); CHANGELOG line corrected in this pass (it said pictures that died before need nothing)
+- **No public or protected signature changed** since 3.7.0 (only additions). `failureReasonCode` is a string column: `RENDER_PROCESS_DIED` needs no enum or schema step, and a 3.7.0 pod reads it as any other FAILED code. — checked with `git diff v3.7.0..HEAD -- src` in this pass: only added constants and methods; entry added in this pass
+- **No schema step**, no new table or column. The death count of a job travels from the transport's check to the handler in memory. — `docs/operations.md` › Previews; `failureReasonCode` is `?string` `Length(max: 64)` (`DriveBlobDerivative`), no enum
 
 ## New symbols
 
 | Symbol | Declared in | Knowledge |
 |---|---|---|
-| `DriveTenantLimits::$backgroundRequestsPerMinute` | src/Modules/CloudDriveServer/Tenants/DriveTenantLimits.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantLimits::$previewRequestsPerMinute` | src/Modules/CloudDriveServer/Tenants/DriveTenantLimits.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::BUDGET_BACKGROUND` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::BUDGET_INTERACTIVE` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::BUDGET_PREVIEW` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::DEFAULT_PREVIEW_REQUESTS_PER_MINUTE` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::DELIVERY_ISSUE_PATH` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::buildCounterKey()` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::countAndCheckOfBudget()` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::findBudgetOfServerParameters()` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::findCountOfMinute()` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::findRequestsPerMinuteOfBudget()` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveTenantRequestRate::giveBack()` | src/Presentation/Api/Server/CloudDrive/Security/Gateway/DriveTenantRequestRate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivativesService::DEFAULT_MAX_PROCESS_DEATHS` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivativesService::RENDER_THREAD_LIMIT` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivativesService::buildJpegDecodeSizeHint()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveBlobDerivativesService::getDriveQueueConsumerService()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivativesService::getLargestKindLongEdge()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivativesService::getMaxProcessDeaths()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS` | src/Domain/CloudDrive/Services/Server/Messenger/DriveDoctrineConnection.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveQueueConsumerService::JOB_LINE_MARK` | src/Domain/CloudDrive/Services/Server/DriveQueueConsumerService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueConsumerService::MAX_JOB_SUBJECT_LENGTH` | src/Domain/CloudDrive/Services/Server/DriveQueueConsumerService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueConsumerService::getCurrentJobDeathCount()` | src/Domain/CloudDrive/Services/Server/DriveQueueConsumerService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueConsumerService::reportJobSubject()` | src/Domain/CloudDrive/Services/Server/DriveQueueConsumerService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveQueueConsumerService::setCurrentJobDeathCount()` | src/Domain/CloudDrive/Services/Server/DriveQueueConsumerService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::DEATH_CAUSE_CONSUMER_ENDED` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::DEATH_CAUSE_DEADLINE_PREFIX` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::DEATH_CAUSE_DECODER_TIME_LIMIT` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::DEATH_CAUSE_EXIT` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::DEATH_CAUSE_KILLED` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::DEATH_CAUSE_PHP_FATAL` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::DEATH_CAUSE_SIGNAL` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::EXIT_CODE_CONSUMER_ENDED` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::STDERR_TAIL_BYTES` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::STDERR_TAIL_LOG_CHARACTERS` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueSupervise::classifyChildDeath()` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveQueueSupervise::sanitizeLogText()` | src/Symfony/Commands/CloudDrive/DriveQueueSupervise.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveQueueWorkerSubscriber::describeJobSubject()` | src/Domain/CloudDrive/Services/Server/Messenger/DriveQueueWorkerSubscriber.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
 
 ## Knowledge pass (a fresh session, not the one that built the change)
 
-Checked by a session that did not build the change, over `git diff v3.6.0..HEAD` (239ae33), `## Unreleased`, README.md,
-the developer skill and its code map, `docs/api.md`, `docs/operations.md` and `docker/nginx.conf`, against
-`DriveTenantRequestRate`, `DriveGatewayAdmission::admitRequest()`, `DriveAdmissionSlotFile` (lanes, call classes),
-`DriveTenantRegistryLoader::buildLimits()` and the nginx locations.
+Checked by a session that did not build the change, over `git diff v3.7.0..HEAD` (0127bff, 6c8bec0), `## Unreleased`,
+the developer skill and its code map, `docs/operations.md`, the Kubernetes example and the settings file, against
+`DriveBlobDerivativesService` (decode, takeover, maintenance), `DriveControlStoreService::recordDeathOfLease()`,
+`DriveDoctrineConnection::findCandidateRow()`, `DriveDoctrineTransport::findControlRefusal()`, `DriveQueueSupervise`
+and Core's `RasterImageDecoder::probe()`.
 
-- **Version:** 3.7.0, a minor: three request budgets with two new tenant-file keys, two new optional constructor
-  parameters, public constants and methods on `DriveTenantRequestRate`.
-- **No breaking change (checked with `git diff v3.6.0..HEAD -- src`):** the only signature change is the two optional
-  parameters appended to `DriveTenantLimits::__construct()`; `countAndCheck()` and `findSecondsUntilNextMinute()` keep
-  their signatures. One behaviour change: `countAndCheck()` no longer keeps the count of a request it refuses.
-  Added to the changelog in this pass.
-- **Rollout (checked):** `buildLimits()` returns null for any key outside `DriveTenantLimits::FIELD_NAMES`, so a 3.6.0
-  pod skips the whole tenant entry: the "new keys only after every pod runs 3.7.0" rule holds and is now also in
-  `docs/operations.md` › Rollout / Upgrade › 3.7.0 (it had no entry) with the rollback step (remove the keys first).
-- **Higher ceiling (checked):** `findRequestsPerMinuteOfBudget()` gives background `requestsPerMinute` and preview
-  max(6000, `requestsPerMinute`) as counters of their own, so the default ceiling per pod is
-  2 × `requestsPerMinute` + max(6000, `requestsPerMinute`). Stated in the changelog and the rollout entry.
-- Skills new or updated, their `description` triggers: no new skill. `ddd-module-clouddrive-server-specialist` SKILL.md
-  "Web gateway" row (with the change; "Unreleased" → "3.7.0" and the sandbox transfer class corrected in this pass);
-  `references/code-map.md` names every new symbol. The description already routes "429", "rate", "gateway", "tenants";
-  not extended.
-- References and READMEs updated: `docs/operations.md` › Tenants › Limits, › Web gateway, the tenant-file example
-  (with the change); › Rollout / Upgrade › 3.7.0 and the caller's-claim note (this pass); `docs/api.md` 1.8 and the
-  Preview lane paragraph (with the change); README upgrade paragraph (this pass); CHANGELOG Host / operator (sandbox
-  broker line corrected, caller's claim and no-breaking-change entries added, "no image change" corrected to "an
-  image step only").
-- Stale knowledge removed (renamed or removed symbols, contradictions, packages that link here): no doc still says
-  one shared request budget (searched `requestsPerMinute`, "request rate", `REQUEST_RATE` in README, docs, skill and
-  code map: the remaining mentions are the 3.4.0 / 3.5.1 rollout entries and older changelog sections, true for their
-  versions; `docs/operations.md` › Rollout / Upgrade › 3.4.0 "every restore read counts as a request" still holds per
-  class). No doc says a refused request counts. Two places said the sandbox runner's transfers send no class
-  (SKILL.md, CHANGELOG): corrected for ddd-agent-sandbox 3.4.2. No symbol renamed or removed.
+- **Version:** 3.7.1, a patch: fixes, one optional setting, added constants and methods only.
+- **No breaking change (checked with `git diff v3.7.0..HEAD -- src`):** no public or protected signature removed or
+  changed. `failureReasonCode` is a string column (`Length(max: 64)`): `RENDER_PROCESS_DIED` needs no enum value and no
+  schema step; the client sees `previewState` FAILED only. Entry added to the changelog.
+- **Degrade on old data (finding, documented):** rows left by deaths before 3.7.1 are not "taken over": a RUNNING row
+  with `attempts` ≥ `maxProcessDeaths`, or a redelivered job the control store counted that often, is FAILED
+  `RENDER_PROCESS_DIED` without a try under the fixed decode, and the old loop ended FAILED `ATTEMPTS_EXHAUSTED`.
+  The changelog said they "need nothing"; corrected, and the reset (DELETE of those rows per tenant database after the
+  rollout, the backfill sends them again) is in `docs/operations.md` › Previews › Upgrade to 3.7.1.
+- Skills new or updated, their `description` triggers: no new skill. `ddd-module-clouddrive-server-specialist`
+  (Previews and Poison jobs rows, troubleshooting rows with the change; quarantine sentence and description trigger
+  "consumers dying" in this pass, description 1021 characters); `references/code-map.md` names every new symbol
+  (quarantine line updated in this pass).
+- References and READMEs updated: `docs/operations.md` › Previews (Decode, CPU, Poison pictures, Find and clear),
+  › Job queue (Death log, Quarantine, After a pause), › Resources (with the change); Workers line, Poison pictures
+  timing note and Upgrade to 3.7.1 (this pass); `docs/examples/kubernetes-multi-tenant.yaml`; CHANGELOG Host / operator
+  (reset tip corrected, signature entry added) and the quarantine entry (resent job = new job).
+- Stale knowledge removed: "a JPEG at a reduced size" (Workers) and "3 job deaths" without the first-death rule
+  (SKILL.md, code map) updated; no doc names the old `jpeg:size` square or a ping read; no symbol renamed or removed.
+- Standards (`ddd-standards`, `ddd-untrusted-input-specialist`): the decode stays on `RasterImageDecoder` (probe from
+  the bytes, pinned read); no own token, secret or setting from env.
 - Trigger questions (1–2 per feature, a fresh session picks the right skill):
-  - "Agent tool calls get 429 REQUEST_RATE_EXCEEDED while people browse the drive's tiles" →
-    `ddd-module-clouddrive-server-specialist` (Web gateway row, request budgets; `docs/operations.md` › Tenants › Limits).
-  - "Can I add previewRequestsPerMinute to the tenant file before the rollout finishes?" →
-    `ddd-module-clouddrive-server-specialist` (`docs/operations.md` › Rollout / Upgrade › 3.7.0 step 2: no).
+  - "Our drive_render consumers die 20–80 s into ordinary JPEGs, no OOM" → `ddd-module-clouddrive-server-specialist`
+    (troubleshooting row `DECODER_TIME_LIMIT`; `docs/operations.md` › Previews › CPU).
+  - "Some previews are FAILED RENDER_PROCESS_DIED after the upgrade; how do we retry them?" →
+    `ddd-module-clouddrive-server-specialist` (`docs/operations.md` › Previews › Upgrade to 3.7.1 / Find and clear).
 - Review findings of this pass (code; reported to the maintainer, not fixed here):
-  - **Caller-claimed class (accepted, documented):** the budget follows `X-Drive-Call-Class`. A tenant can send any
-    call as `background` (doubling its default ceiling) and any delivery read with its E3 as `preview`; the preview
-    lane checks no derivative kind, it also takes small content reads by design (`docs/api.md` Preview lane), bounded
-    by the lane's 60 s and the tenant's 75 % share. Writes and every other route cannot reach the preview budget
-    (`preview` elsewhere is interactive; the lane parameter is set only by the delivery location of nginx). Only the
-    tenant's own budgets are touched; no other tenant is affected. Acceptable; documented in this pass.
-  - **APCu give-back (low):** `giveBack()` is `apcu_fetch() > 0` then `apcu_dec()`, not one atomic step. Each give-back
-    follows its own successful increment within the same minute key (TTL 120 s, `$countedAt` passed through), so the
-    counter cannot go below zero by races between requests; only an eviction or `apcu_clear_cache()` between the two
-    calls could make `apcu_dec()` act on a missing key. Transient effect of the over-limit increment and of a slot
-    refusal's give-back: a concurrent request can be refused while a count is about to be returned (conservative, never
-    over the limit).
-  - **Other delivery issues with `preview` (low):** only E3 `POST /api/drive/deliveries` counts as preview; K13
-    (`/system/blobs/{id}/deliveries`, EXTERNAL spaces) sent as `preview` counts as interactive. If the client issues
-    previews of external files through K13, they still draw from the interactive budget.
-  - Tests of this pass: `vendor/bin/phpunit --testsuite unit` 401 tests OK (6 skipped), `--testsuite kernel` 31 OK
-    (1 skipped).
+  - **Takeover rarely reached (medium):** the shipped `redeliver_timeout` is 3600 s, `RUNNING_STALE_SECONDS` 1800 s and
+    the maintenance runs every 900 s, so a dead job's row comes back after the maintenance already turned its rows
+    PENDING and resent a new job (another `originUuid`); that job's death is again a first death for the quarantine,
+    and the late redelivery may then take over (or, at `maxProcessDeaths`, FAIL) the rows of a live job of the same
+    blob (`takeOverKindsLeftByDeadProcess()` / `failKindsLeftByDeadProcess()` match every RUNNING row of the blob, not
+    the dead job's; `markKindReady()` sets READY without a state check, so a FAILED-then-READY row ends READY). The
+    poison loop still ends (maintenance rule, `attempts` ≥ `maxProcessDeaths`), at two deaths per picture; documented.
+  - **Maintenance FAILs on attempts, not deaths (low):** `attempts` also counts a claim that ended without a death (a
+    store error back to PENDING), so one death after such an attempt FAILs a picture `RENDER_PROCESS_DIED`.
+  - **Orphaned docblock (cosmetic):** `findCandidateRow()` was inserted below the docblock of
+    `DriveDoctrineConnection::get()`, which now has none (two docblocks in a row).
+  - **Pixel cap (pre-existing):** `maxSourcePixels` 50 M is unchanged (checked from the ping before too). It refuses
+    some legitimate pictures: 50 MP modes of some phones (8160 × 6144 = 50.1 M), 61 MP+ cameras, 200 MP phone modes,
+    phone panoramas over 50 M (FAILED `TOO_MANY_PIXELS`). With shrink-on-load a JPEG's decode cost follows the
+    reduced size, so a higher cap for JPEGs would now be cheap; raise `maxSourcePixels` per host if needed.
+  - **Shrink-on-load aspect (checked, correct):** the hint is built from the stored (unrotated) size the header gives,
+    which is what libjpeg scales; EXIF orientation is applied after the decode and the long edge does not depend on it.
+  - **Quarantine (checked):** three different jobs dying within the window still pause the tenant (each is a first
+    death); a broken worker that kills every job still trips it. A tenant with a single repeating job is bounded by
+    `maxDeathsPerJob` instead.
+  - **Ordering (checked, starvation-free):** a redelivered row waits at most `redeliver_timeout` + 3600 s behind fresh
+    rows, then goes first; three indexed single-row reads per fetch.
+  - **stderr passthrough (acceptable):** the child's standard error reached the pod log before too; new is a copy of
+    its last 1,500 printable characters in the WARNING record's `stderrTail`, outside any tenant context. It can carry
+    whatever a child printed (PHP errors with paths in the server-generated scratch, a logged exception text); the
+    `job` field holds ids only. Acceptable at warning level for an operator log; a host that forwards warnings to a
+    shared registry gets that text too. The tail spans the child's life, so an older line can colour the cause.
+  - Tests of this pass: `vendor/bin/phpunit --testsuite unit` 410 tests OK (6 skipped), `--testsuite kernel` 31 OK
+    (1 skipped); integration suite (PostgreSQL) not run. `ddd-knowledge-check release` OK, `ddd-server-messages build
+    --check` 0 problems.

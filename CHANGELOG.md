@@ -27,7 +27,8 @@
   resends rows with fewer attempts first.
 - **A job that dies again never quarantines its tenant's lane.** Only the first death of a job (`originUuid`) counts
   towards the tenant's queue quarantine (3 deaths in the window). Repeats are bounded by `queue.maxDeathsPerJob` and
-  by the handler's own limit. Three different jobs that die still pause the tenant.
+  by the handler's own limit. Three different jobs that die still pause the tenant; a job the maintenance sends
+  again for the same picture is another job, and its first death counts.
 - **After a quarantine, the lane does not start with the job that caused it.** A queue row delivered before (its
   consumer died) now goes behind the rows never delivered. After 3600 s past its `redeliver_timeout` it goes first
   again, so a backlog never starves it (`DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS`).
@@ -48,9 +49,16 @@
 - **Find poison items:** `app:db:read "SELECT \"driveBlobId\", kind, attempts, \"failureDetail\" FROM
   \"DriveBlobDerivatives\" WHERE \"failureReasonCode\" = 'RENDER_PROCESS_DIED'"`. **Clear one** after a fix (more CPU,
   this release): delete its rows, `DELETE FROM "DriveBlobDerivatives" WHERE "driveBlobId" = <id>`, and the next
-  `app:drive:maintain` backfills it. Pictures that died before this release are still RUNNING or PENDING and need
-  nothing: the next job takes them over. A tenant paused now can be lifted with
-  `app:drive:tenants:queue-unpause <tenantId> drive_render`.
+  `app:drive:maintain` backfills it. Pictures that died before this release need a reset after the rollout:
+  before 3.7.1 they ended FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts` jobs (or were marked FAILED by hand), and a
+  row still RUNNING with `attempts` at `maxProcessDeaths`, or the redelivery of a job that already died that often,
+  is FAILED `RENDER_PROCESS_DIED` by 3.7.1 without another try. Once every `drive_render` consumer runs 3.7.1 and one
+  `app:drive:maintain` has passed, delete them once in each tenant's database: `DELETE FROM "DriveBlobDerivatives"
+  WHERE "state" = 'FAILED' AND "failureReasonCode" IN ('RENDER_PROCESS_DIED', 'ATTEMPTS_EXHAUSTED')` (plus a code set
+  by hand); the backfill sends them again (`docs/operations.md` › Previews › Upgrade to 3.7.1). A tenant paused now can
+  be lifted with `app:drive:tenants:queue-unpause <tenantId> drive_render`.
+- **No public or protected signature changed** since 3.7.0 (only additions). `failureReasonCode` is a string column:
+  `RENDER_PROCESS_DIED` needs no enum or schema step, and a 3.7.0 pod reads it as any other FAILED code.
 - **No schema step**, no new table or column. The death count of a job travels from the transport's check to the
   handler in memory.
 
