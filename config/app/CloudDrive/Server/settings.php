@@ -371,5 +371,9 @@ return [
         // a PENDING derivative older than this is sent again by the maintenance (at most maxAttempts jobs)
         'pendingResendSeconds' => 900,
         'maxAttempts' => 5,
+        // a picture whose job took its drive_render consumer down this often (a decoder crash or time limit, the
+        // sandbox's or container's memory) is FAILED RENDER_PROCESS_DIED, never tried again; at most
+        // queue.maxDeathsPerJob - 1 (the job must reach its handler once more to end it)
+        'maxProcessDeaths' => 2,
     ],
 ];

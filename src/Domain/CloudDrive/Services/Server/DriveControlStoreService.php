@@ -1380,7 +1380,10 @@ class DriveControlStoreService extends Service
                     RETURNING death_count'),
                 [$leaseRow['tenant_id'], $leaseRow['queue'], $leaseRow['origin_uuid']]
             );
-            if (DriveTenantContextService::instance()->isMultiTenantMode()) {
+            // only a job's first death is evidence against its tenant's queue: a repeat of the same job is one poison item
+            // (bounded by queue.maxDeathsPerJob and its handler's own limit, e.g. derivatives.maxProcessDeaths) and
+            // never pauses the tenant's whole lane
+            if ($deathCount === 1 && DriveTenantContextService::instance()->isMultiTenantMode()) {
                 $this->recordTenantQueueDeath((string)$leaseRow['tenant_id'], (string)$leaseRow['queue'], $leaseId);
             }
             $connection->commit();
@@ -1394,7 +1397,8 @@ class DriveControlStoreService extends Service
     }
 
     /**
-     * Multi-tenant, inside the death's transaction: one row of the tenant's death history on the queue, then the
+     * Multi-tenant, inside the death's transaction, for the first death of a job only (a repeat of the same job counts
+     * for no tenant, {@see recordDeathOfLease()}): one row of the tenant's death history on the queue, then the
      * queue's quarantine — {@see QUEUE_QUARANTINE_DEATHS} deaths within {@see getQueueQuarantineWindowSeconds()} that
      * came after the tenant's last pause there pause it for {@see QUEUE_QUARANTINE_SECONDS} (`paused_until`, kept in
      * the store, only ever moved later). Deaths that caused a pause never count towards the next one. The insert and

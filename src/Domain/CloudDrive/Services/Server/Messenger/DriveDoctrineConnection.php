@@ -51,6 +51,13 @@ class DriveDoctrineConnection extends Connection
     public const string OVERSIZED_ROW_KEY = 'driveOversizedRowBytes';
 
     /**
+     * A row delivered before (its consumer died, its ack failed) goes behind the rows never delivered, unless it has
+     * waited this long past its `redeliver_timeout`: a job that took a consumer down is not the first thing a consumer
+     * (or a tenant whose quarantine just ended) runs again, and it is never starved by a backlog.
+     */
+    public const int REDELIVERY_DEFERRAL_SECONDS = 3600;
+
+    /**
      * The next available row, size first (docs/operations.md › Job queue): the row is locked with
      * `FOR UPDATE SKIP LOCKED` (two consumers never wait on one row) and its size is read in SQL; a row above
      * `$maxRowBytes` is moved raw to `drive_failed` without its body or headers reaching PHP and comes back as
@@ -61,6 +68,45 @@ class DriveDoctrineConnection extends Connection
      * @return array<string, mixed>|null
      * @throws Throwable
      */
+    /**
+     * The row a fetch takes, locked (`FOR UPDATE SKIP LOCKED`): a redelivered row overdue by
+     * {@see REDELIVERY_DEFERRAL_SECONDS}, else the first row never delivered (by `available_at`), else the first row due
+     * again after `redeliver_timeout` (by `delivered_at`). Each step reads one row through an index.
+     *
+     * @return array<string, mixed>|false `id` and `row_bytes`
+     */
+    protected function findCandidateRow(string $tableName, DateTimeImmutable $now): array|false
+    {
+        $queueName = $this->configuration['queue_name'];
+        $redeliverTimeoutSeconds = (int)$this->configuration['redeliver_timeout'];
+        $selectColumns = sprintf('SELECT m.id, octet_length(m.body) + octet_length(m.headers) AS row_bytes FROM %s m', $tableName);
+        $types = [Types::STRING, Types::DATETIME_IMMUTABLE, Types::DATETIME_IMMUTABLE];
+        $redeliveredQuery = $selectColumns . ' WHERE m.queue_name = ? AND m.delivered_at IS NOT NULL AND m.delivered_at < ? AND m.available_at <= ?
+            ORDER BY m.delivered_at ASC, m.id ASC LIMIT 1 FOR UPDATE SKIP LOCKED';
+        $overdueRow = $this->driverConnection->fetchAssociative(
+            $redeliveredQuery,
+            [$queueName, $now->modify(sprintf('-%d seconds', $redeliverTimeoutSeconds + self::REDELIVERY_DEFERRAL_SECONDS)), $now],
+            $types
+        );
+        if ($overdueRow !== false) {
+            return $overdueRow;
+        }
+        $freshRow = $this->driverConnection->fetchAssociative(
+            $selectColumns . ' WHERE m.queue_name = ? AND m.delivered_at IS NULL AND m.available_at <= ?
+                ORDER BY m.available_at ASC, m.id ASC LIMIT 1 FOR UPDATE SKIP LOCKED',
+            [$queueName, $now],
+            [Types::STRING, Types::DATETIME_IMMUTABLE]
+        );
+        if ($freshRow !== false) {
+            return $freshRow;
+        }
+        return $this->driverConnection->fetchAssociative(
+            $redeliveredQuery,
+            [$queueName, $now->modify(sprintf('-%d seconds', $redeliverTimeoutSeconds)), $now],
+            $types
+        );
+    }
+
     /**
      * The connection of the active database scope (multi-tenant: the active tenant's database), bound before every
      * send, fetch and ack in both modes; a transport created before any tenant was entered holds no usable connection
@@ -203,13 +249,7 @@ class DriveDoctrineConnection extends Connection
         $now = new DateTimeImmutable('UTC');
         $this->driverConnection->beginTransaction();
         try {
-            $candidateRow = $this->driverConnection->fetchAssociative(
-                sprintf('SELECT m.id, octet_length(m.body) + octet_length(m.headers) AS row_bytes FROM %s m
-                    WHERE m.queue_name = ? AND (m.delivered_at IS NULL OR m.delivered_at < ?) AND m.available_at <= ?
-                    ORDER BY m.available_at ASC, m.id ASC LIMIT 1 FOR UPDATE SKIP LOCKED', $tableName),
-                [$this->configuration['queue_name'], $now->modify(sprintf('-%d seconds', $this->configuration['redeliver_timeout'])), $now],
-                [Types::STRING, Types::DATETIME_IMMUTABLE, Types::DATETIME_IMMUTABLE]
-            );
+            $candidateRow = $this->findCandidateRow($tableName, $now);
             if ($candidateRow === false) {
                 $this->driverConnection->commit();
                 return null;

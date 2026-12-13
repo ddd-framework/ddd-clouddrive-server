@@ -27,6 +27,7 @@ use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueControlEventFile;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueControlException;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueDiscardFailed;
 use DDD\Symfony\Commands\CloudDrive\DriveQueueRetryFailed;
+use DDD\Symfony\Commands\CloudDrive\DriveQueueSupervise;
 use Symfony\Component\Messenger\Stamp\SentToFailureTransportStamp;
 use RuntimeException;
 use Symfony\Component\Console\Tester\CommandTester;
@@ -272,12 +273,38 @@ class QueueSupervisorTest extends ServerApiTestCase
         );
     }
 
+    public function testAChildThatDiesIsLoggedWithItsCauseJobAndStandardError(): void
+    {
+        $leaseId = '00000000-0000-4000-8000-0000000000e1';
+        $scriptedChildDriveQueueSupervise = $this->createSupervisor([
+            DriveQueuePhaseReport::create('HANDLE', self::QUEUE_NAME, $leaseId, time() + 300)->toLine(),
+            DriveQueueConsumerService::JOB_LINE_MARK . ' DriveDeriveBlobMessage driveBlobId=42',
+        ]);
+        $scriptedChildDriveQueueSupervise->childSleepSeconds = 0;
+        $scriptedChildDriveQueueSupervise->childExitCode = 1;
+        $scriptedChildDriveQueueSupervise->childStderr = "php: time limit exceeded `Operation canceled' @ fatal/cache.c/GetImagePixelCache/1932.\n";
+        (new CommandTester($scriptedChildDriveQueueSupervise))->execute($this->buildSupervisorArguments());
+        $this->assertCount(1, $scriptedChildDriveQueueSupervise->loggedDeaths);
+        $loggedDeath = $scriptedChildDriveQueueSupervise->loggedDeaths[0];
+        $this->assertSame(DriveQueueSupervise::DEATH_CAUSE_DECODER_TIME_LIMIT, $loggedDeath['cause']);
+        $this->assertSame([1, 0, 'HANDLE', $leaseId, 'DriveDeriveBlobMessage driveBlobId=42'], [$loggedDeath['exitCode'], $loggedDeath['signal'], $loggedDeath['phase'], $loggedDeath['leaseId'], $loggedDeath['job']]);
+        $this->assertStringContainsString('time limit exceeded', $loggedDeath['stderrTail'], 'the standard error passed through and its tail kept');
+    }
+
+    public function testAKillAtADeadlineIsLoggedWithTheDeadlineThatFired(): void
+    {
+        $scriptedChildDriveQueueSupervise = $this->createSupervisor([DriveQueuePhaseReport::create('FETCH', self::QUEUE_NAME, null, time() + 1)->toLine()]);
+        (new CommandTester($scriptedChildDriveQueueSupervise))->execute($this->buildSupervisorArguments());
+        $this->assertSame([DriveQueueSupervise::DEATH_CAUSE_DEADLINE_PREFIX . 'FETCH'], array_column($scriptedChildDriveQueueSupervise->loggedDeaths, 'cause'), 'a timeout is told apart from a crash');
+    }
+
     public function testAChildThatEndsCleanlyIsNotKilled(): void
     {
         $scriptedChildDriveQueueSupervise = $this->createSupervisor([]);
         $scriptedChildDriveQueueSupervise->childSleepSeconds = 0;
         (new CommandTester($scriptedChildDriveQueueSupervise))->execute($this->buildSupervisorArguments());
         $this->assertSame(0, (int)ServerTestDatabaseSchema::getDriveControlStoreService()->getConnection()->fetchOne('SELECT count(*) FROM drive_control.kills'));
+        $this->assertSame([], $scriptedChildDriveQueueSupervise->loggedDeaths, 'no death logged');
     }
 
     public function testASupervisedMessengerConsumerHandlesAJobUnderItsConsumerIdAndLease(): void

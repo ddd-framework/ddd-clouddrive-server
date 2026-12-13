@@ -47,6 +47,13 @@ use Throwable;
  * {@see DriveControlStoreService::STATEMENT_TIMEOUT_MILLISECONDS}, and an agent that leaves an event pending for
  * {@see CONTROL_AGENT_STALL_SECONDS} is killed and started again (the events stay in the file). An agent that ended is
  * started again at the next record.
+ *
+ * **Death log.** The child's standard error passes through the supervisor (to its own, unchanged) and its last
+ * {@see STDERR_TAIL_BYTES} are kept. A child that ends with another code than 0, or by a signal, is logged at WARNING
+ * level (`drive queue consumer died`): exit code, signal, the cause ({@see classifyChildDeath()}: a decoder time limit,
+ * a signal such as the OOM killer's, a PHP fatal error, …), the phase and lease it was in, the job it handled (the
+ * child's `JOB` line: message class and ids) and the tail of its standard error. A kill at a deadline is logged the
+ * same way with the deadline that fired (`DEADLINE_FETCH`, `DEADLINE_HANDLE`, `DEADLINE_ACK`).
  */
 #[AsCommand(name: self::COMMAND_NAME, description: 'Runs one drive queue consumer under a supervisor that enforces phase deadlines and restarts it')]
 class DriveQueueSupervise extends Command
@@ -78,6 +85,31 @@ class DriveQueueSupervise extends Command
 
     /** Seconds between the supervisor's checks of the control event file */
     public const int CONTROL_AGENT_CHECK_SECONDS = 5;
+
+    /** Bytes of the child's standard error kept for its death log line */
+    public const int STDERR_TAIL_BYTES = 4096;
+
+    /** Characters of the standard error's tail in the death log line */
+    public const int STDERR_TAIL_LOG_CHARACTERS = 1500;
+
+    /** sysexits EX_SOFTWARE: the consumer ended itself before an ack (DriveQueueWorkerSubscriber) */
+    public const int EXIT_CODE_CONSUMER_ENDED = 70;
+
+    /** Causes of a child's end in its death log line ({@see classifyChildDeath()}) */
+    public const string DEATH_CAUSE_DECODER_TIME_LIMIT = 'DECODER_TIME_LIMIT';
+
+    public const string DEATH_CAUSE_KILLED = 'KILLED';
+
+    public const string DEATH_CAUSE_SIGNAL = 'SIGNAL';
+
+    public const string DEATH_CAUSE_PHP_FATAL = 'PHP_FATAL';
+
+    public const string DEATH_CAUSE_CONSUMER_ENDED = 'CONSUMER_ENDED';
+
+    public const string DEATH_CAUSE_EXIT = 'EXIT';
+
+    /** The prefix of the cause of a kill at a passed deadline (`DEADLINE_<phase>`) */
+    public const string DEATH_CAUSE_DEADLINE_PREFIX = 'DEADLINE_';
 
     /** @var resource|null the control agent's process */
     protected mixed $controlAgentProcess = null;
@@ -176,13 +208,18 @@ class DriveQueueSupervise extends Command
         $environment[DriveQueueConsumerService::SCRATCH_DIRECTORY_ENV] = $scratchDirectory;
         $environment['TMPDIR'] = $scratchDirectory;
         $pipes = [];
-        $childProcess = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => STDOUT, 2 => STDERR, self::PHASE_DESCRIPTOR => ['pipe', 'w']], $pipes, null, $environment);
+        $childProcess = proc_open($command, [0 => ['file', '/dev/null', 'r'], 1 => STDOUT, 2 => ['pipe', 'w'], self::PHASE_DESCRIPTOR => ['pipe', 'w']], $pipes, null, $environment);
         if (!is_resource($childProcess)) {
             $output->writeln('<error>The consumer could not be started.</error>');
             return 1;
         }
         $phaseStream = $pipes[self::PHASE_DESCRIPTOR];
         stream_set_blocking($phaseStream, false);
+        $stderrStream = $pipes[2];
+        stream_set_blocking($stderrStream, false);
+        $stderrTail = '';
+        $jobDescription = null;
+        $childStatus = [];
         $childProcessId = (int)(proc_get_status($childProcess)['pid'] ?? 0);
         $phase = DriveQueueConsumerService::PHASE_FETCH;
         $leaseId = null;
@@ -199,8 +236,15 @@ class DriveQueueSupervise extends Command
                 while (($lineEnd = strpos($pendingPhaseText, "\n")) !== false) {
                     $phaseLine = substr($pendingPhaseText, 0, $lineEnd);
                     $pendingPhaseText = substr($pendingPhaseText, $lineEnd + 1);
+                    if (str_starts_with($phaseLine, DriveQueueConsumerService::JOB_LINE_MARK . ' ')) {
+                        $jobDescription = static::sanitizeLogText(substr($phaseLine, strlen(DriveQueueConsumerService::JOB_LINE_MARK) + 1), 300);
+                        continue;
+                    }
                     $driveQueuePhaseReport = DriveQueuePhaseReport::fromLine($phaseLine);
                     if ($driveQueuePhaseReport !== null) {
+                        if ($driveQueuePhaseReport->phase === DriveQueueConsumerService::PHASE_FETCH) {
+                            $jobDescription = null;
+                        }
                         $phase = $driveQueuePhaseReport->phase;
                         $leaseId = $driveQueuePhaseReport->leaseId;
                         $isPlatformTime = $driveQueuePhaseReport->isPlatformTime;
@@ -211,6 +255,7 @@ class DriveQueueSupervise extends Command
                     $pendingPhaseText = '';
                 }
             }
+            $stderrTail = $this->forwardChildStderr($stderrStream, $stderrTail);
             $childStatus = proc_get_status($childProcess);
             if (!$childStatus['running']) {
                 $exitCode = $childStatus['signaled'] ? 128 + (int)$childStatus['termsig'] : (int)$childStatus['exitcode'];
@@ -229,15 +274,123 @@ class DriveQueueSupervise extends Command
                 $this->restartControlAgentWhenStalled(time());
             }
             if (!$this->isStopRequested && time() > $phaseDeadline) {
+                $this->logChildDeath($output, $consumerId, $transportName, -1, 0, self::DEATH_CAUSE_DEADLINE_PREFIX . $phase, $phase, $leaseId, $jobDescription, $this->forwardChildStderr($stderrStream, $stderrTail));
                 $this->killChildAtDeadline($output, $childProcess, $childProcessId, $consumerId, $transportName, $phase, $leaseId, $isPlatformTime);
                 $exitCode = -1;
                 break;
             }
             usleep(self::POLL_MICROSECONDS);
         }
+        if ($exitCode !== -1) {
+            // what the child wrote last, up to its end
+            for ($drainRound = 0; $drainRound < 20 && !feof($stderrStream); $drainRound++) {
+                $tailBefore = $stderrTail;
+                $stderrTail = $this->forwardChildStderr($stderrStream, $stderrTail);
+                if ($tailBefore === $stderrTail) {
+                    usleep(10000);
+                }
+            }
+            if ($exitCode !== 0) {
+                $isSignaled = (bool)($childStatus['signaled'] ?? false);
+                $signal = $isSignaled ? (int)($childStatus['termsig'] ?? 0) : 0;
+                $this->logChildDeath($output, $consumerId, $transportName, $isSignaled ? -1 : $exitCode, $signal, static::classifyChildDeath($isSignaled ? -1 : $exitCode, $signal, $stderrTail), $phase, $leaseId, $jobDescription, $stderrTail);
+            }
+        }
         @fclose($phaseStream);
+        @fclose($stderrStream);
         proc_close($childProcess);
         return $exitCode;
+    }
+
+    /**
+     * Passes what the child wrote to its standard error on to the supervisor's (non-blocking) and answers the tail
+     * kept: the last {@see STDERR_TAIL_BYTES}
+     *
+     * @param resource $stderrStream
+     */
+    protected function forwardChildStderr(mixed $stderrStream, string $stderrTail): string
+    {
+        for ($readRound = 0; $readRound < 16; $readRound++) {
+            $readChunk = @fread($stderrStream, 8192);
+            if (!is_string($readChunk) || $readChunk === '') {
+                break;
+            }
+            @fwrite(STDERR, $readChunk);
+            $stderrTail = substr($stderrTail . $readChunk, -self::STDERR_TAIL_BYTES);
+        }
+        return $stderrTail;
+    }
+
+    /**
+     * The cause of a child's end for its death log line: the decoder's time limit (ImageMagick ends the whole process
+     * with `time limit exceeded`), a kill (SIGKILL: the kernel's OOM killer, the sandbox's or container's memory
+     * limit), another signal (a crash such as SIGSEGV), a PHP fatal error, the consumer ending itself before an ack, or
+     * another exit code
+     *
+     * @param int $exitCode -1 when a signal ended it
+     */
+    public static function classifyChildDeath(int $exitCode, int $signal, string $stderrTail): string
+    {
+        if (stripos($stderrTail, 'time limit exceeded') !== false) {
+            return self::DEATH_CAUSE_DECODER_TIME_LIMIT;
+        }
+        if ($signal === SIGKILL) {
+            return self::DEATH_CAUSE_KILLED;
+        }
+        if ($signal > 0) {
+            return self::DEATH_CAUSE_SIGNAL;
+        }
+        if (preg_match('/PHP Fatal error|Allowed memory size|Maximum execution time/i', $stderrTail) === 1) {
+            return self::DEATH_CAUSE_PHP_FATAL;
+        }
+        if ($exitCode === self::EXIT_CODE_CONSUMER_ENDED) {
+            return self::DEATH_CAUSE_CONSUMER_ENDED;
+        }
+        return self::DEATH_CAUSE_EXIT;
+    }
+
+    /**
+     * Logs a child's death (WARNING, the application logger: one line of the pod log): consumer, queue, exit code, signal,
+     * cause, the phase and lease it was in, the job it handled, the tail of its standard error. Never throws.
+     *
+     * @param int $exitCode -1 for a signal or a kill
+     */
+    protected function logChildDeath(OutputInterface $output, string $consumerId, string $transportName, int $exitCode, int $signal, string $cause, string $phase, ?string $leaseId, ?string $jobDescription, string $stderrTail): void
+    {
+        $tailText = static::sanitizeLogText($stderrTail, self::STDERR_TAIL_LOG_CHARACTERS);
+        $summary = sprintf(
+            'drive queue consumer died: consumer %s, queue %s, cause %s, exit code %s, signal %s, phase %s, lease %s, job %s',
+            $consumerId,
+            $transportName,
+            $cause,
+            $exitCode >= 0 ? (string)$exitCode : '-',
+            $signal > 0 ? (string)$signal : '-',
+            $phase,
+            $leaseId ?? '-',
+            $jobDescription ?? '-'
+        );
+        try {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] ' . $summary, [
+                'consumer' => $consumerId,
+                'queue' => $transportName,
+                'cause' => $cause,
+                'exitCode' => $exitCode >= 0 ? $exitCode : null,
+                'signal' => $signal > 0 ? $signal : null,
+                'phase' => $phase,
+                'leaseId' => $leaseId,
+                'job' => $jobDescription,
+                'stderrTail' => $tailText,
+            ]);
+        } catch (Throwable) {
+        }
+    }
+
+    /** Text for a log line: printable characters only, line breaks as ` | `, the last `$maxCharacters` */
+    public static function sanitizeLogText(string $text, int $maxCharacters): string
+    {
+        $text = (string)preg_replace('/\s*[\r\n]+\s*/', ' | ', trim($text));
+        $text = (string)preg_replace('/[^\x20-\x7E]/', '?', $text);
+        return strlen($text) > $maxCharacters ? substr($text, -$maxCharacters) : $text;
     }
 
     /**

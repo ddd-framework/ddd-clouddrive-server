@@ -111,6 +111,22 @@ class DriveQueueWorkerSubscriber implements EventSubscriberInterface
             $driveQueueReceiptStamp->leaseId,
             $this->getDriveQueueSettings()->getHandleDeadlineSeconds($driveQueueReceiptStamp->queueName)
         );
+        $this->getDriveQueueConsumerService()->reportJobSubject($envelope->getMessage()::class, static::describeJobSubject($envelope->getMessage()));
+    }
+
+    /**
+     * The subject of a drive job for the supervisor's death log line: the job's `drive…Id` fields (`driveBlobId=42`,
+     * comma-separated); ids only, never names or contents. Null without one.
+     */
+    public static function describeJobSubject(object $message): ?string
+    {
+        $subjectParts = [];
+        foreach (get_object_vars($message) as $propertyName => $value) {
+            if (is_int($value) && preg_match('/^drive[A-Za-z]*Id$/', (string)$propertyName) === 1) {
+                $subjectParts[] = $propertyName . '=' . $value;
+            }
+        }
+        return $subjectParts !== [] ? implode(',', $subjectParts) : null;
     }
 
     public function onMessageHandledCheckLeave(WorkerMessageHandledEvent $workerMessageHandledEvent): void

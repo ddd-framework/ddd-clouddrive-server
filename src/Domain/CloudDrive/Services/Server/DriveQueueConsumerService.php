@@ -44,6 +44,15 @@ class DriveQueueConsumerService extends Service
 
     public const array PHASES = [self::PHASE_FETCH, self::PHASE_HANDLE, self::PHASE_ACK, self::PHASE_IDLE];
 
+    /**
+     * The first word of a job line on the phase pipe (`JOB <message class> <subject>`, {@see reportJobSubject()}): the
+     * supervisor names the job in its death log line
+     */
+    public const string JOB_LINE_MARK = 'JOB';
+
+    /** The longest subject of a job line (ids only, never names) */
+    public const int MAX_JOB_SUBJECT_LENGTH = 200;
+
     /** @var resource|false|null */
     protected mixed $phaseStream = null;
 
@@ -51,6 +60,12 @@ class DriveQueueConsumerService extends Service
 
     /** The lease of the job in hand (from the transport's fetch until its ack) */
     protected ?string $currentLeaseId = null;
+
+    /**
+     * How often the job in hand (its `originUuid`) took a consumer down before this delivery, as the transport counted
+     * at the attach (0 for a first delivery); reset with every lease
+     */
+    protected int $currentJobDeathCount = 0;
 
     /** @var string[] Leases an attach may have written before its commit answer was lost; closed before the next fetch */
     protected array $possiblyWrittenLeaseIds = [];
@@ -91,6 +106,43 @@ class DriveQueueConsumerService extends Service
     public function setCurrentLeaseId(?string $leaseId): void
     {
         $this->currentLeaseId = $leaseId;
+        $this->currentJobDeathCount = 0;
+    }
+
+    /** Sets the deaths of the job in hand before this delivery (the transport, after the attach) */
+    public function setCurrentJobDeathCount(int $deathCount): void
+    {
+        $this->currentJobDeathCount = max(0, $deathCount);
+    }
+
+    /**
+     * How often the job in hand took a consumer down before this delivery (0: a first delivery, or no job in hand). A
+     * handler whose work a dead process left half done (rows it claimed) can tell a redelivery after a death by it.
+     */
+    public function getCurrentJobDeathCount(): int
+    {
+        return $this->currentLeaseId !== null ? $this->currentJobDeathCount : 0;
+    }
+
+    /**
+     * Tells the supervisor which job the child is about to handle: one line `JOB <short message class> <subject>`
+     * after the HANDLE phase, so a death the supervisor sees names the job (the subject holds ids only, e.g.
+     * `driveBlobId=42`; `-` without one). Without a supervisor nothing happens.
+     */
+    public function reportJobSubject(string $messageClass, ?string $subject): void
+    {
+        $phaseStream = $this->getPhaseStream();
+        if ($phaseStream === null) {
+            return;
+        }
+        $shortClass = preg_replace('/[^A-Za-z0-9_]/', '', substr((string)strrchr('\\' . $messageClass, '\\'), 1)) ?: '-';
+        $subject = preg_replace('/[^A-Za-z0-9_=,.:\-]/', '', (string)$subject) ?? '';
+        $line = sprintf("%s %s %s\n", self::JOB_LINE_MARK, substr($shortClass, 0, 100), $subject !== '' ? substr($subject, 0, self::MAX_JOB_SUBJECT_LENGTH) : '-');
+        try {
+            @fwrite($phaseStream, $line);
+            @fflush($phaseStream);
+        } catch (Throwable) {
+        }
     }
 
     public function getCurrentLeaseId(): ?string

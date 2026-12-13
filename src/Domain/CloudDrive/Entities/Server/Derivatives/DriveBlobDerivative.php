@@ -85,6 +85,12 @@ class DriveBlobDerivative extends Entity
     /** @var string The job ran out of attempts without an answer (the store kept failing) */
     public const string FAILURE_ATTEMPTS_EXHAUSTED = 'ATTEMPTS_EXHAUSTED';
 
+    /**
+     * @var string The process that made it died `derivatives.maxProcessDeaths` times on this file (a decoder crash, a
+     * decoder time limit, the sandbox's or the container's memory): never tried again
+     */
+    public const string FAILURE_RENDER_PROCESS_DIED = 'RENDER_PROCESS_DIED';
+
     /** @var int The space of the blob */
     #[NotNull]
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]

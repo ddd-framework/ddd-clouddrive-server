@@ -103,6 +103,9 @@ class DriveDoctrineTransport extends DoctrineTransport
 
     protected bool $isFailedQueueConsumeRefusalLogged = false;
 
+    /** The deaths of the job whose row {@see findControlRefusal()} checked last (handed to the consumer at the attach) */
+    protected int $lastCheckedJobDeathCount = 0;
+
     public function __construct(
         protected DriveDoctrineConnection $driveDoctrineConnection,
         protected SerializerInterface $driveSerializer,
@@ -568,6 +571,8 @@ class DriveDoctrineTransport extends DoctrineTransport
                     $refusal = $attachResult === DriveControlStoreService::ATTACH_RESULT_ATTACHED ? null : DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, $identity->uuid . ' was handled before');
                     if ($refusal === null) {
                         $driveQueueConsumerService->setCurrentLeaseId($driveQueueLease->leaseId);
+                        // a redelivery after a death: the handler may find work its dead predecessor left half done
+                        $driveQueueConsumerService->setCurrentJobDeathCount($this->lastCheckedJobDeathCount);
                     }
                 }
                 if ($refusal?->reasonCode === DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH) {
@@ -843,6 +848,7 @@ class DriveDoctrineTransport extends DoctrineTransport
     protected function findControlRefusal(DriveMessageIdentityStamp $identity, string $queueName, DriveQueueSettings $driveQueueSettings): ?DriveQueueRowRefusedException
     {
         $driveControlStoreService = $this->getDriveControlStoreService();
+        $this->lastCheckedJobDeathCount = 0;
         // a failed job keeps its uuid and its send time: a retry of its recorded failure exempts exactly that uuid from
         // the age limit for maxMessageAgeSeconds from the retry, until it completes (the ledger refuses every copy then)
         if ($identity->sentAt < time() - $driveQueueSettings->maxMessageAgeSeconds && !$driveControlStoreService->hasAgeExemption($identity->uuid, $driveQueueSettings->maxMessageAgeSeconds)) {
@@ -852,6 +858,7 @@ class DriveDoctrineTransport extends DoctrineTransport
             return DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPLAYED, $identity->uuid . ' was handled before');
         }
         $deathCount = $driveControlStoreService->countDeaths($queueName, $identity->originUuid);
+        $this->lastCheckedJobDeathCount = $deathCount;
         if ($deathCount >= $driveQueueSettings->maxDeathsPerJob) {
             return DriveQueueRowRefusedException::withReason(DriveQueueRowRefusedException::REASON_REPEATED_WORKER_DEATH, "the job {$identity->originUuid} took a consumer down {$deathCount} times");
         }

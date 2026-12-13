@@ -104,6 +104,26 @@ class PoisonMessageTest extends ServerApiTestCase
         $this->assertSame(1, $this->countRowsOfQueue(DriveDoctrineTransportFactory::FAILED_QUEUE_NAME), 'nor moved: the row stays');
     }
 
+    public function testARowDeliveredBeforeGoesBehindTheRowsNeverDeliveredUntilItIsOverdue(): void
+    {
+        $driveDoctrineTransport = $this->createTransport(5);
+        $driveDoctrineTransport->send(new Envelope($this->createProbeMessage('died-once')));
+        $this->receiveOne($driveDoctrineTransport);
+        // its consumer died: due again just past the redeliver timeout (3600 s), not yet overdue
+        $this->getDatabaseConnection()->executeStatement("UPDATE messenger_messages SET delivered_at = pg_catalog.now() - interval '3700 seconds' WHERE delivered_at IS NOT NULL");
+        $driveDoctrineTransport->send(new Envelope($this->createProbeMessage('fresh')));
+        $this->assertSame('fresh', $this->receiveOne($driveDoctrineTransport)->getMessage()->probe, 'a job that took a consumer down is not the first thing run again');
+        $this->assertSame('died-once', $this->receiveOne($driveDoctrineTransport)->getMessage()->probe, 'then it runs');
+
+        // overdue by REDELIVERY_DEFERRAL_SECONDS: first again, never starved by a backlog
+        $this->getDatabaseConnection()->executeStatement('DELETE FROM messenger_messages');
+        $driveDoctrineTransport->send(new Envelope($this->createProbeMessage('died-long-ago')));
+        $this->receiveOne($driveDoctrineTransport);
+        $this->simulateWorkerCrash();
+        $driveDoctrineTransport->send(new Envelope($this->createProbeMessage('fresh')));
+        $this->assertSame('died-long-ago', $this->receiveOne($driveDoctrineTransport)->getMessage()->probe);
+    }
+
     public function testTheFactoryReadsTheSetting(): void
     {
         $this->assertSame(5, DriveDoctrineTransportFactory::findMaxDeliveries());
@@ -127,10 +147,10 @@ class PoisonMessageTest extends ServerApiTestCase
         );
     }
 
-    protected function createProbeMessage(): stdClass
+    protected function createProbeMessage(string $probe = 'poison'): stdClass
     {
         $probeMessage = new stdClass();
-        $probeMessage->probe = 'poison';
+        $probeMessage->probe = $probe;
         return $probeMessage;
     }
 

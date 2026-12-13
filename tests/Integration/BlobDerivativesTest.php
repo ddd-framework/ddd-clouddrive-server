@@ -10,6 +10,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobDerivativesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveQueueConsumerService;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
@@ -125,6 +126,83 @@ class BlobDerivativesTest extends ServerApiTestCase
         $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($rows, 'state'));
         $this->assertSame(1, (int)$rows['THUMBNAIL']['attempts']);
         $this->assertSame('FAILED', $this->findListItem((int)$space['id'], 'broken.png', $claims)['previewState'] ?? null);
+    }
+
+    public function testAPixelBombJpegIsFailedFromItsHeaderNeverDecoded(): void
+    {
+        $space = $this->createSpace('bomb', ['bomb']);
+        $claims = static::writerClaims('account:3', ['bomb']);
+        // 180 megapixels claimed by a few hundred bytes: decoded it would take gigabytes and the worker with it
+        $node = $this->uploadFile((int)$space['id'], 'bomb.jpg', DrivePictureFixtures::buildJpegClaimingSize(15000, 12000), $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+        $this->deriveBlob($driveBlobId);
+        $rows = $this->findDerivativeRows($driveBlobId);
+        $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($rows, 'state'), 'FAILED with a reason, not a death');
+        $this->assertSame(DriveBlobDerivative::FAILURE_TOO_MANY_PIXELS, $rows['PREVIEW']['failureReasonCode']);
+        $this->assertStringContainsString('15000 x 12000 pixels', (string)$rows['PREVIEW']['failureDetail']);
+    }
+
+    public function testALargeJpegIsDecodedShrunkOnLoadAndGetsItsPreviews(): void
+    {
+        $space = $this->createSpace('large-jpeg', ['large-jpeg']);
+        $claims = static::writerClaims('account:3', ['large-jpeg']);
+        $node = $this->uploadFile((int)$space['id'], 'large.jpg', DrivePictureFixtures::buildJpeg(5000, 3750), $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+        $this->deriveBlob($driveBlobId);
+        $rows = $this->findDerivativeRows($driveBlobId);
+        $this->assertSame(['READY', 'READY', 'READY'], array_column($rows, 'state'));
+        $this->assertGreaterThanOrEqual(1800, (int)$rows['PREVIEW']['width'], 'shrunk on load, still a preview of about its edge');
+        $this->assertLessThanOrEqual(2048, (int)$rows['PREVIEW']['width']);
+        $this->assertSame(320, (int)$rows['THUMBNAIL']['width']);
+    }
+
+    public function testARedeliveryAfterAConsumerDeathTakesOverTheRowsAndTheSecondDeathEndsThemFailed(): void
+    {
+        $space = $this->createSpace('deaths', ['deaths']);
+        $claims = static::writerClaims('account:3', ['deaths']);
+        $driveQueueConsumerService = $this->getDriveQueueConsumerService();
+        $retriedBlobId = $this->findBlobIdOfVersion((int)$this->uploadFile((int)$space['id'], 'retried.png', DrivePictureFixtures::buildPng(400, 300), $claims)['driveNode']['currentVersionId']);
+        $poisonBlobId = $this->findBlobIdOfVersion((int)$this->uploadFile((int)$space['id'], 'poison.png', DrivePictureFixtures::buildPng(401, 300), $claims)['driveNode']['currentVersionId']);
+        try {
+            // the job's first delivery claimed the rows and its consumer died (the rows stay RUNNING)
+            $this->leaveRowsRunning($retriedBlobId, 1);
+            $driveQueueConsumerService->setCurrentLeaseId('00000000-0000-4000-8000-00000000d001');
+            $driveQueueConsumerService->setCurrentJobDeathCount(1);
+            $this->deriveBlob($retriedBlobId);
+            $rows = $this->findDerivativeRows($retriedBlobId);
+            $this->assertSame(['READY', 'READY', 'READY'], array_column($rows, 'state'), 'one death: the redelivery takes the rows over and makes them');
+            $this->assertSame(2, (int)$rows['THUMBNAIL']['attempts']);
+
+            // the job took its consumer down twice (derivatives.maxProcessDeaths 2): FAILED, the rows released, no third try
+            $this->leaveRowsRunning($poisonBlobId, 2);
+            $driveQueueConsumerService->setCurrentLeaseId('00000000-0000-4000-8000-00000000d002');
+            $driveQueueConsumerService->setCurrentJobDeathCount(2);
+            $this->deriveBlob($poisonBlobId);
+        } finally {
+            $driveQueueConsumerService->setCurrentLeaseId(null);
+        }
+        $rows = $this->findDerivativeRows($poisonBlobId);
+        $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($rows, 'state'));
+        $this->assertSame(DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED, $rows['PREVIEW']['failureReasonCode']);
+        $this->assertSame(2, (int)$rows['PREVIEW']['attempts'], 'not tried again');
+        $this->runDerivativesMaintenance();
+        $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($this->findDerivativeRows($poisonBlobId), 'state'), 'the maintenance never sends it again');
+        $this->assertSame('FAILED', $this->findListItem((int)$space['id'], 'poison.png', $claims)['previewState'] ?? null);
+    }
+
+    public function testTheMaintenanceReleasesStaleRunningRowsOrFailsThemAfterTheirDeaths(): void
+    {
+        $space = $this->createSpace('stale', ['stale']);
+        $claims = static::writerClaims('account:3', ['stale']);
+        $onceBlobId = $this->findBlobIdOfVersion((int)$this->uploadFile((int)$space['id'], 'once.png', DrivePictureFixtures::buildPng(40, 30), $claims)['driveNode']['currentVersionId']);
+        $twiceBlobId = $this->findBlobIdOfVersion((int)$this->uploadFile((int)$space['id'], 'twice.png', DrivePictureFixtures::buildPng(41, 30), $claims)['driveNode']['currentVersionId']);
+        $this->leaveRowsRunning($onceBlobId, 1, DriveBlobDerivativesService::RUNNING_STALE_SECONDS + 60);
+        $this->leaveRowsRunning($twiceBlobId, 2, DriveBlobDerivativesService::RUNNING_STALE_SECONDS + 60);
+        $this->runDerivativesMaintenance();
+        $this->assertSame(['PREVIEW' => 'PENDING', 'THUMBNAIL' => 'PENDING', 'TILE' => 'PENDING'], $this->findDerivativeStates($onceBlobId), 'one attempt: tried again');
+        $twiceRows = $this->findDerivativeRows($twiceBlobId);
+        $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($twiceRows, 'state'), 'its last attempt died too: FAILED');
+        $this->assertSame(DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED, $twiceRows['TILE']['failureReasonCode']);
     }
 
     public function testTheMaintenanceBackfillsOlderPicturesAndSweepsUnreleasedBlobs(): void
@@ -291,6 +369,22 @@ class BlobDerivativesTest extends ServerApiTestCase
         /** @var \DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService $driveMaintenanceService */
         $driveMaintenanceService = DDDService::instance()->getService(\DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService::class);
         return DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('maintain'), $driveMaintenanceService->maintainBlobDerivatives(...), false);
+    }
+
+    /** The rows of a blob as a dead process leaves them: RUNNING with its attempts, claimed `$secondsAgo` */
+    protected function leaveRowsRunning(int $driveBlobId, int $attempts, int $secondsAgo = 0): void
+    {
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "attempts" = ?, "updated" = NOW() - make_interval(secs => ?) WHERE "driveBlobId" = ?',
+            [DriveBlobDerivative::STATE_RUNNING, $attempts, $secondsAgo, $driveBlobId]
+        );
+    }
+
+    protected function getDriveQueueConsumerService(): DriveQueueConsumerService
+    {
+        /** @var DriveQueueConsumerService $driveQueueConsumerService */
+        $driveQueueConsumerService = DDDService::instance()->getService(DriveQueueConsumerService::class);
+        return $driveQueueConsumerService;
     }
 
     protected function findBlobIdOfVersion(int $driveFileVersionId): int

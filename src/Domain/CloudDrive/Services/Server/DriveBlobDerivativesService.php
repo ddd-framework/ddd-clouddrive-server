@@ -13,6 +13,7 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivatives;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivativesMaintenance;
+use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
@@ -112,6 +113,15 @@ class DriveBlobDerivativesService extends EntitiesService
     public const int DEFAULT_PENDING_RESEND_SECONDS = 900;
 
     public const int DEFAULT_MAX_ATTEMPTS = 5;
+
+    /**
+     * @var int Default of `derivatives.maxProcessDeaths`: a derivative whose job took its consumer down this often is
+     * FAILED `RENDER_PROCESS_DIED` (never more than `queue.maxDeathsPerJob` − 1: the job must reach its handler once more)
+     */
+    public const int DEFAULT_MAX_PROCESS_DEATHS = 2;
+
+    /** @var int ImageMagick threads of a picture's decode and scaling (a CPU-starved pod gains nothing from more) */
+    public const int RENDER_THREAD_LIMIT = 1;
 
     /** @var int The minutes between two maintenance runs (the loop's 900 s): the backfill sends ratePerMinute times this */
     public const int MAINTENANCE_INTERVAL_MINUTES = 15;
@@ -251,6 +261,26 @@ class DriveBlobDerivativesService extends EntitiesService
         return max(1, (int)(DriveServerSettings::get('settings.derivatives.pdfRenderTimeoutSeconds') ?? self::DEFAULT_PDF_RENDER_TIMEOUT_SECONDS));
     }
 
+    /**
+     * `derivatives.maxProcessDeaths` (2): how often the job of a picture may take its consumer down before the picture's
+     * derivatives are FAILED `RENDER_PROCESS_DIED`; at least 1, at most `queue.maxDeathsPerJob` − 1
+     */
+    public function getMaxProcessDeaths(): int
+    {
+        $maxProcessDeaths = (int)(DriveServerSettings::get('settings.derivatives.maxProcessDeaths') ?? self::DEFAULT_MAX_PROCESS_DEATHS);
+        return max(1, min($maxProcessDeaths, DriveQueueSettings::fromConfig()->maxDeathsPerJob - 1));
+    }
+
+    /** The long edge of the largest picture kind (PREVIEW): a picture is decoded and scaled once to it */
+    public function getLargestKindLongEdge(): int
+    {
+        $largestLongEdge = 16;
+        foreach (DriveBlobDerivative::PICTURE_KINDS as $kind) {
+            $largestLongEdge = max($largestLongEdge, $this->getLongEdgeOfKind($kind));
+        }
+        return $largestLongEdge;
+    }
+
     public function getMaxSourcePixels(): int
     {
         return (int)(DriveServerSettings::get('settings.derivatives.maxSourcePixels') ?? self::DEFAULT_MAX_SOURCE_PIXELS);
@@ -330,7 +360,20 @@ class DriveBlobDerivativesService extends EntitiesService
             $this->deleteDerivativesOfBlob($driveBlobId, $driveBlob instanceof DriveBlob ? (string)$driveBlob->storageKey : null);
             return;
         }
-        $claimedKinds = $this->claimPendingKindsOfBlob($driveBlobId);
+        // a redelivery after its consumer died: the rows the dead process claimed are taken over, or FAILED once the
+        // job died derivatives.maxProcessDeaths times (a poison picture ends here, never in another death)
+        $jobDeathCount = $this->getDriveQueueConsumerService()->getCurrentJobDeathCount();
+        $takenOverKinds = [];
+        if ($jobDeathCount > 0) {
+            if ($jobDeathCount >= $this->getMaxProcessDeaths()) {
+                if ($this->failKindsLeftByDeadProcess($driveBlobId, $jobDeathCount) !== []) {
+                    return;
+                }
+            } else {
+                $takenOverKinds = $this->takeOverKindsLeftByDeadProcess($driveBlobId);
+            }
+        }
+        $claimedKinds = array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, [...$takenOverKinds, ...$this->claimPendingKindsOfBlob($driveBlobId)]));
         if ($claimedKinds === []) {
             return;
         }
@@ -356,6 +399,51 @@ class DriveBlobDerivativesService extends EntitiesService
             [DriveBlobDerivative::STATE_RUNNING, $driveBlobId, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_PENDING]
         );
         return array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, array_map('strval', $claimedRows)));
+    }
+
+    /**
+     * The RUNNING rows of a blob that the dead predecessor of the job in hand claimed, claimed again (one attempt more)
+     *
+     * @return string[] the kinds taken over
+     */
+    protected function takeOverKindsLeftByDeadProcess(int $driveBlobId): array
+    {
+        $takenOverRows = EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
+            'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "attempts" = "attempts" + 1, "updated" = NOW()
+             WHERE "driveBlobId" = ? AND "variant" = ? AND "state" = ? RETURNING "kind"',
+            [$driveBlobId, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_RUNNING]
+        );
+        return array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, array_map('strval', $takenOverRows)));
+    }
+
+    /**
+     * The RUNNING rows of a blob whose job took its consumer down `$jobDeathCount` times: FAILED `RENDER_PROCESS_DIED`
+     * (released, never tried again) and a warning logged
+     *
+     * @return string[] the kinds FAILED
+     */
+    protected function failKindsLeftByDeadProcess(int $driveBlobId, int $jobDeathCount): array
+    {
+        $failedRows = EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
+            'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(),
+                    "generatorVersion" = ?, "updated" = NOW()
+             WHERE "driveBlobId" = ? AND "variant" = ? AND "state" = ? RETURNING "kind"',
+            [
+                DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
+                sprintf('the render process died %d times on this file (see the supervisor\'s death log line)', $jobDeathCount),
+                self::GENERATOR_VERSION, $driveBlobId, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_RUNNING,
+            ]
+        );
+        $failedKinds = array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, array_map('strval', $failedRows)));
+        if ($failedKinds !== []) {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] previews of a blob FAILED: its render process died repeatedly', [
+                'driveBlobId' => $driveBlobId,
+                'deaths' => $jobDeathCount,
+                'failureReasonCode' => DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
+                'kinds' => implode(',', $failedKinds),
+            ]);
+        }
+        return $failedKinds;
     }
 
     /**
@@ -571,8 +659,12 @@ class DriveBlobDerivativesService extends EntitiesService
     }
 
     /**
-     * The first frame of a raster picture, upright, without metadata (the colour profile stays): pixels checked from
-     * the header first; a JPEG is decoded at a reduced size when it is far larger than the largest kind.
+     * The first frame of a raster picture, upright, without metadata (the colour profile stays), at most the largest
+     * kind's long edge: its size probed from the header first ({@see RasterImageDecoder::probe()}, nothing decoded) and
+     * refused above `derivatives.maxSourcePixels` (FAILED `TOO_MANY_PIXELS`); a JPEG at least twice the largest kind is
+     * decoded shrunk on load ({@see buildJpegDecodeSizeHint()}); the decoded picture is scaled once to the largest kind,
+     * so every kind is cut from a small picture. ImageMagick's clock (its `time` limit ends the whole process, not the
+     * call) starts again before the decode and after it, and runs with {@see RENDER_THREAD_LIMIT} thread.
      *
      * @throws DriveDerivativeSourceException
      */
@@ -580,24 +672,29 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $imagick = null;
         try {
-            $pingedImagick = RasterImageDecoder::readFirstFrameOfFile($filePath, null, true);
-            $width = (int)$pingedImagick->getImageWidth();
-            $height = (int)$pingedImagick->getImageHeight();
-            $pingedImagick->clear();
+            $rasterImageInfo = RasterImageDecoder::probe((string)file_get_contents($filePath));
+            $width = (int)$rasterImageInfo->width;
+            $height = (int)$rasterImageInfo->height;
             if ($width < 1 || $height < 1) {
                 throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_UNDECODABLE, 'the picture has no size');
             }
             if ($width * $height > $this->getMaxSourcePixels()) {
                 throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_TOO_MANY_PIXELS, sprintf('%d x %d pixels, at most %d', $width, $height, $this->getMaxSourcePixels()));
             }
+            $largestLongEdge = $this->getLargestKindLongEdge();
             $imagick = new Imagick();
-            if (RasterImageDecoder::detectFormatOfFile($filePath) === RasterImageDecoder::FORMAT_JPEG) {
-                // libjpeg decodes at 1/2, 1/4 or 1/8 while the result stays at least this large
-                $decodeEdgePixels = 2 * $this->getLongEdgeOfKind(DriveBlobDerivative::KIND_PREVIEW);
-                $imagick->setOption('jpeg:size', $decodeEdgePixels . 'x' . $decodeEdgePixels);
+            if ($rasterImageInfo->format === RasterImageDecoder::FORMAT_JPEG) {
+                $jpegDecodeSizeHint = static::buildJpegDecodeSizeHint($width, $height, $largestLongEdge);
+                if ($jpegDecodeSizeHint !== null) {
+                    $imagick->setOption('jpeg:size', $jpegDecodeSizeHint);
+                }
             }
+            $this->applyRenderResourceLimits();
             RasterImageDecoder::readFirstFrameOfFile($filePath, $imagick);
-            return $this->prepareDecodedPicture($imagick);
+            $this->applyRenderResourceLimits();
+            $imagick = $this->prepareDecodedPicture($imagick);
+            $this->scaleToLongEdge($imagick, $largestLongEdge);
+            return $imagick;
         } catch (DriveDerivativeSourceException $driveDerivativeSourceException) {
             $imagick?->clear();
             throw $driveDerivativeSourceException;
@@ -606,6 +703,32 @@ class DriveBlobDerivativesService extends EntitiesService
             $imagick?->clear();
             throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_UNDECODABLE, $throwable->getMessage());
         }
+    }
+
+    /**
+     * The `jpeg:size` hint that lets libjpeg decode a JPEG shrunk on load (1/2, 1/4, 1/8) while its long edge stays at
+     * least `$targetLongEdge`: the picture's own aspect scaled to that edge, rounded down, so both ratios ImageMagick
+     * compares are at least 2. Null below twice the target (no shrink possible): ImageMagick 6 turns a hint larger than
+     * the picture into a scale of 0, which libjpeg answers with an UPSCALE (a 12-megapixel photo decoded as 48).
+     */
+    public static function buildJpegDecodeSizeHint(int $width, int $height, int $targetLongEdge): ?string
+    {
+        $longEdge = max($width, $height);
+        if ($targetLongEdge < 1 || $width < 1 || $height < 1 || $longEdge < 2 * $targetLongEdge) {
+            return null;
+        }
+        $scale = $targetLongEdge / $longEdge;
+        return max(1, (int)floor($width * $scale)) . 'x' . max(1, (int)floor($height * $scale));
+    }
+
+    /**
+     * Starts ImageMagick's clock again (the decoder's resource limits; its `time` limit counts from here and, once
+     * passed, ends the process at the next pixel access) and caps its threads at {@see RENDER_THREAD_LIMIT}
+     */
+    protected function applyRenderResourceLimits(): void
+    {
+        RasterImageDecoder::applyResourceLimits();
+        Imagick::setResourceLimit(Imagick::RESOURCETYPE_THREAD, self::RENDER_THREAD_LIMIT);
     }
 
     /**
@@ -662,6 +785,8 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
         foreach ($claimedKinds as $kind) {
+            // each kind gets ImageMagick's whole time limit: the uploads between them never use up the next one's
+            $this->applyRenderResourceLimits();
             $kindImagick = clone $imagick;
             try {
                 $this->scaleToLongEdge($kindImagick, $this->getLongEdgeOfKind($kind));
@@ -965,6 +1090,16 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $tableName = DBDriveBlobDerivativeModel::getTableName();
+        // a stale RUNNING row's last attempt died with its process: FAILED once it had maxProcessDeaths attempts
+        $processDiedRows = (int)$connection->executeStatement(
+            'UPDATE "' . $tableName . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(), "updated" = NOW()
+             WHERE "state" = ? AND "updated" < NOW() - make_interval(secs => ?) AND "attempts" >= ?',
+            [
+                DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
+                sprintf('%d attempts ended without a result, the last with its render process gone', $this->getMaxProcessDeaths()),
+                DriveBlobDerivative::STATE_RUNNING, self::RUNNING_STALE_SECONDS, $this->getMaxProcessDeaths(),
+            ]
+        );
         $connection->executeStatement(
             'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = NOW() WHERE "state" = ? AND "updated" < NOW() - make_interval(secs => ?)',
             [DriveBlobDerivative::STATE_PENDING, DriveBlobDerivative::STATE_RUNNING, self::RUNNING_STALE_SECONDS]
@@ -974,11 +1109,11 @@ class DriveBlobDerivativesService extends EntitiesService
             'UPDATE "' . $tableName . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(), "updated" = NOW()
              WHERE "state" = ? AND "attempts" >= ?',
             [DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_ATTEMPTS_EXHAUSTED, sprintf('%d jobs ended without a result', $maxAttempts), DriveBlobDerivative::STATE_PENDING, $maxAttempts]
-        );
+        ) + $processDiedRows;
         $resendSeconds = max(60, (int)(DriveServerSettings::get('settings.derivatives.pendingResendSeconds') ?? self::DEFAULT_PENDING_RESEND_SECONDS));
         $driveBlobIds = $connection->fetchFirstColumn(
             'SELECT "driveBlobId" FROM "' . $tableName . '" WHERE "state" = ? AND "updated" < NOW() - make_interval(secs => ?)
-             GROUP BY "driveBlobId" ORDER BY MAX("priority") DESC, MIN("updated") LIMIT ' . self::MAINTENANCE_BATCH_ROWS,
+             GROUP BY "driveBlobId" ORDER BY MAX("priority") DESC, MAX("attempts") ASC, MIN("updated") LIMIT ' . self::MAINTENANCE_BATCH_ROWS,
             [DriveBlobDerivative::STATE_PENDING, $resendSeconds]
         );
         foreach ($driveBlobIds as $driveBlobId) {
@@ -1027,6 +1162,13 @@ class DriveBlobDerivativesService extends EntitiesService
         /** @var DriveBlobsService $driveBlobsService */
         $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
         return $driveBlobsService;
+    }
+
+    public function getDriveQueueConsumerService(): DriveQueueConsumerService
+    {
+        /** @var DriveQueueConsumerService $driveQueueConsumerService */
+        $driveQueueConsumerService = DDDService::instance()->getService(DriveQueueConsumerService::class);
+        return $driveQueueConsumerService;
     }
 
     public function getDriveContentGrantsService(): DriveContentGrantsService

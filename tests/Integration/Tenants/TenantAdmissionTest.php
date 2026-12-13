@@ -100,6 +100,25 @@ class TenantAdmissionTest extends MultiTenantApiTestCase
         $this->assertSame(0, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_pauses WHERE tenant_id = ?', ['tenant-b']), 'only the tenant whose jobs died');
     }
 
+    public function testRepeatedDeathsOfOneJobAreOnePoisonItemAndNeverPauseTheTenant(): void
+    {
+        $originUuid = '00000000-0000-4000-8000-00000000a001';
+        foreach ([1, 2, 3] as $expectedDeathCount) {
+            $leaseId = sprintf('00000000-0000-4000-a000-%012d', random_int(1, 999999999));
+            $this->controlConnection->executeStatement(
+                'INSERT INTO ' . static::$controlSchemaName . '.leases (lease_id, consumer_id, tenant_id, queue, message_id, message_uuid, origin_uuid, admitted_at, deadline)
+                 VALUES (CAST(? AS uuid), ?, ?, ?, ?, gen_random_uuid(), CAST(? AS uuid), pg_catalog.now(), pg_catalog.now() + interval \'1 hour\')',
+                [$leaseId, 'consumer-poison', 'tenant-a', 'drive_ingest', 'job-poison', $originUuid]
+            );
+            $this->assertSame($expectedDeathCount, $this->getTenantControlStoreService()->recordDeathOfLease($leaseId), 'the job\'s own count goes on (queue.maxDeathsPerJob)');
+        }
+        $this->assertSame(1, (int)$this->controlConnection->fetchOne('SELECT pg_catalog.count(*) FROM ' . static::$controlSchemaName . '.tenant_queue_deaths WHERE tenant_id = ?', ['tenant-a']), 'only its first death is the tenant\'s');
+        $this->assertSame('tenant-a', $this->admitAndRelease('consumer-1'), 'one poison job never pauses the lane');
+        $this->recordDeath('tenant-a', 'other-1');
+        $this->recordDeath('tenant-a', 'other-2');
+        $this->assertNull($this->admit('consumer-1'), 'three different jobs dying still pause it');
+    }
+
     public function testAQuarantineIsLoggedAndExported(): void
     {
         $recordingDriveControlStoreService = new class () extends DriveControlStoreService {
