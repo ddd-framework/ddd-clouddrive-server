@@ -35,6 +35,17 @@
 Host notes: after deploying, per tenant `app:drive:index:text-backfill --reason=EXTRACTION_FAILED --dryRun`, then
 without `--dryRun`. A screen may show "newest first" when an answer carries `orderedBy` `MODIFIED` (client 2.13.1).
 
+### Web gateway
+
+- **fix: one tenant's page of preview tiles is no longer refused.** The preview lane's share of one tenant was 75 % of
+  the lane's slots or the pool's children, whichever was fewer (18 of 24): a page of 40 thumbnails drew 14 × 429
+  `slots`, although reads beyond the 24 children only wait a moment in the pool's queue. It is now 75 % of the lane's
+  slots (48 of the shipped 64; `DriveAdmissionSlotFile::isAdmissibleCall()`, docs/operations.md › Web gateway ›
+  Preview lane).
+- **feat: the access log names the refusal.** The `drive` `log_format` of the shipped `docker/nginx.conf` ends in
+  `refusal=$sent_http_x_drive_refusal`: `slots` (no free slot) or `rate` (the request budget) on a 429, `-` otherwise.
+  Host / operator: an nginx configuration of your own adds the same field to tell the two apart.
+
 ## 3.13.0 (2026-12-13)
 
 ### Field retest of 3.12.0

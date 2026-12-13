@@ -1582,7 +1582,12 @@ parameter `DRIVE_SLOT_LANE preview`; the entrypoint writes it as the main one) a
 `preview` (127.0.0.1:9003, `pm = ondemand`, 24 children, `memory_limit` 256M, `request_terminate_timeout` 60 s). A slot
 of this lane is a read admitted, not a child: reads beyond the 24 children wait a moment in the pool's queue (a GET
 has no body to hold). The lane has no call class reserves and takes none of the main lane's slots; one tenant holds at
-most 75 % of it, counted of its slots or the pool's children, whichever is fewer (`DriveAdmissionSlotFile::PREVIEW_LANE_TENANT_SHARE_PERCENT`, 18 of the shipped 24); the credential, the delivery token and
+most 75 % of its slots (`DriveAdmissionSlotFile::PREVIEW_LANE_TENANT_SHARE_PERCENT`, 48 of the shipped 64). Up to
+3.13.0 the share was counted of the slots or the pool's children, whichever was fewer (18 of 24): a single tenant's
+page of 40 tiles then drew 14 × 429 `slots`, although reads beyond the 24 children only wait a moment in the pool's
+queue; the slots, not the children, are the bound of the lane, so the share is counted of them and the other tenants
+keep a quarter (16). The access log of the shipped nginx names each refusal (`refusal=slots` or `refusal=rate` on a
+429, `refusal=-` otherwise; `X-Drive-Refusal`). The credential, the delivery token and
 the tenant are checked as on every route, and the read counts against the tenant's preview budget
 (`previewRequestsPerMinute`, Tenants › Limits; up to 3.6.0 the interactive `requestsPerMinute`). Without the
 header (an older client) a delivery read is interactive on the main slots, as before; `preview` on any other path is
