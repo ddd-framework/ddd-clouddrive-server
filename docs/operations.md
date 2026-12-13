@@ -1949,7 +1949,11 @@ file's number. When heartbeats stop, burst work stops before reserved work.
 
 A tenant's breaker opens after 3 failures of its own database or store within 60 s (calls, stalled or killed
 fetches, killed acks). An open breaker answers that tenant's requests 503 `TENANT_UNAVAILABLE` (with
-`Retry-After`), skips its commands (`--all-tenants` exits 75 for it) and its jobs. The state lives in the control
+`Retry-After`), skips its commands (`--all-tenants` exits 75 for it: `tenant <id> skipped: its breaker is open`) and
+its jobs. A breaker that only reads as open because the control store cannot be read is named as such (`tenant <id>
+skipped: the control store could not be read for its breaker (<error class>: <message>)`, the message without hosts,
+addresses, quoted values or credentials; `DriveTenantBreakerService::describeReadFailure()`): look at the control
+store's connection, not at the tenant. The state lives in the control
 store; a pod trusts the state it read for 5 s. While the store cannot be read, a pod serves on the last state it read
 for at most `tenants.breakerStaleServingSeconds` (300 s) after reading it, so a short control-store outage does not
 take every tenant down; after that, or when it never read one, every breaker reads as open (fail closed). Consumers
@@ -2322,6 +2326,8 @@ vectors are owed).
 | `qualityCut.meaningMinScore` / `meaningRelativeMargin` | 0.32 / 0.05 | a meaning-only hit needs this similarity and at most this much below the search's best meaning similarity |
 | `qualityCut.minWordCoverage` / `maxWordCoverageGap` | 0.5 / 0.25 | a hit holding some of the query's content words needs this share and at most this much below the best share |
 | `qualityCut.meaningUncertainMinSpread` / `meaningUncertainBestScoreFloor` | 0.1 / 0 (3.10.0) | a search with only meaning hits keeps them above the cut only when the best stands this share above the fifth best meaning candidate and reaches the floor; else all go below the cut and the answer says `isMeaningUncertain` (`docs/api.md` 4.16.1); 0 = that check off; raise the floor for your embedder, above `meaningMinScore` |
+| `qualityCut.meaningBesideWordsMinShare` | 0.9 (3.11.0) | beside a file found by its words (name, text, caption, translation, description) a `MEANING` hit stays above the cut only with this share of the best similarity of those files; when none of them has a similarity, only when the meaning hits stand apart (`meaningUncertainMinSpread`); 0 = off |
+| `qualityCut.translationsBesideNameHits` / `translatedOnlyMaxHitsAboveCut` | false / 10 (3.11.0) | translation hits (`TRANSLATED_WORDS`, terms matched as whole words, a term of several words needs all of them) go below the cut beside a file found by its name (`EXACT_NAME`, `NAME_PREFIX`; true keeps them); without a name or all-words hit at most this many stay above it, the best first (0 = no cap) |
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
 | `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
 | `maxExtractedTextBytes`, `maxExtractedPages` | 16 MB, 1000 | a PDF's text is read from `pdftotext` up to these (the process is stopped at the byte cap, its error output discarded); the text read so far is kept |

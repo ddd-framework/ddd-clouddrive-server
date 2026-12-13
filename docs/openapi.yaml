@@ -591,7 +591,7 @@ paths:
       - name: translatedTerms
         in: query
         required: false
-        description: 'The host''s translations of the query (|-separated, at most 6 of 60 characters): rank class TRANSLATED_WORDS'
+        description: 'The host''s translations of the query (|-separated, at most 6 of 60 characters): rank class TRANSLATED_WORDS; whole words only, a term of several words finds only files holding all of them, a term equal to the query (case, spaces, hyphens aside) is dropped'
         schema:
           type: string
       - name: continuation
@@ -732,7 +732,7 @@ paths:
       - name: translatedTerms
         in: query
         required: false
-        description: 'The host''s translations of the query (|-separated, at most 6 of 60 characters): rank class TRANSLATED_WORDS'
+        description: 'The host''s translations of the query (|-separated, at most 6 of 60 characters): rank class TRANSLATED_WORDS; whole words only, a term of several words finds only files holding all of them, a term equal to the query (case, spaces, hyphens aside) is dropped'
         schema:
           type: string
       - name: continuation
@@ -7316,7 +7316,7 @@ components:
           description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES'
         isMeaningUncertain:
           type: boolean
-          description: 'Only meaning hits that do not stand apart from the noise: all lie below the cut (belowCutCount)'
+          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise: all lie below the cut (belowCutCount)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
@@ -7385,7 +7385,7 @@ components:
           description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES'
         isMeaningUncertain:
           type: boolean
-          description: 'Only meaning hits that do not stand apart from the noise: all lie below the cut (belowCutCount)'
+          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise: all lie below the cut (belowCutCount)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
