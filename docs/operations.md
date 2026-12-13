@@ -79,7 +79,7 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
-**Unreleased** (no schema change, `app:drive:schema:apply` is a no-op; an image step only; mgamadeus/ddd 4.7.0 is the
+**3.7.2** (no schema change, `app:drive:schema:apply` is a no-op; an image step only; mgamadeus/ddd 4.7.0 is the
 floor): the image no longer limits ImageMagick's time. Its `docker/imagemagick-policy.xml` drops the `time` resource
 (60 s), and Core's `RasterImageDecoder` no longer sets one (it lifts a finite one before every read). On ImageMagick 6
 (the image's) an exceeded time limit does not throw: it ends the whole PHP process, and its clock is process-wide, so a
@@ -743,7 +743,10 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   `RasterImageDecoder` set 30 s (the job restarted that clock before each step) and the image's policy 60 s; from
   mgamadeus/ddd 4.7.0 the decoder sets none and lifts a finite one (`MAGICK_TIME_LIMIT`, another library), and the
   image's policy carries no `time` resource. A picture's time is bounded by the queue supervisor's HANDLE deadline
-  (Job queue). Still request at least **500m** for `drive_render` (Resources): a CPU-starved consumer (a 20m request
+  (`queue.handleDeadlineSeconds` `drive_render` 300 s on the wall clock: the child is killed, its rows count one
+  process death, › Poison pictures; Job queue) and, for CPU, by the job's PHP time limit (`DriveDeriveBlobHandler`:
+  `set_time_limit(180)`; on Linux PHP counts the process's CPU time, ImageMagick's included, and ends a call that does
+  not return with exit code 124, cause `PHP_FATAL`). Still request at least **500m** for `drive_render` (Resources): a CPU-starved consumer (a 20m request
   on a busy node) is slow on every picture. A death with the cause `DECODER_TIME_LIMIT` (Job queue › Death log) means
   an older image or a policy of your own with a `time` resource.
 - **Poison pictures:** each death of a render process is counted on the picture's rows (`failureDetail`

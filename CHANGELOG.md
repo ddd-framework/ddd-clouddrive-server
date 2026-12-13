@@ -10,7 +10,8 @@
   GetImagePixelCache`, exit code 1), and its clock is process-wide, so a long-running consumer could die on a small
   picture. The policy drops its `time` line, and mgamadeus/ddd 4.7.0 (the new floor) sets no time limit and lifts a
   finite one before every read. The preview job keeps its one-thread cap and applies the decoder's limits as before;
-  its comments no longer speak of a clock. A picture's time is bounded by the queue supervisor's HANDLE deadline.
+  its comments no longer speak of a clock. A picture's time is bounded by the queue supervisor's HANDLE deadline
+  (300 s on the wall clock for `drive_render`) and, for CPU, by the job's PHP time limit (180 s).
   `ImageConfigTest::testImageMagickHasNoTimeLimit()` fails on a policy `time` line, a `MAGICK_TIME_LIMIT` setting and
   a `RESOURCETYPE_TIME` in the source. The death cause `DECODER_TIME_LIMIT` stays for older images and host policies.
 
@@ -20,7 +21,10 @@
   (`app:drive:schema:apply` is a no-op). A policy of your own mounted over `/etc/ImageMagick-6/policy.xml` must drop
   its `time` resource: from Core 4.7.0 `app:untrusted-input:check-runtime` reports `imagemagick-time-limit` UNSAFE
   (exit 1) on ImageMagick 6 while it is there. Set no `MAGICK_TIME_LIMIT` on any role. `docs/operations.md` › Rollout /
-  Upgrade › Unreleased and › Previews › CPU and ImageMagick's time.
+  Upgrade › 3.7.2 and › Previews › CPU and ImageMagick's time.
+- No public or protected signature changed since 3.7.1 (`src/` changes comments only); a host that extends
+  `DriveBlobDerivativesService` or `DriveQueueSupervise` changes nothing. The lock moves only mgamadeus/ddd (4.5.0 →
+  4.7.0).
 
 ## 3.7.1
 
