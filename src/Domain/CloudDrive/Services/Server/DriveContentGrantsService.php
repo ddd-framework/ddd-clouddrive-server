@@ -22,6 +22,7 @@ use DDD\Infrastructure\Exceptions\ForbiddenException;
 use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Exceptions\NotFoundException;
 use DDD\Domain\CloudDrive\Entities\Server\Content\DriveRestoreGrant;
+use DDD\Domain\CloudDrive\Entities\Server\Content\DriveRestoreGrants;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveDeliveryToken;
 use DDD\Domain\CloudDrive\Entities\Server\Tokens\DriveWorkingCopyToken;
 use DDD\Infrastructure\Libs\Config;
@@ -393,16 +394,51 @@ class DriveContentGrantsService extends Service
     {
         $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveWorkingCopy->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
         $driveBlob = $this->getDriveBlobsService()->find($driveBlobId, false);
-        if (!$driveBlob instanceof DriveBlob || $driveBlob->driveSpaceId !== $driveWorkingCopy->driveSpaceId
-            || in_array($driveBlob->state, [DriveBlob::STATE_UPLOADING, DriveBlob::STATE_PURGING, DriveBlob::STATE_FAILED, DriveBlob::STATE_BLOCKED], true)
-        ) {
+        if (!$driveBlob instanceof DriveBlob || !$this->isBlobOfRestorableState($driveWorkingCopy, $driveBlob)) {
             throw new NotFoundException(sprintf('Blob %d is not restorable into this working copy.', $driveBlobId));
         }
-        /** @var DriveWorkingCopiesService $driveWorkingCopiesService */
-        $driveWorkingCopiesService = DDDService::instance()->getService(DriveWorkingCopiesService::class);
-        if (!$driveWorkingCopiesService->isBlobRestorableIntoWorkingCopy((int)$driveWorkingCopy->id, (int)$driveWorkingCopy->driveSpaceId, $driveBlobId)) {
+        if (!$this->getDriveWorkingCopiesService()->isBlobRestorableIntoWorkingCopy((int)$driveWorkingCopy->id, (int)$driveWorkingCopy->driveSpaceId, $driveBlobId)) {
             throw new NotFoundException(sprintf('Blob %d is neither staged in this working copy nor the blob of a version.', $driveBlobId));
         }
+        return $this->buildWorkspaceRestoreGrant($driveWorkingCopy, $driveBlob, $fileName);
+    }
+
+    /**
+     * I14B: the restore reads of several blobs in one call, by the rules of {@see createWorkspaceRestoreGrant()}: the
+     * right is checked once and the blobs are read in one query, so a sandbox claim of a drive with many files costs one
+     * call instead of two per file. A blob that is not restorable gets no grant (the caller lists it as refused); the
+     * file name of a grant is empty (the runner names the file by its path).
+     *
+     * @param int[] $driveBlobIds
+     * @throws ForbiddenException
+     * @throws InternalErrorException
+     */
+    public function createWorkspaceRestoreGrants(DriveWorkingCopy $driveWorkingCopy, array $driveBlobIds): DriveRestoreGrants
+    {
+        $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveWorkingCopy->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
+        $driveRestoreGrants = new DriveRestoreGrants();
+        $driveWorkingCopiesService = $this->getDriveWorkingCopiesService();
+        foreach ($this->getDriveBlobsService()->findBlobsByIds($driveBlobIds)->getElements() as $driveBlob) {
+            if (!$this->isBlobOfRestorableState($driveWorkingCopy, $driveBlob)
+                || !$driveWorkingCopiesService->isBlobRestorableIntoWorkingCopy((int)$driveWorkingCopy->id, (int)$driveWorkingCopy->driveSpaceId, (int)$driveBlob->id)
+            ) {
+                continue;
+            }
+            $driveRestoreGrants->add($this->buildWorkspaceRestoreGrant($driveWorkingCopy, $driveBlob, ''));
+        }
+        return $driveRestoreGrants;
+    }
+
+    /** Whether a blob of the working copy's space is in a state a restore read may serve (never BLOCKED, FAILED …) */
+    protected function isBlobOfRestorableState(DriveWorkingCopy $driveWorkingCopy, DriveBlob $driveBlob): bool
+    {
+        return $driveBlob->driveSpaceId === $driveWorkingCopy->driveSpaceId
+            && !in_array($driveBlob->state, [DriveBlob::STATE_UPLOADING, DriveBlob::STATE_PURGING, DriveBlob::STATE_FAILED, DriveBlob::STATE_BLOCKED], true);
+    }
+
+    /** The grant of a checked blob: the I19 path and a working-copy token (READ_RESTORE) bound to the blob */
+    protected function buildWorkspaceRestoreGrant(DriveWorkingCopy $driveWorkingCopy, DriveBlob $driveBlob, string $fileName): DriveRestoreGrant
+    {
         $driveWorkingCopyToken = new DriveWorkingCopyToken();
         $driveWorkingCopyToken->driveWorkingCopyId = (int)$driveWorkingCopy->id;
         $driveWorkingCopyToken->driveSpaceId = (int)$driveWorkingCopy->driveSpaceId;
@@ -421,6 +457,13 @@ class DriveContentGrantsService extends Service
         $driveRestoreGrant->workingCopyToken = $driveContentTokensService->createWorkingCopyToken($driveWorkingCopyToken);
         $driveRestoreGrant->expiresAt = DateTime::fromTimestamp($driveWorkingCopyToken->expiresAt);
         return $driveRestoreGrant;
+    }
+
+    protected function getDriveWorkingCopiesService(): DriveWorkingCopiesService
+    {
+        /** @var DriveWorkingCopiesService $driveWorkingCopiesService */
+        $driveWorkingCopiesService = DDDService::instance()->getService(DriveWorkingCopiesService::class);
+        return $driveWorkingCopiesService;
     }
 
     /**

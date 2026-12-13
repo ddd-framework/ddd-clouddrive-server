@@ -26,6 +26,13 @@ class DriveGatewayAdmission
     /** The value of `X-Drive-Refusal` nginx turns into 429 `TOO_MANY_REQUESTS` */
     public const string REFUSAL_NO_SLOT = '429';
 
+    /**
+     * … into 429 `REQUEST_RATE_EXCEEDED` with `X-Drive-Refusal: rate`: the tenant's `requestsPerMinute` of this pod is
+     * used up, a refusal for the rest of the minute (`Retry-After` = the seconds until the next minute), not a short
+     * wait for a slot (`X-Drive-Refusal: slots`)
+     */
+    public const string REFUSAL_REQUEST_RATE = 'rate';
+
     /** … into 503 `GATEWAY_UNAVAILABLE` (the slot file is unusable) */
     public const string REFUSAL_GATEWAY_UNAVAILABLE = '503';
 
@@ -60,7 +67,7 @@ class DriveGatewayAdmission
             $tenantId,
             $driveTenantRegistry->findServedTenant($tenantId)?->limits->requestsPerMinute
         )) {
-            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_NO_SLOT);
+            return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_REQUEST_RATE, DriveTenantRequestRate::findSecondsUntilNextMinute());
         }
         try {
             $driveAdmissionSlotFile = DriveAdmissionSlotFile::fromServerParameters($serverParameters);

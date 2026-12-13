@@ -3040,6 +3040,41 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
       security: *id001
+  /api/drive/workingCopies/{driveWorkingCopyId}/restoreGrants/batch:
+    post:
+      operationId: createDriveWorkspaceRestoreGrants
+      summary: I14B DriveWorkingCopy Restore Grants
+      tags:
+      - WorkingCopies
+      x-drive-mode: USER|SYSTEM
+      x-drive-operation-key: false
+      description: the grants of I14 for up to 1000 blobs in one call; a blob that is not restorable is listed in refusedDriveBlobIds
+      parameters:
+      - $ref: '#/components/parameters/driveWorkingCopyId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveRestoreGrantsRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveRestoreGrantsResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
   /api/drive/workingCopies/{driveWorkingCopyId}/pullRequest:
     post:
       operationId: markDrivePullRequest
@@ -6506,6 +6541,17 @@ components:
       required:
       - driveBlobId
       - fileName
+    DriveRestoreGrantsRequestDto:
+      type: object
+      description: The restore reads of several blobs of this working copy
+      properties:
+        driveBlobIds:
+          type: array
+          maxItems: 1000
+          items:
+            type: integer
+      required:
+      - driveBlobIds
     DriveRestoreGrant:
       type: object
       description: 'A restore read for the runner (I14 → I19): the path and the working-copy token it sends as X-Drive-Token'
@@ -7010,6 +7056,21 @@ components:
       properties:
         grant:
           $ref: '#/components/schemas/DriveRestoreGrant'
+    DriveRestoreGrantsResponseDto:
+      type: object
+      description: Restore reads of several blobs
+      properties:
+        grants:
+          type: object
+          properties:
+            elements:
+              type: array
+              items:
+                $ref: '#/components/schemas/DriveRestoreGrant'
+        refusedDriveBlobIds:
+          type: array
+          items:
+            type: integer
     DriveRenditionResponseDto:
       type: object
       description: A rendition state

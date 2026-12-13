@@ -9,8 +9,9 @@ declare(strict_types=1);
  * multi-tenant within the tenant's web share (reserved, burst; docs/operations.md › Tenants › Shares).
  *
  * The decision is {@see DriveGatewayAdmission::admitRequest()}: 200 + `X-Drive-Admission: <id>` admitted; 401 credential
- * missing or unknown; 403 + `X-Drive-Refusal: 429` (no free slot), `503` (slot file unusable) or `tenant` (the tenant
- * waits for its secrets), which nginx turns into 429, 503 and 503 `TENANT_UNAVAILABLE` (only 2xx, 401 and 403 pass
+ * missing or unknown; 403 + `X-Drive-Refusal: 429` (no free slot), `rate` (the tenant's requests of this minute are
+ * used up, with `X-Drive-Retry-After`), `503` (slot file unusable) or `tenant` (the tenant waits for its secrets), which
+ * nginx turns into 429 `TOO_MANY_REQUESTS`, 429 `REQUEST_RATE_EXCEEDED`, 503 and 503 `TENANT_UNAVAILABLE` (only 2xx, 401 and 403 pass
  * `auth_request`). Multi-tenant: a platform credential is admitted for `/metrics` only. CLI: `php app/gateway/admit.php --init [<path> <slot count> <spool directory>]` empties the spool and writes a fresh
  * slot file (entrypoint; exit 1 when either fails: the container does not start).
  */
@@ -54,6 +55,9 @@ $driveGatewayAdmissionResult = DriveGatewayAdmission::admitRequest($_SERVER);
 http_response_code($driveGatewayAdmissionResult->statusCode);
 if ($driveGatewayAdmissionResult->refusal !== null) {
     header('X-Drive-Refusal: ' . $driveGatewayAdmissionResult->refusal);
+}
+if ($driveGatewayAdmissionResult->retryAfterSeconds !== null) {
+    header('X-Drive-Retry-After: ' . $driveGatewayAdmissionResult->retryAfterSeconds);
 }
 if ($driveGatewayAdmissionResult->admissionId !== null) {
     header('X-Drive-Admission: ' . $driveGatewayAdmissionResult->admissionId);

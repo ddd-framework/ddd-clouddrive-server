@@ -30,6 +30,8 @@ use DDD\Presentation\Api\Server\CloudDrive\Dtos\DrivePullRequestRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DrivePullRequestResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveRestoreGrantRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveRestoreGrantResponseDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveRestoreGrantsRequestDto;
+use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveRestoreGrantsResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveStagedUploadsResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveStageRequestDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveWorkingCopyChangesRequestDto;
@@ -55,6 +57,9 @@ use DDD\Presentation\Base\Router\Routes\Route;
 class DriveWorkingCopiesController extends DriveServiceController
 {
     public const int MAX_STAGED_CHANGES = 1000;
+
+    /** I14B: the most blobs one call grants */
+    public const int MAX_RESTORE_GRANTS = 1000;
 
     /** I1: finds or creates the working copy of a key */
     #[Put('/spaces/{driveSpaceId}/workingCopies/{workingCopyKey}')]
@@ -264,6 +269,30 @@ class DriveWorkingCopiesController extends DriveServiceController
         $driveWorkingCopy = static::requireWorkingCopy($requestDto->driveWorkingCopyId, $driveSpacesService, $driveWorkingCopiesService);
         $responseDto = new DriveRestoreGrantResponseDto();
         $responseDto->grant = $driveContentGrantsService->createWorkspaceRestoreGrant($driveWorkingCopy, $requestDto->driveBlobId, $requestDto->fileName);
+        return $responseDto;
+    }
+
+    /**
+     * I14B: the restore reads of several blobs in one call (a sandbox claim or pull of many files): one grant per
+     * restorable blob, the others listed in `refusedDriveBlobIds` (the rules of I14). At most {@see MAX_RESTORE_GRANTS}.
+     */
+    #[Post('/workingCopies/{driveWorkingCopyId}/restoreGrants/batch')]
+    #[Summary('DriveWorkingCopy Restore Grants')]
+    #[DriveRoute]
+    public function createDriveRestoreGrants(DriveRestoreGrantsRequestDto $requestDto, DriveSpacesService $driveSpacesService, DriveWorkingCopiesService $driveWorkingCopiesService, DriveContentGrantsService $driveContentGrantsService): DriveRestoreGrantsResponseDto
+    {
+        $driveBlobIds = array_values(array_unique(array_filter(array_map('intval', $requestDto->driveBlobIds), static fn(int $driveBlobId): bool => $driveBlobId > 0)));
+        if (count($driveBlobIds) > static::MAX_RESTORE_GRANTS) {
+            throw new BadRequestException(sprintf('At most %d blobs are granted per call.', static::MAX_RESTORE_GRANTS));
+        }
+        $driveWorkingCopy = static::requireWorkingCopy($requestDto->driveWorkingCopyId, $driveSpacesService, $driveWorkingCopiesService);
+        $responseDto = new DriveRestoreGrantsResponseDto();
+        $responseDto->grants = $driveContentGrantsService->createWorkspaceRestoreGrants($driveWorkingCopy, $driveBlobIds);
+        foreach ($driveBlobIds as $driveBlobId) {
+            if ($responseDto->grants->findByDriveBlobId($driveBlobId) === null) {
+                $responseDto->refusedDriveBlobIds[] = $driveBlobId;
+            }
+        }
         return $responseDto;
     }
 

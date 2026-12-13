@@ -17,6 +17,7 @@ class DriveGatewayAdmissionResult
         public readonly int $statusCode,
         public readonly ?string $admissionId = null,
         public readonly ?string $refusal = null,
+        public readonly ?int $retryAfterSeconds = null,
     ) {
     }
 
@@ -30,8 +31,9 @@ class DriveGatewayAdmissionResult
         return new static(401);
     }
 
-    public static function createRefused(string $refusal): static
+    /** `$retryAfterSeconds` goes to nginx as `X-Drive-Retry-After` (the refusal's `Retry-After`) */
+    public static function createRefused(string $refusal, ?int $retryAfterSeconds = null): static
     {
-        return new static(403, null, $refusal);
+        return new static(403, null, $refusal, $retryAfterSeconds);
     }
 }

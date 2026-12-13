@@ -101,6 +101,7 @@ class DriveGatewaySubscriber implements EventSubscriberInterface
         if (!$isBound) {
             $refusalResponse = static::buildRefusalResponse(Response::HTTP_TOO_MANY_REQUESTS, self::REASON_ADMISSION_REFUSED, 'The service has no free slot for this call; retry later.');
             $refusalResponse->headers->set('Retry-After', (string)self::NO_SLOT_RETRY_AFTER_SECONDS);
+            $refusalResponse->headers->set('X-Drive-Refusal', 'slots');
             return $refusalResponse;
         }
         $this->boundAdmissionId = $admissionId;

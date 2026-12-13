@@ -109,6 +109,31 @@ class BytesThroughHostTest extends ServerApiTestCase
         $this->assertSame('TOKEN_INVALID', static::json($foreign)['reasonCode'] ?? null);
     }
 
+    /** I14B: one call grants the restorable blobs; a blob of another space is refused, never granted */
+    public function testRestoreGrantsOfManyBlobsInOneCall(): void
+    {
+        $own = $this->createSpace('agentSpace:7', ['agentDrive:account:7']);
+        $other = $this->createSpace('agentSpace:8', ['agentDrive:account:8']);
+        $ownClaims = static::writerClaims('account:7', ['agentDrive:account:7'], ['WRITE']);
+        $otherClaims = static::writerClaims('account:8', ['agentDrive:account:8'], ['WRITE']);
+        $foreignBlobId = static::findBlobIdOfNode((int)$this->uploadFile((int)$other['id'], 'secret.txt', 'secret', $otherClaims)['driveNode']['id']);
+        $contentsByBlobId = [];
+        foreach (['a.txt' => 'alpha', 'b.txt' => 'beta', 'c.txt' => 'gamma'] as $fileName => $content) {
+            $contentsByBlobId[static::findBlobIdOfNode((int)$this->uploadFile((int)$own['id'], $fileName, $content, $ownClaims)['driveNode']['id'])] = $content;
+        }
+        $workingCopy = static::json($this->callApi('PUT', '/api/drive/spaces/' . $own['id'] . '/workingCopies/wc', null, $ownClaims, 'wc-batch'))['driveWorkingCopy'];
+        $answer = static::json($this->callApi('POST', '/api/drive/workingCopies/' . $workingCopy['id'] . '/restoreGrants/batch', ['driveBlobIds' => [...array_keys($contentsByBlobId), $foreignBlobId]], $ownClaims));
+        $this->assertSame([$foreignBlobId], $answer['refusedDriveBlobIds']);
+        $grants = $answer['grants']['elements'] ?? $answer['grants'];
+        $this->assertCount(3, $grants);
+        foreach ($grants as $grant) {
+            $headers = ['X-Drive-Token' => (string)$grant['workingCopyToken']];
+            $this->assertSame($contentsByBlobId[(int)$grant['driveBlobId']], static::body($this->callBytes('GET', (string)$grant['url'], null, $headers)));
+        }
+        $tooMany = $this->callApi('POST', '/api/drive/workingCopies/' . $workingCopy['id'] . '/restoreGrants/batch', ['driveBlobIds' => range(1, 1001)], $ownClaims);
+        $this->assertSame(400, $tooMany->getStatusCode());
+    }
+
     protected static function findBlobIdOfNode(int $driveNodeId): int
     {
         return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne('SELECT "driveBlobId" FROM "DriveFileVersions" WHERE "driveNodeId" = ? ORDER BY "id" DESC LIMIT 1', [$driveNodeId]);

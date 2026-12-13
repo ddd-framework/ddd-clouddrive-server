@@ -141,7 +141,15 @@ Tenant parts of other classes:
   platform credential for `DriveGatewayAdmission::METRICS_PATH` only, `DriveGatewayAdmission::REFUSAL_TENANT_UNAVAILABLE`),
   `DriveAdmissionTenantShares` (the web shares for the `admit` pool), `DriveAdmissionSlotFile::isWithinTenantShare()`,
   `DriveAdmissionSlotRecords::countHeldByTenant()`, `DriveAdmissionSlotRecords::countInState()`, `DriveTenantRequestRate`
-  (`requestsPerMinute`, APCu per pod).
+  (`requestsPerMinute`, APCu per pod). A tenant past its requests of the minute is refused
+  `DriveGatewayAdmission::REFUSAL_REQUEST_RATE` with `DriveGatewayAdmissionResult::$retryAfterSeconds`
+  (`DriveTenantRequestRate::findSecondsUntilNextMinute()`, sent as `X-Drive-Retry-After`): nginx answers 429
+  `REQUEST_RATE_EXCEEDED` with `Retry-After` and `X-Drive-Refusal: rate`; no free slot is 429 `TOO_MANY_REQUESTS`
+  with `X-Drive-Refusal: slots`.
+- Restore grants of many blobs (I14B): `DriveContentGrantsService::createWorkspaceRestoreGrants()` (the right once,
+  the blobs in one query), `DriveWorkingCopiesController::createDriveRestoreGrants()`,
+  `DriveWorkingCopiesController::MAX_RESTORE_GRANTS`, `DriveRestoreGrants` (`DriveRestoreGrants::findByDriveBlobId()`),
+  `DriveRestoreGrantsRequestDto`, `DriveRestoreGrantsResponseDto` (`refusedDriveBlobIds`).
 - Tokens: `DriveContentTokensService::TENANT_CLAIM` (`tn`), `DriveContentTokensService::PLATFORM_SECRET_FILE`
   (`token-signing-keys`, keys derived per kind and tenant).
 - Store and limits: `DriveBlobsService::getObjectStorageSettings()` (the active tenant's bucket),

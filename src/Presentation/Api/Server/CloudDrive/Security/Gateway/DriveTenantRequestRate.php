@@ -28,4 +28,10 @@ class DriveTenantRequestRate
         $count = apcu_inc($key);
         return $count === false || $count <= $requestsPerMinute;
     }
+
+    /** The seconds until the next minute of the counter starts (1 to 60): the `Retry-After` of a rate refusal */
+    public static function findSecondsUntilNextMinute(?int $now = null): int
+    {
+        return 60 - (($now ?? time()) % 60);
+    }
 }

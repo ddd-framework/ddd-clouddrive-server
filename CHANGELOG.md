@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Rate refusal told apart from no free slot:** a tenant past its `limits.requestsPerMinute` is answered 429
+  `REQUEST_RATE_EXCEEDED` with `X-Drive-Refusal: rate` and `Retry-After` until the next minute
+  (`DriveGatewayAdmission::REFUSAL_REQUEST_RATE`, `DriveTenantRequestRate::findSecondsUntilNextMinute()`, the
+  admission's `X-Drive-Retry-After`); no free slot stays 429 `TOO_MANY_REQUESTS`, now with `X-Drive-Refusal: slots`.
+  A client no longer waits seconds for a slot when the minute's budget is gone.
+- **I14B `POST /workingCopies/{id}/restoreGrants/batch`:** the restore grants of up to 1000 blobs in one call
+  (`DriveContentGrantsService::createWorkspaceRestoreGrants()`; refused blobs in `refusedDriveBlobIds`). A sandbox
+  claim or pull of many files costs one call instead of two per file.
+
+Upgrade: a host that mounts its own nginx configuration adds `auth_request_set $drive_retry_after
+$upstream_http_x_drive_retry_after;` in both main-pool locations and the `rate` branch of `@drive_refused`
+(`docker/nginx.conf`); without them a rate refusal arrives as 403. No schema change.
+
 ## 3.3.0
 
 ### Added
@@ -14,7 +31,6 @@
   interactive, so a host on an older client keeps 11 of 14 slots for its calls while no background call holds the
   background reserve.
 - A 429 for no free slot carries `Retry-After: 1` (nginx's refusal of the admission and the bind's refusal).
-
 ### Host / operator
 
 - **nginx** (`docker/nginx.conf`): two maps in the `http` block, `map $host $drive_slot_reserved_interactive { default 3; }`

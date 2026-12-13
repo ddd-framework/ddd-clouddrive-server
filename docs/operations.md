@@ -1717,7 +1717,9 @@ request ends 429 `TOO_MANY_REQUESTS` before its body is read.
 ### Limits
 
 - `limits.requestsPerMinute` is counted per pod at the gateway's admission in APCu; without APCu the limit is not
-  enforced (the web share still bounds the tenant).
+  enforced (the web share still bounds the tenant). Above it a request ends 429 `REQUEST_RATE_EXCEEDED` with
+  `X-Drive-Refusal: rate` and `Retry-After` until the next minute (no free slot is `X-Drive-Refusal: slots`); the
+  byte routes (`/drive-content/*`, the sandbox runner's restores included) count against it like every other call.
 - `limits.maxFileBytes` caps a tenant's file (a space's own maximum is capped by it); the ingest reads at most that
   many bytes from the store.
 - `limits.renditionScratchBytes`: the tmpfs of each of the tenant's rendition jobs (Converter isolation › Sandbox);

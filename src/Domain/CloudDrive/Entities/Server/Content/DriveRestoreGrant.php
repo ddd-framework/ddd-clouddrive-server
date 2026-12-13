@@ -30,4 +30,10 @@ class DriveRestoreGrant extends ValueObject
     public string $workingCopyToken = '';
 
     public ?DateTime $expiresAt = null;
+
+    /** One grant per blob (I14B answers each blob once) */
+    public function uniqueKey(): string
+    {
+        return self::uniqueKeyStatic((string)$this->driveBlobId);
+    }
 }
