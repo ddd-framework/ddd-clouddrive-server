@@ -9,6 +9,15 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTaskModel;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
 use DDD\Infrastructure\Services\DDDService;
+use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Console\Tester\CommandTester;
+use Doctrine\DBAL\Types\Types;
+use DateTimeZone;
+use DateTimeImmutable;
+use DDD\Symfony\Commands\CloudDrive\DriveIndexCompactQueue;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueJsonCodec;
+use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskMessage;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 
 /**
@@ -101,6 +110,79 @@ class IndexTaskStaleDispatchTest extends ServerApiTestCase
         ), 'the live worker keeps its task');
     }
 
+    public function testTheCompactionKeepsOneJobPerWaitingTaskAndDropsTheRest(): void
+    {
+        $pendingTaskIds = $this->insertTasks(1, 1, DriveIndexTask::PRIORITY_CHANGE, '1 hour');
+        $duplicateJobIds = $this->insertQueuedJobs([$pendingTaskIds[0], $pendingTaskIds[0], $pendingTaskIds[0]], -1800);
+        // a task waiting for its back-off: its delayed job is kept, not the older one
+        $deferredTaskIds = $this->insertTasks(10, 1, DriveIndexTask::PRIORITY_CHANGE, '-1 minute');
+        $this->insertQueuedJobs($deferredTaskIds, -1800);
+        $delayedJobIds = $this->insertQueuedJobs($deferredTaskIds, 60);
+        $failedTaskIds = $this->insertTasks(20, 1, DriveIndexTask::PRIORITY_CHANGE, '1 hour', DriveIndexTask::STATE_FAILED);
+        $runningTaskIds = $this->insertTasks(30, 1, DriveIndexTask::PRIORITY_CHANGE, '1 minute', DriveIndexTask::STATE_RUNNING);
+        $this->insertQueuedJobs([...$failedTaskIds, ...$runningTaskIds], -1800);
+        // most jobs of the field: their task was done and deleted
+        $this->insertQueuedJobs(range(900001, 900040), -1800);
+        // kept: a job just sent (its task may not be committed yet) and one no codec reads
+        $freshJobIds = $this->insertQueuedJobs([900100], 0, 5);
+        $unreadableJobIds = [$this->insertRawJob('not json', '{}')];
+
+        $dryRun = $this->getIndexTasksService()->compactIndexQueue(true);
+        $this->assertTrue($dryRun->isDryRun);
+        $this->assertSame(49, $dryRun->checkedJobCount);
+        $this->assertSame(40, $dryRun->deletedJobsOfMissingTaskCount);
+        $this->assertSame(2, $dryRun->deletedJobsOfTaskNotPendingCount);
+        $this->assertSame(3, $dryRun->deletedDuplicateJobCount);
+        $this->assertSame(1, $dryRun->unreadableJobCount);
+        $this->assertCount(49, $this->findQueuedJobIds(), 'a dry run deletes nothing');
+
+        $driveIndexQueueCompaction = $this->getIndexTasksService()->compactIndexQueue();
+        $this->assertSame(45, $driveIndexQueueCompaction->getDeletedJobCount());
+        $this->assertSame([$duplicateJobIds[0], $delayedJobIds[0], $freshJobIds[0], $unreadableJobIds[0]], $this->findQueuedJobIds());
+        $this->assertFalse($this->getIndexTasksService()->compactIndexQueue()->hasWork(), 'a second run finds nothing');
+    }
+
+    public function testTheCompactionStopsAtItsLimit(): void
+    {
+        $this->insertQueuedJobs(range(900001, 900005), -1800);
+        $driveIndexQueueCompaction = $this->getIndexTasksService()->compactIndexQueue(false, 2);
+        $this->assertSame(2, $driveIndexQueueCompaction->getDeletedJobCount());
+        $this->assertTrue($driveIndexQueueCompaction->isLimitReached);
+        $this->assertCount(3, $this->findQueuedJobIds());
+    }
+
+    public function testATaskWithoutAJobOfItsOwnIsLostDespiteDuplicatesOfAnother(): void
+    {
+        // the difference PENDING − waiting jobs is 0 here; per task one is lost
+        $taskWithDuplicatesIds = $this->insertTasks(1, 1, DriveIndexTask::PRIORITY_BACKFILL, '2 hours');
+        $this->insertQueuedJobs([$taskWithDuplicatesIds[0], $taskWithDuplicatesIds[0]]);
+        $lostTaskIds = $this->insertTasks(10, 1, DriveIndexTask::PRIORITY_CHANGE, '1 hour');
+
+        $this->assertSame(1, $this->getIndexTasksService()->countLostPendingJobs());
+        $this->assertSame(1, $this->getIndexTasksService()->dispatchStaleTasks(30));
+        $this->assertContains($lostTaskIds[0], $this->findQueuedTaskIds());
+    }
+
+    public function testAJobOfATaskGoneEndsWithoutWork(): void
+    {
+        /** @var DriveContentIndexService $driveContentIndexService */
+        $driveContentIndexService = DDDService::instance()->getService(DriveContentIndexService::class);
+        $driveContentIndexService->runTaskById(900001);
+        $this->assertSame(0, (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne('SELECT count(*) FROM "' . DBDriveIndexTaskModel::getTableName() . '"'));
+        $this->assertSame([], $this->findQueuedJobIds());
+    }
+
+    public function testTheCompactQueueCommandCountsOnADryRun(): void
+    {
+        $this->insertQueuedJobs(range(900001, 900003), -1800);
+        $commandTester = new CommandTester(new DriveIndexCompactQueue());
+        $commandTester->execute(['--dryRun' => true, '--format' => 'json']);
+        $counts = json_decode($commandTester->getDisplay(), true);
+        $this->assertSame(3, $counts['deletedJobsOfMissingTask']);
+        $this->assertTrue($counts['dryRun']);
+        $this->assertCount(3, $this->findQueuedJobIds());
+    }
+
     /**
      * Inserts `$count` NODE tasks (`$state`, PENDING by default) for nodes from `$firstNodeId`, last touched `$age` ago (a negative age: due
      * in the future, as a deferred task); their ids
@@ -116,15 +198,37 @@ class IndexTaskStaleDispatchTest extends ServerApiTestCase
         ));
     }
 
-    /** @param int[] $driveIndexTaskIds */
-    protected function insertQueuedJobs(array $driveIndexTaskIds): void
+    /**
+     * Inserts a `drive_index` job per task, encoded by the queue's codec as the transport writes it: available
+     * `$availableInSeconds` from now (negative: in the past), created `$createdSecondsAgo` ago; the job ids
+     *
+     * @param int[] $driveIndexTaskIds
+     * @return int[]
+     */
+    protected function insertQueuedJobs(array $driveIndexTaskIds, int $availableInSeconds = 0, int $createdSecondsAgo = 3600): array
     {
+        $jobIds = [];
         foreach ($driveIndexTaskIds as $driveIndexTaskId) {
-            EntityManagerFactory::getInstance()->getConnection()->executeStatement(
-                'INSERT INTO "messenger_messages" ("body", "headers", "queue_name", "created_at", "available_at") VALUES (?, ?, ?, now(), now())',
-                ['{"driveIndexTaskId":' . $driveIndexTaskId . '}', '{}', 'drive_index']
-            );
+            $encodedEnvelope = (new DriveQueueJsonCodec())->encode(new Envelope(new DriveIndexTaskMessage($driveIndexTaskId)));
+            $jobIds[] = $this->insertRawJob((string)$encodedEnvelope['body'], (string)json_encode($encodedEnvelope['headers']), $availableInSeconds, $createdSecondsAgo);
         }
+        return $jobIds;
+    }
+
+    protected function insertRawJob(string $body, string $headers, int $availableInSeconds = 0, int $createdSecondsAgo = 3600): int
+    {
+        $now = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+        return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'INSERT INTO "messenger_messages" ("body", "headers", "queue_name", "created_at", "available_at") VALUES (?, ?, ?, ?, ?) RETURNING "id"',
+            [$body, $headers, 'drive_index', $now->modify('-' . $createdSecondsAgo . ' seconds'), $now->modify(($availableInSeconds >= 0 ? '+' : '') . $availableInSeconds . ' seconds')],
+            [3 => Types::DATETIME_IMMUTABLE, 4 => Types::DATETIME_IMMUTABLE]
+        );
+    }
+
+    /** @return int[] the ids of the waiting `drive_index` jobs */
+    protected function findQueuedJobIds(): array
+    {
+        return array_map('intval', EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn('SELECT "id" FROM "messenger_messages" WHERE "queue_name" = ? ORDER BY "id"', ['drive_index']));
     }
 
     /** @return int[] the task ids of the queued `drive_index` jobs (test-local decoding of the body) */

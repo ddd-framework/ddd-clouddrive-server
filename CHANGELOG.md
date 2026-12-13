@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Index queue compaction, lost jobs per task
+
+- **feat(index): the `drive_index` queue is compacted** (`DriveIndexTasksService::compactIndexQueue()`,
+  `DriveIndexQueueCompaction`; every `app:drive:maintain` run before the lost jobs, and the new command
+  `app:drive:index:compact-queue [--dryRun] [--limit] [--format=json]`, `DriveIndexCompactQueue`): undelivered jobs
+  whose task is gone or RUNNING / FAILED deleted, one kept per PENDING task (its back-off's delayed job, else the
+  earliest), the task id read by the queue's codec; jobs younger than 60 s and jobs that do not decode are kept; at
+  most 100,000 deletions per run in batches of 1000. A field drive held 57,303 undelivered jobs for about 1,450
+  waiting tasks; a compaction by hand left 1,447.
+- **fix(index): lost jobs counted per task** (`DriveIndexTasksService::findTaskIdsWithWaitingJob()`;
+  `DriveIndexTasksService::countLostPendingJobs()` now counts per task): the difference of waiting tasks and
+  undelivered jobs was 0 on that drive, so tasks without a job of their own were never sent again.
+- **docs**: operations.md › Content index › Queue compaction, Lost jobs, a job of a task gone, priority and the queue
+  order (with `freshFirst` a job runs the most urgent waiting task; a task in a queue retry waits for its own job).
+
 ## 3.15.1 (2026-12-13)
 
 ### The meaning floor is on

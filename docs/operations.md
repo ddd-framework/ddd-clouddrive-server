@@ -2363,23 +2363,38 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   of `stalePendingTaskMinutes` stay for lost jobs only (below: Lost jobs). Up to 3.14.0 the file's task failed as a whole (a new file was
   found by its name, not by a word of its text), each failure counted an attempt (in the field about 90 failures in 6
   minutes), and a task tried once waited for the stale rule of the maintenance (up to 45 minutes).
+- **Queue compaction** (`DriveIndexTasksService::compactIndexQueue()`, every `app:drive:maintain` run before the
+  lost jobs, and `app:drive:index:compact-queue [--dryRun] [--limit=100000] [--format=json]`; answers
+  `DriveIndexQueueCompaction`): of the undelivered `drive_index` jobs, those whose task no longer exists and those of a
+  RUNNING or FAILED task are deleted (a running task sends its own next job), and of a PENDING task's jobs one is
+  kept: the earliest still delayed (the job of its back-off), else the earliest. Each job's task id is read by the
+  queue's codec (`DriveQueueJsonCodec::decode()`, as a consumer reads it); a job that does not decode and one younger
+  than `DriveIndexTasksService::QUEUE_COMPACTION_SETTLING_SECONDS` (60 s: its task may not be committed yet) are kept.
+  Read in batches of `DriveIndexTasksService::QUEUE_SCAN_BATCH`, deleted in batches of
+  `DriveIndexTasksService::QUEUE_COMPACTION_DELETE_BATCH`, at most `DriveIndexTasksService::QUEUE_COMPACTION_DEFAULT_LIMIT`
+  per run (the line `content index queue: … deleted (… of tasks gone, … of tasks not PENDING, … duplicates)`); never a
+  job a consumer took meanwhile. Up to 3.15.1 the queue kept every job: on a field drive 57,303 undelivered jobs for
+  about 1,450 waiting tasks (41,314 of tasks long done, 14,531 duplicates of the stale runs up to 3.15.0).
 - **Lost jobs** (`DriveIndexTasksService::dispatchStaleTasks()`, every `app:drive:maintain` run): a RUNNING task
   untouched for `stalePendingTaskMinutes` lost its worker and gets a new job. A PENDING task untouched as long is lost
-  only when no job for it can still wait: every `drive_index` job runs the most urgent waiting task, so the maintenance
-  sends at most as many jobs as PENDING tasks exceed the undelivered `drive_index` jobs
-  (`DriveIndexTasksService::countLostPendingJobs()`; a delayed job of a back-off counts). A backlog whose jobs wait
-  behind a slow embedder gets no duplicates. The lost ones go most urgent first: highest `priority`, then the longest
-  untouched (at most 1000 per run). A task put back for its back-off (`updated` ahead) is never taken. Tasks reset
-  from RUNNING or FAILED get their jobs in the same call and are not counted as lost PENDING ones.
-  `app:drive:index:reconcile` and `provision` take every FAILED and waiting task, but a RUNNING one only when it is
-  untouched for `stalePendingTaskMinutes` (the `$runningStaleMinutes` argument): a task a live worker processes is
-  never reset (up to 3.15.0 they reset every RUNNING task); of the PENDING ones they take only those without a
-  waiting job, without the wait (a task they write gets its job at once). The count reads
-  the package's own job table (`messenger_messages`, transport `drive-doctrine`); without that table every waiting
-  task counts as lost (each sent again at most once per `stalePendingTaskMinutes`, the rule up to 3.15.0). Up to 3.15.0 the
-  rule took the 1000 oldest ids of every PENDING task untouched for 30 minutes: with a backlog of about 1,500 tasks
-  each run sent hundreds of duplicate jobs, and two tasks of a person's change waited behind it for more than 45
-  minutes.
+  when no undelivered `drive_index` job of its own waits (`DriveIndexTasksService::findTaskIdsWithWaitingJob()`, the
+  task id read by the codec; a delayed job of a back-off counts; `DriveIndexTasksService::countLostPendingJobs()` counts
+  them). Counted per task, not as the difference of waiting tasks and jobs: duplicates of one task hide no lost one of
+  another. The lost ones go most urgent first: highest `priority`, then the longest untouched (at most 1000 per run).
+  A task put back for its back-off (`updated` ahead) is never taken. Tasks reset from RUNNING or FAILED get their jobs
+  in the same call and are not taken twice. `app:drive:index:reconcile` and `provision` take every FAILED and waiting
+  task, but a RUNNING one only when it is untouched for `stalePendingTaskMinutes` (the `$runningStaleMinutes`
+  argument): a task a live worker processes is never reset; of the PENDING ones they take only those without a
+  waiting job, without the wait. Without the job table (`messenger_messages`, transport `drive-doctrine`) every
+  waiting task counts as lost.
+- **A job of a task gone or no longer PENDING** ends at once: with `freshFirst` the job takes the most urgent waiting
+  task instead (two indexed queries; nothing waiting: no work), without it the claim of its own task finds none.
+- **Priority and the queue order:** with `freshFirst` (the default) a job does not run the task it was sent for but
+  the most urgent waiting one, so a person's change is taken by the next job a consumer fetches, however many jobs
+  wait before its own; no job needs to overtake. The limit: a task retried by the queue after a failed attempt
+  (`attempts` > 0) runs only through its own job, which the Doctrine transport serves by `available_at`, behind every
+  job already due; the compaction keeps that line short. Jobs are not sent with an earlier `available_at`: the
+  transport's order is shared by every job and a back-dated job would also overtake the back-offs of other tasks.
 - **No vector twice** (`reuseVectors`): the facts keep their vector while their text is the same (a reconcile or a
   caption-less change costs no embedder call); a passage takes the vector stored next to its blob (also after a change
   of `chunk.maxPerFile`), of the file's previous version (only the changed passages of a new version are embedded),
@@ -2724,7 +2739,7 @@ locks every larger upload until step 3.
 | Command | Purpose |
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
-| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans (of every SCAN_FAILED blob, a version's or an EXTERNAL space's blob without one; one waiting job per blob), released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0), previews FAILED `ATTEMPTS_EXHAUSTED` made again after `heal.retryPauseHours` (Previews › Retry after an outage), the content index's self-healing (Content index › Self-healing: FAILED tasks of an outage retried, points without a meaning vector queued, the sweep for files without points or text) |
+| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans (of every SCAN_FAILED blob, a version's or an EXTERNAL space's blob without one; one waiting job per blob), released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0), previews FAILED `ATTEMPTS_EXHAUSTED` made again after `heal.retryPauseHours` (Previews › Retry after an outage), the `drive_index` queue compacted (Content index › Queue compaction), the content index's self-healing (Content index › Self-healing: FAILED tasks of an outage retried, points without a meaning vector queued, the sweep for files without points or text) |
 | `app:drive:derivatives:retry-failed --reason=<code>[,<code>…] [--blob=<id>…] [--dryRun]` | FAILED previews of the named failure reason codes (also set by hand) back to PENDING with attempts 0; the next `app:drive:maintain` sends their jobs; `--dryRun` lists the blob ids per reason (Previews › Find and retry poison items). Multi-tenant: `--tenant=<id>` |
 | `app:drive:renditions:retry-failed [--reason=CONVERSION[,…]] [--blob=<id>…] [--limit=500] [--dryRun]` | Office documents whose rendition failure marker blocks them: marker deleted, FAILED `OFFICE_UNCONVERTIBLE` previews back to PENDING, `drive_render` job sent; blobs from those FAILED rows (or `--blob`), `--reason` filters by the marker's reason; `--dryRun` lists the blob ids per reason (Previews › Office documents a failure marker blocks). Multi-tenant: `--tenant=<id>` or `--all-tenants` |
 | `app:drive:derivatives:backfill [--family=PICTURE,PDF,TEXT,OFFICE] [--limit=N] [--dryRun]` | previews of released files without them requested now (low priority, newest first, Office last and only where renditions are on); `--dryRun` counts per family and lists blob ids (Previews › Backfill command). Multi-tenant: `--tenant=<id>` or `--all-tenants` |

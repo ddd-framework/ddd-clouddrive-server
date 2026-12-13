@@ -117,6 +117,7 @@ class DriveMaintenanceService extends Service
                 ...$this->deleteExpiredOperationsAndContexts($isDryRun),
                 ...$this->reportStalePreparedTransfers(),
                 ...$this->reapQueueLeasesAndPruneControlStore($isDryRun),
+                ...$this->compactIndexQueue($isDryRun),
                 ...$this->dispatchStaleIndexTasks($isDryRun),
                 ...$this->healContentIndex($isDryRun),
             ];
@@ -154,6 +155,37 @@ class DriveMaintenanceService extends Service
             $driveBlobDerivativesMaintenance->retriedRows,
             $driveBlobDerivativesMaintenance->finalRows,
             $driveBlobDerivativesMaintenance->deletedBlobs
+        )];
+    }
+
+    /**
+     * Compacts the `drive_index` queue before the lost jobs are looked for
+     * ({@see DriveIndexTasksService::compactIndexQueue()}): jobs of tasks gone or not PENDING deleted, one kept per
+     * PENDING task. Nothing while the content index is off; a dry run counts.
+     *
+     * @return string[]
+     */
+    public function compactIndexQueue(bool $isDryRun): array
+    {
+        if (!DriveContentIndexSettings::fromConfig()->isActive()) {
+            return [];
+        }
+        /** @var DriveIndexTasksService $driveIndexTasksService */
+        $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+        $driveIndexQueueCompaction = $driveIndexTasksService->compactIndexQueue($isDryRun);
+        if (!$driveIndexQueueCompaction->hasWork()) {
+            return [];
+        }
+        return [sprintf(
+            'content index queue%s: %d of %d waiting jobs deleted (%d of tasks gone, %d of tasks not PENDING, %d duplicates), %d kept%s',
+            $isDryRun ? ' (dry run, would)' : '',
+            $driveIndexQueueCompaction->getDeletedJobCount(),
+            $driveIndexQueueCompaction->checkedJobCount,
+            $driveIndexQueueCompaction->deletedJobsOfMissingTaskCount,
+            $driveIndexQueueCompaction->deletedJobsOfTaskNotPendingCount,
+            $driveIndexQueueCompaction->deletedDuplicateJobCount,
+            $driveIndexQueueCompaction->keptJobCount,
+            $driveIndexQueueCompaction->isLimitReached ? '; limit reached, the next run goes on' : ''
         )];
     }
 

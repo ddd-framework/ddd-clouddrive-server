@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use Throwable;
+use Doctrine\DBAL\Types\Types;
+use DateTimeZone;
+use DateTimeImmutable;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueJsonCodec;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQueueCompaction;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskHandler;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
@@ -45,6 +51,18 @@ use Doctrine\DBAL\Connection;
  */
 class DriveIndexTasksService extends EntitiesService
 {
+    /** Undelivered `drive_index` jobs read per query of the queue scan, and task states per query */
+    public const int QUEUE_SCAN_BATCH = 5000;
+
+    /** Jobs deleted per statement of the queue compaction */
+    public const int QUEUE_COMPACTION_DELETE_BATCH = 1000;
+
+    /** Deletions of one compaction at most (the next maintenance run goes on) */
+    public const int QUEUE_COMPACTION_DEFAULT_LIMIT = 100000;
+
+    /** A job younger than this is never deleted by the compaction: its task's transaction may not be committed yet */
+    public const int QUEUE_COMPACTION_SETTLING_SECONDS = 60;
+
     public const DEFAULT_ENTITY_CLASS = DriveIndexTask::class;
 
     /** The change events that owe their node a task; the others (accesses, a prepared transfer) owe none */
@@ -513,9 +531,9 @@ class DriveIndexTasksService extends EntitiesService
 
     /**
      * Dispatches again the tasks whose job was lost: the RUNNING ones untouched for `$staleMinutes` (a worker that died;
-     * with `$includeFailed` the FAILED ones too, the reconcile run), and of the PENDING ones untouched as long only as
-     * many as have no job waiting in `drive_index` ({@see countLostPendingJobs()}: every job runs the most urgent waiting
-     * task, so a waiting backlog with its jobs queued is not lost). Most urgent first: highest priority, then the
+     * with `$includeFailed` the FAILED ones too, the reconcile run), and of the PENDING ones untouched as long those
+     * without a job of their own waiting in `drive_index` ({@see findTaskIdsWithWaitingJob()}: a backlog with its jobs
+     * queued is not lost; run {@see compactIndexQueue()} first, as the maintenance does). Most urgent first: highest priority, then the
      * longest untouched. A task put back for its back-off ({@see deferTask()}: `updated` ahead) is never taken. At most
      * `$limit`; the number dispatched. `$runningStaleMinutes` (null: `$staleMinutes`) is how long a RUNNING task must
      * be untouched: reconcile and provision send every waiting task (`$staleMinutes` 0) but never take a task a live
@@ -532,21 +550,21 @@ class DriveIndexTasksService extends EntitiesService
         if ($includeFailed) {
             $states[] = DriveIndexTask::STATE_FAILED;
         }
-        // counted before the reset below: the tasks it sets PENDING get their jobs here, they are not lost ones
-        $lostPendingJobCount = $this->countLostPendingJobs();
+        // the tasks the reset below sets PENDING get their jobs here: they are not lost ones (excluded by id)
+        $taskIdsWithWaitingJob = $this->findTaskIdsWithWaitingJob();
         $taskIds = $this->markStaleTasksPending(
             '"state" = ANY(CAST(? AS text[])) AND ("state" = ? OR "updated" < now() - make_interval(mins => ?))',
             ['{' . implode(',', $states) . '}', $includeFailed ? DriveIndexTask::STATE_FAILED : '-', $runningStaleMinutes ?? $staleMinutes],
             $orderBy,
             $limit
         );
-        $lostPendingCount = min($limit - count($taskIds), $lostPendingJobCount);
-        if ($lostPendingCount > 0) {
+        $lostPendingLimit = $limit - count($taskIds);
+        if ($lostPendingLimit > 0) {
             $taskIds = [...$taskIds, ...$this->markStaleTasksPending(
-                '"state" = ? AND "updated" < now() - make_interval(mins => ?)',
-                [DriveIndexTask::STATE_PENDING, $staleMinutes],
+                '"state" = ? AND "updated" < now() - make_interval(mins => ?) AND NOT ("id" = ANY(CAST(? AS bigint[])))',
+                [DriveIndexTask::STATE_PENDING, $staleMinutes, '{' . implode(',', [...$taskIdsWithWaitingJob, ...$taskIds]) . '}'],
                 $orderBy,
-                $lostPendingCount
+                $lostPendingLimit
             )];
         }
         foreach ($taskIds as $taskId) {
@@ -556,21 +574,185 @@ class DriveIndexTasksService extends EntitiesService
     }
 
     /**
-     * The PENDING tasks without a job waiting for them: the waiting tasks less the undelivered `drive_index` jobs (a
-     * delayed one included); every waiting task when the job table is missing
+     * The PENDING tasks without a job of their own waiting in `drive_index` (undelivered, a delayed one included; the
+     * task id read from each job by the queue's codec, {@see findTaskIdsWithWaitingJob()}); every waiting task when the
+     * job table is missing
      */
     public function countLostPendingJobs(): int
     {
-        $connection = $this->getConnection();
-        $pendingTaskCount = (int)$connection->fetchOne('SELECT count(*) FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "state" = ?', [DriveIndexTask::STATE_PENDING]);
-        if ($pendingTaskCount === 0 || !(bool)$connection->fetchOne('SELECT pg_catalog.to_regclass(?) IS NOT NULL', [DriveDoctrineTransportFactory::TABLE_NAME])) {
-            return $pendingTaskCount;
-        }
-        $waitingJobCount = (int)$connection->fetchOne(
-            'SELECT count(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ? AND delivered_at IS NULL',
-            [DriveIndexTaskHandler::TRANSPORT]
+        $taskIdsWithWaitingJob = $this->findTaskIdsWithWaitingJob();
+        return (int)$this->getConnection()->fetchOne(
+            'SELECT count(*) FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "state" = ? AND NOT ("id" = ANY(CAST(? AS bigint[])))',
+            [DriveIndexTask::STATE_PENDING, '{' . implode(',', $taskIdsWithWaitingJob) . '}']
         );
-        return max(0, $pendingTaskCount - $waitingJobCount);
+    }
+
+    /**
+     * The ids of the tasks that have an undelivered `drive_index` job (each job's task id read with
+     * {@see DriveQueueJsonCodec::decode()}, as a consumer reads it; a job that does not decode counts for none)
+     *
+     * @return int[]
+     */
+    public function findTaskIdsWithWaitingJob(): array
+    {
+        $taskIds = [];
+        $this->visitWaitingIndexJobs(static function (int $jobId, ?int $driveIndexTaskId) use (&$taskIds): void {
+            if ($driveIndexTaskId !== null) {
+                $taskIds[$driveIndexTaskId] = $driveIndexTaskId;
+            }
+        });
+        return array_values($taskIds);
+    }
+
+    /**
+     * Compacts the `drive_index` queue (`app:drive:maintain` before the lost jobs, `app:drive:index:compact-queue`):
+     * of the undelivered jobs, those whose task no longer exists or is not PENDING are deleted, and of a PENDING task's
+     * jobs one is kept: the earliest still delayed (the job of its back-off), else the earliest. Each job's task id is
+     * read by the queue's codec; a job that does not decode, and one younger than
+     * {@see QUEUE_COMPACTION_SETTLING_SECONDS} (its task may not be committed yet), is kept. At most `$limit` deletions,
+     * in batches of {@see QUEUE_COMPACTION_DELETE_BATCH}; a dry run counts.
+     */
+    public function compactIndexQueue(bool $isDryRun = false, int $limit = self::QUEUE_COMPACTION_DEFAULT_LIMIT): DriveIndexQueueCompaction
+    {
+        $driveIndexQueueCompaction = new DriveIndexQueueCompaction();
+        $driveIndexQueueCompaction->isDryRun = $isDryRun;
+        if (!$this->isTaskTablePresent() || !$this->isIndexJobTablePresent()) {
+            return $driveIndexQueueCompaction;
+        }
+        /** @var array<int, array<int, array{0: int, 1: bool, 2: bool}>> $jobsByTaskId method-local: job id, delayed, settled */
+        $jobsByTaskId = [];
+        $this->visitWaitingIndexJobs(static function (int $jobId, ?int $driveIndexTaskId, bool $isDelayed, bool $isSettled) use (&$jobsByTaskId, $driveIndexQueueCompaction): void {
+            $driveIndexQueueCompaction->checkedJobCount++;
+            if ($driveIndexTaskId === null) {
+                $driveIndexQueueCompaction->unreadableJobCount++;
+                return;
+            }
+            // visited by available_at, then id: the first of a task is its earliest
+            $jobsByTaskId[$driveIndexTaskId][] = [$jobId, $isDelayed, $isSettled];
+        });
+        $statesByTaskId = $this->findStatesOfTasks(array_keys($jobsByTaskId));
+        $limit = max(1, $limit);
+        $deletedJobIds = [];
+        foreach ($jobsByTaskId as $driveIndexTaskId => $jobs) {
+            $state = $statesByTaskId[$driveIndexTaskId] ?? null;
+            $keptJobId = null;
+            if ($state === DriveIndexTask::STATE_PENDING) {
+                $keptJobId = $jobs[0][0];
+                foreach ($jobs as [$jobId, $isDelayed]) {
+                    if ($isDelayed) {
+                        $keptJobId = $jobId;
+                        break;
+                    }
+                }
+            }
+            foreach ($jobs as [$jobId, , $isSettled]) {
+                if ($jobId === $keptJobId || !$isSettled) {
+                    $driveIndexQueueCompaction->keptJobCount++;
+                    continue;
+                }
+                if (count($deletedJobIds) >= $limit) {
+                    $driveIndexQueueCompaction->isLimitReached = true;
+                    $driveIndexQueueCompaction->keptJobCount++;
+                    continue;
+                }
+                $deletedJobIds[] = $jobId;
+                if ($state === null) {
+                    $driveIndexQueueCompaction->deletedJobsOfMissingTaskCount++;
+                } elseif ($state !== DriveIndexTask::STATE_PENDING) {
+                    $driveIndexQueueCompaction->deletedJobsOfTaskNotPendingCount++;
+                } else {
+                    $driveIndexQueueCompaction->deletedDuplicateJobCount++;
+                }
+            }
+        }
+        if (!$isDryRun) {
+            foreach (array_chunk($deletedJobIds, self::QUEUE_COMPACTION_DELETE_BATCH) as $deletedJobIdBatch) {
+                // never a job a consumer took meanwhile
+                $this->getConnection()->executeStatement(
+                    'DELETE FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ? AND delivered_at IS NULL AND id = ANY(CAST(? AS bigint[]))',
+                    [DriveIndexTaskHandler::TRANSPORT, '{' . implode(',', $deletedJobIdBatch) . '}']
+                );
+            }
+        }
+        return $driveIndexQueueCompaction;
+    }
+
+    /**
+     * Calls `$visitJob(int $jobId, ?int $driveIndexTaskId, bool $isDelayed, bool $isSettled)` for every undelivered
+     * `drive_index` job, by `available_at` then id, read in batches of {@see QUEUE_SCAN_BATCH}: the task id as the
+     * queue's codec decodes the job (null: not a decodable index job), delayed = available in the future, settled =
+     * older than {@see QUEUE_COMPACTION_SETTLING_SECONDS}. Nothing without the job table.
+     */
+    protected function visitWaitingIndexJobs(callable $visitJob): void
+    {
+        if (!$this->isIndexJobTablePresent()) {
+            return;
+        }
+        $driveQueueJsonCodec = new DriveQueueJsonCodec();
+        $utcTimeZone = new DateTimeZone('UTC');
+        // the transport writes available_at and created_at in UTC
+        $now = new DateTimeImmutable('now', $utcTimeZone);
+        $settledBefore = $now->modify('-' . self::QUEUE_COMPACTION_SETTLING_SECONDS . ' seconds');
+        $afterAvailableAt = null;
+        $afterJobId = 0;
+        do {
+            $rows = $this->getConnection()->fetchAllAssociative(
+                'SELECT id, body, headers, available_at, (available_at > ?) AS is_delayed, (created_at <= ?) AS is_settled FROM ' . DriveDoctrineTransportFactory::TABLE_NAME
+                . ' WHERE queue_name = ? AND delivered_at IS NULL' . ($afterAvailableAt !== null ? ' AND (available_at, id) > (CAST(? AS timestamp), ?)' : '')
+                . ' ORDER BY available_at, id LIMIT ' . self::QUEUE_SCAN_BATCH,
+                [$now, $settledBefore, DriveIndexTaskHandler::TRANSPORT, ...($afterAvailableAt !== null ? [$afterAvailableAt, $afterJobId] : [])],
+                [Types::DATETIME_IMMUTABLE, Types::DATETIME_IMMUTABLE]
+            );
+            foreach ($rows as $row) {
+                $visitJob((int)$row['id'], static::readTaskIdOfJob($driveQueueJsonCodec, $row), (bool)$row['is_delayed'], (bool)$row['is_settled']);
+            }
+            if ($rows !== []) {
+                $lastRow = $rows[count($rows) - 1];
+                $afterAvailableAt = (string)$lastRow['available_at'];
+                $afterJobId = (int)$lastRow['id'];
+            }
+        } while (count($rows) >= self::QUEUE_SCAN_BATCH);
+    }
+
+    /**
+     * The task id of a queued job as a consumer decodes it ({@see DriveQueueJsonCodec::decode()}); null for a job the
+     * codec refuses or of another message class
+     *
+     * @param array<string, mixed> $row the job's row (database row shape, method-local)
+     */
+    protected static function readTaskIdOfJob(DriveQueueJsonCodec $driveQueueJsonCodec, array $row): ?int
+    {
+        $headers = is_string($row['headers'] ?? null) ? json_decode($row['headers'], true, 4) : null;
+        try {
+            $message = $driveQueueJsonCodec->decode(['body' => $row['body'] ?? null, 'headers' => is_array($headers) ? $headers : []])->getMessage();
+        } catch (Throwable) {
+            return null;
+        }
+        return $message instanceof DriveIndexTaskMessage && $message->driveIndexTaskId !== null ? (int)$message->driveIndexTaskId : null;
+    }
+
+    /**
+     * The states of the given tasks by id (a task that does not exist has none)
+     *
+     * @param int[] $driveIndexTaskIds
+     * @return array<int, string> method-local lookup of the compaction
+     */
+    protected function findStatesOfTasks(array $driveIndexTaskIds): array
+    {
+        $statesByTaskId = [];
+        foreach (array_chunk($driveIndexTaskIds, self::QUEUE_SCAN_BATCH) as $driveIndexTaskIdBatch) {
+            $statesByTaskId += array_map('strval', $this->getConnection()->fetchAllKeyValue(
+                'SELECT "id", "state" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "id" = ANY(CAST(? AS bigint[]))',
+                ['{' . implode(',', $driveIndexTaskIdBatch) . '}']
+            ));
+        }
+        return $statesByTaskId;
+    }
+
+    /** Whether the job table of the queue exists (`app:drive:schema:apply`) */
+    protected function isIndexJobTablePresent(): bool
+    {
+        return (bool)$this->getConnection()->fetchOne('SELECT pg_catalog.to_regclass(?) IS NOT NULL', [DriveDoctrineTransportFactory::TABLE_NAME]);
     }
 
     /**
