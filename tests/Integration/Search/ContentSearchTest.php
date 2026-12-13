@@ -862,6 +862,43 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertSame(['eye'], $driveSearchRequest->translatedTerms, 'the type word leaves the translations; a term of only that word goes');
     }
 
+    public function testFacetsOfATypeFilteredSearchCountFromTheSameCandidates(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'facets')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        $space = $this->createSpace('facets', ['facets']);
+        $claims = static::writerClaims('account:1', ['facets']);
+        for ($fileNumber = 1; $fileNumber <= 60; ++$fileNumber) {
+            $this->uploadFile((int)$space['id'], 'pump-' . $fileNumber . ($fileNumber % 3 === 0 ? '.html' : '.md'), 'Note ' . $fileNumber . ': the water pump in the garden needs a check every ' . ($fileNumber % 7 + 1) . ' weeks.', $claims, [], 'f' . $fileNumber);
+        }
+        $this->uploadFile((int)$space['id'], 'pump-manual.pdf', static::buildTwoPagePdf('The water pump manual', 'Check the pump every spring'), $claims, [], 'manual');
+        $this->runIndexJobs();
+        $base = '/api/drive/search?inContent=true&facets=true&timeZone=Europe%2FBerlin&translatedTerms=' . rawurlencode('Wasserpumpe') . '&query=' . rawurlencode('water pump');
+        $unfiltered = static::json($this->callApi('GET', $base, null, $claims));
+        $filteredPath = $base . '&kinds=PDF';
+        $this->callApi('GET', $filteredPath, null, $claims);
+        $durations = [];
+        $facetMilliseconds = [];
+        $filtered = [];
+        for ($run = 0; $run < 5; ++$run) {
+            $startedAt = hrtime(true);
+            $response = $this->callApi('GET', $filteredPath, null, $claims);
+            $durations[] = (hrtime(true) - $startedAt) / 1_000_000;
+            preg_match('/(?<![a-z-])facets;dur=(\d+)/', (string)$response->headers->get('Server-Timing'), $facetsMatch);
+            $facetMilliseconds[] = (int)($facetsMatch[1] ?? -1);
+            $filtered = static::json($response);
+        }
+        sort($durations);
+        sort($facetMilliseconds);
+        fwrite(STDERR, "\n[type-filtered search with facets, 61 files, median of 5] " . round($durations[2], 1) . ' ms, facets ' . $facetMilliseconds[2] . " ms\n");
+        $this->assertSame(['pump-manual.pdf'], array_column(static::elements($filtered['items']), 'name'));
+        // the facets ignore the type filter: the same counts as the unfiltered search's
+        $this->assertEquals($unfiltered['facets']['families'], $filtered['facets']['families'], json_encode([$unfiltered['facets'], $filtered['facets']]));
+        $periodsByValue = array_column(static::elements($filtered['facets']['recentPeriods']), 'count', 'value');
+        $this->assertSame(1, $periodsByValue['TODAY'] ?? null, 'the periods count under the type filter');
+    }
+
     public function testAllSpacesSearchAnswersItsStagesAndRunsOnce(): void
     {
         if (!property_exists(DriveSearchRequest::class, 'placeCounts')) {

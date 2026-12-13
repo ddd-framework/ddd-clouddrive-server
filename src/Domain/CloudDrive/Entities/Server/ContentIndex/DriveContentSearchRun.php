@@ -51,6 +51,12 @@ class DriveContentSearchRun extends ValueObject
     /** The query's embedding the run used (a vector or the reason it was skipped): a further run of the same request reuses it */
     public ?DriveQueryEmbedding $queryEmbedding = null;
 
+    /**
+     * The same candidates ranked without the list's type and time filters (asked with the facets of a filtered search):
+     * the facets count from it instead of a second run; null otherwise
+     */
+    public ?DriveContentSearchRun $unfilteredRun = null;
+
     /** @var string `phase=milliseconds` pairs of the run */
     public string $phaseTimings = '';
 

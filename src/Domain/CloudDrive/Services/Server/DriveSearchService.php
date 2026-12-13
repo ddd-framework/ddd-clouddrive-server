@@ -314,7 +314,9 @@ class DriveSearchService extends Service
                 (bool)($driveSearchRequest->includeBelowCut ?? false),
                 static::findTranslatedTermsOfRequest($driveSearchRequest),
                 $candidateLimit,
-                $sharedQueryEmbedding
+                $sharedQueryEmbedding,
+                // facets of a type or time filtered search count from the same candidates, ranked without the filters
+                (bool)($driveSearchRequest->facets ?? false) && static::hasTypeOrTimeFilter($driveNodeListQuery) ? static::buildListQueryWithoutTypeAndTime($driveNodeListQuery) : null
             );
             if ($driveContentSearchPage !== null) {
                 return DriveSearchOutcome::create($this->buildContentSearchResult($driveSearchResult, $driveContentSearchPage, $driveNodeListQuery, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit), $driveContentSearchPage);
@@ -483,16 +485,13 @@ class DriveSearchService extends Service
         $facetListQuery->offset = 0;
         try {
             if ($driveContentSearchPage?->run !== null) {
-                $hasTypeOrTimeFilter = $driveNodeListQuery->kinds !== [] || $driveNodeListQuery->findFamilies() !== [] || $driveNodeListQuery->modifiedFrom !== null || $driveNodeListQuery->modifiedTo !== null;
+                $hasTypeOrTimeFilter = static::hasTypeOrTimeFilter($driveNodeListQuery);
                 $driveContentSearchRun = $driveContentSearchPage->run;
-                if ($hasTypeOrTimeFilter || !static::isRunComplete($driveContentSearchRun)) {
-                    $unfilteredListQuery = clone $facetListQuery;
-                    $unfilteredListQuery->kinds = [];
-                    $unfilteredListQuery->family = null;
-                    $unfilteredListQuery->families = [];
-                    $unfilteredListQuery->modifiedFrom = null;
-                    $unfilteredListQuery->modifiedTo = null;
-                    $driveContentSearchRun = $this->getDriveContentSearchService()->countContentHits(trim($driveSearchRequest->query), $unfilteredListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, static::findTranslatedTermsOfRequest($driveSearchRequest), $driveContentSearchRun->queryEmbedding);
+                // a filtered search ranked its candidates without the filters too: the facets count from that set
+                if ($hasTypeOrTimeFilter && $driveContentSearchRun->unfilteredRun !== null && static::isRunComplete($driveContentSearchRun->unfilteredRun)) {
+                    $driveContentSearchRun = $driveContentSearchRun->unfilteredRun;
+                } elseif ($hasTypeOrTimeFilter || !static::isRunComplete($driveContentSearchRun)) {
+                    $driveContentSearchRun = $this->getDriveContentSearchService()->countContentHits(trim($driveSearchRequest->query), static::buildListQueryWithoutTypeAndTime($facetListQuery), $driveSpaceIds, $includeSystemOfSpaceIds, static::findTranslatedTermsOfRequest($driveSearchRequest), $driveContentSearchRun->queryEmbedding);
                 }
                 $hitNodeIds = [];
                 foreach ($driveContentSearchRun?->findNodesAboveCut()->getElements() ?? [] as $driveNode) {
@@ -507,6 +506,24 @@ class DriveSearchService extends Service
             DDDService::instance()->getLogger()->warning('[CloudDrive] search facets failed: ' . substr($throwable->getMessage(), 0, 300));
             return null;
         }
+    }
+
+    /** Whether a list query filters by type (kinds, families) or change time: the filters the facets count without */
+    public static function hasTypeOrTimeFilter(DriveNodeListQuery $driveNodeListQuery): bool
+    {
+        return $driveNodeListQuery->kinds !== [] || $driveNodeListQuery->findFamilies() !== [] || $driveNodeListQuery->modifiedFrom !== null || $driveNodeListQuery->modifiedTo !== null;
+    }
+
+    /** A copy of a list query without its type (kinds, families) and change time filters */
+    public static function buildListQueryWithoutTypeAndTime(DriveNodeListQuery $driveNodeListQuery): DriveNodeListQuery
+    {
+        $unfilteredListQuery = clone $driveNodeListQuery;
+        $unfilteredListQuery->kinds = [];
+        $unfilteredListQuery->family = null;
+        $unfilteredListQuery->families = [];
+        $unfilteredListQuery->modifiedFrom = null;
+        $unfilteredListQuery->modifiedTo = null;
+        return $unfilteredListQuery;
     }
 
     /** The time zone of a request's time words and periods (`timeZone`), UTC when none or unknown */
