@@ -52,6 +52,11 @@ class ContentIndexSlicesTest extends ServerApiTestCase
         Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.chunk.characters', 200);
         Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.chunk.overlapPercent', 0);
         Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.maxPassagesPerTaskRun', self::PASSAGES_PER_TASK_RUN);
+        // the slices of 3.8.0 (no half file searchable, the queue's own order): facts-first and fresh-first are
+        // ContentIndexPriorityTest's
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.factsFirst', false);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.freshFirst', false);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.chunk.maxDensePerFile', 0);
         $this->getContentIndexService()->provisionTenant();
         $this->deleteQueuedIndexJobs();
     }

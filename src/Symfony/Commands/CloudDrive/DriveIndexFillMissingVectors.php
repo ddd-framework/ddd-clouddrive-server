@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Symfony\Commands\CloudDrive;
 
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
 use DDD\Infrastructure\Services\DDDService;
@@ -63,7 +64,7 @@ class DriveIndexFillMissingVectors extends Command
             $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
             $limit = max(1, (int)$input->getOption('limit'));
             foreach ($driveContentIndex->findSpaceIdsOfNodesWithoutDenseVector($limit) as $driveNodeId => $driveSpaceId) {
-                if ($driveSpaceId > 0 && $driveIndexTasksService->writeTask($driveSpaceId, (int)$driveNodeId)) {
+                if ($driveSpaceId > 0 && $driveIndexTasksService->writeTask($driveSpaceId, (int)$driveNodeId, DriveIndexTask::SCOPE_NODE, DriveIndexTask::PRIORITY_BACKFILL)) {
                     $counts['queuedFiles']++;
                 }
             }

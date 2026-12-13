@@ -2,8 +2,47 @@
 
 ## Unreleased
 
+### Host / operator (content index throughput)
+
+- **Schema:** `app:drive:schema:apply` per tenant adds `DriveIndexTasks.priority` and its index. Until then everything
+  runs as before (the queue's order); the waiting tasks of a tenant keep priority 0 (backfill) after the step, so every
+  change made after it overtakes them at once.
+- **Nothing to configure:** `factsFirst`, `freshFirst`, `reuseVectors` are on, `chunk.maxDensePerFile` 64,
+  `maxSecondsPerTaskRun` 60. A tenant that wants a file to appear only whole sets `contentIndex.factsFirst: false`;
+  every passage with a meaning vector again: `chunk.maxDensePerFile: 0`.
+- **Embedder (measured, Ollama Qwen3-Embedding-0.6B, 4 CPUs):** about 55 passages of 1200 characters a minute;
+  `num_thread` above the CPU limit is 2.6 times slower (8 threads on 4 CPUs), `OLLAMA_NUM_PARALLEL=2` and larger batches
+  add no throughput. More throughput needs more cores (a limit of 8 with `num_thread 8`, or a second embedder replica
+  with `drive_index` at 2 replicas); `embedder.batchSize: 2` shortens a query's wait behind an index batch. Do not
+  change `chunk.characters`, `chunk.overlapPercent` or the model while a backlog drains (every vector again).
+  `docs/operations.md` › Content index › Throughput under a backlog.
+- **Check a captioned or OCR'd folder at once:** `app:drive:index:reindex --tenant=<id> --nodes=<folder id> --now`.
+
+### Changed
+
+- **Fresh first** (`contentIndex.freshFirst`): index tasks carry a priority — an operator's reindex 40, a change 20
+  (upload, new version, rename, move, description, trash, and every text or OCR result and machine caption of the
+  file's blob), the passage vectors a change owes 5, a backfill 0 (reconcile, a space indexed again,
+  `fill-missing-vectors`), its vectors −15 — and a `drive_index` job runs the most urgent waiting task
+  (`DriveIndexTasksService::claimNextTask()`), not the one it was sent for. A new upload, a caption or an OCR result is
+  indexed within a job, whatever backlog waits; tenants keep their shares of the consumers.
+- **Facts first** (`contentIndex.factsFirst`): a file's task writes its facts and every passage by its words in one job
+  (found by name and words at once) and leaves the passages' meaning vectors to a task of scope `CONTENT`; that task
+  makes at most `maxPassagesPerTaskRun` vectors within `maxSecondsPerTaskRun` per job. Before, a file appeared only
+  when its last vector was made, and a backlog file of 400 passages held the embedder for 6–16 minutes first.
+- **No vector made twice** (`contentIndex.reuseVectors`): the facts keep their vector while their text is the same
+  (before, every run embedded them again, a new text file twice); a new version embeds only its changed passages (the
+  previous version's stored vectors are reused by the passage's text); a changed `chunk.maxPerFile` keeps the stored
+  vectors; an identical passage within a file is embedded once.
+- **A cap per file** (`contentIndex.chunk.maxDensePerFile`, 64): the passages past it are found by their words only
+  (marked `isDenseSkipped`, not counted by `fill-missing-vectors`); a file costs the embedder at most about 65 vectors.
+- `app:drive:index:status`: `pendingChangeTasks`, `oldestChangeTaskAgeSeconds`, `pendingContentTasks`.
+
 ### Added
 
+- **`app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds=600]`** (`DriveIndexReindex`): chosen files or
+  folders indexed again ahead of every waiting task; `--now` runs their tasks, the files below a folder and their
+  passage vectors in the command and reports what is left.
 - **`app:drive:renditions:retry-failed`** (`DriveRenditionsRetryFailed`,
   `DriveBlobDerivativesService::retryFailedOfficeRenditions()`): Office documents whose rendition failure marker
   (`<blob key>.rendition.failed`) blocks them for good — previews FAILED `OFFICE_UNCONVERTIBLE`, "the PDF rendition

@@ -2186,14 +2186,14 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   a file's first batch could take 25 s). With no figure at all, the first batch holds
   `DriveContentIndexService::FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT` (4) passages.
 - **A large file never holds the queue:** one `drive_index` job embeds at most `maxPassagesPerTaskRun` (64) passages of
-  a file; the vectors made so far are stored next to the blob (the file's `.index-embeddings-<profile>.json`), the
-  file's task goes back to `PENDING` with a new job at the end of `drive_index`
-  (`DriveIndexTasksService::requeueTask()`), and the other files and tenants get their turns between the slices. A
-  file of 400 passages is 7 jobs. The index is written only when every passage has its vector (no half file is
-  searchable; until then the file keeps the points of its last complete run). A new version is a new blob and
-  starts from nothing; its points replace the old version's when it is complete (no stale point, no duplicate). `0`
-  indexes a file in one job, as before 3.5.1; under a credential that may not write derived objects a file is also
-  indexed in one job.
+  a file, and stops starting batches after `maxSecondsPerTaskRun` (60); the vectors made so far are stored next to the
+  blob (the file's `.index-embeddings-<profile>.json`), the file's task goes back to `PENDING` with a new job at the
+  end of `drive_index` (`DriveIndexTasksService::requeueTask()`), and the other files and tenants get their turns
+  between the slices. With `factsFirst` (default) the file is searchable by name and words after its first job and its
+  vectors are owed by a task of scope `CONTENT` (below: Throughput under a backlog); with `factsFirst: false` the index
+  is written only when every passage has its vector (no half file is searchable), as up to 3.9.x. `0` indexes a file
+  in one job, as before 3.5.1; under a credential that may not write derived objects a file is also indexed in one
+  job.
 - **Query vectors on a lane of their own:** a search embeds its query once per request (whatever the number of spaces),
   with one attempt and never a retry, within `embedder.queryTimeoutSeconds` (6 s) and the meaning deadline
   `meaningDeadlineMilliseconds` (1500 from 3.8.0, 4000 before; the smaller of the two bounds the call). Past the deadline the search answers by
@@ -2221,6 +2221,72 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   noise. `qwen3-embedding:4b` separates them (same queries: 0.48–0.50 against at most 0.35); it is another embedding
   profile (`embedder.model`, `dimensions` 2560): reindex with `app:drive:index:reconcile` after the change.
 
+**Throughput under a backlog.** The cost of the index is the embedder's CPU for the passages' meaning vectors; words
+(sparse vectors) are made by the service itself and cost nothing at the embedder. Measured with Ollama 0.40,
+Qwen3-Embedding-0.6B Q8_0 in a container limited to 4 CPUs (arm64; amd64 vCPUs of a shared node are typically 2 to 3
+times slower):
+
+| | |
+|---|---|
+| a passage of 1200 characters | 300–360 tokens; 0.55–1.15 s of the 4 cores (52–56 passages a minute, about 310 tokens/s) |
+| the facts of a file (path, name, description, tags, caption) | about 40 tokens, 0.1 s |
+| a batch of 8 passages | 8.6–9.2 s; the field's 3–19 s per request is this batch on slower or shared cores |
+| batch 1 / 2 / 8 | the same passages a minute (49–56): llama.cpp embeds the inputs of a request one after another; a batch only makes a query wait longer behind it |
+| `num_thread` 4 / 8 / 2 at a CPU limit of 4 | 56 / 20 / 30 passages a minute: more threads than the CPU limit is 2.6 times slower |
+| `OLLAMA_NUM_PARALLEL` 2 with two index consumers | 56 a minute (no gain), each batch twice as long; it only lets a query in between |
+
+Up to 3.9.x every run of a file embedded its facts again (twice for a new text file), a new version embedded every
+passage again, and a file of 400 passages cost 400 passage vectors (6–16 minutes of the embedder) before it was
+searchable at all, in the queue's order: a backlog of old files held every new upload. From 3.10.0:
+
+- **Fresh first** (`freshFirst`): every task has a priority — an operator's reindex 40, a change 20 (upload, new
+  version, rename, move, description, tags, trash; a text or OCR result and a machine caption of the file's blob),
+  the passage vectors a change owes 5, a backfill 0 (reconcile, a space indexed again, `fill-missing-vectors`, the
+  files of an older text without a change of their own past `freshHours`), the vectors a backfill owes −15. A
+  `drive_index` job runs the most urgent waiting task (highest priority, then the longest waiting), not the one it was
+  sent for; the jobs in the queue still cover every waiting task. A retried task keeps its back-off. Tenants keep
+  their shares of the consumers as before (`DriveTenantQueueSelector`): the priority orders the tasks within a tenant.
+- **Facts first** (`factsFirst`): a file's task writes its facts (with their vector) and every passage by its words
+  in one job: the file is found by name and words within seconds of its text. Its passage vectors follow in a task of
+  scope `CONTENT` 15 below the file's task, at most `maxPassagesPerTaskRun` and `maxSecondsPerTaskRun` per job, the
+  points written again after each. A backlog of 5,800 files becomes searchable by words in the time of 5,800 facts
+  (about 0.1–0.3 s of the embedder each), before any passage vector.
+- **No vector twice** (`reuseVectors`): the facts keep their vector while their text is the same (a reconcile or a
+  caption-less change costs no embedder call); a passage takes the vector stored next to its blob (also after a change
+  of `chunk.maxPerFile`), of the file's previous version (only the changed passages of a new version are embedded),
+  or of the same passage earlier in the file.
+- **A cap per file** (`chunk.maxDensePerFile`, 64): the first 64 passages (about 70,000 characters) get a meaning
+  vector, the rest of a long file is found by its words only (marked `isDenseSkipped`, never counted as missing by
+  `fill-missing-vectors`). A file costs the embedder at most about 65 vectors, 1–2 minutes on 4 cores. 0 = every
+  passage. Vectors already stored are kept whatever the cap.
+
+The time a backlog takes: (files + Σ min(passages, `maxDensePerFile`)) ÷ passages a minute. 5,800 files of 10
+passages on an embedder doing 25 a minute: about 42 hours for every vector, but every file searchable by words within
+the first hours, and a new upload, text or caption indexed within a minute, whatever waits.
+
+**Operating the embedder for throughput** (index jobs only; queries are separate below):
+
+1. `num_thread` = the CPU limit, never more. A limit of 8 with `num_thread 8` gives up to about twice the passages a
+   minute (llama.cpp scales below linear; measure with `app:drive:index:status` before and after).
+2. More throughput = more cores: a second embedder replica (4 CPUs, `num_thread 4`, `OLLAMA_NUM_PARALLEL=1`, the same
+   model and settings) behind `PLATFORM_CLOUDDRIVE_EMBEDDER_URL` and `drive_index` with 2 replicas roughly doubles it.
+   More `drive_index` consumers than embedder slots only queue at the embedder.
+3. `OLLAMA_NUM_PARALLEL=2` adds no throughput; for queries during a backfill prefer a query-only embedder
+   (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`, 1–2 CPUs: a query is about 40 tokens).
+4. `embedder.batchSize` 2 keeps the passages a minute and lets a query on the same embedder wait about 2 s instead of
+   9 s behind an index batch.
+5. Never change `chunk.characters`, `chunk.overlapPercent`, `embedder.model` or `dimensions` while a backlog drains:
+   each is a new embedding profile and makes every vector again. The overlap of 15 % costs about 15 % more tokens.
+6. To check chosen files or a folder at once (a captioned folder, an OCR result):
+   `app:drive:index:reindex --nodes=<id>[,<id>…] [--now] [--maxSeconds=600]` — without `--now` their tasks get the
+   operator's priority and the next job takes them; with `--now` the command runs them itself (files below a named
+   folder and their passage vectors included) and reports what is left. A file whose text is not read yet gets its
+   words when `drive_derive` delivers it (also ahead of the backlog).
+
+`app:drive:index:status` shows `pendingChangeTasks` and `oldestChangeTaskAgeSeconds` (how long a new upload waits;
+seconds, not hours, with `freshFirst`) beside the backlog, and `pendingContentTasks` (files searchable by words whose
+vectors are owed).
+
 **Settings** (`CloudDrive.Server.settings.contentIndex`, per tenant through the tenant file: `contentIndex.enabled`,
 `contentIndex.depthRules`, `contentIndex.defaultDepth`):
 
@@ -2238,6 +2304,12 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
 | `embedder.maxBatchSeconds` | 15 | seconds one index batch may take: the next batch is cut to the measured seconds per passage (at least 1); 0 = by count only |
 | `embedder.queryTimeoutSeconds` | 6 | one attempt of a query vector (3 up to 3.5.0); bounded by `meaningDeadlineMilliseconds` |
 | `maxPassagesPerTaskRun` | 64 | passages one `drive_index` job embeds for one file; the rest in later jobs, queued behind the others; 0 = whole file |
+| `maxSecondsPerTaskRun` | 60 | seconds one job spends embedding (checked between batches); the rest in later jobs; 0 = no limit |
+| `factsFirst` | true | a file's task writes facts and passages by their words at once, its vectors follow in a task of scope `CONTENT`; false = as up to 3.9.x |
+| `freshFirst` | true | a job runs the most urgent waiting task (operator 40, change 20, their vectors 5, backfill 0, its vectors −15); needs the priority column, else the queue's order |
+| `freshHours` | 24 | a text or caption of a file changed within these hours counts as a change |
+| `reuseVectors` | true | facts keep their vector while their text is the same; passages take the vectors of the blob, the previous version or an identical passage |
+| `chunk.maxDensePerFile` | 64 | passages of a file that get a meaning vector; the rest by words only (`isDenseSkipped`); 0 = every passage |
 | `meaningDeadlineMilliseconds` | 1500 (4000 up to 3.7.x) | the meaning part of a search; past it: words and names, `meaningSkipped`; the names never wait for it |
 | `factsMeaningScoreFloor` | 0 (0.5 up to 3.7.x) | an extra floor for a file found only by the meaning of its facts; 0.5 dropped every one-word cross-language hit (Qwen3-Embedding-0.6B gives "auge" against a picture described as "eye" about 0.33) |
 | `denseScoreThreshold` | 0.25 (0.35 up to 3.7.x) | the engine's floor of meaning candidates; the quality cut decides which are hits |
@@ -2329,7 +2401,8 @@ in the tenant file (no release). The service never sends a picture anywhere: the
 vision provider it uses (ddd-clouddrive: `CloudDrive.settings.captions`).
 
 **Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status
-[--format=json]`, `app:drive:index:drop --confirm` (a retired tenant, or one whose content search is switched off for
+[--format=json]`, `app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds]` (chosen files or folders ahead of
+every waiting task, or at once in the command), `app:drive:index:drop --confirm` (a retired tenant, or one whose content search is switched off for
 good: the collection and the stored text and vectors; runs for a disabled tenant entry too).
 
 ## Malware scan › Large files
@@ -2398,6 +2471,7 @@ locks every larger upload until step 3.
 | `app:drive:queue:check-control-store` | the consumers' readiness probe: the control store with the pod's credentials (login, schema, trust boundary); `CONTROL_STORE_AVAILABLE` exit 0, else `<reasonCode>: <detail>` exit 1; no issues log (Job queue › Control store alerts) |
 | `app:drive:queue:discard-failed --id <id>… \| --all [--deleteUnverified] [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted; a row whose identity cannot be authenticated is kept (exit 1) unless `--deleteUnverified` (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
 | `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status [--format=json]`, `app:drive:index:drop --confirm` | the content index of a tenant: its collection, a task for every file, the tasks and the search service, the collection of a retired tenant (Content index) |
+| `app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds=600]` | the named files or folders indexed again ahead of every waiting task; `--now` runs their tasks (and the files below a folder, and their vectors) in the command (Content index › Throughput under a backlog). Multi-tenant: `--tenant=<id>` |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:control-store:apply [--dryRun]`, `app:drive:tenants:probe`, `app:drive:tenants:fingerprint <id>`, `app:drive:tenants:breaker-reset <id>`, `app:drive:tenants:queue-unpause <id> <queue>` | multi-tenant platform commands (Tenants › Commands, Breaker and prober, Job queue); every tenant command takes `--tenant=<id>` or `--all-tenants [--parallel=<n>]` there |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |

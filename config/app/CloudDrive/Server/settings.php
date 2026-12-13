@@ -259,6 +259,22 @@ return [
         // passages one index job embeds for one file at most; past it the progress is stored next to the blob and the
         // file's task is queued again behind the other jobs, so a large file never holds the queue (0 = whole file)
         'maxPassagesPerTaskRun' => 64,
+        // seconds one index job spends embedding at most (checked between batches; 0 = no limit): the rest of the file
+        // is owed by its next run, so a slow embedder never holds the queue for a file
+        'maxSecondsPerTaskRun' => 60,
+        // facts first: a file's task writes its facts and every passage by its words at once (searchable by name and
+        // words within one job, no passage embedded) and leaves the passages' meaning vectors to a task of scope CONTENT
+        // below it; false = as up to 3.9.x (a file appears whole, when its last vector is made)
+        'factsFirst' => true,
+        // fresh first: a job runs the most urgent waiting task (an operator's reindex, then changes — uploads, new
+        // versions, renames, texts and OCR, captions — then their vectors, then the backfill), not the one it was sent
+        // for; needs the priority column (app:drive:schema:apply), without it the queue's order as before
+        'freshFirst' => true,
+        // hours a file counts as changed when a text or caption of its blob is indexed without a change of its own
+        'freshHours' => 24,
+        // no vector made twice: the facts keep their vector while their text is the same, a passage takes the vector
+        // stored next to its blob, of the file's previous version or of the same passage earlier in the file
+        'reuseVectors' => true,
         // the engine's floor of the dense candidates (cosine similarity); the quality cut below decides which of them
         // are hits
         'denseScoreThreshold' => 0.25,
@@ -274,8 +290,10 @@ return [
             'maxWordCoverageGap' => 0.25,
         ],
         // passages of about `characters`, overlapping by `overlapPercent`, at most `maxPerFile` per file (the rest of a
-        // long file is not indexed)
-        'chunk' => ['characters' => 1200, 'overlapPercent' => 15, 'maxPerFile' => 400],
+        // long file is not indexed); the first `maxDensePerFile` get a meaning vector, the others are found by their
+        // words (0 = every passage, as up to 3.9.x; about 0.5 to 1.2 s of embedder CPU per passage on 4 cores). A
+        // change of `characters` or `overlapPercent` makes every vector again: keep them while a backlog drains
+        'chunk' => ['characters' => 1200, 'overlapPercent' => 15, 'maxPerFile' => 400, 'maxDensePerFile' => 64],
         // a larger file gets no text (its name is still indexed)
         'maxSourceBytes' => 50 * 1024 * 1024,
         // the seconds `pdftotext` may run for one file

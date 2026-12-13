@@ -67,6 +67,15 @@ class DriveContentIndexSettings extends ValueObject
     /** Passages a `drive_index` job embeds for one file at most before it queues the file's task again */
     public const int DEFAULT_MAX_PASSAGES_PER_TASK_RUN = 64;
 
+    /** Seconds a `drive_index` job embeds for one file at most by default before it queues the file's task again */
+    public const int DEFAULT_MAX_SECONDS_PER_TASK_RUN = 60;
+
+    /** Passages of a file that get a meaning vector by default (the rest is found by its words); 0 = every passage */
+    public const int DEFAULT_MAX_DENSE_PASSAGES_PER_FILE = 64;
+
+    /** Hours a file counts as recently changed by default (its text, read later, is indexed before a backfill's) */
+    public const int DEFAULT_FRESH_HOURS = 24;
+
     /** Seconds one index batch may take at most by default; past the measured rate the batch shrinks */
     public const int DEFAULT_MAX_BATCH_SECONDS = 15;
 
@@ -168,6 +177,36 @@ class DriveContentIndexSettings extends ValueObject
      */
     public int $maxPassagesPerTaskRun = self::DEFAULT_MAX_PASSAGES_PER_TASK_RUN;
 
+    /**
+     * @var int Seconds a job embeds for one file at most (checked after each batch); past it the progress is stored
+     * and the file's task queued again, as after `maxPassagesPerTaskRun` (0 = no time bound)
+     */
+    public int $maxSecondsPerTaskRun = self::DEFAULT_MAX_SECONDS_PER_TASK_RUN;
+
+    /**
+     * @var bool `factsFirst` (default true): a file's task writes its facts (name, path, description, tags, caption) and
+     * every passage by its words at once, with the meaning vectors already known; the vectors still owed follow in a
+     * task of scope `CONTENT` below it. Off: the passages' vectors are made in the file's own task, the file's points
+     * written once they are complete (up to 3.9.x)
+     */
+    public bool $isFactsFirst = true;
+
+    /**
+     * @var bool `freshFirst` (default true): a job takes the most urgent waiting task (a person's change before a
+     * backfill, facts before passages), not only the one it was sent for. Needs the column `DriveIndexTasks.priority`
+     * (`app:drive:schema:apply`); without it the tasks run in the order of their jobs
+     */
+    public bool $isFreshFirst = true;
+
+    /**
+     * @var bool `reuseVectors` (default true): a passage or facts text whose vector exists (the file's earlier version,
+     * the same passage twice, unchanged facts in the index) is not embedded again
+     */
+    public bool $isVectorReuseEnabled = true;
+
+    /** @var int `freshHours`: a file changed within these hours counts as a person's change when its text or caption is ready */
+    public int $freshHours = self::DEFAULT_FRESH_HOURS;
+
     public float $denseScoreThreshold = self::DEFAULT_DENSE_SCORE_THRESHOLD;
 
     public int $chunkCharacters = 1200;
@@ -175,6 +214,13 @@ class DriveContentIndexSettings extends ValueObject
     public int $chunkOverlapPercent = 15;
 
     public int $maxChunksPerFile = 400;
+
+    /**
+     * @var int `chunk.maxDensePerFile`: the first passages of a file that get a meaning vector (dense); the others up
+     * to `maxPerFile` are found by their words only and marked so (`isDenseSkipped`, never counted as missing). 0 =
+     * every passage (as up to 3.9.x)
+     */
+    public int $maxDenseChunksPerFile = self::DEFAULT_MAX_DENSE_PASSAGES_PER_FILE;
 
     public int $maxSourceBytes = 50 * 1024 * 1024;
 
@@ -241,6 +287,11 @@ class DriveContentIndexSettings extends ValueObject
             ? max(1, (int)$configuredTimeoutSeconds)
             : static::deriveEmbedderTimeoutSeconds($settings->embedderBatchSize);
         $settings->maxPassagesPerTaskRun = max(0, (int)($contentIndexConfig['maxPassagesPerTaskRun'] ?? self::DEFAULT_MAX_PASSAGES_PER_TASK_RUN));
+        $settings->maxSecondsPerTaskRun = max(0, (int)($contentIndexConfig['maxSecondsPerTaskRun'] ?? self::DEFAULT_MAX_SECONDS_PER_TASK_RUN));
+        $settings->isFactsFirst = ($contentIndexConfig['factsFirst'] ?? true) !== false;
+        $settings->isFreshFirst = ($contentIndexConfig['freshFirst'] ?? true) !== false;
+        $settings->isVectorReuseEnabled = ($contentIndexConfig['reuseVectors'] ?? true) !== false;
+        $settings->freshHours = max(0, (int)($contentIndexConfig['freshHours'] ?? self::DEFAULT_FRESH_HOURS));
         $settings->denseScoreThreshold = (float)($contentIndexConfig['denseScoreThreshold'] ?? self::DEFAULT_DENSE_SCORE_THRESHOLD);
         $qualityCutConfig = is_array($contentIndexConfig['qualityCut'] ?? null) ? $contentIndexConfig['qualityCut'] : [];
         $settings->isQualityCutEnabled = ($qualityCutConfig['enabled'] ?? true) !== false;
@@ -252,6 +303,7 @@ class DriveContentIndexSettings extends ValueObject
         $settings->chunkCharacters = max(200, (int)($chunkConfig['characters'] ?? 1200));
         $settings->chunkOverlapPercent = max(0, min(50, (int)($chunkConfig['overlapPercent'] ?? 15)));
         $settings->maxChunksPerFile = max(1, (int)($chunkConfig['maxPerFile'] ?? 400));
+        $settings->maxDenseChunksPerFile = max(0, (int)($chunkConfig['maxDensePerFile'] ?? self::DEFAULT_MAX_DENSE_PASSAGES_PER_FILE));
         $settings->maxSourceBytes = max(1, (int)($contentIndexConfig['maxSourceBytes'] ?? 50 * 1024 * 1024));
         $settings->extractionTimeoutSeconds = max(1, (int)($contentIndexConfig['extractionTimeoutSeconds'] ?? 60));
         $settings->maxExtractedTextBytes = max(1024, (int)($contentIndexConfig['maxExtractedTextBytes'] ?? 16 * 1024 * 1024));
@@ -321,6 +373,12 @@ class DriveContentIndexSettings extends ValueObject
     public function getEmbeddingProfileKey(): string
     {
         return substr(hash('sha256', implode('|', [$this->embedderAdapter, $this->embedderModel, $this->dimensions, $this->documentPrefix, $this->chunkCharacters, $this->chunkOverlapPercent])), 0, 16);
+    }
+
+    /** Whether a passage gets a meaning vector: within `chunk.maxDensePerFile` (0 = every passage) */
+    public function isDenseChunk(int $chunkNumber): bool
+    {
+        return $this->maxDenseChunksPerFile === 0 || $chunkNumber < $this->maxDenseChunksPerFile;
     }
 
     /** The collection of a tenant's slot: `<prefix>_<tenant id>_<slot>` (named from the tenant's id only) */

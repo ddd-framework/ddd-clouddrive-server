@@ -28,6 +28,10 @@ use Doctrine\DBAL\Connection;
  * Nothing is written while the tenant's content index is off, under a READ_ONLY credential, or while the table is
  * missing (code before schema): every change then runs as before.
  *
+ * Every task carries a `priority` (a change {@see DriveIndexTask::PRIORITY_CHANGE}, a backfill
+ * {@see DriveIndexTask::PRIORITY_BACKFILL}; a raise keeps the higher one) and a job takes the most urgent waiting task
+ * ({@see claimNextTask()}). Without the column (code before schema) the rows are written and claimed as before.
+ *
  * @method DriveIndexTask find(int|string|null $entityId, bool $useEntityRegistrCache = true)
  * @method DriveIndexTasks findAll(?int $offset = null, $limit = null, bool $useEntityRegistrCache = true)
  * @method DBDriveIndexTask getEntityRepoClassInstance()
@@ -69,33 +73,53 @@ class DriveIndexTasksService extends EntitiesService
 
     /**
      * Writes (or raises) one task and dispatches its job when the row is new or was FAILED; false when nothing was
-     * written (index off, read-only, no table).
+     * written (index off, read-only, no table). `$priority`: a change by default, {@see DriveIndexTask::PRIORITY_BACKFILL}
+     * for work over many files.
      */
-    public function writeTask(int $driveSpaceId, int $driveNodeId, string $scope = DriveIndexTask::SCOPE_NODE): bool
+    public function writeTask(int $driveSpaceId, int $driveNodeId, string $scope = DriveIndexTask::SCOPE_NODE, int $priority = DriveIndexTask::PRIORITY_CHANGE): bool
     {
         if ($driveSpaceId <= 0 || !$this->isTaskWritingAllowed()) {
             return false;
         }
-        $this->upsertTask($driveSpaceId, $driveNodeId, $scope);
+        $this->upsertTask($driveSpaceId, $driveNodeId, $scope, $priority, $this->isPriorityColumnPresent());
         return true;
     }
 
-    /** The row of a task, inserted or raised, and its job when the row is new or was FAILED (no checks) */
-    protected function upsertTask(int $driveSpaceId, int $driveNodeId, string $scope = DriveIndexTask::SCOPE_NODE): void
+    /**
+     * The task of the meaning vectors a file's task left owed (scope `CONTENT`), {@see DriveIndexTask::CONTENT_PRIORITY_OFFSET}
+     * below `$ownerTaskPriority`; raised when it waits already. False when nothing was written.
+     */
+    public function writeContentTask(int $driveSpaceId, int $driveNodeId, int $ownerTaskPriority): bool
+    {
+        return $this->writeTask($driveSpaceId, $driveNodeId, DriveIndexTask::SCOPE_CONTENT, $ownerTaskPriority - DriveIndexTask::CONTENT_PRIORITY_OFFSET);
+    }
+
+    /**
+     * The row of a task, inserted or raised (its priority the higher of both), and its job when the row is new or was
+     * FAILED (no checks). Without the priority column the row is written without it, as before.
+     */
+    protected function upsertTask(int $driveSpaceId, int $driveNodeId, string $scope = DriveIndexTask::SCOPE_NODE, int $priority = DriveIndexTask::PRIORITY_CHANGE, bool $isPriorityColumnPresent = false): void
     {
         $connection = $this->getConnection();
         $tableName = DBDriveIndexTaskModel::getTableName();
-        $insertedTaskId = $connection->fetchOne(
-            'INSERT INTO "' . $tableName . '" ("driveSpaceId", "driveNodeId", "scope", "state", "changeCount", "attempts", "created", "updated") '
-            . 'VALUES (?, ?, ?, ?, 1, 0, now(), now()) ON CONFLICT ("driveSpaceId", "driveNodeId", "scope") DO NOTHING RETURNING "id"',
-            [$driveSpaceId, $driveNodeId, $scope, DriveIndexTask::STATE_PENDING]
-        );
+        $insertedTaskId = $isPriorityColumnPresent
+            ? $connection->fetchOne(
+                'INSERT INTO "' . $tableName . '" ("driveSpaceId", "driveNodeId", "scope", "state", "changeCount", "attempts", "priority", "created", "updated") '
+                . 'VALUES (?, ?, ?, ?, 1, 0, ?, now(), now()) ON CONFLICT ("driveSpaceId", "driveNodeId", "scope") DO NOTHING RETURNING "id"',
+                [$driveSpaceId, $driveNodeId, $scope, DriveIndexTask::STATE_PENDING, $priority]
+            )
+            : $connection->fetchOne(
+                'INSERT INTO "' . $tableName . '" ("driveSpaceId", "driveNodeId", "scope", "state", "changeCount", "attempts", "created", "updated") '
+                . 'VALUES (?, ?, ?, ?, 1, 0, now(), now()) ON CONFLICT ("driveSpaceId", "driveNodeId", "scope") DO NOTHING RETURNING "id"',
+                [$driveSpaceId, $driveNodeId, $scope, DriveIndexTask::STATE_PENDING]
+            );
         if ($insertedTaskId !== false) {
             $this->dispatchTask((int)$insertedTaskId);
             return;
         }
         $raisedTask = $connection->fetchAssociative(
             'UPDATE "' . $tableName . '" AS "task" SET "changeCount" = "task"."changeCount" + 1, "updated" = now(), '
+            . ($isPriorityColumnPresent ? '"priority" = GREATEST("task"."priority", ' . $priority . '), ' : '')
             . '"state" = CASE WHEN "task"."state" = ? THEN ? ELSE "task"."state" END, '
             . '"attempts" = CASE WHEN "task"."state" = ? THEN 0 ELSE "task"."attempts" END '
             . 'FROM (SELECT "id", "state" AS "previousState" FROM "' . $tableName . '" WHERE "driveSpaceId" = ? AND "driveNodeId" = ? AND "scope" = ? FOR UPDATE) AS "previous" '
@@ -107,8 +131,11 @@ class DriveIndexTasksService extends EntitiesService
         }
     }
 
-    /** NODE tasks for every file (not trashed) below a folder, in batches; the number of files */
-    public function writeTasksForFilesBelowFolder(int $driveSpaceId, int $folderNodeId): int
+    /**
+     * NODE tasks for every file (not trashed) below a folder, in batches, at `$priority` (the folder task's: a moved or
+     * renamed folder is a change); the number of files
+     */
+    public function writeTasksForFilesBelowFolder(int $driveSpaceId, int $folderNodeId, int $priority = DriveIndexTask::PRIORITY_CHANGE): int
     {
         $nodeTableName = DBDriveNodeModel::getTableName();
         return $this->writeTasksForNodeIdsOfQuery(
@@ -116,36 +143,77 @@ class DriveIndexTasksService extends EntitiesService
             . 'UNION ALL SELECT "child"."id", "child"."nodeType" FROM "' . $nodeTableName . '" AS "child" JOIN "below" ON "child"."parentNodeId" = "below"."id") '
             . 'SELECT "id" FROM "below" WHERE "nodeType" = ? AND "id" > ? ORDER BY "id" LIMIT ' . self::FAN_OUT_BATCH_SIZE,
             [$folderNodeId, $driveSpaceId, DriveNode::NODE_TYPE_FILE],
-            $driveSpaceId
+            $driveSpaceId,
+            $priority
         );
     }
 
-    /** NODE tasks for every file of a space (a rebuild, the reconcile run); the number of files */
-    public function writeTasksForFilesOfSpace(int $driveSpaceId): int
+    /** NODE tasks for every file of a space (a rebuild, the reconcile run) at `$priority`; the number of files */
+    public function writeTasksForFilesOfSpace(int $driveSpaceId, int $priority = DriveIndexTask::PRIORITY_BACKFILL): int
     {
         return $this->writeTasksForNodeIdsOfQuery(
             'SELECT "id" FROM "' . DBDriveNodeModel::getTableName() . '" WHERE "driveSpaceId" = ? AND "nodeType" = ? AND "trashedAt" IS NULL AND "id" > ? ORDER BY "id" LIMIT ' . self::FAN_OUT_BATCH_SIZE,
             [$driveSpaceId, DriveNode::NODE_TYPE_FILE],
-            $driveSpaceId
+            $driveSpaceId,
+            $priority
         );
     }
 
-    /** NODE tasks for every file whose current version holds the blob (its text is ready, it was blocked); the count */
-    public function writeTasksForFilesOfBlob(int $driveBlobId): int
+    /**
+     * NODE tasks for every file whose current version holds the blob (its text is ready, its caption came, it was
+     * blocked); the count. `$priority` null: a file changed within `contentIndex.freshHours` gets a change's priority,
+     * any other a backfill's. A text (OCR included) and a caption pass {@see DriveIndexTask::PRIORITY_CHANGE}: what is
+     * new about a file is indexed ahead of the backfill.
+     */
+    public function writeTasksForFilesOfBlob(int $driveBlobId, ?int $priority = null): int
     {
         if (!$this->isTaskWritingAllowed()) {
             return 0;
         }
         $rows = $this->getConnection()->fetchAllAssociative(
-            'SELECT "node"."id", "node"."driveSpaceId" FROM "' . DBDriveNodeModel::getTableName() . '" AS "node" '
+            'SELECT "node"."id", "node"."driveSpaceId", COALESCE("node"."updated", "node"."created") >= now() - make_interval(hours => ?) AS "isFresh" '
+            . 'FROM "' . DBDriveNodeModel::getTableName() . '" AS "node" '
             . 'JOIN "' . DBDriveFileVersionModel::getTableName() . '" AS "version" ON "version"."id" = "node"."currentVersionId" '
             . 'WHERE "version"."driveBlobId" = ? LIMIT ' . self::FAN_OUT_BATCH_SIZE,
-            [$driveBlobId]
+            [DriveContentIndexSettings::fromConfig()->freshHours, $driveBlobId]
         );
+        $isPriorityColumnPresent = $this->isPriorityColumnPresent();
         foreach ($rows as $row) {
-            $this->upsertTask((int)$row['driveSpaceId'], (int)$row['id']);
+            $this->upsertTask((int)$row['driveSpaceId'], (int)$row['id'], DriveIndexTask::SCOPE_NODE, $priority ?? ((bool)$row['isFresh'] ? DriveIndexTask::PRIORITY_CHANGE : DriveIndexTask::PRIORITY_BACKFILL), $isPriorityColumnPresent);
         }
         return count($rows);
+    }
+
+    /**
+     * The ids of the waiting tasks (PENDING, never failed: a failed one keeps its back-off) of `$driveNodeIds` and, with the priority column, of
+     * every task of at least `$minPriority`: the work `app:drive:index:reindex --now` runs itself, highest priority
+     * first
+     *
+     * @param int[] $driveNodeIds
+     * @return int[]
+     */
+    public function findPendingTaskIds(array $driveNodeIds, int $minPriority, int $limit = 1000): array
+    {
+        $driveNodeIds = array_values(array_unique(array_filter(array_map('intval', $driveNodeIds), static fn(int $id): bool => $id > 0)));
+        $isPriorityColumnPresent = $this->isPriorityColumnPresent();
+        $conditions = [];
+        $parameters = [DriveIndexTask::STATE_PENDING];
+        if ($driveNodeIds !== []) {
+            $conditions[] = '"driveNodeId" IN (' . implode(', ', array_fill(0, count($driveNodeIds), '?')) . ')';
+            array_push($parameters, ...$driveNodeIds);
+        }
+        if ($isPriorityColumnPresent) {
+            $conditions[] = '"priority" >= ?';
+            $parameters[] = $minPriority;
+        }
+        if ($conditions === []) {
+            return [];
+        }
+        return array_map('intval', $this->getConnection()->fetchFirstColumn(
+            'SELECT "id" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "state" = ? AND "attempts" = 0 AND (' . implode(' OR ', $conditions) . ') '
+            . 'ORDER BY ' . ($isPriorityColumnPresent ? '"priority" DESC, ' : '') . '"updated", "id" LIMIT ' . max(1, $limit),
+            $parameters
+        ));
     }
 
     /**
@@ -158,9 +226,67 @@ class DriveIndexTasksService extends EntitiesService
             . 'RETURNING "id", "driveSpaceId", "driveNodeId", "scope", "changeCount", "attempts"',
             [DriveIndexTask::STATE_RUNNING, $driveIndexTaskId]
         );
-        if (!is_array($row)) {
-            return null;
+        return is_array($row) ? static::buildClaimedTask($row) : null;
+    }
+
+    /**
+     * The task a job runs (`contentIndex.freshFirst`): the job's own task when it is being retried (PENDING after a
+     * failed attempt: its back-off is kept), else the most urgent waiting task that never failed — highest priority,
+     * then the longest waiting (`updated`: a file queued again for its next slice goes behind the others), its own
+     * task first among equals — else its own task while it waits. Marked RUNNING; null when nothing waits. A job whose
+     * task another job took runs the next one, so the jobs in the queue still cover every waiting task. Without the
+     * priority column: {@see claimTask()}.
+     */
+    public function claimNextTask(int $preferredTaskId): ?DriveIndexTask
+    {
+        if (!$this->isPriorityColumnPresent()) {
+            return $this->claimTask($preferredTaskId);
         }
+        $connection = $this->getConnection();
+        $tableName = DBDriveIndexTaskModel::getTableName();
+        $returning = ' RETURNING "id", "driveSpaceId", "driveNodeId", "scope", "changeCount", "attempts", "priority"';
+        // a retry of the job's own task (its back-off came from the queue) runs that task
+        $row = $connection->fetchAssociative(
+            'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = now() WHERE "id" = ? AND "state" = ? AND "attempts" > 0' . $returning,
+            [DriveIndexTask::STATE_RUNNING, $preferredTaskId, DriveIndexTask::STATE_PENDING]
+        );
+        if (!is_array($row)) {
+            // the highest priority waiting, read through the index (state, priority, updated); then its oldest row
+            $row = $connection->fetchAssociative(
+                'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = now() WHERE "id" = ('
+                . 'SELECT "id" FROM "' . $tableName . '" WHERE "state" = ? AND "attempts" = 0 AND "priority" = ('
+                . 'SELECT max("priority") FROM "' . $tableName . '" WHERE "state" = ? AND "attempts" = 0) '
+                . 'ORDER BY ("id" = ?) DESC, "updated", "id" LIMIT 1 FOR UPDATE SKIP LOCKED)' . $returning,
+                [DriveIndexTask::STATE_RUNNING, DriveIndexTask::STATE_PENDING, DriveIndexTask::STATE_PENDING, $preferredTaskId]
+            );
+        }
+        if (!is_array($row)) {
+            // the rows of that priority are being taken by other jobs: the job's own task, else any waiting one
+            $row = $connection->fetchAssociative(
+                'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = now() WHERE "id" = ('
+                . 'SELECT "id" FROM "' . $tableName . '" WHERE "state" = ? AND ("attempts" = 0 OR "id" = ?) '
+                . 'ORDER BY ("id" = ?) DESC, "priority" DESC, "updated", "id" LIMIT 1 FOR UPDATE SKIP LOCKED)' . $returning,
+                [DriveIndexTask::STATE_RUNNING, DriveIndexTask::STATE_PENDING, $preferredTaskId, $preferredTaskId]
+            );
+        }
+        return is_array($row) ? static::buildClaimedTask($row) : null;
+    }
+
+    /**
+     * Whether the tenant's task table has the column `priority` (`app:drive:schema:apply` of 3.10.0); without it the
+     * tasks are written and run as before
+     */
+    public function isPriorityColumnPresent(): bool
+    {
+        return (bool)$this->getConnection()->fetchOne(
+            'SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE "attrelid" = pg_catalog.to_regclass(?) AND "attname" = ? AND NOT "attisdropped")',
+            ['"' . DBDriveIndexTaskModel::getTableName() . '"', 'priority']
+        );
+    }
+
+    /** @param array<string, mixed> $row the claimed row (database row shape, method-local) */
+    protected static function buildClaimedTask(array $row): DriveIndexTask
+    {
         $driveIndexTask = new DriveIndexTask();
         $driveIndexTask->id = (int)$row['id'];
         $driveIndexTask->driveSpaceId = (int)$row['driveSpaceId'];
@@ -168,6 +294,7 @@ class DriveIndexTasksService extends EntitiesService
         $driveIndexTask->scope = (string)$row['scope'];
         $driveIndexTask->changeCount = (int)$row['changeCount'];
         $driveIndexTask->attempts = (int)$row['attempts'];
+        $driveIndexTask->priority = isset($row['priority']) ? (int)$row['priority'] : DriveIndexTask::PRIORITY_CHANGE;
         $driveIndexTask->state = DriveIndexTask::STATE_RUNNING;
         return $driveIndexTask;
     }
@@ -255,7 +382,10 @@ class DriveIndexTasksService extends EntitiesService
         return count($taskIds);
     }
 
-    /** The task rows by state and the age of the oldest (the status of the content index) */
+    /**
+     * The task rows by state and the age of the oldest (the status of the content index); of the waiting ones those
+     * of changes (priority above a backfill's) and the age of the oldest of them, and those of owed passages
+     */
     public function countTasks(): DriveIndexTaskCounts
     {
         $driveIndexTaskCounts = new DriveIndexTaskCounts();
@@ -271,6 +401,20 @@ class DriveIndexTasksService extends EntitiesService
                 default => null,
             };
             $driveIndexTaskCounts->oldestAgeSeconds = max($driveIndexTaskCounts->oldestAgeSeconds, (int)$row['oldestAgeSeconds']);
+        }
+        $tableName = DBDriveIndexTaskModel::getTableName();
+        $driveIndexTaskCounts->pendingContentCount = (int)$this->getConnection()->fetchOne(
+            'SELECT count(*) FROM "' . $tableName . '" WHERE "state" = ? AND "scope" = ?',
+            [DriveIndexTask::STATE_PENDING, DriveIndexTask::SCOPE_CONTENT]
+        );
+        if ($this->isPriorityColumnPresent()) {
+            $freshRow = $this->getConnection()->fetchAssociative(
+                'SELECT count(*) AS "taskCount", COALESCE(EXTRACT(EPOCH FROM now() - min("created"))::bigint, 0) AS "oldestAgeSeconds" FROM "' . $tableName . '" '
+                . 'WHERE "state" = ? AND "priority" > ?',
+                [DriveIndexTask::STATE_PENDING, DriveIndexTask::PRIORITY_BACKFILL]
+            );
+            $driveIndexTaskCounts->pendingChangeCount = (int)($freshRow['taskCount'] ?? 0);
+            $driveIndexTaskCounts->oldestChangeAgeSeconds = (int)($freshRow['oldestAgeSeconds'] ?? 0);
         }
         return $driveIndexTaskCounts;
     }
@@ -301,17 +445,18 @@ class DriveIndexTasksService extends EntitiesService
     /**
      * @param array<int, mixed> $parameters the query's parameters before the id cursor
      */
-    protected function writeTasksForNodeIdsOfQuery(string $nodeIdSql, array $parameters, int $driveSpaceId): int
+    protected function writeTasksForNodeIdsOfQuery(string $nodeIdSql, array $parameters, int $driveSpaceId, int $priority = DriveIndexTask::PRIORITY_BACKFILL): int
     {
         if (!$this->isTaskWritingAllowed()) {
             return 0;
         }
+        $isPriorityColumnPresent = $this->isPriorityColumnPresent();
         $writtenCount = 0;
         $afterNodeId = 0;
         do {
             $nodeIds = $this->getConnection()->fetchFirstColumn($nodeIdSql, [...$parameters, $afterNodeId]);
             foreach ($nodeIds as $nodeId) {
-                $this->upsertTask($driveSpaceId, (int)$nodeId);
+                $this->upsertTask($driveSpaceId, (int)$nodeId, DriveIndexTask::SCOPE_NODE, $priority, $isPriorityColumnPresent);
                 $afterNodeId = (int)$nodeId;
             }
             $writtenCount += count($nodeIds);

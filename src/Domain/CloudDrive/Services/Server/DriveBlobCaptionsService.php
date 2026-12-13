@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaption;
@@ -158,7 +159,8 @@ class DriveBlobCaptionsService extends Service
                 DriveBlobDerivative::STATE_READY, self::CAPTION_CONTENT_TYPE, strlen($storedJson), $storedJson, hash('sha256', $storedJson), self::GENERATOR_VERSION,
             ]
         );
-        $this->getDriveIndexTasksService()->writeTasksForFilesOfBlob($driveBlobCaption->driveBlobId);
+        // a caption is new about the file: its task goes ahead of the backfill
+        $this->getDriveIndexTasksService()->writeTasksForFilesOfBlob($driveBlobCaption->driveBlobId, DriveIndexTask::PRIORITY_CHANGE);
         return $driveBlobCaption;
     }
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
@@ -157,7 +158,8 @@ class DriveDocumentTextService extends Service
                     'application/json'
                 );
                 $this->recordTextStateOfBlob($driveBlob, $driveDocumentText);
-                $this->getDriveIndexTasksService()->writeTasksForFilesOfBlob($driveBlobId);
+                // a text (OCR included) is new about the file: its task goes ahead of the backfill
+                $this->getDriveIndexTasksService()->writeTasksForFilesOfBlob($driveBlobId, DriveIndexTask::PRIORITY_CHANGE);
             }
             return $driveDocumentText;
         } finally {

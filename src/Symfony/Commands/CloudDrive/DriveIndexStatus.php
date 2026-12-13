@@ -51,6 +51,9 @@ class DriveIndexStatus extends Command
             'runningTasks' => $driveIndexTaskCounts->runningCount,
             'failedTasks' => $driveIndexTaskCounts->failedCount,
             'oldestTaskAgeSeconds' => $driveIndexTaskCounts->oldestAgeSeconds,
+            'pendingChangeTasks' => $driveIndexTaskCounts->pendingChangeCount,
+            'oldestChangeTaskAgeSeconds' => $driveIndexTaskCounts->oldestChangeAgeSeconds,
+            'pendingContentTasks' => $driveIndexTaskCounts->pendingContentCount,
         ];
         if ($input->getOption('format') === 'json') {
             $output->writeln((string)json_encode($status, JSON_PRETTY_PRINT));

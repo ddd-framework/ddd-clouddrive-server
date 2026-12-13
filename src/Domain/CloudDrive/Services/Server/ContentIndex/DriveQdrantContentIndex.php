@@ -6,6 +6,7 @@ namespace DDD\Domain\CloudDrive\Services\Server\ContentIndex;
 
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHits;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoint;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoints;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQuery;
@@ -22,7 +23,7 @@ use Throwable;
  * another tenant is dropped. The URL is a platform value, the key a secret of the platform or the tenant.
  */
 #[Exclude]
-class DriveQdrantContentIndex implements DriveContentIndex
+class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReader
 {
     public const string DENSE_VECTOR_NAME = 'dense';
 
@@ -203,20 +204,46 @@ class DriveQdrantContentIndex implements DriveContentIndex
 
     /**
      * The filter of the tenant's points without the dense vector (Qdrant 1.13 or later: `has_vector`), optionally of
-     * one kind
+     * one kind; the passages left without one on purpose (`isDenseSkipped`) are not among them
      *
      * @return array<string, mixed> engine filter (method-local wire shape)
      */
     protected function buildWithoutDenseVectorFilter(?string $kind): array
     {
         $filter = $this->buildTenantFilter($kind !== null ? [['key' => 'kind', 'match' => ['value' => $kind]]] : []);
-        $filter['must_not'] = [['has_vector' => self::DENSE_VECTOR_NAME]];
+        // a passage past chunk.maxDensePerFile has no meaning vector on purpose
+        $filter['must_not'] = [['has_vector' => self::DENSE_VECTOR_NAME], ['key' => 'isDenseSkipped', 'match' => ['value' => true]]];
         return $filter;
     }
 
     public function getTenantId(): string
     {
         return $this->tenantId;
+    }
+
+    public function findPointsWithDenseVector(array $pointIds): DriveIndexPoints
+    {
+        $driveIndexPoints = new DriveIndexPoints();
+        if ($pointIds === []) {
+            return $driveIndexPoints;
+        }
+        $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points', [
+            'ids' => array_values($pointIds), 'with_payload' => true, 'with_vector' => [self::DENSE_VECTOR_NAME],
+        ]);
+        foreach (is_array($answer['result'] ?? null) ? $answer['result'] : [] as $point) {
+            $payload = is_array($point['payload'] ?? null) ? $point['payload'] : [];
+            // the second fence: a point of another tenant is never answered
+            if (($payload['tenantId'] ?? null) !== $this->tenantId) {
+                continue;
+            }
+            $driveIndexPoint = new DriveIndexPoint();
+            $driveIndexPoint->pointId = (string)($point['id'] ?? '');
+            $driveIndexPoint->payload = DriveIndexPointPayload::fromEnginePayload($payload);
+            $denseVector = $point['vector'][self::DENSE_VECTOR_NAME] ?? null;
+            $driveIndexPoint->denseVector = is_array($denseVector) && $denseVector !== [] ? array_values(array_map('floatval', $denseVector)) : null;
+            $driveIndexPoints->add($driveIndexPoint);
+        }
+        return $driveIndexPoints;
     }
 
     /**

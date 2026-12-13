@@ -39,6 +39,9 @@ class DBDriveIndexTaskModel extends DoctrineModel
 	#[ORM\Column(type: 'integer')]
 	public int $attempts = 0;
 
+	#[ORM\Column(type: 'integer')]
+	public int $priority = 0;
+
 	#[ORM\Column(type: 'string')]
 	public ?string $lastErrorCode;
 

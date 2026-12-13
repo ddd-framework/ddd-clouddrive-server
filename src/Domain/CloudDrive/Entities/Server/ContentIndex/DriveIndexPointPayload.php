@@ -62,6 +62,19 @@ class DriveIndexPointPayload extends ValueObject
     public string $factsHash = '';
 
     /**
+     * @var string|null The sha256 of the embedding profile and the exact text the dense vector was made from (FACTS
+     * points, 3.10.0): a rewrite with the same value keeps the stored vector instead of embedding again; null on older
+     * points and on points without a dense vector
+     */
+    public ?string $denseInputSha256 = null;
+
+    /**
+     * @var bool A passage past `chunk.maxDensePerFile`: found by its words, without a meaning vector on purpose (never
+     * counted or queued as missing by `app:drive:index:fill-missing-vectors`)
+     */
+    public bool $isDenseSkipped = false;
+
+    /**
      * @return array<string, mixed> the payload as the engine stores it (wire shape of the engine, method-local)
      */
     public function toEnginePayload(): array
@@ -73,6 +86,7 @@ class DriveIndexPointPayload extends ValueObject
             'family' => $this->family, 'contentType' => $this->contentType, 'extension' => $this->extension,
             'createdByPrincipalKey' => $this->createdByPrincipalKey, 'origin' => $this->origin, 'modifiedAt' => $this->modifiedAt,
             'isSystem' => $this->isSystem, 'textSha256' => $this->textSha256, 'factsHash' => $this->factsHash,
+            'denseInputSha256' => $this->denseInputSha256, 'isDenseSkipped' => $this->isDenseSkipped,
         ];
     }
 
@@ -92,6 +106,8 @@ class DriveIndexPointPayload extends ValueObject
         $payload->textLength = isset($enginePayload['textLength']) ? (int)$enginePayload['textLength'] : null;
         $payload->textSha256 = isset($enginePayload['textSha256']) ? (string)$enginePayload['textSha256'] : null;
         $payload->factsHash = (string)($enginePayload['factsHash'] ?? '');
+        $payload->denseInputSha256 = isset($enginePayload['denseInputSha256']) ? (string)$enginePayload['denseInputSha256'] : null;
+        $payload->isDenseSkipped = ($enginePayload['isDenseSkipped'] ?? false) === true;
         return $payload;
     }
 

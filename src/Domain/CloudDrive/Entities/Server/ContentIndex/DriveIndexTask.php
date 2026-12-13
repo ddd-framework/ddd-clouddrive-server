@@ -20,9 +20,16 @@ use Symfony\Component\Validator\Constraints\NotNull;
  * in the transaction of the change ({@see DriveIndexTasksService::writeTaskForChangeEvent()}), deleted by the
  * `drive_index` job when the index matches PostgreSQL again. No foreign key to nodes or spaces: a purge deletes those
  * in the same transaction. `driveNodeId` 0 is the space itself.
+ *
+ * A job takes the most urgent waiting task, not only the one it was sent for ({@see DriveIndexTasksService::claimNextTask()}):
+ * higher `priority` first (a person's change {@see PRIORITY_CHANGE} before a backfill {@see PRIORITY_BACKFILL}; the
+ * meaning vectors of a file's passages, scope {@see SCOPE_CONTENT}, {@see CONTENT_PRIORITY_OFFSET} below the task that
+ * owed them), then the task waiting longest. A database without the column (code before schema) runs every task in the
+ * order of its jobs, as before.
  */
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_UNIQUE, indexColumns: ['driveSpaceId', 'driveNodeId', 'scope'])]
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['state', 'updated'])]
+#[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['state', 'priority', 'updated'])]
 #[LazyLoadRepo(LazyLoadRepo::DB, DBDriveIndexTask::class)]
 class DriveIndexTask extends Entity
 {
@@ -36,7 +43,25 @@ class DriveIndexTask extends Entity
     /** A whole space: erased (its points deleted) or to be indexed again */
     public const string SCOPE_SPACE = 'SPACE';
 
-    public const array SCOPES = [self::SCOPE_NODE, self::SCOPE_SPACE];
+    /**
+     * The meaning vectors (dense) of a file's passages that its `NODE` task left owed (`contentIndex.factsFirst`): the
+     * `NODE` task writes the file's facts and every passage by its words at once, this task adds the vectors in slices
+     */
+    public const string SCOPE_CONTENT = 'CONTENT';
+
+    public const array SCOPES = [self::SCOPE_NODE, self::SCOPE_SPACE, self::SCOPE_CONTENT];
+
+    /** A change a person or a host made (upload, version, rename, move, description, trash) */
+    public const int PRIORITY_CHANGE = 20;
+
+    /** Nodes an operator names (`app:drive:index:reindex`): ahead of every change */
+    public const int PRIORITY_OPERATOR = 40;
+
+    /** Work the operator or the service asked for over many files (reconcile, a space indexed again, fill-missing-vectors) */
+    public const int PRIORITY_BACKFILL = 0;
+
+    /** A `CONTENT` task runs this far below the task that owed it: a changed file's passages before a backfill's facts */
+    public const int CONTENT_PRIORITY_OFFSET = 15;
 
     public const string STATE_PENDING = 'PENDING';
 
@@ -75,6 +100,14 @@ class DriveIndexTask extends Entity
     #[NotNull]
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?int $attempts = 0;
+
+    /**
+     * @var int|null Higher first ({@see PRIORITY_CHANGE}, {@see PRIORITY_BACKFILL}); a raise keeps the higher value. A
+     * row written before the column existed has 0 (a backfill)
+     */
+    #[NotNull]
+    #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
+    public ?int $priority = self::PRIORITY_BACKFILL;
 
     /** @var string|null Why the last attempt failed (a short code and message) */
     #[Length(max: 255)]
