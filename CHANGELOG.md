@@ -13,9 +13,20 @@
   (`DriveContentGrantsService::createWorkspaceRestoreGrants()`; refused blobs in `refusedDriveBlobIds`). A sandbox
   claim or pull of many files costs one call instead of two per file.
 
-Upgrade: a host that mounts its own nginx configuration adds `auth_request_set $drive_retry_after
-$upstream_http_x_drive_retry_after;` in both main-pool locations and the `rate` branch of `@drive_refused`
-(`docker/nginx.conf`); without them a rate refusal arrives as 403. No schema change.
+### Host / operator
+
+- **nginx** (`docker/nginx.conf`): `auth_request_set $drive_retry_after $upstream_http_x_drive_retry_after;` in both
+  main-pool locations (the admission's `X-Drive-Retry-After`), in `location @drive_refused` a `rate` branch
+  (`if ($drive_refusal = rate) { add_header Retry-After $drive_retry_after always; add_header X-Drive-Refusal rate
+  always; return 429 '{… "reasonCode":"REQUEST_RATE_EXCEEDED"}'; }`) and `add_header X-Drive-Refusal slots always;` in
+  the `429` branch. The shipped image carries all of it; a host that mounts its own nginx configuration adds them
+  (without the `rate` branch a rate refusal arrives as 403, without the `auth_request_set` it carries no
+  `Retry-After`); the lines to copy: docs/operations.md › Rollout / Upgrade › 3.4.0.
+- **Deploy:** no schema change (`app:drive:schema:apply` is a no-op), an image step only, in the usual binding order.
+- **Callers:** `mgamadeus/ddd-clouddrive` from 2.3.0 reads `X-Drive-Refusal` (waits for a slot, not for a used-up
+  minute) and claims a sandbox's files through I14B; it falls back to I14 per file against an older server. An older
+  client takes a rate refusal for no free slot (waits within its wait budget, then reports the drive busy). Every
+  restore read (I19) counts against `requestsPerMinute`: size it for agents in large spaces.
 
 ## 3.3.0
 
@@ -31,6 +42,7 @@ $upstream_http_x_drive_retry_after;` in both main-pool locations and the `rate` 
   interactive, so a host on an older client keeps 11 of 14 slots for its calls while no background call holds the
   background reserve.
 - A 429 for no free slot carries `Retry-After: 1` (nginx's refusal of the admission and the bind's refusal).
+
 ### Host / operator
 
 - **nginx** (`docker/nginx.conf`): two maps in the `http` block, `map $host $drive_slot_reserved_interactive { default 3; }`

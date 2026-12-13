@@ -78,6 +78,24 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.4.0** (no schema change, `app:drive:schema:apply` is a no-op; an image step only): a tenant past its
+`limits.requestsPerMinute` is answered 429 `REQUEST_RATE_EXCEEDED` with `X-Drive-Refusal: rate` and `Retry-After`
+until the next minute (no free slot stays 429 `TOO_MANY_REQUESTS`, now with `X-Drive-Refusal: slots`), and the new
+route I14B `POST /workingCopies/{id}/restoreGrants/batch` grants up to 1000 restores in one call. What an operator
+changes:
+1. **Image** 3.4.0 for every role, in the binding order above.
+2. **An nginx configuration of your own** (mounted over the image's): add
+   `auth_request_set $drive_retry_after $upstream_http_x_drive_retry_after;` beside the other `auth_request_set` lines
+   in both main-pool locations, and in `location @drive_refused` the branch
+   `if ($drive_refusal = rate) { add_header Retry-After $drive_retry_after always; add_header X-Drive-Refusal rate always; return 429 '{"error":"The request budget of this minute is used up; retry in the next minute.","reasonCode":"REQUEST_RATE_EXCEEDED"}'; }`
+   and `add_header X-Drive-Refusal slots always;` in the `429` branch (`docker/nginx.conf`). Without the `rate`
+   branch a rate refusal falls through to 403; without the `auth_request_set` the 429 carries no `Retry-After`.
+3. **Callers:** ddd-clouddrive 2.3.0 reads `X-Drive-Refusal` (it waits for a slot, but not for a used-up minute) and
+   claims a sandbox's files through I14B; an older client takes a rate refusal for no free slot (it waits within its
+   wait budget, then reports the drive busy) and keeps calling I14 per file. A client 2.3.0 against a server before
+   3.4.0 falls back to I14 per file (I14B is an unknown route there). Size
+   `requestsPerMinute` for agents in large spaces: every restore read (I19) counts as a request.
+
 **3.3.0** (no schema change, `app:drive:schema:apply` is a no-op; an image step only): the web gateway keeps a slot
 reserve per call class (`X-Drive-Call-Class: interactive | background`, Web gateway › 3) and answers a 429 for no free
 slot with `Retry-After: 1`. What an operator changes:
@@ -1240,7 +1258,11 @@ From 2.0.0 the web pod reads no body byte of a call it has not admitted (`docker
    person waits) each keep a reserve the other class cannot take — nginx maps `$drive_slot_reserved_interactive` and
    `$drive_slot_reserved_background` (3 each; 0 = no reserve; a reserve is at most half of the slots but one) into the
    FastCGI parameters `DRIVE_SLOT_RESERVED_INTERACTIVE` / `DRIVE_SLOT_RESERVED_BACKGROUND` of the admission and the
-   main pool. A 429 for no free slot carries `Retry-After: 1`. `/healthz` and `/readyz` bypass the admission and run on a pool of
+   main pool. A 429 for no free slot carries `Retry-After: 1` and `X-Drive-Refusal: slots`. Multi-tenant, from 3.4.0:
+   a tenant past `limits.requestsPerMinute` (Tenants › Limits) is answered 429 `REQUEST_RATE_EXCEEDED` with
+   `X-Drive-Refusal: rate` and `Retry-After` until the next minute (`admit` sends `X-Drive-Refusal: rate` and
+   `X-Drive-Retry-After`; nginx reads the latter with `auth_request_set $drive_retry_after` in both main-pool
+   locations). `/healthz` and `/readyz` bypass the admission and run on a pool of
    their own (`probe`, 2 children, 127.0.0.1:9002): GET or HEAD only (405), no body (413, before any byte is read),
    10 requests a second per source and four at once per pod.
 4. **Bind and body** (`DriveGatewaySubscriber`, first listener of the request): the admission is bound to the FPM
