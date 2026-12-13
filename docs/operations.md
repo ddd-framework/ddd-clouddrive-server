@@ -79,13 +79,19 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
-**3.15.1** (no schema change, no new env, no setting): the maintenance sends again only lost index jobs, most urgent
-first (› Content index › Throughput under a backlog › Lost jobs), and a stopped self-healing shows. What an operator
+**3.15.1** (no schema change, no new env, no new setting): the maintenance sends again only lost index jobs, most urgent
+first (› Content index › Throughput under a backlog › Lost jobs), reconcile and provision leave a task a live worker
+processes, a stopped self-healing shows, and the meaning floor is on (`qualityCut.meaningFloor` 0.48). What an operator
 changes:
 1. **Image:** the image of this version for the maintenance loop (`drive-maintain`) at least; the other roles as usual.
 2. **Network:** the maintenance loop reaches the search service (3.14.0 step 5; `search-egress` in
    `docs/examples/kubernetes-multi-tenant.yaml`). Watch `healStoppedRuns` in `app:drive:index:status` and alert on
    `drive_index_heal_stopped_runs` > 2 (› Monitoring).
+3. **Meaning floor:** `contentIndex.qualityCut.meaningFloor` is 0.48 by default
+   (`DriveContentIndexSettings::DEFAULT_MEANING_FLOOR`), the value of the shipped embedder `qwen3-embedding:0.6b`: wrong
+   meaning-only hits go below the cut, translation and word hits never. A host with another embedder model sets its own
+   between the `bestMeaningSimilarity` of known wrong and right answers, or 0 for the behaviour of 3.15.0 (› Content
+   index › Settings).
 
 **3.15.0** (no schema change, no new env; floor mgamadeus/ddd-clouddrive 2.14.0): meaning similarities on the search
 answer and meaning thresholds by similarity, `families` on the search over all spaces, faster pages (passages of the
@@ -2367,11 +2373,10 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   from RUNNING or FAILED get their jobs in the same call and are not counted as lost PENDING ones.
   `app:drive:index:reconcile` and `provision` take every FAILED and waiting task, but a RUNNING one only when it is
   untouched for `stalePendingTaskMinutes` (the `$runningStaleMinutes` argument): a task a live worker processes is
-  never reset (up to 3.15.0 they reset every RUNNING task). The count reads
+  never reset (up to 3.15.0 they reset every RUNNING task); of the PENDING ones they take only those without a
+  waiting job, without the wait (a task they write gets its job at once). The count reads
   the package's own job table (`messenger_messages`, transport `drive-doctrine`); without that table every waiting
-  task counts as lost (each sent again at most once per `stalePendingTaskMinutes`, the rule up to 3.15.0).
-  `app:drive:index:reconcile` and `provision` use the same rule without the wait: every RUNNING and FAILED task, and
-  of the PENDING ones only those without a waiting job (a task they write gets its job at once). Up to 3.15.0 the
+  task counts as lost (each sent again at most once per `stalePendingTaskMinutes`, the rule up to 3.15.0). Up to 3.15.0 the
   rule took the 1000 oldest ids of every PENDING task untouched for 30 minutes: with a backlog of about 1,500 tasks
   each run sent hundreds of duplicate jobs, and two tasks of a person's change waited behind it for more than 45
   minutes.
@@ -2611,7 +2616,9 @@ with `content index healing: stopped: the search service does not answer or the 
 `DriveIndexHealingState::$lastStoppedAt`, `DriveIndexHealingState::$stoppedRunCount`,
 `DriveIndexHealingState::noteStoppedRun()`, `DriveIndexHealingState::noteCompletedRun()`): `app:drive:index:status`
 shows `healLastStoppedReason`, `healLastStoppedAt`, `healStoppedRuns`, `/metrics` has
-`drive_index_heal_stopped_runs{reason}` (0 after a run that did its work; alert above 2). Where the
+`drive_index_heal_stopped_runs{reason}` (0 after a run that did its work; alert above 2). Only a run whose work went
+through ends the streak: a search service that answers the run's first check and drops during the run still counts as a
+stop (3.15.1). Where the
 sweep stands, when it last ran and finished a pass, and the last count of points without a vector are kept in the
 tenant's store (`_maintenance/content.index-healing.json`; deleted by `app:drive:index:drop`). `--dryRun` counts what
 a run would do. `app:drive:index:status` shows what is still owed: `pointsWithoutVector` (counted now),
