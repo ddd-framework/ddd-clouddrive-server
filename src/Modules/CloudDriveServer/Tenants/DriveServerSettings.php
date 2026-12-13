@@ -14,7 +14,7 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  * ({@see DriveTenantSettingsAllowlist}; docs/operations.md › Tenants › Settings):
  *
  * - a capped setting (`archives.*`, `maxBytesRead`) never exceeds the platform's value;
- * - `officeRenditions.enabled` can only switch renditions off;
+ * - `officeRenditions.enabled` and `derivatives.office.enabled` can only switch renditions (Office previews at upload) off;
  * - `systemFolders.<name>.expiryDays` replaces the folder's expiry only, its scan setting stays the platform's;
  * - `spaceKinds` and `typePolicies` replace the platform's lists whole (a tenant defines its own kinds);
  * - every other path is the platform's, whatever the entry says (the loader skips an entry that names one).

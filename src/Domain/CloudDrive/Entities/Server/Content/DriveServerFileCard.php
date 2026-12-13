@@ -20,8 +20,9 @@ class DriveServerFileCard extends DriveFileCard
     public ?string $aiImageKind = null;
 
     /**
-     * @var string|null The previews of a released picture (`DriveBlobDerivative::STATE_*` of its THUMBNAIL), as on a list
-     *     item; null for every other file and where the service has no previews
+     * @var string|null The previews of a released picture, PDF or Office document (`DriveBlobDerivative::STATE_*` of its
+     *     THUMBNAIL) or the excerpt of a text file, as on a list item; null for every other file and where the service
+     *     has no previews
      */
     public ?string $previewState = null;
 
@@ -39,4 +40,13 @@ class DriveServerFileCard extends DriveFileCard
 
     /** @var int|null Height of the largest READY preview */
     public ?int $previewHeight = null;
+
+    /**
+     * @var string|null The first lines of a released text, code, CSV or Markdown file as plain text (at most
+     *     `derivatives.excerpt` lines and characters; controls and text-direction characters written as `<U+XXXX>`), its
+     *     tile instead of a picture; `previewState` is then the excerpt's state and `previewKinds` stays empty. Foreign
+     *     text: shown as text, never as markup. Null for every other file. Declared here until the server requires a
+     *     client that carries it
+     */
+    public ?string $previewExcerpt = null;
 }

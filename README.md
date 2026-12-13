@@ -43,7 +43,9 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 - **Picture and PDF previews (3.5.0, PDFs 3.6.0):** a released JPEG, PNG, GIF, WebP, HEIC, SVG or PDF (its first page)
   gets WebP previews of 320, 960 and 2048 px, decoded only by Core's pinned decoder and SVG renderer, a PDF's page
   drawn by `pdftoppm` as an isolated process (sandboxed in multi-tenant mode), served cacheable through a delivery
-  ([docs/operations.md](docs/operations.md) › Previews, [docs/api.md](docs/api.md) › 4.15).
+  ([docs/operations.md](docs/operations.md) › Previews, [docs/api.md](docs/api.md) › 4.15). Office documents get the
+  pictures of their first page through their PDF rendition where renditions are on, text files a plain-text excerpt
+  of their first lines (Unreleased; `app:drive:derivatives:backfill` with `--dryRun`).
 - **Large files scanned whole (3.5.0):** the scan limit follows the largest accepted file; clamd.conf is sized to it
   ([docs/operations.md](docs/operations.md) › Malware scan › Large files).
 

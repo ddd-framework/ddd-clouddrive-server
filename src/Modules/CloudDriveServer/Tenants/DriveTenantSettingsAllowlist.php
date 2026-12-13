@@ -60,6 +60,7 @@ class DriveTenantSettingsAllowlist
         'workingCopyExcludedNames' => self::TYPE_STRING_LIST,
         'unfinishedUploadExpiryHours' => self::TYPE_POSITIVE_INT,
         'officeRenditions.enabled' => self::TYPE_BOOL,
+        'derivatives.office.enabled' => self::TYPE_BOOL,
         'archives.maxFiles' => self::TYPE_POSITIVE_INT,
         'archives.maxTotalBytes' => self::TYPE_POSITIVE_INT,
         'archives.maxSelection' => self::TYPE_POSITIVE_INT,
@@ -81,7 +82,7 @@ class DriveTenantSettingsAllowlist
     ];
 
     /** Paths whose override can only switch a platform feature off (true only where the platform has it on) */
-    public const array SWITCH_OFF_ONLY_SETTINGS = ['officeRenditions.enabled'];
+    public const array SWITCH_OFF_ONLY_SETTINGS = ['officeRenditions.enabled', 'derivatives.office.enabled'];
 
     /**
      * Why the `settings` block of an entry is refused; null when every leaf is allowlisted and of its type.

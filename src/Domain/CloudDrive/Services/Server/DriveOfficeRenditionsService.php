@@ -497,6 +497,37 @@ class DriveOfficeRenditionsService extends Service
         return ($baseName !== '' ? $baseName : $fileName) . '.pdf';
     }
 
+    /** Whether a rendition's reason code says nothing about the file ({@see TRANSIENT_FAILURES}): tried again later */
+    public static function isTransientFailure(string $reasonCode): bool
+    {
+        return in_array($reasonCode, self::TRANSIENT_FAILURES, true);
+    }
+
+    /**
+     * The extension a stored Office type stands for (`application/vnd.openxmlformats-officedocument.wordprocessingml.document`
+     * → `docx`), from the types {@see DriveBlobsService::CONTAINER_CONTENT_TYPES_BY_EXTENSION} gives a ZIP container of
+     * that extension; null for every other type. A blob's preview knows no file name: its stored type tells the format.
+     */
+    public static function findExtensionOfContentType(?string $contentType): ?string
+    {
+        $extension = array_search(UntrustedContentHeaders::normalizeContentType($contentType), DriveBlobsService::CONTAINER_CONTENT_TYPES_BY_EXTENSION, true);
+        return is_string($extension) && isset(self::EXPORT_FILTERS_BY_EXTENSION[$extension]) ? $extension : null;
+    }
+
+    /**
+     * The reason code of the failure marker beside a blob, whatever its age; null without one. The preview of an Office
+     * file reads it before it converts, so a document the converter refused once is never converted again for its
+     * picture ({@see DriveBlobDerivativesService}).
+     *
+     * @throws InternalErrorException
+     */
+    public function findFailureReasonCodeOfBlob(DriveBlob $driveBlob): ?string
+    {
+        $failureMarker = $this->readMarker($this->getDriveBlobsService()->getObjectStorage(), static::buildFailureMarkerStorageKey((string)$driveBlob->storageKey));
+        $reasonCode = $failureMarker !== null ? trim((string)$failureMarker->reasonCode) : '';
+        return $reasonCode !== '' ? $reasonCode : null;
+    }
+
     /** The sentence of a reason code; an unknown code reads as a failed conversion */
     public static function findFailureReason(string $reasonCode): string
     {

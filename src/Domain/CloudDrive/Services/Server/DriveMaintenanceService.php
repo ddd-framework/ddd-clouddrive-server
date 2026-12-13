@@ -139,7 +139,7 @@ class DriveMaintenanceService extends Service
             return [];
         }
         if ($isDryRun) {
-            return ['previews: lost jobs sent again, released pictures backfilled, previews of unreleased blobs deleted on a real run'];
+            return ['previews: lost jobs sent again, released pictures, PDFs, text files and (with renditions on) Office documents backfilled, previews of unreleased blobs deleted on a real run'];
         }
         $driveBlobDerivativesMaintenance = $driveBlobDerivativesService->runMaintenance();
         if (!$driveBlobDerivativesMaintenance->hasWork()) {

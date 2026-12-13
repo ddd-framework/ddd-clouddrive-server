@@ -43,8 +43,9 @@ class DriveNodeListItem extends ClientDriveNodeListItem
     public ?string $currentVersionOrigin = null;
 
     /**
-     * @var string|null The previews of a released picture (`DriveBlobDerivative::STATE_*` of its THUMBNAIL: PENDING,
-     *     RUNNING, READY, FAILED, NOT_APPLICABLE); null for every other file, and where the service has no previews.
+     * @var string|null The previews of a released picture, PDF or Office document (`DriveBlobDerivative::STATE_*` of
+     *     its THUMBNAIL: PENDING, RUNNING, READY, FAILED, NOT_APPLICABLE) or the excerpt of a text file (its EXCERPT's
+     *     state); null for every other file, and where the service has no previews.
      *     Declared here until the server requires a client that carries it
      */
     public ?string $previewState = null;
@@ -63,4 +64,13 @@ class DriveNodeListItem extends ClientDriveNodeListItem
 
     /** @var int|null Height of the largest READY preview */
     public ?int $previewHeight = null;
+
+    /**
+     * @var string|null The first lines of a released text, code, CSV or Markdown file as plain text (at most
+     *     `derivatives.excerpt` lines and characters; controls and text-direction characters written as `<U+XXXX>`), its
+     *     tile instead of a picture; `previewState` is then the excerpt's state and `previewKinds` stays empty. Foreign
+     *     text: shown as text, never as markup. Null for every other file. Declared here until the server requires a
+     *     client that carries it
+     */
+    public ?string $previewExcerpt = null;
 }

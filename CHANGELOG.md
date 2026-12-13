@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Added
+
+- **Office documents get the pictures of their first page.** Where Office renditions are on for the tenant
+  (`officeRenditions.enabled`), a released docx, xlsx, pptx, odt, ods or odp gets THUMBNAIL, TILE and PREVIEW from
+  page 1 of its PDF rendition. The `drive_render` job makes the rendition at upload (`<blob key>.rendition.pdf`, the
+  object a reader's rendition uses: an existing one is reused, a document is never converted twice) within the
+  rendition's caps (`maxSourceBytes`, `maxPages`, `timeoutSeconds`, the converter sandbox), then draws page 1 like a
+  PDF. Its rows have less priority (`DriveBlobDerivativesService::OFFICE_PRIORITY_OFFSET`) and its job waits
+  `derivatives.office.queueDelaySeconds` (60) in the queue: pictures and PDFs of the same upload go first. A document
+  the converter refused is FAILED `OFFICE_UNCONVERTIBLE` and never converted again; renditions off while a job waits is
+  NOT_APPLICABLE `OFFICE_RENDITIONS_OFF` (the backfill asks again once they are on). Without renditions nothing
+  changes: no rows, no preview fields. doc, xls and ppt have no rendition and get no picture.
+- **Text files get an excerpt.** A released text, code, CSV, Markdown, JSON or YAML file (passive `text/*` or served
+  as text; never HTML, XML, JavaScript) gets the kind EXCERPT (variant `text`): its first lines as plain text, read
+  from the first 16 KiB, at most `derivatives.excerpt.maxLines` (8) lines and `maxCharacters` (600), controls,
+  text-direction and invisible characters written as `<U+XXXX>` (Core's `UnsafeNameCharacters` set). Kept in the
+  row's `placeholder` (no object, no schema step); list items and file cards carry it as `previewExcerpt`
+  (`previewState` its state, `previewKinds` empty). It does not depend on the content index (whose stored text
+  exists only where the index is on).
+- **`app:drive:derivatives:backfill`** `[--family=PICTURE,PDF,TEXT,OFFICE] [--limit=1000] [--dryRun]`: previews of
+  released files without them requested now (low priority, newest first, Office last and only where renditions are
+  on); `--dryRun` counts per family and lists blob ids. `--tenant=<id>` or `--all-tenants`. The maintenance's
+  backfill takes text files and Office documents too.
+- Settings `derivatives.office.enabled` (true; tenant overlay can only switch it off, allowlisted) and
+  `derivatives.office.queueDelaySeconds` (60), `derivatives.excerpt.maxLines` (8) / `maxCharacters` (600).
+
 ### Fixed
 
 - **The issue of a preview runs on the preview lane.** A folder page of tiles sends two requests per tile: the issue
@@ -20,6 +46,20 @@
   delivery read's (`auth_request /internal/drive-admit-delivery`, `fastcgi_pass $drive_delivery_upstream`, the lane's
   `DRIVE_SLOT_*` parameters); without it the issues stay on the main slots as before. `mgamadeus/ddd-clouddrive` from
   its next release also sends a gateway refusal of an issue again instead of failing the tile.
+- **Switch:** Office pictures need `officeRenditions.enabled` on (platform or tenant file; off by default). Only then
+  do Office documents get pictures; a tenant switches the conversion at upload off with
+  `derivatives.office.enabled: false` (renditions stay on demand). Text excerpts need nothing.
+- **Image:** the image already carries LibreOffice and the converter sandbox (Converter isolation); an own image
+  needs both for Office pictures, nothing new for excerpts. No schema step (`app:drive:schema:apply` is a no-op).
+- **Backfill per tenant:** after switching renditions on, `app:drive:derivatives:backfill --tenant=<id> --family=OFFICE
+  --dryRun` counts the documents, then the same without `--dryRun`, in steps with `--limit`; `--family=TEXT` for the
+  excerpts of existing text files (cheap). Otherwise `app:drive:maintain` backfills `backfill.ratePerMinute` × 15
+  blobs per run.
+- **CPU:** one LibreOffice conversion per Office document, typically 2–10 s of one core, up to
+  `officeRenditions.timeoutSeconds` (120) for a large deck or sheet, in the `drive_render` consumer; plan the backfill
+  of a tenant with many Office files (requests of at least 500m for `drive_render`, Resources).
+- **Clients:** `previewExcerpt` is new on list items and cards (mgamadeus/ddd-clouddrive passes it through); a client
+  shows it as text, never as markup. Office pictures reach clients through the existing `previewKinds` / `tileUrl`.
 
 ## 3.7.2
 

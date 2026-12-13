@@ -10,8 +10,10 @@ use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentDelivery;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
+use DDD\Domain\CloudDrive\Entities\Renditions\DriveOfficeRendition;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivatives;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivativesBackfill;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivativesMaintenance;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
@@ -30,6 +32,7 @@ use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
 use DDD\Infrastructure\Untrusted\RasterImageDecoder;
 use DDD\Infrastructure\Untrusted\SvgRasterizer;
+use DDD\Infrastructure\Untrusted\UnsafeNameCharacters;
 use DDD\Infrastructure\Untrusted\UntrustedContentHeaders;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveDerivativeSourceException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
@@ -37,6 +40,7 @@ use Imagick;
 use InvalidArgumentException;
 use Symfony\Component\Process\Exception\ProcessExceptionInterface;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Messenger\Stamp\DelayStamp;
 use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
 use Throwable;
@@ -45,7 +49,10 @@ use Throwable;
  * The derivatives of a blob ({@see DriveBlobDerivative}): the WebP pictures of a released picture (JPEG, PNG, GIF,
  * WebP, HEIC through the pinned decoder; SVG sanitised and drawn by rsvg-convert, never by ImageMagick) or of the first
  * page of a released PDF (drawn by poppler's pdftoppm as an isolated process, never by ImageMagick or Ghostscript; the
- * PNG it writes read by the pinned decoder), made in a job
+ * PNG it writes read by the pinned decoder), of the first page of a released Office document through its PDF rendition
+ * (where the tenant has Office renditions on: {@see DriveOfficeRenditionsService}, the rendition made once and reused;
+ * queued behind pictures and PDFs), and the EXCERPT of a released text, code, CSV or Markdown file (its first lines
+ * as plain text, {@see buildExcerptOfText()}), made in a job
  * of the transport `drive_render` after the release ({@see requestDerivativesOfBlob()}), by the maintenance for
  * pictures released before ({@see runMaintenance()}), served by the delivery of a file for a kind
  * ({@see createDerivativeDelivery()}) and deleted with the blob ({@see deleteDerivativesOfBlob()}).
@@ -75,8 +82,66 @@ class DriveBlobDerivativesService extends EntitiesService
     /** @var string[] The types whose released blobs get the picture kinds from their first page */
     public const array PDF_SOURCE_CONTENT_TYPES = [self::PDF_CONTENT_TYPE];
 
-    /** @var string[] Every type whose released blobs get the picture kinds (pictures and PDFs) */
+    /** @var string[] Every type whose released blobs get the picture kinds without a conversion (pictures and PDFs) */
     public const array DERIVATIVE_SOURCE_CONTENT_TYPES = [...self::PICTURE_SOURCE_CONTENT_TYPES, ...self::PDF_SOURCE_CONTENT_TYPES];
+
+    /**
+     * @var string[] The Office types whose released blobs get the picture kinds from the first page of their PDF rendition
+     * (docx, xlsx, pptx, odt, ods, odp: {@see DriveBlobsService::CONTAINER_CONTENT_TYPES_BY_EXTENSION}); the legacy binary
+     * formats (doc, xls, ppt) have no rendition and no picture
+     */
+    public const array OFFICE_SOURCE_CONTENT_TYPES = [
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'application/vnd.oasis.opendocument.text',
+        'application/vnd.oasis.opendocument.spreadsheet',
+        'application/vnd.oasis.opendocument.presentation',
+    ];
+
+    /** @var string A source of the picture kinds: a picture ({@see PICTURE_SOURCE_CONTENT_TYPES}) */
+    public const string SOURCE_FAMILY_PICTURE = 'PICTURE';
+
+    /** @var string A source of the picture kinds from its first page: a PDF */
+    public const string SOURCE_FAMILY_PDF = 'PDF';
+
+    /** @var string A source of the picture kinds from the first page of its PDF rendition: an Office document */
+    public const string SOURCE_FAMILY_OFFICE = 'OFFICE';
+
+    /** @var string A source of the EXCERPT: a text, code, CSV or Markdown file ({@see isExcerptSourceContentType()}) */
+    public const string SOURCE_FAMILY_TEXT = 'TEXT';
+
+    /** @var string[] The source families in the order the backfill takes them (Office, the heaviest, last) */
+    public const array SOURCE_FAMILIES = [self::SOURCE_FAMILY_PICTURE, self::SOURCE_FAMILY_PDF, self::SOURCE_FAMILY_TEXT, self::SOURCE_FAMILY_OFFICE];
+
+    /**
+     * @var int Default of `derivatives.office.queueDelaySeconds`: the job of an Office document waits this long in the
+     * queue, so the pictures and PDFs released with it go first (the conversion is the heaviest step)
+     */
+    public const int DEFAULT_OFFICE_QUEUE_DELAY_SECONDS = 60;
+
+    /** @var int An Office document's rows have this much less priority than a picture's (the maintenance sends them later) */
+    public const int OFFICE_PRIORITY_OFFSET = 5;
+
+    /** @var int Default of `derivatives.excerpt.maxLines` */
+    public const int DEFAULT_EXCERPT_MAX_LINES = 8;
+
+    /** @var int Default of `derivatives.excerpt.maxCharacters` */
+    public const int DEFAULT_EXCERPT_MAX_CHARACTERS = 600;
+
+    /** @var int The upper bounds of the two excerpt settings */
+    public const int MAX_EXCERPT_LINES = 40;
+
+    public const int MAX_EXCERPT_CHARACTERS = 4000;
+
+    /** @var int Bytes read from the start of a text file for its excerpt (a ranged read) */
+    public const int EXCERPT_SOURCE_BYTES = 16384;
+
+    /** @var string The type an excerpt is recorded with */
+    public const string EXCERPT_CONTENT_TYPE = 'text/plain';
+
+    /** @var int Spaces a tab becomes in an excerpt */
+    public const int EXCERPT_TAB_SPACES = 4;
 
     /** @var int Default of `derivatives.maxPdfSourceBytes`: a larger PDF is skipped (no derivative rows, no job) */
     public const int DEFAULT_MAX_PDF_SOURCE_BYTES = 512 * 1024 * 1024;
@@ -216,22 +281,103 @@ class DriveBlobDerivativesService extends EntitiesService
         return in_array(UntrustedContentHeaders::normalizeContentType($contentType), self::PDF_SOURCE_CONTENT_TYPES, true);
     }
 
-    /** Whether a released blob of this type gets the picture kinds at all (a picture or a PDF) */
-    public static function isDerivativeSourceContentType(?string $contentType): bool
+    /** Whether a released blob of this type gets the picture kinds from its PDF rendition (an Office document) */
+    public static function isOfficeSourceContentType(?string $contentType): bool
     {
-        return in_array(UntrustedContentHeaders::normalizeContentType($contentType), self::DERIVATIVE_SOURCE_CONTENT_TYPES, true);
+        return in_array(UntrustedContentHeaders::normalizeContentType($contentType), self::OFFICE_SOURCE_CONTENT_TYPES, true);
     }
 
     /**
-     * Whether a blob is a source of derivatives: a picture (an oversized one gets FAILED rows, as before), or a PDF
-     * within `derivatives.maxPdfSourceBytes` (a larger PDF is skipped: no rows, no job, no preview fields)
+     * Whether a released blob of this type gets an EXCERPT: a passive `text/*` type (plain text, Markdown, CSV, code; never
+     * HTML, XML, JavaScript or another active type) or a type the drive serves as text (JSON, YAML)
+     */
+    public static function isExcerptSourceContentType(?string $contentType): bool
+    {
+        return DriveBlobsService::isPassiveTextContentType($contentType) || DriveBlobsService::isServedAsTextContentType($contentType);
+    }
+
+    /**
+     * Whether a released blob of this type may get derivatives at all (a picture, a PDF, an Office document, a text
+     * file); the limits and switches of {@see findSourceFamilyOfBlob()} still apply
+     */
+    public static function isDerivativeSourceContentType(?string $contentType): bool
+    {
+        return in_array(UntrustedContentHeaders::normalizeContentType($contentType), self::DERIVATIVE_SOURCE_CONTENT_TYPES, true)
+            || static::isOfficeSourceContentType($contentType)
+            || static::isExcerptSourceContentType($contentType);
+    }
+
+    /**
+     * Whether a blob is a source of derivatives: a picture (an oversized one gets FAILED rows, as before), a PDF
+     * within `derivatives.maxPdfSourceBytes` (a larger PDF is skipped: no rows, no job, no preview fields), an Office
+     * document where Office previews are on ({@see isOfficePreviewEnabled()}) within `officeRenditions.maxSourceBytes`,
+     * or a text file (its EXCERPT)
      */
     public function isDerivativeSourceBlob(DriveBlob $driveBlob): bool
     {
+        return $this->findSourceFamilyOfBlob($driveBlob) !== null;
+    }
+
+    /** The source family of a blob ({@see SOURCE_FAMILIES}); null when it gets no derivatives (here, now) */
+    public function findSourceFamilyOfBlob(DriveBlob $driveBlob): ?string
+    {
         if (static::isPictureSourceContentType($driveBlob->contentType)) {
-            return true;
+            return self::SOURCE_FAMILY_PICTURE;
         }
-        return static::isPdfSourceContentType($driveBlob->contentType) && (int)$driveBlob->sizeBytes <= $this->getMaxPdfSourceBytes();
+        if (static::isPdfSourceContentType($driveBlob->contentType)) {
+            return (int)$driveBlob->sizeBytes <= $this->getMaxPdfSourceBytes() ? self::SOURCE_FAMILY_PDF : null;
+        }
+        if (static::isOfficeSourceContentType($driveBlob->contentType)) {
+            return $this->isOfficePreviewEnabled() && (int)$driveBlob->sizeBytes <= $this->getMaxOfficeSourceBytes() ? self::SOURCE_FAMILY_OFFICE : null;
+        }
+        return static::isExcerptSourceContentType($driveBlob->contentType) ? self::SOURCE_FAMILY_TEXT : null;
+    }
+
+    /** @return string[] The kinds a source family gets: the EXCERPT for a text file, the picture kinds for every other */
+    public static function findKindsOfSourceFamily(string $sourceFamily): array
+    {
+        return $sourceFamily === self::SOURCE_FAMILY_TEXT ? [DriveBlobDerivative::KIND_EXCERPT] : DriveBlobDerivative::PICTURE_KINDS;
+    }
+
+    /**
+     * Whether Office documents get the pictures of their first page here: Office renditions are on for the tenant
+     * (`officeRenditions.enabled`, off by default; off too while the converter sandbox cannot run in multi-tenant
+     * mode) and `derivatives.office.enabled` (default on; a tenant can only switch it off) keeps the conversion at
+     * upload
+     */
+    public function isOfficePreviewEnabled(): bool
+    {
+        return $this->isOfficePreviewSwitchedOn() && $this->getDriveOfficeRenditionsService()->getSettings()->enabled;
+    }
+
+    /** `derivatives.office.enabled` (default on): the conversion at upload, where Office renditions are on */
+    public function isOfficePreviewSwitchedOn(): bool
+    {
+        return (bool)(DriveServerSettings::get('settings.derivatives.office.enabled') ?? true);
+    }
+
+    /** The largest Office document converted for its picture: the rendition's `officeRenditions.maxSourceBytes` */
+    public function getMaxOfficeSourceBytes(): int
+    {
+        return $this->getDriveOfficeRenditionsService()->getSettings()->maxSourceBytes;
+    }
+
+    /** `derivatives.office.queueDelaySeconds` (60): the wait of an Office document's job behind the pictures (0 to 3600) */
+    public function getOfficeQueueDelaySeconds(): int
+    {
+        return min(3600, max(0, (int)(DriveServerSettings::get('settings.derivatives.office.queueDelaySeconds') ?? self::DEFAULT_OFFICE_QUEUE_DELAY_SECONDS)));
+    }
+
+    /** `derivatives.excerpt.maxLines` (8, at most {@see MAX_EXCERPT_LINES}) */
+    public function getExcerptMaxLines(): int
+    {
+        return min(self::MAX_EXCERPT_LINES, max(1, (int)(DriveServerSettings::get('settings.derivatives.excerpt.maxLines') ?? self::DEFAULT_EXCERPT_MAX_LINES)));
+    }
+
+    /** `derivatives.excerpt.maxCharacters` (600, at most {@see MAX_EXCERPT_CHARACTERS}) */
+    public function getExcerptMaxCharacters(): int
+    {
+        return min(self::MAX_EXCERPT_CHARACTERS, max(20, (int)(DriveServerSettings::get('settings.derivatives.excerpt.maxCharacters') ?? self::DEFAULT_EXCERPT_MAX_CHARACTERS)));
     }
 
     /** `<blob key>.derivative.<kind>.<variant>`: next to the blob, deleted with it */
@@ -340,24 +486,34 @@ class DriveBlobDerivativesService extends EntitiesService
     }
 
     /**
-     * After a blob's release: PENDING rows of the picture kinds and one job, for a released picture or PDF whose rows do
-     * not exist yet. Nothing when derivatives are off, the table is missing, the blob is no released picture or PDF
-     * within its limit ({@see isDerivativeSourceBlob()}), or this
-     * environment may not write derived objects. Never throws (a failure is logged; the maintenance sends it later).
-     * Answers whether a job was sent.
+     * After a blob's release: PENDING rows of its kinds and one job, for a released picture, PDF, Office document or text
+     * file whose rows do not exist yet. Nothing when derivatives are off, the table is missing, the blob is no source
+     * within its limits and switches ({@see findSourceFamilyOfBlob()}), or this environment may not write derived
+     * objects. An Office document's rows get {@see OFFICE_PRIORITY_OFFSET} less priority and its job waits
+     * `derivatives.office.queueDelaySeconds` in the queue, so the pictures and PDFs of the same upload go first. Never
+     * throws (a failure is logged; the maintenance sends it later). Answers whether a job was sent.
      */
     public function requestDerivativesOfBlob(DriveBlob $driveBlob, int $priority = self::PRIORITY_RELEASE): bool
     {
         try {
-            if ($driveBlob->state !== DriveBlob::STATE_RELEASED || !$this->isDerivativeSourceBlob($driveBlob)
-                || !$this->isAvailable() || !$this->getDriveBlobsService()->isDerivedObjectWriteAllowed()
-            ) {
+            if ($driveBlob->state !== DriveBlob::STATE_RELEASED || !$this->isAvailable() || !$this->getDriveBlobsService()->isDerivedObjectWriteAllowed()) {
                 return false;
             }
-            if ($this->createPendingRowsOfBlob((int)$driveBlob->id, (int)$driveBlob->driveSpaceId, $priority) === 0) {
+            $sourceFamily = $this->findSourceFamilyOfBlob($driveBlob);
+            if ($sourceFamily === null) {
                 return false;
             }
-            $this->dispatchDerivationOfBlob((int)$driveBlob->id);
+            $isOffice = $sourceFamily === self::SOURCE_FAMILY_OFFICE;
+            $createdRows = $this->createPendingRowsOfBlob(
+                (int)$driveBlob->id,
+                (int)$driveBlob->driveSpaceId,
+                $isOffice ? $priority - self::OFFICE_PRIORITY_OFFSET : $priority,
+                static::findKindsOfSourceFamily($sourceFamily)
+            );
+            if ($createdRows === 0) {
+                return false;
+            }
+            $this->dispatchDerivationOfBlob((int)$driveBlob->id, $isOffice ? $this->getOfficeQueueDelaySeconds() : 0);
             return true;
         } catch (Throwable $throwable) {
             DDDService::instance()->getLogger()->warning('[CloudDrive] derivatives of a blob could not be requested', [
@@ -368,14 +524,22 @@ class DriveBlobDerivativesService extends EntitiesService
         }
     }
 
-    /** The PENDING rows of the picture kinds a blob does not have yet; answers how many were created */
-    protected function createPendingRowsOfBlob(int $driveBlobId, int $driveSpaceId, int $priority): int
+    /**
+     * The PENDING rows of the given kinds (the picture kinds by default) a blob does not have yet; answers how many were
+     * created
+     *
+     * @param string[] $kinds
+     */
+    protected function createPendingRowsOfBlob(int $driveBlobId, int $driveSpaceId, int $priority, array $kinds = DriveBlobDerivative::PICTURE_KINDS): int
     {
         $values = [];
         $parameters = [];
-        foreach (DriveBlobDerivative::PICTURE_KINDS as $kind) {
+        foreach ($kinds as $kind) {
             $values[] = '(?, ?, ?, ?, ?, ?, 0, NOW(), NOW())';
-            array_push($parameters, $driveSpaceId, $driveBlobId, $kind, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_PENDING, $priority);
+            array_push($parameters, $driveSpaceId, $driveBlobId, $kind, DriveBlobDerivative::findVariantOfKind($kind), DriveBlobDerivative::STATE_PENDING, $priority);
+        }
+        if ($values === []) {
+            return 0;
         }
         return (int)EntityManagerFactory::getInstance()->getConnection()->executeStatement(
             'INSERT INTO "' . DBDriveBlobDerivativeModel::getTableName() . '" ("driveSpaceId", "driveBlobId", "kind", "variant", "state", "priority", "attempts", "created", "updated")
@@ -385,10 +549,10 @@ class DriveBlobDerivativesService extends EntitiesService
         );
     }
 
-    /** Sends the job of a blob's derivatives (transport `drive_render`) */
-    public function dispatchDerivationOfBlob(int $driveBlobId): void
+    /** Sends the job of a blob's derivatives (transport `drive_render`), after `$delaySeconds` in the queue */
+    public function dispatchDerivationOfBlob(int $driveBlobId, int $delaySeconds = 0): void
     {
-        (new DriveDeriveBlobMessage($driveBlobId))->dispatch();
+        (new DriveDeriveBlobMessage($driveBlobId))->dispatch($delaySeconds > 0 ? [new DelayStamp($delaySeconds * 1000)] : []);
     }
 
     /**
@@ -415,7 +579,7 @@ class DriveBlobDerivativesService extends EntitiesService
                 $takenOverKinds[] = (string)$driveBlobDerivative->kind;
             }
         }
-        $claimedKinds = array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, [...$takenOverKinds, ...$this->claimPendingKindsOfBlob($driveBlobId)]));
+        $claimedKinds = array_values(array_intersect(DriveBlobDerivative::JOB_KINDS, [...$takenOverKinds, ...$this->claimPendingKindsOfBlob($driveBlobId)]));
         if ($claimedKinds === []) {
             return;
         }
@@ -437,10 +601,10 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $claimedRows = EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
             'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "attempts" = "attempts" + 1, "updated" = NOW()
-             WHERE "driveBlobId" = ? AND "variant" = ? AND "state" = ? RETURNING "kind"',
-            [DriveBlobDerivative::STATE_RUNNING, $driveBlobId, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_PENDING]
+             WHERE "driveBlobId" = ? AND "variant" IN (?, ?) AND "state" = ? RETURNING "kind"',
+            [DriveBlobDerivative::STATE_RUNNING, $driveBlobId, ...DriveBlobDerivative::JOB_VARIANTS, DriveBlobDerivative::STATE_PENDING]
         );
-        return array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, array_map('strval', $claimedRows)));
+        return array_values(array_intersect(DriveBlobDerivative::JOB_KINDS, array_map('strval', $claimedRows)));
     }
 
     /**
@@ -460,7 +624,7 @@ class DriveBlobDerivativesService extends EntitiesService
         $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
             'WITH "stale" AS (
                 SELECT d."id", ' . $deathsExpression . ' AS "deaths" FROM "' . $tableName . '" d
-                WHERE d."state" = ? AND d."variant" = ? AND d."updated" < NOW() - make_interval(secs => ?)' . ($driveBlobId !== null ? ' AND d."driveBlobId" = ?' : '') . '
+                WHERE d."state" = ? AND d."variant" IN (?, ?) AND d."updated" < NOW() - make_interval(secs => ?)' . ($driveBlobId !== null ? ' AND d."driveBlobId" = ?' : '') . '
                 ORDER BY d."id" LIMIT ' . self::MAINTENANCE_BATCH_ROWS . ' FOR UPDATE SKIP LOCKED
              )
              UPDATE "' . $tableName . '" t SET
@@ -476,7 +640,7 @@ class DriveBlobDerivativesService extends EntitiesService
              FROM "stale" WHERE t."id" = "stale"."id" AND t."state" = ?
              RETURNING t."id", t."driveBlobId", t."kind", t."state", t."failureDetail"',
             [
-                DriveBlobDerivative::STATE_RUNNING, DriveBlobDerivative::VARIANT_WEBP, self::RUNNING_STALE_SECONDS, ...($driveBlobId !== null ? [$driveBlobId] : []),
+                DriveBlobDerivative::STATE_RUNNING, ...DriveBlobDerivative::JOB_VARIANTS, self::RUNNING_STALE_SECONDS, ...($driveBlobId !== null ? [$driveBlobId] : []),
                 $maxProcessDeaths, DriveBlobDerivative::STATE_FAILED, $stateAfterDeath,
                 $maxProcessDeaths, DriveBlobDerivative::FAILURE_RENDER_PROCESS_DIED,
                 $maxProcessDeaths, self::PROCESS_DEATHS_DETAIL_PREFIX,
@@ -517,8 +681,19 @@ class DriveBlobDerivativesService extends EntitiesService
      */
     protected function deriveClaimedKindsOfBlob(DriveBlob $driveBlob, array $claimedKinds): void
     {
+        if (in_array(DriveBlobDerivative::KIND_EXCERPT, $claimedKinds, true)) {
+            $this->deriveExcerptOfBlob($driveBlob);
+        }
+        $claimedKinds = array_values(array_intersect(DriveBlobDerivative::PICTURE_KINDS, $claimedKinds));
+        if ($claimedKinds === []) {
+            return;
+        }
         if (static::isPdfSourceContentType($driveBlob->contentType)) {
             $this->deriveClaimedKindsOfPdfBlob($driveBlob, $claimedKinds);
+            return;
+        }
+        if (static::isOfficeSourceContentType($driveBlob->contentType)) {
+            $this->deriveClaimedKindsOfOfficeBlob($driveBlob, $claimedKinds);
             return;
         }
         $sizeBytes = (int)$driveBlob->sizeBytes;
@@ -573,12 +748,26 @@ class DriveBlobDerivativesService extends EntitiesService
         if ($sizeBytes > $this->getMaxPdfSourceBytes()) {
             throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_SOURCE_TOO_LARGE, sprintf('%d bytes, at most %d are read for the preview of a PDF', $sizeBytes, $this->getMaxPdfSourceBytes()));
         }
-        $driveTenantContextService = DriveTenantContextService::instance();
-        $isMultiTenantMode = $driveTenantContextService->isMultiTenantMode();
+        $isMultiTenantMode = DriveTenantContextService::instance()->isMultiTenantMode();
         $rendererUnavailabilityReason = $this->findPdfRendererUnavailabilityReason($isMultiTenantMode);
         if ($rendererUnavailabilityReason !== null) {
             throw DriveDerivativeSourceException::notApplicable(DriveBlobDerivative::FAILURE_RENDERER_UNAVAILABLE, $rendererUnavailabilityReason);
         }
+        $this->deriveClaimedKindsOfPdfObject($driveBlob, (string)$driveBlob->storageKey, $sizeBytes, $claimedKinds, $isMultiTenantMode);
+    }
+
+    /**
+     * The claimed kinds from page 1 of a PDF in the store (the blob itself, or the PDF rendition of an Office document):
+     * read into a private working directory (reserved against the pod's scratch), page 1 drawn ({@see renderFirstPdfPage()}),
+     * decoded under a pixel cap, every claimed kind stored for the blob.
+     *
+     * @param string[] $claimedKinds
+     * @throws DriveDerivativeSourceException the PDF cannot give a picture
+     * @throws InternalErrorException the store or the scratch failed
+     */
+    protected function deriveClaimedKindsOfPdfObject(DriveBlob $driveBlob, string $pdfStorageKey, int $sizeBytes, array $claimedKinds, bool $isMultiTenantMode): void
+    {
+        $driveTenantContextService = DriveTenantContextService::instance();
         $driveBlobsService = $this->getDriveBlobsService();
         if (!$driveTenantContextService->reserveScratchBytes($sizeBytes, $driveBlobsService->findConfiguredScratchBytes() ?? PHP_INT_MAX)) {
             throw new InternalErrorException(sprintf('Drive blob %d: no local room for the preview of its PDF now.', (int)$driveBlob->id));
@@ -587,9 +776,9 @@ class DriveBlobDerivativesService extends EntitiesService
         try {
             $workingDirectory = $this->getDriveConverterIsolationService()->createJobWorkingDirectory('derive-pdf');
             $sourceFilePath = $workingDirectory . '/' . self::PDF_SOURCE_FILE_NAME;
-            $copiedBytes = DriveBlobsService::copyObjectToFileUpTo($driveBlobsService->getObjectStorage(), (string)$driveBlob->storageKey, $sourceFilePath, $sizeBytes);
+            $copiedBytes = DriveBlobsService::copyObjectToFileUpTo($driveBlobsService->getObjectStorage(), $pdfStorageKey, $sourceFilePath, $sizeBytes);
             if ($copiedBytes !== $sizeBytes) {
-                throw new InternalErrorException(sprintf('Drive blob %d: the store delivered %s of %d bytes.', (int)$driveBlob->id, $copiedBytes === null ? 'none' : (string)$copiedBytes, $sizeBytes));
+                throw new InternalErrorException(sprintf('Drive blob %d: the store delivered %s of %d bytes of a PDF.', (int)$driveBlob->id, $copiedBytes === null ? 'none' : (string)$copiedBytes, $sizeBytes));
             }
             $imagick = $this->decodeRenderedPdfPage($this->renderFirstPdfPage($workingDirectory, $isMultiTenantMode));
             try {
@@ -603,6 +792,149 @@ class DriveBlobDerivativesService extends EntitiesService
             }
             $driveTenantContextService->releaseScratchBytes();
         }
+    }
+
+    /**
+     * An Office document's kinds from page 1 of its PDF rendition ({@see DriveOfficeRenditionsService}): a rendition
+     * that exists is reused; else it is made here, once (the rendition's own checks, sandbox, page cap `maxPages`,
+     * size cap `maxSourceBytes` and timeout), and kept for readers too. A document the converter refused (now or
+     * before: its failure marker) is FAILED `OFFICE_UNCONVERTIBLE`, never converted again; renditions off here is
+     * NOT_APPLICABLE `OFFICE_RENDITIONS_OFF`; a failure that says nothing about the file (the store, no room, the
+     * converter unavailable for a moment) leaves the rows PENDING.
+     *
+     * @param string[] $claimedKinds
+     * @throws DriveDerivativeSourceException
+     * @throws InternalErrorException
+     */
+    protected function deriveClaimedKindsOfOfficeBlob(DriveBlob $driveBlob, array $claimedKinds): void
+    {
+        $driveOfficeRenditionsService = $this->getDriveOfficeRenditionsService();
+        $driveOfficeRenditionSettings = $driveOfficeRenditionsService->getSettings();
+        if ($driveOfficeRenditionSettings->converterSandboxProblem !== null) {
+            // renditions are off while the converter sandbox cannot run: the backfill asks again once it can
+            throw DriveDerivativeSourceException::notApplicable(DriveBlobDerivative::FAILURE_OFFICE_RENDITIONS_OFF, $driveOfficeRenditionSettings->converterSandboxProblem);
+        }
+        if (!$driveOfficeRenditionSettings->enabled || !$this->isOfficePreviewSwitchedOn()) {
+            throw DriveDerivativeSourceException::notApplicable(
+                DriveBlobDerivative::FAILURE_OFFICE_RENDITIONS_OFF,
+                'Office renditions are off here (officeRenditions.enabled, derivatives.office.enabled): Office documents get no picture'
+            );
+        }
+        $sizeBytes = (int)$driveBlob->sizeBytes;
+        if ($sizeBytes > $driveOfficeRenditionSettings->maxSourceBytes) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_SOURCE_TOO_LARGE, sprintf('%d bytes, at most %d are converted for the preview of an Office document (officeRenditions.maxSourceBytes)', $sizeBytes, $driveOfficeRenditionSettings->maxSourceBytes));
+        }
+        $extension = DriveOfficeRenditionsService::findExtensionOfContentType($driveBlob->contentType);
+        if ($extension === null) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE, 'the stored type names no Office format with a rendition');
+        }
+        $isMultiTenantMode = DriveTenantContextService::instance()->isMultiTenantMode();
+        $rendererUnavailabilityReason = $this->findPdfRendererUnavailabilityReason($isMultiTenantMode);
+        if ($rendererUnavailabilityReason !== null) {
+            throw DriveDerivativeSourceException::notApplicable(DriveBlobDerivative::FAILURE_RENDERER_UNAVAILABLE, $rendererUnavailabilityReason);
+        }
+        // the conversion, then page 1: more than a picture's time (the queue supervisor's HANDLE deadline still holds)
+        set_time_limit($driveOfficeRenditionSettings->timeoutSeconds + $this->getPdfRenderTimeoutSeconds() + 120);
+        $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+        $renditionStorageKey = DriveOfficeRenditionsService::buildRenditionStorageKey((string)$driveBlob->storageKey);
+        $renditionObject = $objectStorage->headObject($renditionStorageKey);
+        if ($renditionObject === null) {
+            $earlierFailureReasonCode = $driveOfficeRenditionsService->findFailureReasonCodeOfBlob($driveBlob);
+            if ($earlierFailureReasonCode !== null && !DriveOfficeRenditionsService::isTransientFailure($earlierFailureReasonCode)) {
+                throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE, sprintf('the PDF rendition failed before (%s); it is not converted again', $earlierFailureReasonCode));
+            }
+            $driveOfficeRendition = $driveOfficeRenditionsService->renderRenditionOfBlob($driveBlob, 'document.' . $extension);
+            if ($driveOfficeRendition->state !== DriveOfficeRendition::STATE_READY) {
+                $failureReasonCode = $driveOfficeRenditionsService->findFailureReasonCodeOfBlob($driveBlob);
+                if ($failureReasonCode === null || DriveOfficeRenditionsService::isTransientFailure($failureReasonCode)) {
+                    throw new InternalErrorException(sprintf('Drive blob %d: its PDF rendition could not be made now (%s).', (int)$driveBlob->id, $failureReasonCode ?? 'no reason stored'));
+                }
+                throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE, sprintf('the PDF rendition failed (%s)', $failureReasonCode));
+            }
+            $renditionObject = $objectStorage->headObject($renditionStorageKey);
+            if ($renditionObject === null) {
+                throw new InternalErrorException(sprintf('Drive blob %d: its PDF rendition is not in the store after the conversion.', (int)$driveBlob->id));
+            }
+        }
+        $renditionBytes = (int)$renditionObject->size;
+        if ($renditionBytes < 1 || $renditionBytes > $this->getMaxPdfSourceBytes()) {
+            throw DriveDerivativeSourceException::withReason(DriveBlobDerivative::FAILURE_SOURCE_TOO_LARGE, sprintf('its PDF rendition has %d bytes, at most %d are read for a preview', $renditionBytes, $this->getMaxPdfSourceBytes()));
+        }
+        $this->deriveClaimedKindsOfPdfObject($driveBlob, $renditionStorageKey, $renditionBytes, $claimedKinds, $isMultiTenantMode);
+    }
+
+    /**
+     * The EXCERPT of a text file: the first {@see EXCERPT_SOURCE_BYTES} of the blob (a ranged read), turned into its
+     * first lines ({@see buildExcerptOfText()}) and kept in the row (`placeholder`). A file without a printable line is
+     * NOT_APPLICABLE `NO_TEXT`.
+     *
+     * @throws DriveDerivativeSourceException
+     * @throws InternalErrorException the store failed
+     */
+    protected function deriveExcerptOfBlob(DriveBlob $driveBlob): void
+    {
+        $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+        $storageKey = (string)$driveBlob->storageKey;
+        $textBytes = (int)$driveBlob->sizeBytes > self::EXCERPT_SOURCE_BYTES
+            ? $objectStorage->getObjectContentRange($storageKey, 0, self::EXCERPT_SOURCE_BYTES)
+            : $objectStorage->getObjectContent($storageKey);
+        if ($textBytes === null) {
+            throw new InternalErrorException(sprintf('Drive blob %d: the store has no object for its excerpt.', (int)$driveBlob->id));
+        }
+        $excerpt = static::buildExcerptOfText($textBytes, $this->getExcerptMaxLines(), $this->getExcerptMaxCharacters());
+        if ($excerpt === '') {
+            throw DriveDerivativeSourceException::notApplicable(DriveBlobDerivative::FAILURE_NO_TEXT, 'the start of the file has no printable line');
+        }
+        $driveBlobDerivative = new DriveBlobDerivative();
+        $driveBlobDerivative->kind = DriveBlobDerivative::KIND_EXCERPT;
+        $driveBlobDerivative->contentType = self::EXCERPT_CONTENT_TYPE;
+        $driveBlobDerivative->byteSize = strlen($excerpt);
+        $driveBlobDerivative->sha256 = hash('sha256', $excerpt);
+        $driveBlobDerivative->placeholder = $excerpt;
+        $this->markKindReady((int)$driveBlob->id, $driveBlobDerivative);
+    }
+
+    /**
+     * The first lines of a text as plain text for a tile: the bytes read as UTF-8 (else Windows-1252, as the content
+     * index reads them), line ends normalised, tabs as {@see EXCERPT_TAB_SPACES} spaces, every control, text-direction
+     * and invisible character written visibly as `<U+XXXX>` (Core's {@see UnsafeNameCharacters} set: no line can turn
+     * or hide another), trailing spaces cut, leading blank lines dropped and runs of blank lines kept as one; at most
+     * `$maxLines` lines and `$maxCharacters` characters (line ends counted), a longer line cut. Empty when the text has
+     * no printable line. Still foreign: a reader shows it as text, never as markup.
+     */
+    public static function buildExcerptOfText(string $textBytes, int $maxLines = self::DEFAULT_EXCERPT_MAX_LINES, int $maxCharacters = self::DEFAULT_EXCERPT_MAX_CHARACTERS): string
+    {
+        $text = str_replace(["\r\n", "\r"], "\n", DriveDocumentTextService::convertToUtf8($textBytes));
+        $excerptLines = [];
+        $characterCount = 0;
+        $isBlankLinePending = false;
+        foreach (explode("\n", $text) as $line) {
+            if (count($excerptLines) >= $maxLines || $characterCount >= $maxCharacters) {
+                break;
+            }
+            $line = str_replace("\t", str_repeat(' ', self::EXCERPT_TAB_SPACES), $line);
+            $line = rtrim((string)preg_replace_callback(
+                UnsafeNameCharacters::UNSAFE_NAME_CHARACTERS_PATTERN,
+                static fn(array $characterMatches): string => sprintf('<U+%04X>', mb_ord($characterMatches[0], 'UTF-8')),
+                $line
+            ));
+            if ($line === '') {
+                $isBlankLinePending = $excerptLines !== [];
+                continue;
+            }
+            if ($isBlankLinePending) {
+                if (count($excerptLines) + 1 >= $maxLines || $characterCount + 1 >= $maxCharacters) {
+                    break;
+                }
+                $excerptLines[] = '';
+                $characterCount++;
+                $isBlankLinePending = false;
+            }
+            $line = rtrim(mb_substr($line, 0, $maxCharacters - $characterCount));
+            $excerptLines[] = $line;
+            $characterCount += mb_strlen($line) + 1;
+        }
+        return implode("\n", $excerptLines);
     }
 
     /**
@@ -917,7 +1249,7 @@ class DriveBlobDerivativesService extends EntitiesService
             [
                 DriveBlobDerivative::STATE_READY, $driveBlobDerivative->contentType, $driveBlobDerivative->byteSize, $driveBlobDerivative->width,
                 $driveBlobDerivative->height, $driveBlobDerivative->storageKey, $driveBlobDerivative->sha256, $driveBlobDerivative->placeholder,
-                self::GENERATOR_VERSION, $driveBlobId, $driveBlobDerivative->kind, DriveBlobDerivative::VARIANT_WEBP,
+                self::GENERATOR_VERSION, $driveBlobId, $driveBlobDerivative->kind, DriveBlobDerivative::findVariantOfKind((string)$driveBlobDerivative->kind),
             ]
         );
     }
@@ -933,11 +1265,11 @@ class DriveBlobDerivativesService extends EntitiesService
         EntityManagerFactory::getInstance()->getConnection()->executeStatement(
             'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(),
                     "generatorVersion" = ?, "updated" = NOW()
-             WHERE "driveBlobId" = ? AND "variant" = ? AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
+             WHERE "driveBlobId" = ? AND "variant" IN (?, ?) AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
             [
                 $isNotApplicable ? DriveBlobDerivative::STATE_NOT_APPLICABLE : DriveBlobDerivative::STATE_FAILED,
                 $failureReasonCode, mb_substr($failureDetail, 0, self::MAX_FAILURE_DETAIL_LENGTH), self::GENERATOR_VERSION,
-                $driveBlobId, DriveBlobDerivative::VARIANT_WEBP, ...$kinds,
+                $driveBlobId, ...DriveBlobDerivative::JOB_VARIANTS, ...$kinds,
             ]
         );
     }
@@ -953,8 +1285,8 @@ class DriveBlobDerivativesService extends EntitiesService
         try {
             EntityManagerFactory::getInstance()->getConnection()->executeStatement(
                 'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "updated" = NOW()
-                 WHERE "driveBlobId" = ? AND "variant" = ? AND "state" = ? AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
-                [DriveBlobDerivative::STATE_PENDING, $driveBlobId, DriveBlobDerivative::VARIANT_WEBP, DriveBlobDerivative::STATE_RUNNING, ...$kinds]
+                 WHERE "driveBlobId" = ? AND "variant" IN (?, ?) AND "state" = ? AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
+                [DriveBlobDerivative::STATE_PENDING, $driveBlobId, ...DriveBlobDerivative::JOB_VARIANTS, DriveBlobDerivative::STATE_RUNNING, ...$kinds]
             );
         } catch (Throwable) {
             // the maintenance turns a stale RUNNING row back to PENDING
@@ -977,8 +1309,8 @@ class DriveBlobDerivativesService extends EntitiesService
             'SELECT "id", "driveSpaceId", "driveBlobId", "kind", "variant", "state", "contentType", "byteSize", "width", "height", "storageKey", "sha256",
                     "placeholder", "generatorVersion", "failureReasonCode"
              FROM "' . DBDriveBlobDerivativeModel::getTableName() . '"
-             WHERE "variant" = ? AND "driveBlobId" IN (' . implode(', ', array_fill(0, count($driveBlobIds), '?')) . ')',
-            [DriveBlobDerivative::VARIANT_WEBP, ...$driveBlobIds]
+             WHERE "variant" IN (?, ?) AND "driveBlobId" IN (' . implode(', ', array_fill(0, count($driveBlobIds), '?')) . ')',
+            [...DriveBlobDerivative::JOB_VARIANTS, ...$driveBlobIds]
         );
         foreach ($rows as $row) {
             $driveBlobDerivative = static::buildDerivativeOfRow($row);
@@ -1213,9 +1545,9 @@ class DriveBlobDerivativesService extends EntitiesService
             return $driveBlobDerivatives;
         }
         $driveBlobIds = array_values(array_unique(array_filter(array_map('intval', $driveBlobIds), static fn(int $driveBlobId): bool => $driveBlobId > 0)));
-        $whereSql = '"state" = ? AND "variant" = ? AND "failureReasonCode" IN (' . implode(', ', array_fill(0, count($failureReasonCodes), '?')) . ')'
+        $whereSql = '"state" = ? AND "variant" IN (?, ?) AND "failureReasonCode" IN (' . implode(', ', array_fill(0, count($failureReasonCodes), '?')) . ')'
             . ($driveBlobIds !== [] ? ' AND "driveBlobId" IN (' . implode(', ', array_fill(0, count($driveBlobIds), '?')) . ')' : '');
-        $whereParameters = [DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::VARIANT_WEBP, ...$failureReasonCodes, ...$driveBlobIds];
+        $whereParameters = [DriveBlobDerivative::STATE_FAILED, ...DriveBlobDerivative::JOB_VARIANTS, ...$failureReasonCodes, ...$driveBlobIds];
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $tableName = DBDriveBlobDerivativeModel::getTableName();
         if ($isDryRun) {
@@ -1244,8 +1576,9 @@ class DriveBlobDerivativesService extends EntitiesService
     }
 
     /**
-     * Released pictures and PDFs (within `derivatives.maxPdfSourceBytes`) without a THUMBNAIL row get their rows and a
-     * job; answers the blobs
+     * The maintenance's backfill: released blobs without their derivatives get their rows and a job, at most
+     * `backfill.ratePerMinute` × {@see MAINTENANCE_INTERVAL_MINUTES} blobs per run, Office documents last; answers the
+     * blobs
      */
     protected function backfillReleasedPictures(): int
     {
@@ -1254,23 +1587,127 @@ class DriveBlobDerivativesService extends EntitiesService
         if ($limit === 0) {
             return 0;
         }
-        $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
-            'SELECT "blob"."id", "blob"."driveSpaceId" FROM "' . DBDriveBlobModel::getTableName() . '" "blob"
-             WHERE "blob"."state" = ? AND lower(split_part("blob"."contentType", \';\', 1)) IN (' . implode(', ', array_fill(0, count(self::DERIVATIVE_SOURCE_CONTENT_TYPES), '?')) . ')
-               AND NOT (lower(split_part("blob"."contentType", \';\', 1)) IN (' . implode(', ', array_fill(0, count(self::PDF_SOURCE_CONTENT_TYPES), '?')) . ') AND "blob"."sizeBytes" > ?)
-               AND NOT EXISTS (SELECT 1 FROM "' . DBDriveBlobDerivativeModel::getTableName() . '" "derivative"
-                               WHERE "derivative"."driveBlobId" = "blob"."id" AND "derivative"."kind" = ? AND "derivative"."variant" = ?)
-             ORDER BY "blob"."id" DESC LIMIT ' . $limit,
-            [DriveBlob::STATE_RELEASED, ...self::DERIVATIVE_SOURCE_CONTENT_TYPES, ...self::PDF_SOURCE_CONTENT_TYPES, $this->getMaxPdfSourceBytes(), DriveBlobDerivative::KIND_THUMBNAIL, DriveBlobDerivative::VARIANT_WEBP]
-        );
-        $backfilledBlobs = 0;
-        foreach ($rows as $row) {
-            if ($this->createPendingRowsOfBlob((int)$row['id'], (int)$row['driveSpaceId'], self::PRIORITY_BACKFILL) > 0) {
-                $this->dispatchDerivationOfBlob((int)$row['id']);
-                $backfilledBlobs++;
+        return $this->backfillDerivatives(self::SOURCE_FAMILIES, $limit)->countBlobs();
+    }
+
+    /**
+     * Released blobs of the given source families ({@see SOURCE_FAMILIES}) without their derivatives get PENDING rows
+     * and a job, at low priority ({@see PRIORITY_BACKFILL}), newest first, at most `$limit` blobs in all, the families in
+     * the order of {@see SOURCE_FAMILIES} (Office documents last, their jobs behind the others by
+     * `derivatives.office.queueDelaySeconds`). Office documents only where Office previews are on
+     * ({@see isOfficePreviewEnabled()}); then also those whose rows ended NOT_APPLICABLE `OFFICE_RENDITIONS_OFF` while
+     * they were off. FAILED rows are never touched. A dry run writes and sends nothing and answers what a real run would
+     * request. Nothing without the table, with derivatives off, or where derived objects may not be written (a dry run
+     * still counts). `app:drive:derivatives:backfill`.
+     *
+     * @param string[] $sourceFamilies
+     * @throws BadRequestException a family that is none of {@see SOURCE_FAMILIES}
+     */
+    public function backfillDerivatives(array $sourceFamilies, int $limit, bool $isDryRun = false): DriveBlobDerivativesBackfill
+    {
+        $driveBlobDerivativesBackfill = new DriveBlobDerivativesBackfill();
+        $driveBlobDerivativesBackfill->isDryRun = $isDryRun;
+        $sourceFamilies = array_values(array_unique(array_map(static fn(string $sourceFamily): string => strtoupper(trim($sourceFamily)), $sourceFamilies)));
+        foreach ($sourceFamilies as $sourceFamily) {
+            if (!in_array($sourceFamily, self::SOURCE_FAMILIES, true)) {
+                throw new BadRequestException(sprintf('"%s" is no source family of derivatives: one of %s', $sourceFamily, implode(', ', self::SOURCE_FAMILIES)));
             }
         }
-        return $backfilledBlobs;
+        if ($limit < 1 || !$this->isAvailable() || (!$isDryRun && !$this->getDriveBlobsService()->isDerivedObjectWriteAllowed())) {
+            return $driveBlobDerivativesBackfill;
+        }
+        $remainingBlobs = $limit;
+        foreach (self::SOURCE_FAMILIES as $sourceFamily) {
+            if ($remainingBlobs < 1 || !in_array($sourceFamily, $sourceFamilies, true)) {
+                continue;
+            }
+            if ($sourceFamily === self::SOURCE_FAMILY_OFFICE && !$this->isOfficePreviewEnabled()) {
+                $driveBlobDerivativesBackfill->officeSkippedReason = 'Office renditions are off here (officeRenditions.enabled, derivatives.office.enabled, or no converter sandbox in multi-tenant mode)';
+                continue;
+            }
+            $rows = $this->findBlobsWithoutDerivativesOfSourceFamily($sourceFamily, $remainingBlobs);
+            $requestedBlobIds = [];
+            foreach ($rows as $row) {
+                if ($isDryRun || $this->requestBackfillOfBlob((int)$row['id'], (int)$row['driveSpaceId'], $sourceFamily)) {
+                    $requestedBlobIds[] = (int)$row['id'];
+                }
+            }
+            $driveBlobDerivativesBackfill->addBlobsOfSourceFamily($sourceFamily, $requestedBlobIds);
+            $remainingBlobs -= count($rows);
+        }
+        return $driveBlobDerivativesBackfill;
+    }
+
+    /**
+     * Released blobs of a source family that lack the rows of its kinds (Office: or whose rows ended NOT_APPLICABLE
+     * `OFFICE_RENDITIONS_OFF`), newest first
+     *
+     * @return array<int, array<string, mixed>> rows `id`, `driveSpaceId`
+     */
+    protected function findBlobsWithoutDerivativesOfSourceFamily(string $sourceFamily, int $limit): array
+    {
+        $contentTypeSql = 'lower(split_part("blob"."contentType", \';\', 1))';
+        $kind = $sourceFamily === self::SOURCE_FAMILY_TEXT ? DriveBlobDerivative::KIND_EXCERPT : DriveBlobDerivative::KIND_THUMBNAIL;
+        $missingRowSql = 'NOT EXISTS (SELECT 1 FROM "' . DBDriveBlobDerivativeModel::getTableName() . '" "derivative"
+            WHERE "derivative"."driveBlobId" = "blob"."id" AND "derivative"."kind" = ? AND "derivative"."variant" = ?)';
+        $missingRowParameters = [$kind, DriveBlobDerivative::findVariantOfKind($kind)];
+        [$familySql, $familyParameters] = match ($sourceFamily) {
+            self::SOURCE_FAMILY_PICTURE => [
+                $contentTypeSql . ' IN (' . static::buildPlaceholders(self::PICTURE_SOURCE_CONTENT_TYPES) . ') AND ' . $missingRowSql,
+                [...self::PICTURE_SOURCE_CONTENT_TYPES, ...$missingRowParameters],
+            ],
+            self::SOURCE_FAMILY_PDF => [
+                $contentTypeSql . ' IN (' . static::buildPlaceholders(self::PDF_SOURCE_CONTENT_TYPES) . ') AND "blob"."sizeBytes" <= ? AND ' . $missingRowSql,
+                [...self::PDF_SOURCE_CONTENT_TYPES, $this->getMaxPdfSourceBytes(), ...$missingRowParameters],
+            ],
+            self::SOURCE_FAMILY_OFFICE => [
+                $contentTypeSql . ' IN (' . static::buildPlaceholders(self::OFFICE_SOURCE_CONTENT_TYPES) . ') AND "blob"."sizeBytes" <= ? AND (' . $missingRowSql . '
+                    OR EXISTS (SELECT 1 FROM "' . DBDriveBlobDerivativeModel::getTableName() . '" "switchedOff"
+                        WHERE "switchedOff"."driveBlobId" = "blob"."id" AND "switchedOff"."state" = ? AND "switchedOff"."failureReasonCode" = ?))',
+                [...self::OFFICE_SOURCE_CONTENT_TYPES, $this->getMaxOfficeSourceBytes(), ...$missingRowParameters, DriveBlobDerivative::STATE_NOT_APPLICABLE, DriveBlobDerivative::FAILURE_OFFICE_RENDITIONS_OFF],
+            ],
+            default => [
+                '((' . $contentTypeSql . ' LIKE ? AND ' . $contentTypeSql . ' NOT IN (' . static::buildPlaceholders(UntrustedContentHeaders::ACTIVE_CONTENT_TYPES) . '))
+                    OR ' . $contentTypeSql . ' IN (' . static::buildPlaceholders(DriveContentGrantsService::TEXT_INLINE_SOURCE_CONTENT_TYPES) . ')) AND ' . $missingRowSql,
+                ['text/%', ...UntrustedContentHeaders::ACTIVE_CONTENT_TYPES, ...DriveContentGrantsService::TEXT_INLINE_SOURCE_CONTENT_TYPES, ...$missingRowParameters],
+            ],
+        };
+        return EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
+            'SELECT "blob"."id", "blob"."driveSpaceId" FROM "' . DBDriveBlobModel::getTableName() . '" "blob"
+             WHERE "blob"."state" = ? AND ' . $familySql . '
+             ORDER BY "blob"."id" DESC LIMIT ' . max(1, $limit),
+            [DriveBlob::STATE_RELEASED, ...$familyParameters]
+        );
+    }
+
+    /**
+     * The rows and the job of one blob of the backfill (Office: less priority, its job delayed, rows of a time when
+     * renditions were off made PENDING again); answers whether a job was sent
+     */
+    protected function requestBackfillOfBlob(int $driveBlobId, int $driveSpaceId, string $sourceFamily): bool
+    {
+        $isOffice = $sourceFamily === self::SOURCE_FAMILY_OFFICE;
+        $priority = $isOffice ? self::PRIORITY_BACKFILL - self::OFFICE_PRIORITY_OFFSET : self::PRIORITY_BACKFILL;
+        $changedRows = $this->createPendingRowsOfBlob($driveBlobId, $driveSpaceId, $priority, static::findKindsOfSourceFamily($sourceFamily));
+        if ($isOffice) {
+            $changedRows += (int)EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+                'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "attempts" = 0, "priority" = ?, "failureReasonCode" = NULL,
+                    "failureDetail" = NULL, "failedAt" = NULL, "updated" = NOW()
+                 WHERE "driveBlobId" = ? AND "state" = ? AND "failureReasonCode" = ?',
+                [DriveBlobDerivative::STATE_PENDING, $priority, $driveBlobId, DriveBlobDerivative::STATE_NOT_APPLICABLE, DriveBlobDerivative::FAILURE_OFFICE_RENDITIONS_OFF]
+            );
+        }
+        if ($changedRows === 0) {
+            return false;
+        }
+        $this->dispatchDerivationOfBlob($driveBlobId, $isOffice ? $this->getOfficeQueueDelaySeconds() : 0);
+        return true;
+    }
+
+    /** `?, ?, …` for the values of an IN list */
+    protected static function buildPlaceholders(array $values): string
+    {
+        return implode(', ', array_fill(0, max(1, count($values)), '?'));
     }
 
     public function getDriveBlobsService(): DriveBlobsService
@@ -1292,6 +1729,13 @@ class DriveBlobDerivativesService extends EntitiesService
         /** @var DriveConverterIsolationService $driveConverterIsolationService */
         $driveConverterIsolationService = DDDService::instance()->getService(DriveConverterIsolationService::class);
         return $driveConverterIsolationService;
+    }
+
+    public function getDriveOfficeRenditionsService(): DriveOfficeRenditionsService
+    {
+        /** @var DriveOfficeRenditionsService $driveOfficeRenditionsService */
+        $driveOfficeRenditionsService = DDDService::instance()->getService(DriveOfficeRenditionsService::class);
+        return $driveOfficeRenditionsService;
     }
 
     public function getDriveContentTokensService(): DriveContentTokensService

@@ -378,5 +378,13 @@ return [
         // memory; counted on its rows, whichever job died) is FAILED RENDER_PROCESS_DIED, never tried again; at most
         // queue.maxDeathsPerJob - 1
         'maxProcessDeaths' => 2,
+        // Office documents (docx, xlsx, pptx, odt, ods, odp) get the pictures of their first page from their PDF
+        // rendition, made at upload: only where officeRenditions.enabled is on (off by default; LibreOffice in the
+        // sandbox), within officeRenditions.maxSourceBytes, maxPages and timeoutSeconds; a rendition that exists is
+        // reused. enabled: false keeps renditions on demand only (a tenant can only switch it off). Their job waits
+        // queueDelaySeconds in the queue, so the pictures and PDFs of the same upload go first.
+        'office' => ['enabled' => true, 'queueDelaySeconds' => 60],
+        // text, code, CSV and Markdown files: their first lines as plain text for the tile (no picture)
+        'excerpt' => ['maxLines' => 8, 'maxCharacters' => 600],
     ],
 ];

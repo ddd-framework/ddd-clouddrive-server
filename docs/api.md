@@ -284,7 +284,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | C13 | `POST /nodes/{driveNodeId}/restore` | U/S, W | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 name taken; content without a scan record is scanned where the restored node lies (4.13 "Restore") |
 | C14 | `GET /nodes/{driveNodeId}/events` | U/S, R | `DriveNodeEventsGetRequestDto` → `DriveChangeEventsGetResponseDto` | – | `actorName` / `onBehalfOfName` empty, the client fills them |
 | C15 | `POST /nodes/{driveNodeId}/hostEvents` | U/S, R | `DriveHostEventRequestDto` → `DriveHostEventResponseDto` | yes | 400 type is a drive type (`DRIVE_EVENT_TYPES`) |
-| C16 | `POST /cards` | U/S | `DriveFileCardsRequestDto` → `DriveFileCardsResponseDto` | – | ≤ 100 references; `inlineUrl`, `downloadUrl`, `thumbnailUrl`, `adminLink` empty: the client mints host URLs; each card names its folder (`parentNodeId`) and a picture's AI mark (`aiImageKind`); a readable released picture carries its previews like a list item (`previewState`, `previewKinds`, `previewVersionId`, `previewPlaceholder`, `previewWidth`, `previewHeight`; 4.15) |
+| C16 | `POST /cards` | U/S | `DriveFileCardsRequestDto` → `DriveFileCardsResponseDto` | – | ≤ 100 references; `inlineUrl`, `downloadUrl`, `thumbnailUrl`, `adminLink` empty: the client mints host URLs; each card names its folder (`parentNodeId`) and a picture's AI mark (`aiImageKind`); a readable released picture, PDF or Office document carries its previews like a list item (`previewState`, `previewKinds`, `previewVersionId`, `previewPlaceholder`, `previewWidth`, `previewHeight`), a text file its `previewExcerpt` (4.15) |
 | C17 | `GET /nodes/{folderNodeId}/freeName` | U/S, R | `DriveFreeNameGetRequestDto` → `DriveFreeNameResponseDto` | – | a free name in a folder; 400 `NAME_UNSAFE_CHARACTERS` (4.14) |
 | C18 | `GET /spaces/{driveSpaceId}/uploaders` | U/S, R | `DriveUploadersGetRequestDto` → `DriveUploadersGetResponseDto` | – | who created the live nodes of the space, of a folder's children (`folderNodeId`) or of its subtree (`recursive`): `principalKey`, `nodeCount`, `fileCount`, most nodes first, ≤ 500 + `isTruncated`; `name` null (the client fills it and sorts by it); 404 folder |
 | C19 | `GET /spaces/{driveSpaceId}/familyCounts` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveFamilyCountsGetResponseDto` | – | the numbers of a type filter: per family of `DriveFileFamily::FAMILIES` (that order, 0 included) how many files the list of C1's parameters (with `recursive` and `folderNodeId`: the folder's subtree) holds under every filter except `family` / `families` (order, cursor, limit ignored), plus `fileCount` (their sum) and `folderCount`; one aggregate query with the conditions of the families filter, so a count is exactly the list with that family alone; 404 space or folder; 400 bad date |
@@ -874,7 +874,7 @@ stored name. The rule lives in `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` (refu
 the service, the message's escape in `DriveNode::ESCAPED_NAME_CHARACTERS_PATTERN` (the refused characters and the
 joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::findUnsafeNameCharactersReason()`).
 
-### 4.15 Previews of pictures and PDFs (`previewState`, E3 `derivative`)
+### 4.15 Previews of pictures, PDFs, Office documents and text files (`previewState`, `previewExcerpt`, E3 `derivative`)
 
 - **What:** a released picture (JPEG, PNG, GIF, WebP, HEIC, SVG) gets three WebP pictures, made once per content
   (blob) in a job of the transport `drive_render` after its release: THUMBNAIL (320 px on the long edge), TILE (960)
@@ -889,7 +889,16 @@ joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::fi
   PDF is `FAILED` (`PDF_UNRENDERABLE`), never tried again; no pdftoppm, or no sandbox in multi-tenant mode, is
   `NOT_APPLICABLE`. A PDF larger than `derivatives.maxPdfSourceBytes` (512 MiB, never more than
   `ingest.localScratchBytes`) is skipped: no job, and its list item and card carry no preview fields.
-- **List items (C1, C3, …) and file cards (C16)** of a released picture or PDF: `previewState` is the THUMBNAIL's state (`PENDING` while the job has not run, also
+- **Office documents (Unreleased):** where Office renditions are on (`officeRenditions.enabled`), a released docx, xlsx,
+  pptx, odt, ods or odp gets the same three kinds from page 1 of its PDF rendition (made once at upload, reused by
+  readers); a document the converter refuses is `FAILED` (`OFFICE_UNCONVERTIBLE`). Without renditions, or over
+  `officeRenditions.maxSourceBytes`: no preview fields, as before. doc, xls, ppt get none.
+- **Text excerpts (Unreleased):** a released text, code, CSV, Markdown, JSON or YAML file gets no picture but an
+  EXCERPT: `previewExcerpt` holds its first lines as plain text (at most `derivatives.excerpt.maxLines` 8 lines and
+  `maxCharacters` 600; control, text-direction and invisible characters written as `<U+XXXX>`), `previewState` the
+  excerpt's state (`NOT_APPLICABLE` for a file without a printable line), `previewKinds` stays empty. Foreign text: a
+  client shows it as text (a `<pre>`), never as markup. HTML, XML and other active types get none.
+- **List items (C1, C3, …) and file cards (C16)** of a released picture, PDF or Office document: `previewState` is the THUMBNAIL's state (`PENDING` while the job has not run, also
   before its rows exist; `READY`; `FAILED` = the file cannot give a picture, never tried again; `NOT_APPLICABLE` = no
   renderer here, e.g. an SVG without rsvg-convert, a PDF without pdftoppm); `previewKinds` the READY kinds; `previewVersionId` the current
   version they belong to; `previewWidth` / `previewHeight` the largest READY one's size. All null / empty for every
@@ -903,7 +912,8 @@ joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::fi
 - **Lifecycle:** the previews belong to the content: a purge deletes their objects (`<blob key>.derivative.<kind>.webp`)
   and rows; the maintenance deletes those of a blob that is no longer released, sends lost jobs again (`FAILED` with
   `ATTEMPTS_EXHAUSTED` after `derivatives.maxAttempts`), and backfills released pictures without previews
-  (`derivatives.backfill.ratePerMinute` × 15 per run; PDFs from 3.6.0 included). A READ_ONLY credential never writes them.
+  (`derivatives.backfill.ratePerMinute` × 15 per run; PDFs from 3.6.0 included, text files and Office documents
+  from Unreleased; `app:drive:derivatives:backfill` at once). A READ_ONLY credential never writes them.
 
 ### 4.16 Content search (`inContent`, `passage`, `matchedBy`)
 

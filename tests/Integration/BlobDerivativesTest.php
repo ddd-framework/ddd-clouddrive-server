@@ -5,20 +5,26 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Renditions\DriveOfficeRenditionMarker;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivativesBackfill;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobDerivativesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Libs\Config;
+use DDD\Symfony\Commands\CloudDrive\DriveDerivativesBackfill;
 use DDD\Tests\CloudDriveServer\Support\DrivePdfFixtures;
 use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
 
 /**
  * Previews of pictures (docs/api.md 4.11, docs/operations.md › Previews): a released picture gets PENDING derivatives
@@ -26,7 +32,9 @@ use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
  * `derivative` delivers them cacheable for the host's window; a trashed file answers 404; a file the decoder refuses is
  * FAILED and never tried again; the maintenance backfills older pictures; the purge deletes objects and rows; a
  * database without the table works as before. A PDF gets the same kinds from its first page (pdftoppm); an encrypted or
- * broken PDF is FAILED; a PDF over `derivatives.maxPdfSourceBytes` is skipped.
+ * broken PDF is FAILED; a PDF over `derivatives.maxPdfSourceBytes` is skipped. An Office document gets them from page 1
+ * of its PDF rendition, only where renditions are on (the rendition reused, a refused document never converted again,
+ * the backfill with a dry run); a text file gets its EXCERPT.
  */
 class BlobDerivativesTest extends ServerApiTestCase
 {
@@ -243,8 +251,8 @@ class BlobDerivativesTest extends ServerApiTestCase
 
         $this->runDerivativesMaintenance();
         $this->assertSame(['PREVIEW' => 'PENDING', 'THUMBNAIL' => 'PENDING', 'TILE' => 'PENDING'], $this->findDerivativeStates($driveBlobId));
-        $this->assertSame([], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$text['currentVersionId'])), 'no picture, no previews');
-        $this->assertSame(1, $this->countQueuedMessages('drive_render'));
+        $this->assertSame(['EXCERPT' => 'PENDING'], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$text['currentVersionId'])), 'a text file gets its excerpt, no pictures');
+        $this->assertSame(2, $this->countQueuedMessages('drive_render'));
         $this->deriveBlob($driveBlobId);
         $this->assertSame(['PREVIEW' => 'READY', 'THUMBNAIL' => 'READY', 'TILE' => 'READY'], $this->findDerivativeStates($driveBlobId));
 
@@ -374,6 +382,161 @@ class BlobDerivativesTest extends ServerApiTestCase
         }
     }
 
+    public function testAnOfficeDocumentGetsThePicturesOfItsRenditionOnlyWhereRenditionsAreOn(): void
+    {
+        $this->skipWithoutPdfRenderer();
+        $space = $this->createSpace('office-previews', ['office-previews']);
+        $claims = static::writerClaims('account:3', ['office-previews']);
+        // renditions off (the package default): no rows, no job, no preview fields, as before
+        $node = $this->uploadFile((int)$space['id'], 'memo.docx', static::buildDocx('memo'), $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+        $this->assertSame([], $this->findDerivativeStates($driveBlobId));
+        $this->assertNull($this->findListItem((int)$space['id'], 'memo.docx', $claims)['previewState'] ?? null);
+        $this->assertSame(0, $this->countQueuedMessages('drive_render'));
+        $driveBlobDerivativesService = $this->getDriveBlobDerivativesService();
+        $officeOff = $this->backfill([DriveBlobDerivativesService::SOURCE_FAMILY_OFFICE], true);
+        $this->assertSame(0, $officeOff->officeBlobs);
+        $this->assertNotNull($officeOff->officeSkippedReason, 'the dry run says why Office documents are left out');
+
+        Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.enabled', true);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.isolation', 'sameUid');
+        try {
+            $this->assertTrue($driveBlobDerivativesService->isOfficePreviewEnabled());
+            $dryRun = $this->backfill([DriveBlobDerivativesService::SOURCE_FAMILY_OFFICE], true);
+            $this->assertSame([1, [$driveBlobId]], [$dryRun->officeBlobs, $dryRun->driveBlobIds]);
+            $this->assertSame([], $this->findDerivativeStates($driveBlobId), 'a dry run writes nothing');
+            $this->assertSame(0, $this->countQueuedMessages('drive_render'));
+
+            $this->assertSame(1, $this->backfill([DriveBlobDerivativesService::SOURCE_FAMILY_OFFICE])->officeBlobs);
+            $rows = $this->findDerivativeRows($driveBlobId);
+            $this->assertSame(['PENDING', 'PENDING', 'PENDING'], array_column($rows, 'state'));
+            $this->assertSame(DriveBlobDerivativesService::PRIORITY_BACKFILL - DriveBlobDerivativesService::OFFICE_PRIORITY_OFFSET, (int)$rows['THUMBNAIL']['priority']);
+            $this->assertSame(1, $this->countDelayedMessages('drive_render'), 'the job of an Office document waits behind the pictures');
+
+            // the rendition exists already (a reader asked for it): reused, never converted again
+            $driveBlobsService = $this->getDriveBlobsService();
+            $driveBlob = $driveBlobsService->find($driveBlobId, false);
+            $renditionStorageKey = DriveOfficeRenditionsService::buildRenditionStorageKey((string)$driveBlob->storageKey);
+            $driveBlobsService->getObjectStorage()->putObject($renditionStorageKey, DrivePdfFixtures::buildPdf(595, 842, 2), 'application/pdf');
+            $this->deriveBlob($driveBlobId);
+            $rows = $this->findDerivativeRows($driveBlobId);
+            $this->assertSame(['READY', 'READY', 'READY'], array_column($rows, 'state'));
+            $this->assertSame([1448, 2048], [(int)$rows['PREVIEW']['width'], (int)$rows['PREVIEW']['height']], 'page 1 of the A4 rendition');
+            $item = $this->findListItem((int)$space['id'], 'memo.docx', $claims);
+            $this->assertSame('READY', $item['previewState'] ?? null);
+            $this->assertSame(['THUMBNAIL', 'TILE', 'PREVIEW'], $item['previewKinds'] ?? null);
+            $this->assertNull($item['previewExcerpt'] ?? null);
+            $delivery = static::json($this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'TILE'], $claims));
+            $this->assertSame('image/webp', $this->callBytes('GET', $delivery['url'])->headers->get('Content-Type'));
+
+            // a new upload with renditions on: rows at release, less priority, the job delayed
+            $fresh = $this->uploadFile((int)$space['id'], 'sheet.xlsx', static::buildXlsx('sheet'), $claims)['driveNode'];
+            $freshBlobId = $this->findBlobIdOfVersion((int)$fresh['currentVersionId']);
+            $freshRows = $this->findDerivativeRows($freshBlobId);
+            $this->assertSame(['PENDING', 'PENDING', 'PENDING'], array_column($freshRows, 'state'));
+            $this->assertSame(DriveBlobDerivativesService::PRIORITY_RELEASE - DriveBlobDerivativesService::OFFICE_PRIORITY_OFFSET, (int)$freshRows['TILE']['priority']);
+
+            // a document the converter refused before: FAILED, not converted again
+            $freshBlob = $driveBlobsService->find($freshBlobId, false);
+            $driveBlobsService->getObjectStorage()->putObject(
+                DriveOfficeRenditionsService::buildFailureMarkerStorageKey((string)$freshBlob->storageKey),
+                DriveOfficeRenditionMarker::createFailure(DriveOfficeRenditionsService::FAILURE_NOT_A_DOCUMENT, time())->toStoredJson(),
+                'application/json'
+            );
+            $this->deriveBlob($freshBlobId);
+            $freshRows = $this->findDerivativeRows($freshBlobId);
+            $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($freshRows, 'state'));
+            $this->assertSame(DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE, $freshRows['THUMBNAIL']['failureReasonCode']);
+            $this->assertStringContainsString(DriveOfficeRenditionsService::FAILURE_NOT_A_DOCUMENT, (string)$freshRows['THUMBNAIL']['failureDetail']);
+            $this->assertFalse($driveBlobsService->getObjectStorage()->objectExists(DriveOfficeRenditionsService::buildRenditionStorageKey((string)$freshBlob->storageKey)));
+
+            // renditions switched off while a job waits: NOT_APPLICABLE; on again, the backfill asks once more
+            $later = $this->uploadFile((int)$space['id'], 'slides.pptx', static::buildPptx('slides'), $claims)['driveNode'];
+            $laterBlobId = $this->findBlobIdOfVersion((int)$later['currentVersionId']);
+            Config::overrideSettingForTest('CloudDrive.Server.settings.derivatives.office.enabled', false);
+            $this->assertFalse($driveBlobDerivativesService->isOfficePreviewEnabled(), 'a tenant can switch the conversion at upload off');
+            $this->deriveBlob($laterBlobId);
+            $laterRows = $this->findDerivativeRows($laterBlobId);
+            $this->assertSame(['NOT_APPLICABLE', 'NOT_APPLICABLE', 'NOT_APPLICABLE'], array_column($laterRows, 'state'));
+            $this->assertSame(DriveBlobDerivative::FAILURE_OFFICE_RENDITIONS_OFF, $laterRows['TILE']['failureReasonCode']);
+            Config::overrideSettingForTest('CloudDrive.Server.settings.derivatives.office.enabled', true);
+            $this->assertSame([$laterBlobId], $this->backfill([DriveBlobDerivativesService::SOURCE_FAMILY_OFFICE])->driveBlobIds, 'only the switched-off one: the refused one stays FAILED');
+            $this->assertSame(['PENDING', 'PENDING', 'PENDING'], array_column($this->findDerivativeRows($laterBlobId), 'state'));
+        } finally {
+            Config::resetSettingOverridesForTest();
+            ServerTestEnvironment::overrideSettings();
+        }
+    }
+
+    public function testATextFileGetsAnExcerptOfItsFirstLines(): void
+    {
+        $space = $this->createSpace('excerpts', ['excerpts']);
+        $claims = static::writerClaims('account:3', ['excerpts']);
+        $text = "\n\n# Release notes\r\n\n\n\tfixed: Invoice\u{202E}fdp.exe\nline\x07bell\n<b>not bold</b>\n" . str_repeat("more\n", 40);
+        $node = $this->uploadFile((int)$space['id'], 'notes.md', $text, $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+        $this->assertSame(['EXCERPT' => 'PENDING'], $this->findDerivativeStates($driveBlobId));
+        $this->assertSame('PENDING', $this->findListItem((int)$space['id'], 'notes.md', $claims)['previewState'] ?? null);
+
+        $this->deriveBlob($driveBlobId);
+        $row = $this->findDerivativeRows($driveBlobId)['EXCERPT'];
+        $this->assertSame([DriveBlobDerivative::STATE_READY, DriveBlobDerivative::VARIANT_TEXT, 'text/plain'], [$row['state'], $row['variant'], $row['contentType']]);
+        $this->assertNull($row['storageKey'], 'no object');
+        $expectedExcerpt = "# Release notes\n\n    fixed: Invoice<U+202E>fdp.exe\nline<U+0007>bell\n<b>not bold</b>\nmore\nmore\nmore";
+        $this->assertSame($expectedExcerpt, $row['placeholder']);
+
+        $item = $this->findListItem((int)$space['id'], 'notes.md', $claims);
+        $this->assertSame('READY', $item['previewState'] ?? null);
+        $this->assertSame([], $item['previewKinds'] ?? null);
+        $this->assertSame($expectedExcerpt, $item['previewExcerpt'] ?? null);
+        $this->assertSame((int)$node['currentVersionId'], $item['previewVersionId'] ?? null);
+        $card = static::elements(static::json($this->callApi('POST', '/api/drive/cards', ['references' => ['drive/' . $node['id']]], $claims))['cards'])[0] ?? [];
+        $this->assertSame($expectedExcerpt, $card['previewExcerpt'] ?? null, 'a card carries the excerpt like a list item');
+        $this->assertNotSame(200, $this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'THUMBNAIL'], $claims)->getStatusCode(), 'no picture of a text file');
+
+        // a long file: only its start is read
+        $long = $this->uploadFile((int)$space['id'], 'big.csv', str_repeat("a;b;c\n", 20000), $claims)['driveNode'];
+        $longBlobId = $this->findBlobIdOfVersion((int)$long['currentVersionId']);
+        $this->deriveBlob($longBlobId);
+        $this->assertSame(implode("\n", array_fill(0, 8, 'a;b;c')), $this->findDerivativeRows($longBlobId)['EXCERPT']['placeholder']);
+
+        // nothing printable: NOT_APPLICABLE
+        $blank = $this->uploadFile((int)$space['id'], 'blank.txt', "  \n\t\n", $claims)['driveNode'];
+        $blankBlobId = $this->findBlobIdOfVersion((int)$blank['currentVersionId']);
+        $this->deriveBlob($blankBlobId);
+        $blankRow = $this->findDerivativeRows($blankBlobId)['EXCERPT'];
+        $this->assertSame([DriveBlobDerivative::STATE_NOT_APPLICABLE, DriveBlobDerivative::FAILURE_NO_TEXT], [$blankRow['state'], $blankRow['failureReasonCode']]);
+        $this->assertNull($this->findListItem((int)$space['id'], 'blank.txt', $claims)['previewExcerpt'] ?? null);
+
+        // an HTML file is active content: no excerpt
+        $html = $this->uploadFile((int)$space['id'], 'page.html', '<html><body>x</body></html>', $claims)['driveNode'];
+        $this->assertSame([], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$html['currentVersionId'])));
+    }
+
+    public function testTheBackfillCommandCountsOnADryRunAndRequestsOnARealRun(): void
+    {
+        $space = $this->createSpace('backfill-command', ['backfill-command']);
+        $claims = static::writerClaims('account:3', ['backfill-command']);
+        $picture = $this->uploadFile((int)$space['id'], 'a.png', DrivePictureFixtures::buildPng(20, 20), $claims)['driveNode'];
+        $text = $this->uploadFile((int)$space['id'], 'b.txt', 'hello', $claims)['driveNode'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('DELETE FROM "' . DBDriveBlobDerivativeModel::getTableName() . '"');
+        $connection->executeStatement('DELETE FROM ' . DriveDoctrineTransportFactory::TABLE_NAME);
+
+        $dryRunOutput = $this->runBackfillCommand(['--dryRun' => true]);
+        $this->assertStringContainsString('PICTURE: 1 blobs would be requested', $dryRunOutput);
+        $this->assertStringContainsString('TEXT: 1 blobs would be requested', $dryRunOutput);
+        $this->assertStringContainsString('OFFICE skipped', $dryRunOutput);
+        $this->assertSame(0, $this->countQueuedMessages('drive_render'));
+
+        $output = $this->runBackfillCommand(['--family' => ['TEXT']]);
+        $this->assertStringContainsString('TEXT: 1 blobs requested', $output);
+        $this->assertStringNotContainsString('PICTURE', $output);
+        $this->assertSame(['EXCERPT' => 'PENDING'], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$text['currentVersionId'])));
+        $this->assertSame([], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$picture['currentVersionId'])));
+        $this->assertSame(1, $this->countQueuedMessages('drive_render'));
+    }
+
     protected function skipWithoutPdfRenderer(): void
     {
         $unavailabilityReason = $this->getDriveBlobDerivativesService()->findPdfRendererUnavailabilityReason(false);
@@ -447,6 +610,64 @@ class BlobDerivativesTest extends ServerApiTestCase
     {
         $children = static::json($this->callApi('GET', '/api/drive/spaces/' . $driveSpaceId . '/children', null, $claims));
         return array_column(static::elements($children['items'] ?? null), null, 'name')[$name] ?? [];
+    }
+
+    /** @param string[] $sourceFamilies */
+    protected function backfill(array $sourceFamilies, bool $isDryRun = false): DriveBlobDerivativesBackfill
+    {
+        return DriveCallContextService::instance()->runWithClaims(
+            DriveCallClaims::forSystem('backfill'),
+            fn(): DriveBlobDerivativesBackfill => $this->getDriveBlobDerivativesService()->backfillDerivatives($sourceFamilies, 100, $isDryRun)
+        );
+    }
+
+    protected function countDelayedMessages(string $queueName): int
+    {
+        return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT COUNT(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ? AND available_at > NOW() + INTERVAL \'30 seconds\'',
+            [$queueName]
+        );
+    }
+
+    /** @param array<string, mixed> $options */
+    protected function runBackfillCommand(array $options): string
+    {
+        $commandTester = new CommandTester(new DriveDerivativesBackfill());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute($options));
+        return $commandTester->getDisplay();
+    }
+
+    protected static function buildDocx(string $text): string
+    {
+        return static::buildOfficeZip('application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml', 'word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' . $text . '</w:t></w:r></w:p></w:body></w:document>');
+    }
+
+    protected static function buildXlsx(string $text): string
+    {
+        return static::buildOfficeZip('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml', 'xl/workbook.xml', '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="' . $text . '" sheetId="1"/></sheets></workbook>');
+    }
+
+    protected static function buildPptx(string $text): string
+    {
+        return static::buildOfficeZip('application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml', 'ppt/presentation.xml', '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><!-- ' . $text . ' --></p:presentation>');
+    }
+
+    /** A minimal OOXML container: `[Content_Types].xml` first, the main part, its relationship */
+    protected static function buildOfficeZip(string $mainContentType, string $mainPartName, string $mainPartXml): string
+    {
+        $zipPath = tempnam(sys_get_temp_dir(), 'office-fixture');
+        $zipArchive = new \ZipArchive();
+        $zipArchive->open($zipPath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+        $zipArchive->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            . '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+            . '<Override PartName="/' . $mainPartName . '" ContentType="' . $mainContentType . '"/></Types>');
+        $zipArchive->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            . '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="' . $mainPartName . '"/></Relationships>');
+        $zipArchive->addFromString($mainPartName, '<?xml version="1.0" encoding="UTF-8"?>' . $mainPartXml);
+        $zipArchive->close();
+        $zipBytes = (string)file_get_contents($zipPath);
+        unlink($zipPath);
+        return $zipBytes;
     }
 
     protected function getDriveBlobsService(): DriveBlobsService

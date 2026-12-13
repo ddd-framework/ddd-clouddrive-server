@@ -1631,12 +1631,21 @@ class DriveNodesService extends EntitiesService
     }
 
     /**
-     * The preview fields of a released picture's (or PDF's) list item from its blob's derivatives: the THUMBNAIL's state (PENDING
-     * while its rows are not made yet), the READY kinds, the version they belong to, the placeholder and the size of
-     * the largest READY one.
+     * The preview fields of a released picture's (PDF's, Office document's) list item from its blob's derivatives: the
+     * THUMBNAIL's state (PENDING while its rows are not made yet), the READY kinds, the version they belong to, the
+     * placeholder and the size of the largest READY one; a text file's EXCERPT instead: its state and its text.
      */
     public static function applyPreviewToListItem(DriveNodeListItem $driveNodeListItem, DriveBlobDerivatives $driveBlobDerivatives, int $driveBlobId, int $driveFileVersionId): void
     {
+        $excerptDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, DriveBlobDerivative::KIND_EXCERPT);
+        if ($excerptDerivative !== null) {
+            // a text file: its first lines instead of a picture
+            $driveNodeListItem->previewState = $excerptDerivative->state;
+            $driveNodeListItem->previewVersionId = $driveFileVersionId;
+            $driveNodeListItem->previewExcerpt = $excerptDerivative->isExcerptReady() ? $excerptDerivative->placeholder : null;
+            $driveNodeListItem->previewKinds = [];
+            return;
+        }
         $thumbnailDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, DriveBlobDerivative::KIND_THUMBNAIL);
         $driveNodeListItem->previewState = $thumbnailDerivative?->state ?? DriveBlobDerivative::STATE_PENDING;
         $driveNodeListItem->previewVersionId = $driveFileVersionId;

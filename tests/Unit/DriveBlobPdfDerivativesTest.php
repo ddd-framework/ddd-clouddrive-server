@@ -42,7 +42,8 @@ class DriveBlobPdfDerivativesTest extends TestCase
         $this->assertFalse(DriveBlobDerivativesService::isPictureSourceContentType('application/pdf'));
         $this->assertTrue(DriveBlobDerivativesService::isDerivativeSourceContentType('image/png'));
         $this->assertFalse(DriveBlobDerivativesService::isDerivativeSourceContentType('application/postscript'));
-        $this->assertFalse(DriveBlobDerivativesService::isDerivativeSourceContentType('application/vnd.openxmlformats-officedocument.wordprocessingml.document'));
+        $this->assertFalse(DriveBlobDerivativesService::isPdfSourceContentType('application/vnd.openxmlformats-officedocument.wordprocessingml.document'), 'an Office document goes through its rendition');
+        $this->assertFalse(DriveBlobDerivativesService::isDerivativeSourceContentType('application/msword'), 'legacy Office formats have no rendition');
     }
 
     public function testPageOneIsDrawnAtThePreviewEdge(): void

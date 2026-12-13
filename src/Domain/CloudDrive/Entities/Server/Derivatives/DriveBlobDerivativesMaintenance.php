@@ -18,7 +18,7 @@ class DriveBlobDerivativesMaintenance extends ValueObject
     /** @var int Derivatives FAILED after their last attempt */
     public int $exhaustedRows = 0;
 
-    /** @var int Released pictures that got their derivatives requested */
+    /** @var int Released pictures, PDFs, text files and Office documents that got their derivatives requested */
     public int $backfilledBlobs = 0;
 
     public function hasWork(): bool

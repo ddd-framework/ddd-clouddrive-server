@@ -584,6 +584,14 @@ class DriveContentGrantsService extends Service
     /** The preview facts of a card's picture, as {@see DriveNodesService::applyPreviewToListItem()} gives a list item */
     public static function applyPreviewToFileCard(DriveServerFileCard $driveServerFileCard, DriveBlobDerivatives $driveBlobDerivatives, int $driveBlobId, int $driveFileVersionId): void
     {
+        $excerptDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, DriveBlobDerivative::KIND_EXCERPT);
+        if ($excerptDerivative !== null) {
+            $driveServerFileCard->previewState = $excerptDerivative->state;
+            $driveServerFileCard->previewVersionId = $driveFileVersionId;
+            $driveServerFileCard->previewExcerpt = $excerptDerivative->isExcerptReady() ? $excerptDerivative->placeholder : null;
+            $driveServerFileCard->previewKinds = [];
+            return;
+        }
         $thumbnailDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, DriveBlobDerivative::KIND_THUMBNAIL);
         $driveServerFileCard->previewState = $thumbnailDerivative?->state ?? DriveBlobDerivative::STATE_PENDING;
         $driveServerFileCard->previewVersionId = $driveFileVersionId;

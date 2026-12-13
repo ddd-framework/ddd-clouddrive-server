@@ -717,15 +717,45 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   the backfill's rate (`backfill.ratePerMinute`) bounds what existing PDFs cost after the upgrade. A PDF larger than
   `maxPdfSourceBytes` (512 MiB, at most `ingest.localScratchBytes`) is skipped: no rows, no job, no preview fields;
   raising the limit lets the backfill pick it up.
-- **Backfill:** `app:drive:maintain` (every 900 s) requests previews for released pictures and PDFs without them, at most
+- **Office documents (Unreleased):** where Office renditions are on for the tenant (`officeRenditions.enabled`, off by
+  default; the image carries LibreOffice and runs it in the converter sandbox, › Converter isolation), a released
+  docx, xlsx, pptx, odt, ods or odp gets the same three kinds from page 1 of its PDF rendition. The job makes the
+  rendition at upload (`<blob key>.rendition.pdf`, the object a reader's rendition uses: an existing one is reused, a
+  document is never converted twice) under the rendition's own caps: `officeRenditions.maxSourceBytes` (larger: no
+  rows, no job), `maxPages`, `timeoutSeconds`, then page 1 goes the PDF way above. Its rows have less priority and its
+  job waits `derivatives.office.queueDelaySeconds` (60) in the queue, so the pictures and PDFs of the same upload go
+  first. A document the converter refused (now or before: its failure marker) is FAILED `OFFICE_UNCONVERTIBLE` and
+  never converted again; renditions switched off while a job waits is NOT_APPLICABLE `OFFICE_RENDITIONS_OFF`, asked
+  again by the backfill once they are on. Without renditions nothing changes: no rows, no preview fields. The legacy
+  binary formats (doc, xls, ppt) have no rendition and no picture. `derivatives.office.enabled` (default true; a
+  tenant can only switch it off) keeps renditions on demand only. **CPU:** a conversion costs one LibreOffice start,
+  typically 2–10 s of one core and up to `officeRenditions.timeoutSeconds` (120) for a large deck or sheet, in the
+  `drive_render` consumer; the backfill of a tenant with many Office files is the main cost: run it with `--dryRun`
+  first and in steps (`--limit`).
+- **Text excerpts (Unreleased):** a released text, code, CSV, Markdown, JSON or YAML file (a passive `text/*` type or
+  one the drive serves as text; never HTML, XML or JavaScript) gets an EXCERPT in the same job: its first lines as
+  plain text (`derivatives.excerpt.maxLines` 8, `maxCharacters` 600), read from the first 16 KiB of the blob (a ranged
+  read; independent of the content index, whose stored text exists only where it is on), UTF-8 else Windows-1252,
+  tabs as spaces, every control, text-direction and invisible character written as `<U+XXXX>`. It lives in the row
+  (`placeholder`, no object, no schema step) and reaches list items and cards as `previewExcerpt`; a file without a
+  printable line is NOT_APPLICABLE `NO_TEXT`. Cheap: one small read per file.
+- **Backfill command:** `app:drive:derivatives:backfill [--family=PICTURE,PDF,TEXT,OFFICE] [--limit=1000] [--dryRun]`
+  requests the previews of released files without them now, newest first, Office documents last (only where
+  renditions are on; else the line `OFFICE skipped: …`); `--dryRun` counts per family and lists blob ids, writes
+  nothing. Multi-tenant: `--tenant=<id>` or `--all-tenants`. The `drive_render` consumers make them.
+- **Backfill:** `app:drive:maintain` (every 900 s) requests previews for released pictures, PDFs, text files and (with
+  renditions on) Office documents without them, at most
   `derivatives.backfill.ratePerMinute` × 15 blobs per run (default 20/min = 300 per run, newest first; 0 = off), sends
   jobs again that waited longer than `pendingResendSeconds` (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`), and
   deletes the previews of blobs that are gone or no longer released. FAILED previews (file-caused: `SOURCE_TOO_LARGE`,
-  `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`, `PDF_UNRENDERABLE`, `RENDER_PROCESS_DIED`) are never tried again.
+  `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`, `PDF_UNRENDERABLE`, `RENDER_PROCESS_DIED`, `OFFICE_UNCONVERTIBLE`)
+  are never tried again.
 - **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds`, `maxSourceBytes` (64 MiB,
   pictures), `maxPdfSourceBytes` (512 MiB, PDFs; never more than `ingest.localScratchBytes`),
   `pdfRenderTimeoutSeconds` (60), `maxSourcePixels` (50 M), `maxJpegSourcePixels` (200 M, 3.7.1), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
-  `pendingResendSeconds`, `maxAttempts`, `maxProcessDeaths` (2, 3.7.1; at most `queue.maxDeathsPerJob` − 1).
+  `pendingResendSeconds`, `maxAttempts`, `maxProcessDeaths` (2, 3.7.1; at most `queue.maxDeathsPerJob` − 1),
+  `office.enabled` (true; per tenant switch-off only), `office.queueDelaySeconds` (60, 0–3600), `excerpt.maxLines`
+  (8, at most 40), `excerpt.maxCharacters` (600, at most 4000).
 - **Decode (3.7.1):** the picture's size is read from its header first (`RasterImageDecoder::probe()`, nothing
   decoded) and refused above its cap (FAILED `TOO_MANY_PIXELS`: a pixel bomb never reaches the decoder). A
   JPEG at least twice the PREVIEW edge (4096 px) is decoded shrunk on load (`jpeg:size` of its own aspect at the
@@ -1684,6 +1714,7 @@ credential.
 `label`), `typePolicies` (`allowedFamilies`, `allowedExtensions`, `allowedContentTypes`, `maxFileSizeBytes`,
 `refusesContentMismatch`), `adminLinkTemplate`, `accessEventRetentionDays`, `accessEventDedupSeconds`, `systemFolders`,
 `workingCopyExcludedNames`, `unfinishedUploadExpiryHours`, `officeRenditions.enabled` (can only switch them off),
+`derivatives.office.enabled` (can only switch the Office pictures at upload off),
 `archives.maxFiles`, `archives.maxTotalBytes`, `archives.maxSelection`, `archives.lifetimeSeconds`, `maxBytesRead`,
 `asyncTransfer`. Any other path skips the entry (`SETTING_NOT_ALLOWED`). The values are data: checked by type, never
 evaluated. Inside a tenant every read of these settings sees the overlay; outside a tenant the platform's values.
@@ -2270,6 +2301,7 @@ locks every larger upload until step 3.
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
 | `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans (of every SCAN_FAILED blob, a version's or an EXTERNAL space's blob without one; one waiting job per blob), released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0) |
 | `app:drive:derivatives:retry-failed --reason=<code>[,<code>…] [--blob=<id>…] [--dryRun]` | FAILED previews of the named failure reason codes (also set by hand) back to PENDING with attempts 0; the next `app:drive:maintain` sends their jobs; `--dryRun` lists the blob ids per reason (Previews › Find and retry poison items). Multi-tenant: `--tenant=<id>` |
+| `app:drive:derivatives:backfill [--family=PICTURE,PDF,TEXT,OFFICE] [--limit=N] [--dryRun]` | previews of released files without them requested now (low priority, newest first, Office last and only where renditions are on); `--dryRun` counts per family and lists blob ids (Previews › Backfill command). Multi-tenant: `--tenant=<id>` or `--all-tenants` |
 | `app:drive:scan:rescan-blocked-by-scan-limit [--dryRun]` | after the scan limit was raised: files locked `SCAN_TOO_LARGE` that the limit now allows go back to the scan, then every failed scan is dispatched again; `app:drive:maintain` does the same every round (Malware scan › Large files). Multi-tenant: `--tenant=<id>` or `--all-tenants` |
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |

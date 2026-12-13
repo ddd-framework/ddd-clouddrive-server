@@ -4870,7 +4870,7 @@ components:
           - string
           - 'null'
           enum: [PENDING, RUNNING, READY, FAILED, NOT_APPLICABLE, null]
-          description: The previews of a released picture or PDF (page 1; the THUMBNAIL's state); null for every other file, a PDF over derivatives.maxPdfSourceBytes, and where the service has no previews (api.md 4.15)
+          description: The previews of a released picture, PDF or Office document (page 1; the THUMBNAIL's state) or the excerpt of a text file (its state); null for every other file, a PDF over derivatives.maxPdfSourceBytes, an Office document without renditions, and where the service has no previews (api.md 4.15)
         previewKinds:
           type: array
           items: {type: string, enum: [THUMBNAIL, TILE, PREVIEW]}
@@ -4887,6 +4887,9 @@ components:
         previewHeight:
           type: [integer, 'null']
           description: Height of the largest READY preview
+        previewExcerpt:
+          type: [string, 'null']
+          description: 'The first lines of a released text, code, CSV or Markdown file as plain text (at most 8 lines, 600 characters; controls written as <U+XXXX>); foreign text, shown as text, never as markup (api.md 4.15)'
         passage:
           type: [string, 'null']
           description: 'Content search (inContent): the text around the hit, foreign text; null for a name hit'
@@ -5511,7 +5514,7 @@ components:
         previewState:
           type: [string, 'null']
           enum: [PENDING, RUNNING, READY, FAILED, NOT_APPLICABLE, null]
-          description: The previews of a released picture or PDF, as on DriveNodeListItem (api.md 4.15)
+          description: The previews of a released picture, PDF or Office document, or the excerpt of a text file, as on DriveNodeListItem (api.md 4.15)
         previewKinds:
           type: array
           items: {type: string, enum: [THUMBNAIL, TILE, PREVIEW]}
@@ -5523,6 +5526,8 @@ components:
           type: [integer, 'null']
         previewHeight:
           type: [integer, 'null']
+        previewExcerpt:
+          type: [string, 'null']
     DriveUploadReservation:
       type: object
       description: An upload with uploadUrl / partUploadUrlPrefix, which carry the upload token

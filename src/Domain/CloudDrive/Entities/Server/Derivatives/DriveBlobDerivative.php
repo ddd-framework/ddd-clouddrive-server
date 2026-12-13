@@ -17,8 +17,9 @@ use Symfony\Component\Validator\Constraints\Length;
 use Symfony\Component\Validator\Constraints\NotNull;
 
 /**
- * A file made from a blob's content and stored next to it: the WebP pictures of a picture or of a PDF's first page
- * (THUMBNAIL 320 px, TILE 960 px, PREVIEW 2048 px on the long edge). It belongs to the content, not to a file: every file that shows the blob
+ * A file made from a blob's content and stored next to it: the WebP pictures of a picture or of the first page of a PDF
+ * or an Office document (THUMBNAIL 320 px, TILE 960 px, PREVIEW 2048 px on the long edge), or the EXCERPT of a text
+ * file (its first lines as plain text, kept in the row, no object). It belongs to the content, not to a file: every file that shows the blob
  * shows its derivatives, and they go with the blob (purge, a blob that is no longer RELEASED). One row per blob, kind
  * and variant; the job of {@see DriveBlobDerivativesService} fills it. A failure caused by the file (it cannot be
  * decoded, too many pixels) is FAILED with its reason and never tried again; a failure of the environment (the store)
@@ -61,8 +62,23 @@ class DriveBlobDerivative extends Entity
     /** @var string[] The kinds a picture gets */
     public const array PICTURE_KINDS = [self::KIND_THUMBNAIL, self::KIND_TILE, self::KIND_PREVIEW];
 
+    /**
+     * @var string The first lines of a text, code, CSV or Markdown file as plain text (at most `derivatives.excerpt`
+     * lines and characters), kept in {@see $placeholder} of its row: no object, no delivery
+     */
+    public const string KIND_EXCERPT = 'EXCERPT';
+
+    /** @var string[] Every kind the job of a blob makes ({@see DriveBlobDerivativesService::deriveBlob()}) */
+    public const array JOB_KINDS = [...self::PICTURE_KINDS, self::KIND_EXCERPT];
+
     /** @var string The variant of the picture kinds */
     public const string VARIANT_WEBP = 'webp';
+
+    /** @var string The variant of {@see KIND_EXCERPT} */
+    public const string VARIANT_TEXT = 'text';
+
+    /** @var string[] The variants of {@see JOB_KINDS} (other variants belong to other jobs) */
+    public const array JOB_VARIANTS = [self::VARIANT_WEBP, self::VARIANT_TEXT];
 
     /** @var string The blob is too large to be read for a picture (`derivatives.maxSourceBytes`) */
     public const string FAILURE_SOURCE_TOO_LARGE = 'SOURCE_TOO_LARGE';
@@ -81,6 +97,21 @@ class DriveBlobDerivative extends Entity
 
     /** @var string A PDF whose first page pdftoppm cannot draw (encrypted, damaged, not within `derivatives.pdfRenderTimeoutSeconds`) */
     public const string FAILURE_PDF_UNRENDERABLE = 'PDF_UNRENDERABLE';
+
+    /**
+     * @var string An Office document whose PDF rendition could not be made (not a valid document, too large, too slow,
+     * the converter refused it; the rendition's reason code in `failureDetail`): never tried again
+     */
+    public const string FAILURE_OFFICE_UNCONVERTIBLE = 'OFFICE_UNCONVERTIBLE';
+
+    /**
+     * @var string NOT_APPLICABLE: Office renditions are off for the tenant (`officeRenditions.enabled` or
+     * `derivatives.office.enabled`); the maintenance requests the pictures again once they are on
+     */
+    public const string FAILURE_OFFICE_RENDITIONS_OFF = 'OFFICE_RENDITIONS_OFF';
+
+    /** @var string NOT_APPLICABLE: a text file without a printable line (empty, only blank lines) */
+    public const string FAILURE_NO_TEXT = 'NO_TEXT';
 
     /** @var string The job ran out of attempts without an answer (the store kept failing) */
     public const string FAILURE_ATTEMPTS_EXHAUSTED = 'ATTEMPTS_EXHAUSTED';
@@ -107,7 +138,7 @@ class DriveBlobDerivative extends Entity
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?string $kind = null;
 
-    /** @var string The form of the kind ({@see VARIANT_WEBP}) */
+    /** @var string The form of the kind ({@see VARIANT_WEBP}, {@see VARIANT_TEXT}) */
     #[NotNull]
     #[Length(max: 32)]
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
@@ -146,7 +177,11 @@ class DriveBlobDerivative extends Entity
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?string $sha256 = null;
 
-    /** @var string|null A tiny picture as a `data:image/webp;base64,…` URL, shown while the thumbnail loads (THUMBNAIL only) */
+    /**
+     * @var string|null What a tile shows before or instead of a picture: THUMBNAIL a tiny picture as a
+     * `data:image/webp;base64,…` URL, shown while the thumbnail loads; EXCERPT the first lines of a text file as plain
+     * text (foreign: shown as text, never as markup)
+     */
     #[DatabaseColumn(sqlType: DatabaseColumn::SQL_TYPE_TEXT)]
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?string $placeholder = null;
@@ -176,8 +211,21 @@ class DriveBlobDerivative extends Entity
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?DateTime $failedAt = null;
 
+    /** The variant of a kind of the job: {@see VARIANT_TEXT} for the excerpt, {@see VARIANT_WEBP} for a picture */
+    public static function findVariantOfKind(string $kind): string
+    {
+        return $kind === self::KIND_EXCERPT ? self::VARIANT_TEXT : self::VARIANT_WEBP;
+    }
+
+    /** Whether a stored picture is READY (an excerpt has no object: {@see isExcerptReady()}) */
     public function isReady(): bool
     {
         return $this->state === self::STATE_READY && $this->storageKey !== null && $this->storageKey !== '';
+    }
+
+    /** Whether this is an EXCERPT that is READY with its text */
+    public function isExcerptReady(): bool
+    {
+        return $this->kind === self::KIND_EXCERPT && $this->state === self::STATE_READY && $this->placeholder !== null && $this->placeholder !== '';
     }
 }
