@@ -31,6 +31,8 @@ class DriveQueueSettings extends ValueObject
         'drive_ingest_bulk' => 1800,
         'drive_render' => 300,
         'drive_transfer' => 1800,
+        'drive_derive' => 300,
+        'drive_index' => 900,
     ];
 
     public int $defaultHandleDeadlineSeconds = 900;

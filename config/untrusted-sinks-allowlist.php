@@ -31,4 +31,16 @@ return [
         'reason' => 'the prober starts this console again per tenant as an argument array (no shell) with --probeTenant=<id> '
             . 'of a tenant id the registry validated, under a hard deadline',
     ],
+    [
+        'file' => 'src/Domain/CloudDrive/Services/Server/ContentIndex/DriveQdrantContentIndex.php',
+        'sink' => 'http-client',
+        'reason' => 'the content index\'s search service of the platform (PLATFORM_CLOUDDRIVE_QDRANT_URL, a platform value, '
+            . 'never a URL from a request); fixed REST paths, JSON bodies the service builds, a timeout per call',
+    ],
+    [
+        'file' => 'src/Domain/CloudDrive/Services/Server/ContentIndex/DriveOpenAiCompatibleTextEmbedder.php',
+        'sink' => 'http-client',
+        'reason' => 'the embedder of the platform inside the cluster (PLATFORM_CLOUDDRIVE_EMBEDDER_URL, a platform value, '
+            . 'never a URL from a request); one fixed path /v1/embeddings, the answer read as numbers only',
+    ],
 ];

@@ -31,6 +31,8 @@ return [
     ],
     'tenantNeutral' => [
         'DDD\Domain\CloudDrive\MessageHandlers\Anchors\RefreshDriveSpaceTitlesMessage::$messageHandler' => 'the handler class of the client package\'s message: code',
+        'DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage::$messageHandler' => 'the handler class of the message: code',
+        'DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage::$messageHandler' => 'the handler class of the message: code',

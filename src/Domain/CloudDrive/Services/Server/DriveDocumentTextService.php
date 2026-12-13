@@ -1,0 +1,228 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Domain\CloudDrive\Services\Server;
+
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Infrastructure\Services\Service;
+use DDD\Infrastructure\Untrusted\IsolatedProcess;
+use Throwable;
+
+/**
+ * The `TEXT` of a blob for the content index (plan 14 › What is indexed), stored as JSON next to the blob
+ * (`<storageKey>.index-text.json`, deleted with the blob by {@see DriveBlobsService::deleteDerivedObjects()}): PDF from
+ * its text layer by `pdftotext` (poppler-utils, an isolated process; in multi-tenant mode always in a sandbox of its
+ * own, never without one), plain text, Markdown, code and CSV directly (the first 4 MB), Office and OpenDocument
+ * through Core's `DocumentTextExtractionService` when the installed Core has it. A PDF without a text layer gives no
+ * passages (no OCR yet). Runs on `drive_derive` only, never in a web process.
+ */
+class DriveDocumentTextService extends Service
+{
+    public const string TEXT_OBJECT_SUFFIX = '.index-text.json';
+
+    /** Core's document text extraction (mgamadeus/ddd from 4.4): Word, Excel, PowerPoint, OpenDocument */
+    public const string CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE = 'DDD\\Infrastructure\\Services\\DocumentTextExtractionService';
+
+    public const string PDF_CONTENT_TYPE = 'application/pdf';
+
+    public const string PDF_TO_TEXT_BINARY = 'pdftotext';
+
+    /** Bytes of a text file read for the index (the passages of a file are capped anyway: `chunk.maxPerFile`) */
+    public const int MAX_TEXT_FILE_BYTES = 4 * 1024 * 1024;
+
+    /** Families whose text Core's extraction reads (when installed) */
+    public const array OFFICE_FAMILIES = [DriveFileFamily::FAMILY_DOCUMENT, DriveFileFamily::FAMILY_SPREADSHEET, DriveFileFamily::FAMILY_PRESENTATION];
+
+    /** Whether a file of this type can have text for the index at all (the index job asks before it dispatches) */
+    public function isTextExtractable(?string $contentType, string $fileName): bool
+    {
+        $family = DriveFileFamily::findFamily($contentType, $fileName);
+        if ($family === DriveFileFamily::FAMILY_PDF || in_array($family, DriveFileFamily::TEXTUAL_FAMILIES, true)) {
+            return true;
+        }
+        return in_array($family, self::OFFICE_FAMILIES, true) && class_exists(self::CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE);
+    }
+
+    /** The stored text of a blob; null when none is stored yet (or the stored one is unreadable) */
+    public function findTextOfBlob(DriveBlob $driveBlob): ?DriveDocumentText
+    {
+        try {
+            $storedJson = $this->getDriveBlobsService()->getObjectStorage()->getObjectContent(static::buildTextStorageKey((string)$driveBlob->storageKey));
+        } catch (Throwable) {
+            return null;
+        }
+        return $storedJson !== null ? DriveDocumentText::fromStoredJson($storedJson) : null;
+    }
+
+    /** Asks for a blob's text on `drive_derive` (the job writes the index tasks of its files when it is done) */
+    public function dispatchTextDerivation(DriveBlob $driveBlob, string $fileName): void
+    {
+        (new DriveDeriveTextMessage((int)$driveBlob->id, $fileName))->dispatch();
+    }
+
+    /**
+     * Extracts and stores the text of a released blob, then writes an index task for every file whose current version
+     * holds it. A blob that is gone or not released is skipped. Never throws for the document: a failure is stored.
+     */
+    public function deriveTextOfBlob(int $driveBlobId, string $fileName): ?DriveDocumentText
+    {
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            $driveBlob = $this->getDriveBlobsService()->find($driveBlobId, false);
+            if (!$driveBlob instanceof DriveBlob || $driveBlob->state !== DriveBlob::STATE_RELEASED) {
+                return null;
+            }
+            $driveDocumentText = $this->extractTextOfBlob($driveBlob, $fileName);
+            if (DriveCallContextService::instance()->isDerivedObjectWriteAllowed()) {
+                $this->getDriveBlobsService()->getObjectStorage()->putObject(
+                    static::buildTextStorageKey((string)$driveBlob->storageKey),
+                    $driveDocumentText->toStoredJson(),
+                    'application/json'
+                );
+                $this->getDriveIndexTasksService()->writeTasksForFilesOfBlob($driveBlobId);
+            }
+            return $driveDocumentText;
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+    }
+
+    /** The text of a blob, read from its stored bytes; a failure or an unsupported type as a text without pages */
+    public function extractTextOfBlob(DriveBlob $driveBlob, string $fileName): DriveDocumentText
+    {
+        $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
+        if ((int)$driveBlob->sizeBytes > $driveContentIndexSettings->maxSourceBytes) {
+            return DriveDocumentText::withoutText(DriveDocumentText::STATE_NOT_APPLICABLE, DriveDocumentText::REASON_TOO_LARGE);
+        }
+        $family = DriveFileFamily::findFamily($driveBlob->contentType, $fileName);
+        try {
+            if ($family === DriveFileFamily::FAMILY_PDF) {
+                return $this->extractPdfText($driveBlob, $driveContentIndexSettings->extractionTimeoutSeconds);
+            }
+            if (in_array($family, DriveFileFamily::TEXTUAL_FAMILIES, true)) {
+                $textBytes = (int)$driveBlob->sizeBytes > self::MAX_TEXT_FILE_BYTES
+                    ? (string)$this->getDriveBlobsService()->getObjectStorage()->getObjectContentRange((string)$driveBlob->storageKey, 0, self::MAX_TEXT_FILE_BYTES)
+                    : (string)$this->getDriveBlobsService()->getObjectStorage()->getObjectContent((string)$driveBlob->storageKey);
+                return DriveDocumentText::forPages([static::convertToUtf8($textBytes)]);
+            }
+            if (in_array($family, self::OFFICE_FAMILIES, true) && class_exists(self::CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE)) {
+                return $this->extractOfficeText($driveBlob, $fileName);
+            }
+        } catch (Throwable $throwable) {
+            DDDService::instance()->getLogger()->warning("[CloudDrive] text of drive blob {$driveBlob->id} failed: " . substr($throwable->getMessage(), 0, 300));
+            return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_EXTRACTION_FAILED);
+        }
+        return DriveDocumentText::withoutText(DriveDocumentText::STATE_NOT_APPLICABLE, DriveDocumentText::REASON_UNSUPPORTED_TYPE);
+    }
+
+    /** `<storageKey>.index-text.json`: next to the blob, deleted with it */
+    public static function buildTextStorageKey(string $storageKey): string
+    {
+        return $storageKey . self::TEXT_OBJECT_SUFFIX;
+    }
+
+    /**
+     * Text bytes as UTF-8: valid UTF-8 as it is (without a BOM; a character cut at the end by a capped read dropped),
+     * anything else read as Windows-1252
+     */
+    public static function convertToUtf8(string $textBytes): string
+    {
+        if (str_starts_with($textBytes, "\xEF\xBB\xBF")) {
+            $textBytes = substr($textBytes, 3);
+        }
+        if (!mb_check_encoding($textBytes, 'UTF-8')) {
+            for ($cutBytes = 1; $cutBytes <= 3; $cutBytes++) {
+                // only an unfinished sequence at the end: a lead byte, then continuation bytes
+                $tailBytes = substr($textBytes, -$cutBytes);
+                if ((ord($tailBytes[0]) & 0xC0) !== 0xC0 || preg_match('/^.[\x80-\xBF]*$/s', $tailBytes) !== 1) {
+                    continue;
+                }
+                $shortenedBytes = substr($textBytes, 0, -$cutBytes);
+                if (mb_check_encoding($shortenedBytes, 'UTF-8')) {
+                    $textBytes = $shortenedBytes;
+                    break;
+                }
+            }
+        }
+        if (mb_check_encoding($textBytes, 'UTF-8')) {
+            return str_replace("\0", '', $textBytes);
+        }
+        return str_replace("\0", '', (string)mb_convert_encoding($textBytes, 'UTF-8', 'Windows-1252'));
+    }
+
+    /**
+     * The text layer of a PDF, page by page (`pdftotext` writes a form feed after every page): the blob is copied into
+     * a private working directory and read by an isolated process (in multi-tenant mode in a sandbox of its own; without
+     * one the PDF stays without text, `SANDBOX_UNAVAILABLE`).
+     */
+    protected function extractPdfText(DriveBlob $driveBlob, int $timeoutSeconds): DriveDocumentText
+    {
+        $isMultiTenantMode = DriveTenantContextService::instance()->isMultiTenantMode();
+        if ($isMultiTenantMode && !IsolatedProcess::isSandboxAvailable()) {
+            // a tenant's PDF is never parsed outside a sandbox of its own (as the converters: Converter isolation)
+            return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_SANDBOX_UNAVAILABLE);
+        }
+        $driveConverterIsolationService = $this->getDriveConverterIsolationService();
+        $workingDirectory = $driveConverterIsolationService->createJobWorkingDirectory('index-text');
+        try {
+            $this->getDriveBlobsService()->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $workingDirectory . '/source.pdf');
+            // a form feed after every page tells the pages apart
+            $arguments = ['-enc', 'UTF-8', '-q', 'source.pdf', 'text.txt'];
+            if ($isMultiTenantMode) {
+                $process = IsolatedProcess::createSandboxed(self::PDF_TO_TEXT_BINARY, $arguments, $workingDirectory, null, $timeoutSeconds)->process;
+            } else {
+                $process = IsolatedProcess::create(self::PDF_TO_TEXT_BINARY, $arguments, $workingDirectory, $timeoutSeconds);
+            }
+            $process->run();
+            if (!$process->isSuccessful() || !is_file($workingDirectory . '/text.txt')) {
+                return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_EXTRACTION_FAILED);
+            }
+            $pageTexts = explode("\f", static::convertToUtf8((string)file_get_contents($workingDirectory . '/text.txt')));
+            if (count($pageTexts) > 1 && trim((string)end($pageTexts)) === '') {
+                array_pop($pageTexts);
+            }
+            return DriveDocumentText::forPages($pageTexts);
+        } finally {
+            IsolatedProcess::removeWorkingDirectory($workingDirectory);
+        }
+    }
+
+    /** Word, Excel, PowerPoint and OpenDocument through Core's extraction (pure PHP, archive and XML guarded) */
+    protected function extractOfficeText(DriveBlob $driveBlob, string $fileName): DriveDocumentText
+    {
+        $documentTextExtractionService = DDDService::instance()->getService(self::CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE);
+        $bytes = (string)$this->getDriveBlobsService()->getObjectStorage()->getObjectContent((string)$driveBlob->storageKey);
+        $documentText = $documentTextExtractionService->extractDocumentText($bytes, $fileName, $driveBlob->contentType);
+        if (($documentText->failureReason ?? null) !== null) {
+            return DriveDocumentText::withoutText(DriveDocumentText::STATE_NOT_APPLICABLE, DriveDocumentText::REASON_EXTRACTION_FAILED);
+        }
+        return DriveDocumentText::forPages(is_array($documentText->pageTexts ?? null) ? $documentText->pageTexts : []);
+    }
+
+    protected function getDriveBlobsService(): DriveBlobsService
+    {
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        return $driveBlobsService;
+    }
+
+    protected function getDriveIndexTasksService(): DriveIndexTasksService
+    {
+        /** @var DriveIndexTasksService $driveIndexTasksService */
+        $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+        return $driveIndexTasksService;
+    }
+
+    protected function getDriveConverterIsolationService(): DriveConverterIsolationService
+    {
+        /** @var DriveConverterIsolationService $driveConverterIsolationService */
+        $driveConverterIsolationService = DDDService::instance()->getService(DriveConverterIsolationService::class);
+        return $driveConverterIsolationService;
+    }
+}

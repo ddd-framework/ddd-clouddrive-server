@@ -74,6 +74,10 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveWorkingCopiesService` | working copies of a sandbox: staged changes, commit, pull, restore grants; `findChangesSince()` leaves out the copy's own `workingCopyKey` writes (only the runner's writes carry it), gives `sha256` only for released versions and answers `toCursor` as a `spaceSeq`; `repairCursorBeyondSpaceSequence()` stores the `spaceSeq` for a cursor beyond the space's sequence when a copy is read |
 | `DriveTextMergeService` | three-way text merge with `git merge-file`, under its own address-space cap (`DriveTextMergeService::MERGE_ADDRESS_SPACE_BYTES`) and, in the sandbox, `DriveTextMergeService::MERGE_SANDBOX_MAX_PROCESSES` / `MERGE_SANDBOX_SCRATCH_BYTES` (`buildMergeSettings()`); a refused scratch reservation or a missing sandbox is `NOT_MERGEABLE` |
 | `DriveSearchService` | search over every space the caller reads; system nodes per space by `includeSystem` (`findSpaceIdsShowingSystemNodes()`: not given = the spaces the caller manages) |
+| `DriveContentSearchService` | the content part of `inContent=true` (S1): `searchContentPage()` fuses the names' and the index's ranking (`fuseRanks()`, RRF k 60, `nameWeight` / `contentWeight`), accepts every candidate by PostgreSQL (`findAcceptedNodeIds()`), drops a content hit of an older blob (`findCurrentBlobsOfNodes()`), adds the passage from the stored text when its `textSha256` matches (`addPassage()`); null = no content search here (the caller answers by name, `inContent` unsupported); `DriveSearchService::buildContentSearchResult()` sets `passage` / `page` / `matchedBy` and the flags through `setPropertyWhenKnown()` (an older client lacks them) |
+| `DriveContentIndexService` | the content index: `createContentIndex()` / `createTextEmbedder()` (protected-overridable factories by setting), `runTaskById()` (the `drive_index` job: claim, `runTask()`, finish or `recordFailedAttempt()`), `indexFile()` (FACTS point, CONTENT points per passage, stale points deleted via kept ids), `embedQuery()` (cached 600 s per tenant and profile), `provisionTenant()`, `dropTenant()`, `reconcile()`; text and passage vectors lie next to the blob (`INDEX_OBJECT_INFIX`, `buildEmbeddingsStorageKey()`) |
+| `DriveIndexTasksService` | the tasks (`DriveIndexTasks`): `writeTaskForChangeEvent()` from `DriveChangesService::storeSequencedEventInTransaction()` (`NODE_TASK_EVENT_TYPES`; SPACE_ERASED = a SPACE task), `writeTask()` (insert or raise `changeCount`, a new or FAILED row dispatches), fan-outs (`writeTasksForFilesBelowFolder()`, `writeTasksForFilesOfSpace()`, `writeTasksForFilesOfBlob()`), `claimTask()` / `finishTask()` (deleted only when no change came in meanwhile), `dispatchStaleTasks()`, `countTasks()`; nothing while `isTaskWritingAllowed()` is false (switch off, READ_ONLY, no table: `isTaskTablePresent()`) |
+| `DriveDocumentTextService` | the `TEXT` of a blob (`<storageKey>.index-text.json`, `DriveDocumentText`): PDF by `pdftotext` (multi-tenant: only in a sandbox, else `SANDBOX_UNAVAILABLE`), text files directly (first `MAX_TEXT_FILE_BYTES`), Office through Core's `DocumentTextExtractionService` when installed (`CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE`); `deriveTextOfBlob()` (the `drive_derive` job), `findTextOfBlob()` |
 | `DriveTrashAcrossSpacesService` | C20: the trash over every space the caller reads, nodes and versions in one keyset page; `findCoveredSpaces()` answers `DriveTrashCoveredSpaces`, `findEntries()` a `DriveTrashEntriesPage`, cursors from / to `DriveTrashPagePosition`; areas `canEmpty` from EMPTY_TRASH; `withFileOrigins()` turns the client's entries into the server's `DriveTrashEntry` with a file's origins |
 | `DriveCopyOriginsService` | where a copy came from (internal audience only) |
 | `DriveActivityEventsService` | accesses (`VIEWED`, `DOWNLOADED`), host events, change contexts |
@@ -191,6 +195,8 @@ Tenant parts of other classes:
 | Message → handler | Transport |
 |---|---|
 | `DriveIngestVersionMessage` → `DriveIngestVersionHandler` | `drive_ingest`; stamped to `drive_ingest_bulk` when `isBulk` |
+| `DriveDeriveTextMessage` → `DriveDeriveTextHandler` | `drive_derive`: the text of a blob for the content index (`DriveDocumentTextService::deriveTextOfBlob()`) |
+| `DriveIndexTaskMessage` → `DriveIndexTaskHandler` | `drive_index`: one content index task (`DriveContentIndexService::runTaskById()`) |
 | `DriveOfficeRenditionMessage` → `DriveOfficeRenditionHandler` | `drive_render` |
 | `DriveDeriveBlobMessage` → `DriveDeriveBlobHandler` | `drive_render` (3.5.0): the previews of one blob (`DriveBlobDerivativesService::deriveBlob()`), sent after a release and by the maintenance |
 | `DriveSpaceTransferMessage` → `DriveSpaceTransferHandler` | `drive_transfer` (setting `asyncTransfer`) |
@@ -204,6 +210,16 @@ and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `dr
 `drive-doctrine://` transport implements it and joins `DriveQueueJsonCodec::MESSAGE_CLASSES`.
 
 ## Entities and value objects (`src/Domain/CloudDrive/Entities/Server/`)
+
+Content index (`ContentIndex/`): `DriveContentIndexSettings` (`contentIndex` settings, `findPlaceRule()`, `findDepth()`,
+`getEmbeddingProfileKey()`, `buildCollectionName()`), `DriveIndexDepthRule(s)`, `DriveIndexTask(s)` (entity, table
+`DriveIndexTasks`), `DriveIndexTaskCounts`, `DriveIndexPoint(s)`, `DriveIndexPointPayload`, `DriveSparseVector`,
+`DriveIndexQuery`, `DriveIndexHit(s)`, `DriveTextChunk(s)`, `DriveDocumentText`, `DriveContentSearchHit(s)`,
+`DriveContentSearchPage`. Engine and embedder (`Services/Server/ContentIndex/`): `DriveContentIndex` (contract),
+`DriveQdrantContentIndex` (tenant must-condition first in every filter, `fuseRankings()` drops foreign hits),
+`DriveNoContentIndex`, `DriveContentIndexUnavailableException`, `DriveTextEmbedder` (contract),
+`DriveOpenAiCompatibleTextEmbedder`, `DriveFakeTextEmbedder` (tests), `DriveSparseTextEncoder`, `DriveTextChunker`.
+
 
 Every persisted entity of the client has a server class here (e.g. `DriveBlob` with its own `uploadAttemptsSweepAfter`, `DriveWorkingCopyEntry`, `DriveFileWrite`)
 that repeats the client class's attributes and binds it to the service's database; `DriveServerEntityTrait` makes it the
@@ -248,6 +264,11 @@ control store: `DriveControlStoreUnavailableException::REASON_AUTH_FAILED`, `REA
 (`NOT_FOUND` … `INVALID`, `docs/api.md` › G) is no exception: `DriveNodeBulkSkipWithCode` carries it in `skipped[]`.
 
 ## Commands (`src/Symfony/Commands/CloudDrive/`)
+
+Content index: `DriveIndexProvision` (`app:drive:index:provision`), `DriveIndexReconcile` (`app:drive:index:reconcile
+[--spaceId]`), `DriveIndexStatus` (`app:drive:index:status [--format=json]`), `DriveIndexDrop`
+(`app:drive:index:drop --confirm`); the first three also with `--all-tenants`.
+
 
 `DriveSchemaApply` (`app:drive:schema:apply`; drops `WITHDRAWN_DEVELOPMENT_COLUMNS` of unreleased builds where they exist, `buildWithdrawnColumnDropStatements()`, `executeWithdrawnColumnDrop()` under `WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT`; inside the dry run's transaction behind the savepoint `WITHDRAWN_COLUMN_DROP_SAVEPOINT`, so a lock timeout is reported as itself), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`
 (`app:drive:import-objects`), `DriveReconcile` (`app:drive:reconcile`, `--verifyContent`), `DriveQueueSupervise`

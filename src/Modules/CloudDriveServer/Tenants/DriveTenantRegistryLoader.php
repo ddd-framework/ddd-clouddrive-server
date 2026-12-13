@@ -43,7 +43,7 @@ class DriveTenantRegistryLoader
     public const int MAX_FILE_BYTES = 4 * 1024 * 1024;
 
     /** The queues a share may name (app/config/symfony/default/packages/messenger.yaml, without drive_failed) */
-    public const array QUEUE_POOLS = ['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer'];
+    public const array QUEUE_POOLS = ['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', 'drive_derive', 'drive_index'];
 
     public const array ENTRY_FIELD_NAMES = [
         'id', 'enabled', 'hosts', 'shares', 'limits', 'settings', 'resourceFingerprints', 'retiredCredentialFingerprints',

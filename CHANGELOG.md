@@ -27,6 +27,26 @@
   deletes those of unreleased blobs, sends lost jobs again (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`) and
   backfills released pictures without previews. A database without the table works as before (nothing requested,
   listed or served).
+- **Content search (S1):** `inContent=true` on C3 and C4 searches the files' text where the tenant's content index is
+  on (`CloudDrive.Server.settings.contentIndex`, off by default): names, words (sparse vectors, `DriveSparseTextEncoder`)
+  and meaning (dense vectors of an embedder inside the cluster, `DriveOpenAiCompatibleTextEmbedder`) in Qdrant
+  (`DriveQdrantContentIndex`), fused by reciprocal rank (`DriveContentSearchService`); every hit accepted by PostgreSQL
+  (spaces, trash, system folders, filters, current version). Items carry `passage`, `page`, `matchedBy`; answers
+  `isContentSearchAvailable`, `isMeaningSearchAvailable` (fields of ddd-clouddrive's release with the content search;
+  an older client gets the answer it documents). Without the index, its table or the search service: the search
+  answers by name and names `inContent` unsupported, never an error; without the embedder: words and names.
+- **Tenant isolation of the index:** one collection per tenant (`<prefix>_<tenant>_a`); every query, count and delete
+  carries `tenantId` as its first must-condition, a foreign hit is dropped, an adapter without a tenant cannot be
+  built.
+- **Index tasks and jobs:** a change writes its task in its own transaction (`DriveIndexTasks`, `DriveIndexTasksService`
+  from `DriveChangesService`); `drive_index` (`DriveIndexTaskMessage`) brings a node's points in line (FACTS point,
+  CONTENT points per passage of 1200 characters, deletes for trash, purge, system folders, depth `off`); `drive_derive`
+  (`DriveDeriveTextMessage`) stores the text of a blob (`pdftotext`, text files; Office through Core's document text
+  extraction when installed) next to it, as are the passage vectors per embedding profile; both deleted with the blob.
+  Place rules `contentIndex.depthRules` (`off` / `facts` / `content` by space kind, audience, root folder; SHARED =
+  facts by default).
+- **Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId]`, `app:drive:index:status
+  [--format=json]`, `app:drive:index:drop --confirm`; `app:drive:maintain` dispatches lost index jobs again.
 
 ### Host / operator
 
@@ -46,6 +66,21 @@
 - **Callers:** `mgamadeus/ddd-clouddrive` with previews mints the preview URLs and sends `derivative` / `cacheUntil`;
   an older client ignores the new list fields and keeps its thumbnails of the original. An older server ignores
   `derivative` and serves the original (a client checks `previewState` before it asks for a preview).
+- **Schema:** `app:drive:schema:apply` creates `DriveIndexTasks` (additive). Without it everything works as before.
+- **Image:** `poppler-utils` (`pdftotext`).
+- **Platform values and secrets:** `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a
+  tenant's `contentIndexToken` file), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`, `PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY`
+  (optional); on web pods and the `drive_derive` / `drive_index` consumers.
+- **Settings:** `contentIndex.enabled`, `engine: qdrant`, `embedder.adapter: openAiCompatible` (model, dimensions,
+  prefixes), `depthRules`, `defaultDepth`; per tenant overridable: `contentIndex.enabled`, `contentIndex.depthRules`,
+  `contentIndex.defaultDepth`.
+- **Workers:** `drive_derive` (1) and `drive_index` (1) (`config/system/workers.yaml`; multi-tenant:
+  `platform.consumers`); `drive_derive` of a multi-tenant deployment parses PDFs only in the converter sandbox (give
+  it drive-render's runtime).
+- **Rollout per tenant:** Qdrant and the embedder (`docs/examples/kubernetes-content-index.yaml`), the image, the
+  schema, the consumers, env and settings, `app:drive:index:provision`, `app:drive:index:reconcile`.
+- **Hosts (client):** the screens show `passage` / `page` / `matchedBy` of a content search; ddd-clouddrive reranks the
+  page with ddd-ai when installed. No new route.
 
 ## 3.4.0
 

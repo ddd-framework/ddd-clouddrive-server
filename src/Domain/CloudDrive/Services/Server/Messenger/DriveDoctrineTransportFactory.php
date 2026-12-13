@@ -48,7 +48,7 @@ class DriveDoctrineTransportFactory implements TransportFactoryInterface
     public const int DEFAULT_MAX_DELIVERIES = 5;
 
     /** The queues of the service's transports (app/config/symfony/default/packages/messenger.yaml), the failed one last */
-    public const array QUEUE_NAMES = ['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', self::FAILED_QUEUE_NAME];
+    public const array QUEUE_NAMES = ['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', 'drive_derive', 'drive_index', self::FAILED_QUEUE_NAME];
 
     public function createTransport(#[\SensitiveParameter] string $dsn, array $options, SerializerInterface $serializer): TransportInterface
     {

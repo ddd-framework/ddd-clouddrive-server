@@ -24,6 +24,10 @@ consumers:
   # Office → PDF renditions (LibreOffice, prlimit-capped) and the WebP previews of pictures
   - {transport: drive_render, replicas: 1, limit: 20, memoryLimit: 1024M, memory: 1536Mi, scratchDir: /tmp/drive-render, ephemeralStorage: 2Gi, terminationGracePeriodSeconds: 600}
   # asynchronous transfers (setting `asyncTransfer`; idle otherwise)
+  # content index (setting contentIndex): text extraction (pdftotext, parses foreign bytes: no egress beyond the
+  # database and the bucket) and indexing (egress to the search service and the embedder); idle while the index is off
+  - {transport: drive_derive, replicas: 1, limit: 50, memoryLimit: 768M, memory: 1Gi, terminationGracePeriodSeconds: 300}
+  - {transport: drive_index, replicas: 1, limit: 100, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}
   - {transport: drive_transfer, replicas: 1, limit: 20, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}
 loops:
   # trash and expiry, retention, rescans, blob sweep, multipart aborts (below the store prefix only), access events,

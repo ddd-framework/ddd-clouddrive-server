@@ -264,8 +264,8 @@ not "unknown or not readable": the file is listed and readable, its content cann
 |---|---|---|---|---|---|
 | C1 | `GET /spaces/{driveSpaceId}/children` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 bad date, order or family; `createdByMe` reads the context's principal; `recursive` lists every matching node below `folderNodeId` (its subtree, the folder itself not listed; as C18 and C19), without `folderNodeId` the whole space; the list filters and orders of 4.8; system nodes: `includeSystem` true or false as asked, not given only for a caller with MANAGE (also C2, C18, C19, E5) |
 | C2 | `GET /spaces/{driveSpaceId}/folders` | U/S, R | `DriveFoldersGetRequestDto` → `DriveFoldersGetResponseDto` | – | 404; ≤ 5000 + `isTruncated` |
-| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveListSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400; the filters and orders of 4.8 (`kinds` replaces `families` when both are sent; the kind `TEXT` takes the families TEXT and CODE, every file read as text); `includeSystem` as C1 (4.13) |
-| C4 | `GET /search` | U/S | `DriveListCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`); `includeSystem` per space: true every space, false none, not given the spaces the caller manages (4.13); `origin` as on C1 (files only) |
+| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveListSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400; the filters and orders of 4.8 (`kinds` replaces `families` when both are sent; the kind `TEXT` takes the families TEXT and CODE, every file read as text); `includeSystem` as C1 (4.13); `inContent` (4.16) |
+| C4 | `GET /search` | U/S | `DriveListCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`); `includeSystem` per space: true every space, false none, not given the spaces the caller manages (4.13); `origin` as on C1 (files only); `inContent` (4.16) |
 | C5 | `GET /spaces/{driveSpaceId}/trash` | U/S, R | `DriveTrashGetRequestDto` → `DriveNodesGetResponseDto` | – | 404 |
 | C6 | `GET /spaces/{driveSpaceId}/resolve` | U/S, R | `DriveLocationResolveRequestDto` → `DriveLocationResolveResponseDto` | – | 404 `DriveLocationNotFoundException` (`missingSegment`, `path`, `deepestFolder`); a mount path is resolved to a space by the client first; `adminLink` filled by the client |
 | C7 | `GET /nodes/{driveNodeId}` | U/S, R | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | – | 404; `copyOrigin` is the version snapshot, the client completes it |
@@ -872,3 +872,24 @@ joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::fi
   and rows; the maintenance deletes those of a blob that is no longer released, sends lost jobs again (`FAILED` with
   `ATTEMPTS_EXHAUSTED` after `derivatives.maxAttempts`), and backfills released pictures without previews
   (`derivatives.backfill.ratePerMinute` × 15 per run). A READ_ONLY credential never writes them.
+
+### 4.16 Content search (`inContent`, `passage`, `matchedBy`)
+
+Where the tenant has the content index (docs/operations.md › Content index), `inContent=true` on C3 and C4 searches
+the files' text too: the names (as without it), the words of the text and, with an embedder, its meaning, fused by
+reciprocal rank (names weigh 1.5, content 1.0). Every hit is accepted by PostgreSQL before it is shown: the caller's
+spaces, trash, system folders (4.13), the request's filters, and for a passage the file's current version and text.
+
+| Field | Where | Meaning |
+|---|---|---|
+| `passage` | list item | the text around the hit (up to about 600 characters): foreign text, shown as text, never interpreted; null for a name hit |
+| `page` | list item | the 1-based page of the passage in a document with pages (PDF); null otherwise |
+| `matchedBy` | list item | `WORDS` (the query's words in the text), `MEANING` (the meaning only), `NAME` |
+| `isContentSearchAvailable` | C3, C4 answer | the content was searched; `inContent` is then in `supportedSearchFilters`, not in `unsupportedFilters` |
+| `isMeaningSearchAvailable` | C3, C4 answer | the meaning part answered; false = words and names only (no embedder, or it did not answer in time) |
+
+Without the content index, or when it does not answer, the search answers by name and names `inContent` in
+`unsupportedFilters` (never an error). Paging: `nextContinuation` (offset) over the fused list; deep pages cost more
+(the fusion reads up to 400 candidates per ranking). A file's text reaches the index a few seconds to minutes after its
+upload (its jobs on `drive_derive` and `drive_index`). The client reranks the page (ddd-clouddrive, ddd-ai); the
+service does not.

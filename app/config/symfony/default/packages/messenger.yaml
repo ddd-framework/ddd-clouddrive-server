@@ -27,6 +27,14 @@ framework:
         dsn: 'drive-doctrine://default?queue_name=drive_transfer'
         serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
         retry_strategy: { max_retries: 3, delay: 10000, multiplier: 3 }
+      drive_derive:
+        dsn: 'drive-doctrine://default?queue_name=drive_derive'
+        serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
+        retry_strategy: { max_retries: 2, delay: 30000, multiplier: 3 }
+      drive_index:
+        dsn: 'drive-doctrine://default?queue_name=drive_index'
+        serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
+        retry_strategy: { max_retries: 4, delay: 15000, multiplier: 3 }
       drive_failed:
         dsn: 'drive-doctrine://default?queue_name=drive_failed'
         serializer: DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueSerializer
@@ -36,3 +44,5 @@ framework:
       DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage: drive_render
       DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage: drive_transfer
       DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage: drive_render
+      DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage: drive_derive
+      DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskMessage: drive_index

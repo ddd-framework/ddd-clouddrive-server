@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchPage;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
@@ -21,8 +22,10 @@ use DDD\Infrastructure\Services\Service;
  * A person's search over our own spaces at once (the file manager's "search in every place"): every space the caller
  * reads by the drive's space rights ({@see \DDD\Domain\CloudDrive\Repo\DB\Spaces\DBDriveSpace::applyRightsToSpaceQuery()},
  * with the caller's audience), external spaces never (they are searched one by one through their connection). One
- * query over all those spaces ({@see DriveNodesService::findNodesOfSpacesByListQuery()}), offset pages. Our spaces
- * have no content search: `inContent` true is answered as an unsupported filter, never dropped silently.
+ * query over all those spaces ({@see DriveNodesService::findNodesOfSpacesByListQuery()}), offset pages. `inContent`
+ * true searches the files' content where the tenant has the content index ({@see DriveContentSearchService}: names,
+ * words and meaning fused, every hit accepted by PostgreSQL); without it, or when the index does not answer, the
+ * search answers by name and names `inContent` an unsupported filter, never dropped silently and never an error.
  */
 class DriveSearchService extends Service
 {
@@ -66,10 +69,24 @@ class DriveSearchService extends Service
         foreach ($searchedSpaces->getElements() as $driveSpace) {
             $searchedSpaceIds[] = (int)$driveSpace->id;
         }
+        $includeSystemOfSpaceIds = $this->findSpaceIdsShowingSystemNodes($searchedSpaces, $includeSystem);
+        if ($driveSearchRequest->inContent === true && trim($driveSearchRequest->query) !== '') {
+            $driveContentSearchPage = $this->getDriveContentSearchService()->searchContentPage(
+                trim($driveSearchRequest->query),
+                $driveNodeListQuery,
+                $searchedSpaceIds,
+                $includeSystemOfSpaceIds,
+                $offset,
+                $limit
+            );
+            if ($driveContentSearchPage !== null) {
+                return $this->buildContentSearchResult($driveSearchResult, $driveContentSearchPage, $driveNodeListQuery, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
+            }
+        }
         $foundNodes = $this->getDriveNodesService()->findNodesOfSpacesByListQuery(
             $searchedSpaceIds,
             $driveNodeListQuery,
-            $this->findSpaceIdsShowingSystemNodes($searchedSpaces, $includeSystem)
+            $includeSystemOfSpaceIds
         );
         $driveSearchResult->items = $this->withoutHitsOutsideSearchedSpaces($this->buildListItemsOfSpaces($foundNodes, $searchedSpaces), $searchedSpaces);
         if ($foundNodes->count() >= $limit) {
@@ -100,7 +117,73 @@ class DriveSearchService extends Service
     }
 
     /**
-     * The filters of the request that a search of our spaces does not apply: `inContent` true (no content search).
+     * The answer of a content search: its page's hits in fused order as list items with their passage, page and match
+     * (when the installed client knows these fields), `inContent` among the applied filters, the meaning flag.
+     *
+     * @param int[] $includeSystemOfSpaceIds
+     */
+    protected function buildContentSearchResult(DriveSearchResult $driveSearchResult, DriveContentSearchPage $driveContentSearchPage, DriveNodeListQuery $driveNodeListQuery, DriveSpaces $searchedSpaces, array $includeSystemOfSpaceIds, int $offset, int $limit): DriveSearchResult
+    {
+        $driveSearchResult->supportedSearchFilters = array_values(array_unique([...$driveSearchResult->supportedSearchFilters, DriveSearchRequest::FILTER_IN_CONTENT]));
+        $driveSearchResult->unsupportedFilters = array_values(array_diff($driveSearchResult->unsupportedFilters, [DriveSearchRequest::FILTER_IN_CONTENT]));
+        static::setPropertyWhenKnown($driveSearchResult, 'isContentSearchAvailable', true);
+        static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSearchAvailable', $driveContentSearchPage->isMeaningSearchAvailable);
+        $hitNodeIds = [];
+        foreach ($driveContentSearchPage->hits->getElements() as $driveContentSearchHit) {
+            $hitNodeIds[] = $driveContentSearchHit->driveNodeId;
+        }
+        $nodesById = [];
+        if ($hitNodeIds !== []) {
+            $pageListQuery = clone $driveNodeListQuery;
+            $pageListQuery->nameQuery = null;
+            $pageListQuery->driveNodeIds = $hitNodeIds;
+            $pageListQuery->offset = 0;
+            $pageListQuery->limit = count($hitNodeIds);
+            $searchedSpaceIds = [];
+            foreach ($searchedSpaces->getElements() as $driveSpace) {
+                $searchedSpaceIds[] = (int)$driveSpace->id;
+            }
+            foreach ($this->getDriveNodesService()->findNodesOfSpacesByListQuery($searchedSpaceIds, $pageListQuery, $includeSystemOfSpaceIds)->getElements() as $driveNode) {
+                $nodesById[(int)$driveNode->id] = $driveNode;
+            }
+        }
+        $orderedNodes = new DriveNodes();
+        foreach ($hitNodeIds as $hitNodeId) {
+            if (isset($nodesById[$hitNodeId])) {
+                $orderedNodes->add($nodesById[$hitNodeId]);
+            }
+        }
+        $driveNodeListItems = $this->withoutHitsOutsideSearchedSpaces($this->buildListItemsOfSpaces($orderedNodes, $searchedSpaces), $searchedSpaces);
+        foreach ($driveNodeListItems->getElements() as $driveNodeListItem) {
+            $driveContentSearchHit = $driveContentSearchPage->hits->findHitOfNode((int)$driveNodeListItem->id);
+            if ($driveContentSearchHit === null) {
+                continue;
+            }
+            static::setPropertyWhenKnown($driveNodeListItem, 'passage', $driveContentSearchHit->passage);
+            static::setPropertyWhenKnown($driveNodeListItem, 'page', $driveContentSearchHit->page);
+            static::setPropertyWhenKnown($driveNodeListItem, 'matchedBy', $driveContentSearchHit->matchedBy);
+        }
+        $driveSearchResult->items = $driveNodeListItems;
+        if ($driveContentSearchPage->hasMore) {
+            $driveSearchResult->nextContinuation = (string)($offset + $limit);
+        }
+        return $driveSearchResult;
+    }
+
+    /**
+     * Sets a field the installed client may not know yet (the content search's fields came with a later client
+     * release): skipped on an older client, so the answer is the one it documents.
+     */
+    public static function setPropertyWhenKnown(object $target, string $propertyName, mixed $value): void
+    {
+        if (property_exists($target, $propertyName)) {
+            $target->{$propertyName} = $value;
+        }
+    }
+
+    /**
+     * The filters of the request that a search of our spaces does not apply: `inContent` true when the tenant has no
+     * content search ({@see searchReadableSpaces()} takes it out of the list when the content search answered).
      *
      * @return string[]
      */
@@ -228,6 +311,13 @@ class DriveSearchService extends Service
         /** @var DriveSpacesService $driveSpacesService */
         $driveSpacesService = DDDService::instance()->getService(DriveSpacesService::class);
         return $driveSpacesService;
+    }
+
+    protected function getDriveContentSearchService(): DriveContentSearchService
+    {
+        /** @var DriveContentSearchService $driveContentSearchService */
+        $driveContentSearchService = DDDService::instance()->getService(DriveContentSearchService::class);
+        return $driveContentSearchService;
     }
 
     protected function getDriveNodesService(): DriveNodesService

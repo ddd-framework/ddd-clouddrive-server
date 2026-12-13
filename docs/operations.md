@@ -580,7 +580,7 @@ locks take a non-pooled connection); the service takes no named lock.
 The list is `config/system/workers.yaml` (Core's schema; the kernel points Core at it with
 `app/config/app/Common/Workers.php` `definitionFile`, absolute, so `app:workers:check` finds it in the image under
 `/srv/clouddrive/config/system/workers.yaml`; the setting `Common.Workers.definitionFile` names another): `drive_ingest` (2), `drive_ingest_bulk` (1),
-`drive_render` (1), `drive_transfer` (1), loop `drive-maintain` (900 s). Consumer command (from 2.0.0, Job queue › Supervisor):
+`drive_render` (1), `drive_transfer` (1), `drive_derive` (1), `drive_index` (1) (Content index), loop `drive-maintain` (900 s). Consumer command (from 2.0.0, Job queue › Supervisor):
 `php app/bin/console app:drive:queue:supervise <transport> --limit=<limit> --timeLimit=3600
 --memoryLimit=<memoryLimit>` (`drive_render` also `--scratchRoot=<scratchDir>`); it runs `messenger:consume
 <transport> --no-debug` as its child. Fixed replicas (no queue-length scaler for a Doctrine transport). `drive_ingest_bulk`
@@ -1839,6 +1839,74 @@ One clamd serves every tenant. Before the first tenant goes live, and after ever
 A tenant sees only the outcome of a scan (`stateReasonCode` `SCAN_INFECTED`, `SCAN_FAILED`, `SCAN_TOO_LARGE`, …) and a
 generic text. The signature name and clamd's reply go to the platform log only.
 
+## Content index
+
+The search by content (`inContent=true` on C3 and C4; docs/api.md 4.16): the text of PDFs, text, Markdown, code and CSV
+(Office and OpenDocument once the installed Core has its document text extraction) cut into passages, each passage
+with words (a sparse vector, BM25-like, made in PHP) and meaning (a dense vector of the embedder) in a search service
+(Qdrant). PostgreSQL stays the truth: the index holds no rights and no text; every hit is accepted by PostgreSQL before
+it is shown (the caller's spaces, trash, system folders, filters, the file's current version). Off by default.
+
+**Pieces.** The search service (Qdrant 1.10 or later: named dense + sparse vectors, `/points/query/groups`), an
+embedder inside the cluster (any OpenAI-compatible `POST /v1/embeddings`, e.g. text-embeddings-inference on CPU), the
+queues `drive_derive` (the text of a blob) and `drive_index` (the index jobs), the table `DriveIndexTasks` and
+`poppler-utils` in the image (`pdftotext`). Example manifests: `docs/examples/kubernetes-content-index.yaml`.
+
+**Settings** (`CloudDrive.Server.settings.contentIndex`, per tenant through the tenant file: `contentIndex.enabled`,
+`contentIndex.depthRules`, `contentIndex.defaultDepth`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | false | the switch; off = no task is written, the search answers by name (`inContent` unsupported) |
+| `engine` | `none` | `qdrant` |
+| `collectionPrefix` | `drive` | collection of a tenant: `<prefix>_<tenant id>_a` (`default` in single-tenant mode) |
+| `embedder.adapter` | `none` | `openAiCompatible` (or `fake` in tests); `none` = words only |
+| `embedder.model`, `dimensions` | `Qwen/Qwen3-Embedding-0.6B`, 1024 | what the embedder serves; a change is a new embedding profile (reindex) |
+| `embedder.queryPrefix` / `documentPrefix` | Qwen3's query instruction / empty | the model's prompt format |
+| `embedder.leavesCluster` | false | an embedder outside the cluster makes no document vectors (a file's text never leaves the cluster) |
+| `embedder.timeoutSeconds` / `queryTimeoutSeconds` / `batchSize` | 30 / 3 / 16 | jobs / the person waiting / passages per call |
+| `denseScoreThreshold` | 0.35 | cosine below which a meaning hit is dropped |
+| `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
+| `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
+| `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
+| `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
+| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts; a lost job is dispatched again by `app:drive:maintain` |
+
+**Platform values and secrets:** `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a tenant's
+own `contentIndexToken` file in its secret directory), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`,
+`PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY` (when it wants one). Web pods and the two consumers need them.
+
+**Tenant isolation.** One collection per tenant; on top, every point carries `tenantId` and every query, count and
+delete of the adapter (`DriveQdrantContentIndex`) has the must-condition `tenantId = <active tenant>` first; a hit naming
+another tenant is dropped. An adapter without a tenant cannot be built.
+
+**How it stays current.** A change writes its task in its own transaction (`DriveIndexTasks`: one row per space, node
+and scope while work is owed); the job (`drive_index`) brings the node's points in line: a file's `FACTS` point and,
+at depth `content`, one `CONTENT` point per passage; a trashed or purged file, a file in a system folder or in a place
+of depth `off` loses its points; a folder writes the tasks of the files below it. A missing text is asked for on
+`drive_derive`, which writes the tasks again when it is done. The text (`<storageKey>.index-text.json`) and the
+passage vectors per embedding profile (`<storageKey>.index-embeddings-<profile>.json`) lie next to the blob and are
+deleted with it: a rebuild buys no vector twice. Nothing is written under a READ_ONLY credential, without the table or
+while the switch is off.
+
+**Rollout** (per tenant; `--tenant=<id>` or `--all-tenants`):
+
+1. The search service and the embedder (manifests above); the image of this release (poppler-utils).
+2. `app:drive:schema:apply`: the table `DriveIndexTasks` (additive).
+3. Consumers `drive_derive` and `drive_index` (one each; multi-tenant: `platform.consumers` in the tenant file).
+4. The env of the URLs and keys; the settings `contentIndex.enabled: true`, `engine: qdrant`,
+   `embedder.adapter: openAiCompatible`.
+5. `app:drive:index:provision` (the collection; idempotent), then `app:drive:index:reconcile` (a task for every file;
+   `--spaceId` for one space). `app:drive:index:status` shows the tasks and whether the collection answers.
+
+**Without the search service, the embedder or the table** the drive works as before: uploads and changes never wait
+for the index; the search answers by name and names `inContent` unsupported (search service missing) or answers by
+words and names with `isMeaningSearchAvailable: false` (embedder missing); never an error. Tasks wait and are
+dispatched again; `app:drive:index:reconcile` fills in what is missing.
+
+**Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status
+[--format=json]`, `app:drive:index:drop --confirm` (a retired tenant).
+
 ## Commands
 
 | Command | Purpose |
@@ -1854,6 +1922,7 @@ generic text. The signature name and clamd's reply go to the platform log only.
 | `app:drive:queue:retry-failed --id <id>… \| --all [--dryRun]` | puts failed drive jobs back into their queue with their identity, only those the control store authorizes (Job queue › Failed jobs; replaces `messenger:failed:retry`) |
 | `app:drive:queue:check-control-store` | the consumers' readiness probe: the control store with the pod's credentials (login, schema, trust boundary); `CONTROL_STORE_AVAILABLE` exit 0, else `<reasonCode>: <detail>` exit 1; no issues log (Job queue › Control store alerts) |
 | `app:drive:queue:discard-failed --id <id>… \| --all [--deleteUnverified] [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted; a row whose identity cannot be authenticated is kept (exit 1) unless `--deleteUnverified` (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
+| `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status [--format=json]`, `app:drive:index:drop --confirm` | the content index of a tenant: its collection, a task for every file, the tasks and the search service, the collection of a retired tenant (Content index) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:control-store:apply [--dryRun]`, `app:drive:tenants:probe`, `app:drive:tenants:fingerprint <id>`, `app:drive:tenants:breaker-reset <id>`, `app:drive:tenants:queue-unpause <id> <queue>` | multi-tenant platform commands (Tenants › Commands, Breaker and prober, Job queue); every tenant command takes `--tenant=<id>` or `--all-tenants [--parallel=<n>]` there |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |
@@ -2044,6 +2113,9 @@ does not mount keeps the package default.
 | drive_ingest, drive_ingest_bulk | 100m | 256Mi / 768Mi |
 | drive_render | 500m | 768Mi / 1536Mi, 2Gi ephemeral |
 | drive_transfer | 100m | 256Mi / 768Mi |
+| drive_derive, drive_index | 20m | 160Mi / 768Mi |
+| search service (Qdrant, beside) | 100m, limit 2 | 512Mi / 2Gi; ~1.2 KB RAM per passage of 1024 dimensions with int8 quantisation |
+| embedder (CPU, beside) | 250m, limit 4 | 2Gi / 4Gi |
 | clamd (beside, not in the image) | 250m | 1.5Gi / 3Gi (signatures in memory) |
 | database | e.g. `drive_prod` / `drive_dev_<workspace>`, own role, own pooler pool in production; connections: 16 FPM + 5 consumers + 1 loop + the schema job | |
 

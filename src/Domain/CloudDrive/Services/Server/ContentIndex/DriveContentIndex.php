@@ -1,0 +1,46 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Domain\CloudDrive\Services\Server\ContentIndex;
+
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHits;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoints;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQuery;
+
+/**
+ * The search engine of the content index (setting `contentIndex.engine`): `none` ({@see DriveNoContentIndex}) and
+ * `qdrant` ({@see DriveQdrantContentIndex}). One instance serves exactly one tenant's collection: every write carries
+ * the tenant in each point's payload and every read and delete is filtered by it, whatever the caller passed (plan 14
+ * › Tenant isolation). A failure throws {@see DriveContentIndexUnavailableException}.
+ */
+interface DriveContentIndex
+{
+    /** Whether the tenant's collection exists and answers */
+    public function isAvailable(): bool;
+
+    /** Creates the tenant's collection with its vectors and payload indexes (operator command only); idempotent */
+    public function provisionCollection(int $dimensions): void;
+
+    /** Drops the tenant's collection (operator command only) */
+    public function dropCollection(): void;
+
+    public function upsertPoints(DriveIndexPoints $driveIndexPoints): void;
+
+    /** Deletes the points of a node that are not among `$keptPointIds` (all of them for an empty list) */
+    public function deletePointsOfNode(int $driveNodeId, array $keptPointIds = []): void;
+
+    /** Deletes the points of every file below a folder */
+    public function deletePointsBelowFolder(int $folderNodeId): void;
+
+    public function deletePointsOfSpace(int $driveSpaceId): void;
+
+    /** How many points a node has (the reconcile run and the tests) */
+    public function countPointsOfNode(int $driveNodeId): int;
+
+    /** The best hits (one per node) of a query in the tenant's collection, words and meaning fused by rank */
+    public function query(DriveIndexQuery $driveIndexQuery): DriveIndexHits;
+
+    /** The tenant this instance serves */
+    public function getTenantId(): string;
+}

@@ -53,7 +53,7 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 # (librsvg2-bin) draws the previews of SVG pictures (Core's SvgRasterizer, capped by prlimit)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin bubblewrap librsvg2-bin \
+        nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin bubblewrap librsvg2-bin poppler-utils \
         libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
         libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
         fonts-dejavu fonts-liberation2 fonts-noto-core fonts-crosextra-carlito fonts-crosextra-caladea \

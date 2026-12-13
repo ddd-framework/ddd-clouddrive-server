@@ -47,6 +47,7 @@ use DDD\Infrastructure\Exceptions\ForbiddenException;
 use DDD\Infrastructure\Exceptions\NotFoundException;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\ObjectStorage\StreamingObjectStorage;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use Doctrine\DBAL\ArrayParameterType;
@@ -116,6 +117,7 @@ class DriveMaintenanceService extends Service
                 ...$this->deleteExpiredOperationsAndContexts($isDryRun),
                 ...$this->reportStalePreparedTransfers(),
                 ...$this->reapQueueLeasesAndPruneControlStore($isDryRun),
+                ...$this->dispatchStaleIndexTasks($isDryRun),
             ];
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
@@ -150,6 +152,24 @@ class DriveMaintenanceService extends Service
             $driveBlobDerivativesMaintenance->exhaustedRows,
             $driveBlobDerivativesMaintenance->deletedBlobs
         )];
+    }
+
+    /**
+     * The content index's tasks whose job was lost (PENDING or RUNNING untouched for `contentIndex.stalePendingTaskMinutes`)
+     * get a new job. Nothing while the tenant's content index is off or the task table is missing.
+     *
+     * @return string[]
+     */
+    public function dispatchStaleIndexTasks(bool $isDryRun): array
+    {
+        $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
+        if ($isDryRun || !$driveContentIndexSettings->isActive()) {
+            return [];
+        }
+        /** @var DriveIndexTasksService $driveIndexTasksService */
+        $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+        $dispatchedCount = $driveIndexTasksService->dispatchStaleTasks($driveContentIndexSettings->stalePendingTaskMinutes);
+        return $dispatchedCount > 0 ? [sprintf('content index: %d stale tasks dispatched again', $dispatchedCount)] : [];
     }
 
     /**

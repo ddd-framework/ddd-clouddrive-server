@@ -204,6 +204,57 @@ return [
         // IPC and memfd_create); null = none, which multi-tenant mode refuses (renditions and merges off)
         'sandboxSeccompProgramPath' => '/usr/local/lib/clouddrive/converter-sandbox.bpf',
     ],
+    // the content index (search by meaning and by exact words inside files; docs/operations.md › Content index):
+    // tasks in the drive database (DriveIndexTasks), text extraction on `drive_derive`, indexing on `drive_index`, the
+    // points in a Qdrant beside the service (PLATFORM_CLOUDDRIVE_QDRANT_URL), the vectors from an embedding model
+    // inside the cluster (PLATFORM_CLOUDDRIVE_EMBEDDER_URL, an OpenAI-compatible /v1/embeddings). Off until `enabled`
+    // (per tenant: the tenant entry's `contentIndex.enabled`) and an engine; switched off, nothing changes.
+    'contentIndex' => [
+        'enabled' => false,
+        // none | qdrant
+        'engine' => 'none',
+        // the collection of a tenant is `<collectionPrefix>_<tenant id>_<slot>` (single-tenant: tenant id `default`)
+        'collectionPrefix' => 'drive',
+        'embedder' => [
+            // none (words and names only) | openAiCompatible (TEI, vLLM, llama.cpp, Ollama) | fake (tests)
+            'adapter' => 'none',
+            'model' => 'Qwen/Qwen3-Embedding-0.6B',
+            'dimensions' => 1024,
+            // put before a query / a passage (Qwen3-Embedding wants the instruction on the query only)
+            'queryPrefix' => "Instruct: Given a search query, retrieve relevant passages from documents\nQuery: ",
+            'documentPrefix' => '',
+            // whether the texts leave the cluster (a provider): then a place that may not leave it gets no dense vector
+            'leavesCluster' => false,
+            // seconds of one call of the index job / of a search's query vector (past it the search answers by words)
+            'timeoutSeconds' => 30,
+            'queryTimeoutSeconds' => 3,
+            // texts per call
+            'batchSize' => 16,
+        ],
+        // a dense hit below this cosine similarity is no hit (far-off neighbours never fill the list)
+        'denseScoreThreshold' => 0.35,
+        // passages of about `characters`, overlapping by `overlapPercent`, at most `maxPerFile` per file (the rest of a
+        // long file is not indexed)
+        'chunk' => ['characters' => 1200, 'overlapPercent' => 15, 'maxPerFile' => 400],
+        // a larger file gets no text (its name is still indexed)
+        'maxSourceBytes' => 50 * 1024 * 1024,
+        // the seconds `pdftotext` may run for one file
+        'extractionTimeoutSeconds' => 60,
+        // the depth of a place, first matching rule wins (keys spaceKind, audience INTERNAL / SHARED, rootFolder =
+        // the name of a root folder of the space; a missing key matches every value); depth off | facts | content.
+        // System folders (`work/`, `.agent/`) are never indexed (the name search still finds them).
+        'depthRules' => [
+            ['audience' => 'SHARED', 'depth' => 'facts'],
+        ],
+        'defaultDepth' => 'content',
+        // the fusion of name and content hits (reciprocal rank fusion, k 60)
+        'nameWeight' => 1.5,
+        'contentWeight' => 1.0,
+        // a task that failed this often is FAILED (reported; the reconcile run takes it up again)
+        'taskMaxAttempts' => 5,
+        // a PENDING task older than this many minutes is dispatched again by `app:drive:maintain`
+        'stalePendingTaskMinutes' => 30,
+    ],
     // system folders of an agent workspace (root folders of a space): hidden from people's lists; `scan` whether their
     // files go through the malware scan (missing: not scanned, except `.agent`); their files expire after `expiryDays`
     // (null = never)

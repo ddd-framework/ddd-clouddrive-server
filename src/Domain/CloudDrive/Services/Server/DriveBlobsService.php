@@ -2065,6 +2065,11 @@ class DriveBlobsService extends EntitiesService
             $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
             $driveBlobDerivativesService->deleteDerivativesOfBlob((int)$driveBlob->id, (string)$driveBlob->storageKey);
         }
+        // the content index's text and passage vectors (`<key>.index-text.json`, `<key>.index-embeddings-<profile>.json`)
+        $indexObjectKeys = $objectStorage->listObjects((string)$driveBlob->storageKey . DriveContentIndexService::INDEX_OBJECT_INFIX)->getKeys();
+        if ($indexObjectKeys !== []) {
+            $objectStorage->deleteObjects($indexObjectKeys);
+        }
     }
 
     /** The key of a blob's sanitised SVG copy ({@see DriveSvgSanitizer}): next to the blob, deleted with it */

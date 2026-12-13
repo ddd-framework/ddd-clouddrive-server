@@ -9,6 +9,8 @@ use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskMessage;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineConnection;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveMessageIdentityStamp;
@@ -58,6 +60,8 @@ class DriveQueueResign extends Command
         DriveOfficeRenditionMessage::class => 'drive_render',
         DriveSpaceTransferMessage::class => 'drive_transfer',
         DriveDeriveBlobMessage::class => 'drive_render',
+        DriveDeriveTextMessage::class => 'drive_derive',
+        DriveIndexTaskMessage::class => 'drive_index',
     ];
 
     public const int IN_HAND_SECONDS = 3600;

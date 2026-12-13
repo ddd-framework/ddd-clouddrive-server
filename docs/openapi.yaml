@@ -4876,6 +4876,16 @@ components:
         previewHeight:
           type: [integer, 'null']
           description: Height of the largest READY preview
+        passage:
+          type: [string, 'null']
+          description: 'Content search (inContent): the text around the hit, foreign text; null for a name hit'
+        page:
+          type: [integer, 'null']
+          description: 'Content search: the 1-based page of the passage in a document with pages'
+        matchedBy:
+          type: [string, 'null']
+          enum: [WORDS, MEANING, NAME, null]
+          description: 'Content search: what found the item'
     DriveNodeListItems:
       type: array
       items:
@@ -6967,6 +6977,12 @@ components:
             type: string
         isCut:
           type: boolean
+        isContentSearchAvailable:
+          type: boolean
+          description: 'inContent was searched (docs/api.md 4.16)'
+        isMeaningSearchAvailable:
+          type: boolean
+          description: 'the meaning part answered; false = words and names only'
     DriveFoldersGetResponseDto:
       type: object
       description: The folder tree
@@ -6995,6 +7011,12 @@ components:
             type: string
         isCut:
           type: boolean
+        isContentSearchAvailable:
+          type: boolean
+          description: 'inContent was searched (docs/api.md 4.16)'
+        isMeaningSearchAvailable:
+          type: boolean
+          description: 'the meaning part answered; false = words and names only'
     DriveLocationResolveResponseDto:
       type: object
       description: Where a location points

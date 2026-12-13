@@ -1,0 +1,303 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Domain\CloudDrive\Services\Server\ContentIndex;
+
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHit;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHits;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoints;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQuery;
+use Symfony\Component\DependencyInjection\Attribute\Exclude;
+use Symfony\Component\HttpClient\HttpClient;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Throwable;
+
+/**
+ * The engine `qdrant`: one collection per tenant slot (`<prefix>_<tenant id>_<slot>`) with a named dense vector
+ * `dense` (cosine, int8 scalar quantisation) and a sparse vector `sparse` (IDF by the engine). Tenant isolation is
+ * enforced here, not by the caller: every point gets the tenant in its payload, every query, count and delete carries
+ * the must-condition `tenantId = <this tenant>` ({@see buildTenantFilter()}), and every hit whose payload names
+ * another tenant is dropped. The URL is a platform value, the key a secret of the platform or the tenant.
+ */
+#[Exclude]
+class DriveQdrantContentIndex implements DriveContentIndex
+{
+    public const string DENSE_VECTOR_NAME = 'dense';
+
+    public const string SPARSE_VECTOR_NAME = 'sparse';
+
+    /** Payload fields with an index (filters of the search, the deletes) and their type */
+    public const array INDEXED_PAYLOAD_FIELDS = [
+        'driveSpaceId' => 'integer', 'driveNodeId' => 'integer', 'ancestorNodeIds' => 'integer', 'kind' => 'keyword',
+        'family' => 'keyword', 'modifiedAt' => 'integer',
+    ];
+
+    protected ?HttpClientInterface $httpClient = null;
+
+    public function __construct(
+        protected string $baseUrl,
+        protected ?string $apiKey,
+        protected string $collectionName,
+        protected string $tenantId,
+        protected float $timeoutSeconds = 10.0
+    ) {
+        if ($tenantId === '') {
+            throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_NOT_CONFIGURED, 'an index without a tenant');
+        }
+    }
+
+    public function isAvailable(): bool
+    {
+        try {
+            return $this->request('GET', '/collections/' . rawurlencode($this->collectionName), null, true) !== null;
+        } catch (DriveContentIndexUnavailableException) {
+            return false;
+        }
+    }
+
+    public function provisionCollection(int $dimensions): void
+    {
+        if ($this->request('GET', '/collections/' . rawurlencode($this->collectionName), null, true) === null) {
+            $this->request('PUT', '/collections/' . rawurlencode($this->collectionName), [
+                'vectors' => [self::DENSE_VECTOR_NAME => ['size' => $dimensions, 'distance' => 'Cosine', 'on_disk' => true]],
+                'sparse_vectors' => [self::SPARSE_VECTOR_NAME => ['modifier' => 'idf']],
+                'quantization_config' => ['scalar' => ['type' => 'int8', 'always_ram' => true]],
+                'on_disk_payload' => true,
+            ]);
+        }
+        $this->request('PUT', '/collections/' . rawurlencode($this->collectionName) . '/index?wait=true', [
+            'field_name' => 'tenantId', 'field_schema' => ['type' => 'keyword', 'is_tenant' => true],
+        ]);
+        foreach (self::INDEXED_PAYLOAD_FIELDS as $fieldName => $fieldType) {
+            $this->request('PUT', '/collections/' . rawurlencode($this->collectionName) . '/index?wait=true', ['field_name' => $fieldName, 'field_schema' => $fieldType]);
+        }
+    }
+
+    public function dropCollection(): void
+    {
+        $this->request('DELETE', '/collections/' . rawurlencode($this->collectionName), null, true);
+    }
+
+    public function upsertPoints(DriveIndexPoints $driveIndexPoints): void
+    {
+        $points = [];
+        foreach ($driveIndexPoints->getElements() as $driveIndexPoint) {
+            // the tenant is this instance's, whatever the point said
+            $driveIndexPoint->payload->tenantId = $this->tenantId;
+            $vectors = [];
+            if ($driveIndexPoint->denseVector !== null) {
+                $vectors[self::DENSE_VECTOR_NAME] = array_values($driveIndexPoint->denseVector);
+            }
+            if (!$driveIndexPoint->sparseVector->isEmpty()) {
+                $vectors[self::SPARSE_VECTOR_NAME] = ['indices' => $driveIndexPoint->sparseVector->indices, 'values' => $driveIndexPoint->sparseVector->values];
+            }
+            $points[] = ['id' => $driveIndexPoint->pointId, 'vector' => (object)$vectors, 'payload' => $driveIndexPoint->payload->toEnginePayload()];
+        }
+        foreach (array_chunk($points, 64) as $pointBatch) {
+            $this->request('PUT', '/collections/' . rawurlencode($this->collectionName) . '/points?wait=true', ['points' => $pointBatch]);
+        }
+    }
+
+    public function deletePointsOfNode(int $driveNodeId, array $keptPointIds = []): void
+    {
+        $filter = $this->buildTenantFilter([['key' => 'driveNodeId', 'match' => ['value' => $driveNodeId]]]);
+        if ($keptPointIds !== []) {
+            $filter['must_not'] = [['has_id' => array_values($keptPointIds)]];
+        }
+        $this->deleteByFilter($filter);
+    }
+
+    public function deletePointsBelowFolder(int $folderNodeId): void
+    {
+        $this->deleteByFilter($this->buildTenantFilter([['key' => 'ancestorNodeIds', 'match' => ['any' => [$folderNodeId]]]]));
+    }
+
+    public function deletePointsOfSpace(int $driveSpaceId): void
+    {
+        $this->deleteByFilter($this->buildTenantFilter([['key' => 'driveSpaceId', 'match' => ['value' => $driveSpaceId]]]));
+    }
+
+    public function countPointsOfNode(int $driveNodeId): int
+    {
+        $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/count', [
+            'filter' => $this->buildTenantFilter([['key' => 'driveNodeId', 'match' => ['value' => $driveNodeId]]]), 'exact' => true,
+        ]);
+        return (int)($answer['result']['count'] ?? 0);
+    }
+
+    public function query(DriveIndexQuery $driveIndexQuery): DriveIndexHits
+    {
+        $filter = $this->buildQueryFilter($driveIndexQuery);
+        $sparseRanking = !$driveIndexQuery->sparseVector->isEmpty()
+            ? $this->queryGroupsByNode(['indices' => $driveIndexQuery->sparseVector->indices, 'values' => $driveIndexQuery->sparseVector->values], self::SPARSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, null)
+            : [];
+        $denseRanking = $driveIndexQuery->denseVector !== null
+            ? $this->queryGroupsByNode(array_values($driveIndexQuery->denseVector), self::DENSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, $driveIndexQuery->denseScoreThreshold)
+            : [];
+        return static::fuseRankings($denseRanking, $sparseRanking, $driveIndexQuery->limit, $this->tenantId);
+    }
+
+    public function getTenantId(): string
+    {
+        return $this->tenantId;
+    }
+
+    /**
+     * Reciprocal rank fusion (k 60) of the dense and the sparse ranking, one hit per node (its best point); a hit of
+     * another tenant is dropped (the filter already excludes it; this is the second fence).
+     *
+     * @param array<int, array<string, mixed>> $denseRanking engine hits in rank order (method-local wire shape)
+     * @param array<int, array<string, mixed>> $sparseRanking engine hits in rank order (method-local wire shape)
+     */
+    public static function fuseRankings(array $denseRanking, array $sparseRanking, int $limit, string $tenantId): DriveIndexHits
+    {
+        $hitsByNodeId = [];
+        foreach (['dense' => $denseRanking, 'sparse' => $sparseRanking] as $rankingName => $ranking) {
+            foreach (array_values($ranking) as $rank => $engineHit) {
+                $payload = DriveIndexPointPayload::fromEnginePayload(is_array($engineHit['payload'] ?? null) ? $engineHit['payload'] : []);
+                if ($payload->tenantId !== $tenantId || $payload->driveNodeId <= 0) {
+                    continue;
+                }
+                $driveIndexHit = $hitsByNodeId[$payload->driveNodeId] ?? null;
+                if ($driveIndexHit === null) {
+                    $driveIndexHit = new DriveIndexHit();
+                    $driveIndexHit->pointId = (string)($engineHit['id'] ?? '');
+                    $driveIndexHit->payload = $payload;
+                    $hitsByNodeId[$payload->driveNodeId] = $driveIndexHit;
+                }
+                $driveIndexHit->score += 1.0 / (60 + $rank + 1);
+                if ($rankingName === 'dense') {
+                    $driveIndexHit->isDenseMatch = true;
+                    $driveIndexHit->pointId = (string)($engineHit['id'] ?? $driveIndexHit->pointId);
+                    $driveIndexHit->payload = $payload;
+                } else {
+                    $driveIndexHit->isSparseMatch = true;
+                    // a passage holding the query's words wins: the reader sees why the file was found
+                    if ($payload->kind === DriveIndexPointPayload::KIND_CONTENT) {
+                        $driveIndexHit->pointId = (string)($engineHit['id'] ?? $driveIndexHit->pointId);
+                        $driveIndexHit->payload = $payload;
+                    }
+                }
+            }
+        }
+        uasort($hitsByNodeId, static fn (DriveIndexHit $first, DriveIndexHit $second): int => $second->score <=> $first->score);
+        $driveIndexHits = new DriveIndexHits();
+        foreach (array_slice($hitsByNodeId, 0, max(1, $limit), true) as $driveIndexHit) {
+            $driveIndexHits->add($driveIndexHit);
+        }
+        return $driveIndexHits;
+    }
+
+    /**
+     * The filter of every read and delete: the must-condition on this tenant first, then the caller's conditions.
+     *
+     * @param array<int, array<string, mixed>> $mustConditions engine conditions (method-local wire shape)
+     * @return array<string, mixed>
+     */
+    public function buildTenantFilter(array $mustConditions = []): array
+    {
+        return ['must' => [['key' => 'tenantId', 'match' => ['value' => $this->tenantId]], ...$mustConditions]];
+    }
+
+    /** @return array<string, mixed> the engine filter of a query (method-local wire shape) */
+    protected function buildQueryFilter(DriveIndexQuery $driveIndexQuery): array
+    {
+        $mustConditions = [['key' => 'driveSpaceId', 'match' => ['any' => array_values(array_map('intval', $driveIndexQuery->driveSpaceIds ?: [0]))]]];
+        if ($driveIndexQuery->families !== []) {
+            $mustConditions[] = ['key' => 'family', 'match' => ['any' => array_values($driveIndexQuery->families)]];
+        }
+        if ($driveIndexQuery->modifiedFrom !== null || $driveIndexQuery->modifiedTo !== null) {
+            $range = [];
+            if ($driveIndexQuery->modifiedFrom !== null) {
+                $range['gte'] = $driveIndexQuery->modifiedFrom;
+            }
+            if ($driveIndexQuery->modifiedTo !== null) {
+                $range['lte'] = $driveIndexQuery->modifiedTo;
+            }
+            $mustConditions[] = ['key' => 'modifiedAt', 'range' => $range];
+        }
+        $filter = $this->buildTenantFilter($mustConditions);
+        if ($driveIndexQuery->excludedNodeIds !== []) {
+            $filter['must_not'] = [['key' => 'driveNodeId', 'match' => ['any' => array_values(array_map('intval', $driveIndexQuery->excludedNodeIds))]]];
+        }
+        return $filter;
+    }
+
+    /**
+     * @param array<string, mixed>|float[] $queryVector
+     * @param array<string, mixed> $filter
+     * @return array<int, array<string, mixed>> the best point per node, in rank order (method-local wire shape)
+     */
+    protected function queryGroupsByNode(array $queryVector, string $vectorName, array $filter, int $limit, ?float $scoreThreshold): array
+    {
+        $body = ['query' => $queryVector, 'using' => $vectorName, 'filter' => $filter, 'group_by' => 'driveNodeId', 'group_size' => 1, 'limit' => max(1, $limit), 'with_payload' => true];
+        if ($scoreThreshold !== null) {
+            $body['score_threshold'] = $scoreThreshold;
+        }
+        $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/query/groups', $body);
+        $ranking = [];
+        foreach (is_array($answer['result']['groups'] ?? null) ? $answer['result']['groups'] : [] as $group) {
+            $bestHit = $group['hits'][0] ?? null;
+            if (is_array($bestHit)) {
+                $ranking[] = $bestHit;
+            }
+        }
+        return $ranking;
+    }
+
+    /** @param array<string, mixed> $filter */
+    protected function deleteByFilter(array $filter): void
+    {
+        $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/delete?wait=true', ['filter' => $filter], true);
+    }
+
+    /**
+     * One call of the engine's REST API; null for a 404 when `$isMissingAllowed`.
+     *
+     * @param array<string, mixed>|null $body
+     * @return array<string, mixed>|null the decoded answer (engine wire shape, method-local)
+     * @throws DriveContentIndexUnavailableException
+     */
+    protected function request(string $method, string $path, ?array $body = null, bool $isMissingAllowed = false): ?array
+    {
+        $headers = ['Accept' => 'application/json'];
+        if ($this->apiKey !== null && $this->apiKey !== '') {
+            $headers['api-key'] = $this->apiKey;
+        }
+        $options = ['headers' => $headers, 'timeout' => $this->timeoutSeconds, 'max_duration' => $this->timeoutSeconds * 2];
+        if ($body !== null) {
+            $options['json'] = $body;
+        }
+        try {
+            $response = $this->getHttpClient()->request($method, $this->baseUrl . $path, $options);
+            $statusCode = $response->getStatusCode();
+            if ($statusCode === 404 && $isMissingAllowed) {
+                return null;
+            }
+            if ($statusCode === 404) {
+                throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_NOT_PROVISIONED, "collection {$this->collectionName} not found");
+            }
+            if ($statusCode >= 300) {
+                throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_ENGINE_UNAVAILABLE, "{$method} {$path} answered {$statusCode}: " . substr($response->getContent(false), 0, 300));
+            }
+            $decoded = json_decode($response->getContent(false), true);
+            return is_array($decoded) ? $decoded : [];
+        } catch (DriveContentIndexUnavailableException $exception) {
+            throw $exception;
+        } catch (Throwable $throwable) {
+            throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_ENGINE_UNAVAILABLE, $throwable->getMessage());
+        }
+    }
+
+    protected function getHttpClient(): HttpClientInterface
+    {
+        return $this->httpClient ??= HttpClient::create();
+    }
+
+    public function setHttpClient(HttpClientInterface $httpClient): void
+    {
+        $this->httpClient = $httpClient;
+    }
+}

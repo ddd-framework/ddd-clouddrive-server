@@ -134,7 +134,19 @@ class DriveChangesService extends EntitiesService
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }
+        $this->writeContentIndexTaskOfEvent($storedEvent);
         return $storedEvent;
+    }
+
+    /**
+     * The content index's task the change owes, in the change's transaction (plan 14 › Tasks and jobs): nothing while
+     * the tenant's index is off, the credential is READ_ONLY or the task table is missing.
+     */
+    protected function writeContentIndexTaskOfEvent(DriveChangeEvent $driveChangeEvent): void
+    {
+        /** @var DriveIndexTasksService $driveIndexTasksService */
+        $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+        $driveIndexTasksService->writeTaskForChangeEvent($driveChangeEvent);
     }
 
     /**

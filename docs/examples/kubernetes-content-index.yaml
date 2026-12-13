@@ -1,0 +1,114 @@
+# The content index of clouddrive-server on Kubernetes (docs/operations.md › Content index): the search service
+# (Qdrant), the embedder inside the cluster (an OpenAI-compatible /v1/embeddings server on CPU), and the two consumers of
+# the index jobs. Every value in angle brackets is a placeholder of your platform. Nothing here leaves the cluster: no
+# egress for qdrant and the embedder (the embedder fetches its model once from an init container or a volume).
+#
+#   qdrant           StatefulSet, one replica, ClusterIP :6333, its key from a secret; a volume for the collections
+#   drive-embedder   Deployment, one replica, ClusterIP :8080; the model of contentIndex.embedder.model
+#   drive-derive     consumer of drive_derive: the text of PDFs (pdftotext, in a sandbox in multi-tenant mode), text files
+#   drive-index      consumer of drive_index: the index jobs (reads the text, asks the embedder, writes to qdrant)
+#
+# Requests are small on purpose (the node's CPU is mostly requested by others): the embedder and qdrant burst to their
+# limits while a backfill runs and idle near zero otherwise. One index job embeds one file at a time.
+#
+# Rollout (docs/operations.md › Content index › Rollout): qdrant, the embedder, the image with the content index,
+# `app:drive:schema:apply` (the table DriveIndexTasks), the settings (contentIndex.enabled, engine qdrant, the
+# embedder), `app:drive:index:provision`, `app:drive:index:reconcile`. Per tenant with --tenant / --all-tenants.
+apiVersion: v1
+kind: Service
+metadata: {name: qdrant, namespace: clouddrive, labels: {app: qdrant}}
+spec:
+  selector: {app: qdrant}
+  ports: [{name: http, port: 6333, targetPort: 6333}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: qdrant, namespace: clouddrive, labels: {app: qdrant}}
+spec:
+  serviceName: qdrant
+  replicas: 1
+  selector: {matchLabels: {app: qdrant}}
+  template:
+    metadata: {labels: {app: qdrant}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: qdrant
+          image: qdrant/qdrant:<version>@sha256:<digest>
+          env:
+            - {name: QDRANT__SERVICE__API_KEY, valueFrom: {secretKeyRef: {name: qdrant-key, key: apiKey}}}
+            - {name: QDRANT__TELEMETRY_DISABLED, value: "true"}
+          ports: [{containerPort: 6333}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {httpGet: {path: /readyz, port: 6333}, periodSeconds: 10}
+          # vectors on disk with int8 quantisation in memory: ~1.2 KB per passage of 1024 dimensions in RAM
+          resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {cpu: "2", memory: 2Gi}}
+          volumeMounts: [{name: storage, mountPath: /qdrant/storage}]
+  volumeClaimTemplates:
+    - metadata: {name: storage}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 20Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: drive-embedder, namespace: clouddrive, labels: {app: drive-embedder}}
+spec:
+  selector: {app: drive-embedder}
+  ports: [{name: http, port: 8080, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drive-embedder, namespace: clouddrive, labels: {app: drive-embedder}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: drive-embedder}}
+  template:
+    metadata: {labels: {app: drive-embedder}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: embedder
+          # Hugging Face text-embeddings-inference, CPU build (OpenAI-compatible POST /v1/embeddings)
+          image: ghcr.io/huggingface/text-embeddings-inference:<cpu-version>@sha256:<digest>
+          args: [--model-id, <model of contentIndex.embedder.model>, --port, "8080", --max-batch-tokens, "16384", --max-client-batch-size, "32"]
+          env:
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - {name: HUGGINGFACE_HUB_CACHE, value: /data}
+          ports: [{containerPort: 8080}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
+          resources: {requests: {cpu: 250m, memory: 2Gi}, limits: {cpu: "4", memory: 4Gi}}
+          volumeMounts: [{name: model, mountPath: /data}]
+      # the model's files, filled once (an init container with egress to the model hub, or a prepared volume)
+      volumes: [{name: model, persistentVolumeClaim: {claimName: drive-embedder-model}}]
+---
+# drive-derive and drive-index: as drive-ingest of kubernetes-multi-tenant.yaml with their transport. drive-derive runs
+# a tenant's PDF in the converter sandbox (multi-tenant mode): give it drive-render's runtime (gVisor). Both need the
+# env PLATFORM_CLOUDDRIVE_QDRANT_URL=http://qdrant:6333, PLATFORM_CLOUDDRIVE_EMBEDDER_URL=http://drive-embedder:8080 and
+# the key PLATFORM_CLOUDDRIVE_QDRANT_API_KEY (from qdrant-key); the web pods too (the search embeds the query and asks
+# qdrant). In multi-tenant mode also platform.consumers {drive_derive: 1, drive_index: 1} in the tenant file.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drive-index, namespace: clouddrive, labels: {app: clouddrive-server, role: consumer, transport: drive_index}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: clouddrive-server, role: consumer, transport: drive_index}}
+  template:
+    metadata: {labels: {app: clouddrive-server, role: consumer, transport: drive_index}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 600
+      securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: consumer
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:<version>@sha256:<digest>
+          command: [php, app/bin/console, app:drive:queue:supervise, drive_index, --limit=100, --timeLimit=3600, --memoryLimit=512M, --sleep=0.5, --no-debug]
+          workingDir: /srv/clouddrive
+          # env, envFrom and volumeMounts: as the web pod's php container, plus the content index's env above
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          readinessProbe: {exec: {command: [php, app/bin/console, app:drive:queue:check-control-store, --no-debug]}, periodSeconds: 30, timeoutSeconds: 15, failureThreshold: 2}
+          resources: {requests: {cpu: 20m, memory: 160Mi}, limits: {memory: 768Mi}}

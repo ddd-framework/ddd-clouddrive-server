@@ -84,7 +84,7 @@ class OperationsReadinessTest extends ServerApiTestCase
     {
         $now = new DateTimeImmutable('2026-01-01 12:00:00', new DateTimeZone('UTC'));
         $this->assertSame(
-            array_fill_keys(['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', 'drive_failed'], 0),
+            array_fill_keys(['drive_ingest', 'drive_ingest_bulk', 'drive_render', 'drive_transfer', 'drive_derive', 'drive_index', 'drive_failed'], 0),
             DriveMetricsController::findOldestReadyMessageAgeSecondsPerQueue($now),
             'every queue of the service, 0 while empty'
         );

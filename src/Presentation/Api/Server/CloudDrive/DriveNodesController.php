@@ -8,6 +8,8 @@ use DDD\Infrastructure\Base\DateTime\Date;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
@@ -116,6 +118,20 @@ class DriveNodesController extends DriveServiceController
             $driveNodeListQuery->families = [];
         }
         $supportedSearchFilters = array_values(array_unique([...DriveNodeListQuery::SEARCH_FILTERS, ...DriveSearchRequest::OWN_SPACE_FILTERS]));
+        if ($driveSearchRequest->inContent === true && trim((string)$requestDto->query) !== '' && DriveContentIndexSettings::fromConfig()->isActive()) {
+            // the content search of this one space: the search over spaces, narrowed to it (same fusion and checks)
+            $driveSearchResult = $driveSearchService->searchReadableSpaces($driveSearchRequest, [(int)$driveSpace->id], $includeSystem);
+            if (!in_array(DriveSearchRequest::FILTER_IN_CONTENT, $driveSearchResult->unsupportedFilters, true)) {
+                $responseDto = new DriveNodesGetResponseDto();
+                $responseDto->driveNodes = new DriveNodes();
+                $responseDto->items = $driveSearchResult->items;
+                $responseDto->nextContinuation = $driveSearchResult->nextContinuation;
+                $responseDto->supportedSearchFilters = array_values(array_unique([...$supportedSearchFilters, DriveSearchRequest::FILTER_IN_CONTENT]));
+                $responseDto->unsupportedFilters = $driveSearchResult->unsupportedFilters;
+                static::copyContentSearchFlags($driveSearchResult, $responseDto);
+                return $responseDto;
+            }
+        }
         if ($driveNodeListQuery->isPlainFolderListing()) {
             $responseDto = new DriveNodesGetResponseDto();
             $responseDto->driveNodes = $driveNodesService->searchNodesByName([(int)$driveSpace->id], $requestDto->query, $requestDto->limit ?? 50, $includeSystem);
@@ -149,7 +165,18 @@ class DriveNodesController extends DriveServiceController
         $responseDto->supportedSearchFilters = $driveSearchResult->supportedSearchFilters;
         $responseDto->unsupportedFilters = $driveSearchResult->unsupportedFilters;
         $responseDto->isCut = $driveSearchResult->isCut;
+        static::copyContentSearchFlags($driveSearchResult, $responseDto);
         return $responseDto;
+    }
+
+    /** The content search's flags of a result on an answer (when the installed client knows them) */
+    protected static function copyContentSearchFlags(DriveSearchResult $driveSearchResult, object $responseDto): void
+    {
+        foreach (['isContentSearchAvailable', 'isMeaningSearchAvailable'] as $flagName) {
+            if (property_exists($driveSearchResult, $flagName)) {
+                DriveSearchService::setPropertyWhenKnown($responseDto, $flagName, $driveSearchResult->{$flagName});
+            }
+        }
     }
 
     /** C5: one page of a space's trash, most recently trashed first */

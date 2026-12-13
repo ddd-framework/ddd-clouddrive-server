@@ -51,7 +51,7 @@ class DriveQueueCodecScanTest extends TestCase
             $driveTransportCount++;
             $this->assertSame(DriveQueueSerializer::class, is_array($transportConfig) ? ($transportConfig['serializer'] ?? null) : null, "transport {$transportName}");
         }
-        $this->assertSame(5, $driveTransportCount);
+        $this->assertSame(7, $driveTransportCount);
         foreach (array_keys($messengerConfig['routing']) as $routedMessageClass) {
             $this->assertContains($routedMessageClass, DriveQueueJsonCodec::MESSAGE_CLASSES, 'a routed message travels in the codec');
         }

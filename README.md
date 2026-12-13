@@ -36,6 +36,10 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
 - **Change feed epoch** `<system identifier>.<timeline>.<restore generation>`: a move to another cluster, a failover or
   point-in-time recovery, a restore in place (`app:drive:feed:new-epoch`) and an import each make the hosts' feeds
   start over ([docs/api.md](docs/api.md) › 3.4).
+- **Content search:** `inContent=true` finds files by the words and the meaning of their text (PDF, text, Markdown,
+  code, CSV), with the passage and its page: a search service (Qdrant) and an embedder inside the cluster, every hit
+  accepted by PostgreSQL, one collection and a tenant filter per tenant; off by default, without it the search answers
+  by name ([docs/operations.md](docs/operations.md) › Content index, [docs/api.md](docs/api.md) › 4.16).
 
 ## Requirements
 

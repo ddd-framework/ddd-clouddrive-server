@@ -12,6 +12,8 @@ use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveQueueMessageInterface;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskMessage;
 use DDD\Infrastructure\Base\DateTime\DateTime;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveQueueRowRefusedException;
 use DateTimeInterface;
@@ -49,6 +51,8 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
         DriveOfficeRenditionMessage::class,
         DriveSpaceTransferMessage::class,
         DriveDeriveBlobMessage::class,
+        DriveDeriveTextMessage::class,
+        DriveIndexTaskMessage::class,
     ];
 
     /** @var class-string<StampInterface>[] The only stamps a row carries */
@@ -72,6 +76,8 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
         DriveOfficeRenditionMessage::class => ['drive_render'],
         DriveSpaceTransferMessage::class => ['drive_transfer'],
         DriveDeriveBlobMessage::class => ['drive_render'],
+        DriveDeriveTextMessage::class => ['drive_derive'],
+        DriveIndexTaskMessage::class => ['drive_index'],
     ];
 
     public const string STAMP_HEADER_PREFIX = 'X-Message-Stamp-';

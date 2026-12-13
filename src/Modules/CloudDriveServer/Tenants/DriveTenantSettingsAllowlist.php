@@ -66,6 +66,9 @@ class DriveTenantSettingsAllowlist
         'archives.lifetimeSeconds' => self::TYPE_POSITIVE_INT,
         'maxBytesRead' => self::TYPE_POSITIVE_INT,
         'asyncTransfer' => self::TYPE_BOOL,
+        'contentIndex.enabled' => self::TYPE_BOOL,
+        'contentIndex.depthRules' => self::TYPE_DATA,
+        'contentIndex.defaultDepth' => self::TYPE_STRING,
     ];
 
     /** Paths whose override is capped at the platform's value (a tenant can only lower them) */
