@@ -137,10 +137,11 @@ class DriveContentIndexSettings extends ValueObject
 
     /**
      * `qualityCut.translationUnderstoodMinSimilarity`: a translation hit above the cut at least this close by meaning
-     * makes the query a word its translations understood, no typo: no spelling offer ("zahn": tooth pictures at 0.60;
-     * 0 = any translation hit above the cut)
+     * makes the query a word its translations understood, no typo: no spelling offer. 0 (3.15.3; 0.5 in 3.15.2) = any
+     * translation hit above the cut (it holds the translated term as whole words): "zahn" found 13 tooth pictures in
+     * the field, the best at 0.49, and still offered "zahl" at 0.5
      */
-    public const float DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY = 0.5;
+    public const float DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY = 0.0;
 
 
     /** `qualityCut.meaningFloorMode` FIXED: every MEANING hit below `meaningFloor` lies below the cut */

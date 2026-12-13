@@ -248,7 +248,7 @@ class DriveNodesController extends DriveServiceController
             'unreadableFiles' => 'unreadableFiles', 'isMeaningUncertain' => 'isMeaningUncertain', 'didYouMean' => 'didYouMean', 'correctedQuery' => 'correctedQuery', 'originalQueryHadNoHits' => 'originalQueryHadNoHits',
             'recognizedFilters' => 'recognizedFilters', 'placeCounts' => 'placeCounts', 'facets' => 'facets', 'skippedStages' => 'skippedStages', 'searchTimings' => 'searchTimings',
             'orderedBy' => 'orderedBy', 'bestMeaningSimilarity' => 'bestMeaningSimilarity', 'meaningSimilarityAtRank5' => 'meaningSimilarityAtRank5',
-            'meaningPendingFileCount' => 'meaningPendingFileCount'];
+            'meaningPendingFileCount' => 'meaningPendingFileCount', 'contentIndexPendingFileCount' => 'contentIndexPendingFileCount', 'contentWordsPendingFileCount' => 'contentWordsPendingFileCount'];
         foreach ($answerNamesByResultName as $resultName => $answerName) {
             if (property_exists($driveSearchResult, $resultName)) {
                 DriveSearchService::setPropertyWhenKnown($responseDto, $answerName, $driveSearchResult->{$resultName});

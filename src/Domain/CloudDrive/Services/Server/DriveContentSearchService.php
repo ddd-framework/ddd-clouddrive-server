@@ -847,9 +847,36 @@ class DriveContentSearchService extends Service
         static::markMeaningHitsBesideWordHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
         static::markTranslatedHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
         static::markSurplusSomeWordsHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
+        static::markMeaningCutBySimilarity($driveContentSearchCandidates);
         $driveContentSearchRun->isQualityCutApplied = true;
         $isMeaningBelowFloor = static::markMeaningHitsBelowSimilarityFloorsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings, $driveContentSearchRun->queryTokens);
         $driveContentSearchRun->isMeaningUncertain = static::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings, $driveContentSearchRun->isQuestion) || $isMeaningBelowFloor;
+    }
+
+    /**
+     * The cut of the MEANING hits follows their similarity (3.15.3): as many stay above the cut as the rules before
+     * let stay, and those are the closest ones. No MEANING hit above the cut is less similar than one below it (a rule
+     * comparing with other classes could keep a file at 0.36 and cut one at 0.45). The floors and the uncertainty
+     * guard run after it and cut by one similarity each.
+     */
+    public static function markMeaningCutBySimilarity(DriveContentSearchCandidates $driveContentSearchCandidates): void
+    {
+        $meaningHits = [];
+        $aboveCutCount = 0;
+        foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            if ($driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
+                $meaningHits[] = $driveContentSearchHit;
+                $aboveCutCount += $driveContentSearchHit->isBelowCut ? 0 : 1;
+            }
+        }
+        if ($aboveCutCount === 0 || $aboveCutCount === count($meaningHits)) {
+            return;
+        }
+        usort($meaningHits, static fn (DriveContentSearchHit $first, DriveContentSearchHit $second): int => (float)($second->meaningSimilarity ?? 0.0) <=> (float)($first->meaningSimilarity ?? 0.0));
+        foreach ($meaningHits as $position => $driveContentSearchHit) {
+            $driveContentSearchHit->isBelowCut = $position >= $aboveCutCount;
+        }
     }
 
     /**
@@ -1335,20 +1362,30 @@ class DriveContentSearchService extends Service
 
     /**
      * The quality cut, marked on the candidates (`isBelowCut`): name hits and ALL_WORDS / PHRASE hits always pass; a
-     * MEANING hit needs `meaningMinScore` and at most `meaningRelativeMargin` below the best meaning (similarity) of any
-     * hit of the search; a SOME_WORDS
+     * MEANING hit needs `meaningMinScore` and at most `meaningRelativeMargin` below the best meaning (similarity) of the
+     * MEANING hits and the hits holding every word (name, PHRASE, ALL_WORDS; from 3.15.3 not of SOME_WORDS, translation
+     * or description hits: a scanned word list holding one word of the query at 0.50 put the right file at 0.45 below
+     * the cut, {@see MEANING_RELATIVE_REFERENCE_RANK_CLASSES}); a SOME_WORDS
      * hit needs `minWordCoverage` and at most `maxWordCoverageGap` below the best word coverage of the search.
      *
      * @param DriveContentSearchCandidates $driveContentSearchCandidates the candidates of one search
      */
+    /** The classes whose similarity sets the bar of the MEANING hits' relative margin ({@see markHitsBelowQualityCut()}) */
+    public const array MEANING_RELATIVE_REFERENCE_RANK_CLASSES = [
+        DriveContentSearchHit::RANK_CLASS_MEANING, DriveContentSearchHit::RANK_CLASS_EXACT_NAME, DriveContentSearchHit::RANK_CLASS_NAME_PREFIX,
+        DriveContentSearchHit::RANK_CLASS_PHRASE, DriveContentSearchHit::RANK_CLASS_ALL_WORDS,
+    ];
+
     public static function markHitsBelowQualityCut(DriveContentSearchCandidates $driveContentSearchCandidates, DriveContentIndexSettings $driveContentIndexSettings): void
     {
         $bestMeaningScore = 0.0;
         $bestWordCoverage = 0.0;
         foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
             $bestWordCoverage = max($bestWordCoverage, $driveContentSearchCandidate->wordCoverage);
-            // the best meaning of the whole search, hits found by words too: a weak meaning hit is weak beside them
-            if ($driveContentSearchCandidate->indexHit !== null && $driveContentSearchCandidate->indexHit->isDenseMatch) {
+            // the best meaning of the meaning hits and of the files holding every word: a weak meaning hit is weak beside
+            // them, not beside a file holding one of the words (a scanned word list) or a translation
+            if ($driveContentSearchCandidate->indexHit !== null && $driveContentSearchCandidate->indexHit->isDenseMatch
+                && in_array($driveContentSearchCandidate->hit->rankClass, self::MEANING_RELATIVE_REFERENCE_RANK_CLASSES, true) && !$driveContentSearchCandidate->hit->isPartialWordMatch) {
                 $bestMeaningScore = max($bestMeaningScore, (float)$driveContentSearchCandidate->indexHit->denseScore);
             }
         }
@@ -1463,7 +1500,7 @@ class DriveContentSearchService extends Service
      * The order of a run's candidates: above the cut first, then by rank class, then by where it matched
      * ({@see findMatchedPartOrder()}), then inside the class: DESCRIPTION_WORDS by the length-normalised score, MEANING
      * by `meaningSimilarity` (the similarity the answer shows; 3.15.2, before only for a question: the fused order put a
-     * file at 0.43 at rank 37 behind files at 0.34), every other class by the fused order (`$fusedPositions`: node id
+     * file at 0.43 at rank 37 behind files at 0.34; code passages too from 3.15.3), every other class by the fused order (`$fusedPositions`: node id
      * => position). Inside a class a file found by its name, caption or description comes before one found in a passage
      * and a passage of a code or markup file comes last ("fuß": the picture of a foot before a style sheet holding it);
      * a file holding all the words only in a passage of code or markup ranks after the translation hits.
@@ -1484,15 +1521,14 @@ class DriveContentSearchService extends Service
     /**
      * The order of a candidate inside its rank class by where it matched: 0 its facts (name, caption, description,
      * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}); a MEANING hit 1
-     * wherever it matched, 2 for a passage of code; a candidate without an index hit (found by its name only) counts as facts
+     * wherever it matched (code too, 3.15.3); a candidate without an index hit (found by its name only) counts as facts
      */
     public static function findMatchedPartOrder(DriveContentSearchCandidate $driveContentSearchCandidate): int
     {
-        // found by meaning, the similarity orders (3.15.2): a picture's caption is no better than a passage, a markup
-        // text (notes in markdown) is prose like any document; code stays last
+        // found by meaning, the similarity alone orders (3.15.2; code too from 3.15.3: a style file at 0.47 stood behind a
+        // PDF at 0.43): a picture's caption is no better than a passage, code no worse
         if ($driveContentSearchCandidate->hit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
-            return $driveContentSearchCandidate->hit->matchedPart === DriveContentSearchHit::MATCHED_PART_PASSAGE
-                && $driveContentSearchCandidate->indexHit?->payload->family === DriveFileFamily::FAMILY_CODE ? 2 : 1;
+            return 1;
         }
         if ($driveContentSearchCandidate->hit->matchedPart !== DriveContentSearchHit::MATCHED_PART_PASSAGE) {
             return 0;

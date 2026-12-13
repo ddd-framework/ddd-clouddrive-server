@@ -21,6 +21,7 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexFailedTaskRetries;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTaskCounts;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPendingFileCounts;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTaskFailureCount;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTaskFailureCounts;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTasks;
@@ -31,6 +32,7 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTasks;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use Doctrine\DBAL\Connection;
+use DDD\Infrastructure\Services\DDDService;
 
 /**
  * The tasks of the content index (plan 14 › Tasks and jobs). A change writes its task in its own transaction
@@ -513,6 +515,41 @@ class DriveIndexTasksService extends EntitiesService
             $driveIndexTaskFailureCounts->add($driveIndexTaskFailureCount);
         }
         return $driveIndexTaskFailureCounts;
+    }
+
+    /**
+     * The live files of the given spaces whose index work is owed: a NODE or CONTENT task PENDING or RUNNING (FAILED
+     * ones wait for the maintenance and are not counted), and of them those with a NODE task (their words are not in
+     * the index yet). One count over the task table's unique index (space, node, scope); null without the table or on
+     * a failure (the answer's fields stay unknown).
+     *
+     * @param int[] $driveSpaceIds
+     */
+    public function countPendingFilesOfSpaces(array $driveSpaceIds): ?DriveIndexPendingFileCounts
+    {
+        $driveSpaceIds = array_values(array_unique(array_filter(array_map('intval', $driveSpaceIds), static fn(int $id): bool => $id > 0)));
+        if ($driveSpaceIds === []) {
+            return DriveIndexPendingFileCounts::create(0, 0);
+        }
+        try {
+            if (!$this->isTaskTablePresent()) {
+                return null;
+            }
+            $row = $this->getConnection()->fetchAssociative(
+                'SELECT COUNT(DISTINCT "task"."driveNodeId") AS "pendingFileCount",'
+                . ' COUNT(DISTINCT CASE WHEN "task"."scope" = ? THEN "task"."driveNodeId" END) AS "wordsPendingFileCount"'
+                . ' FROM "' . DBDriveIndexTaskModel::getTableName() . '" "task"'
+                . ' JOIN "' . DBDriveNodeModel::getTableName() . '" "node" ON "node"."id" = "task"."driveNodeId"'
+                . ' WHERE "task"."driveSpaceId" = ANY(CAST(? AS bigint[])) AND "task"."scope" = ANY(CAST(? AS text[]))'
+                . ' AND "task"."state" = ANY(CAST(? AS text[])) AND "node"."nodeType" = ? AND "node"."trashedAt" IS NULL',
+                [DriveIndexTask::SCOPE_NODE, '{' . implode(',', $driveSpaceIds) . '}', '{' . DriveIndexTask::SCOPE_NODE . ',' . DriveIndexTask::SCOPE_CONTENT . '}',
+                    '{' . DriveIndexTask::STATE_PENDING . ',' . DriveIndexTask::STATE_RUNNING . '}', DriveNode::NODE_TYPE_FILE]
+            );
+            return DriveIndexPendingFileCounts::create((int)($row['pendingFileCount'] ?? 0), (int)($row['wordsPendingFileCount'] ?? 0));
+        } catch (Throwable $throwable) {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] count of files with owed index work failed: ' . substr($throwable->getMessage(), 0, 300));
+            return null;
+        }
     }
 
     /**

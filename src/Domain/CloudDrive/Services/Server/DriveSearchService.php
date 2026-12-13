@@ -657,6 +657,12 @@ class DriveSearchService extends Service
         static::setPropertyWhenKnown($driveSearchResult, 'bestMeaningSimilarity', $driveContentSearchPage->bestMeaningSimilarity);
         static::setPropertyWhenKnown($driveSearchResult, 'meaningPendingFileCount', $driveContentSearchPage->meaningPendingFileCount);
         static::setPropertyWhenKnown($driveSearchResult, 'meaningSimilarityAtRank5', $driveContentSearchPage->meaningSimilarityAtRank5);
+        if (property_exists($driveSearchResult, 'contentIndexPendingFileCount')) {
+            // files of the searched spaces whose index work is owed (a fresh upload not found yet is explained)
+            $driveIndexPendingFileCounts = $this->getDriveIndexTasksService()->countPendingFilesOfSpaces(static::findSpaceIds($searchedSpaces));
+            static::setPropertyWhenKnown($driveSearchResult, 'contentIndexPendingFileCount', $driveIndexPendingFileCounts?->pendingFileCount);
+            static::setPropertyWhenKnown($driveSearchResult, 'contentWordsPendingFileCount', $driveIndexPendingFileCounts?->wordsPendingFileCount);
+        }
         if (property_exists($driveSearchResult, 'unreadableFileCount')) {
             $driveUnreadableFileCounts = $this->getDriveContentSearchService()->countUnreadableFilesByKind(static::findSpaceIds($searchedSpaces), $driveNodeListQuery, $includeSystemOfSpaceIds);
             $driveSearchResult->unreadableFileCount = $driveUnreadableFileCounts?->getTotalCount();
@@ -975,5 +981,12 @@ class DriveSearchService extends Service
         /** @var DriveNodesService $driveNodesService */
         $driveNodesService = DDDService::instance()->getService(DriveNodesService::class);
         return $driveNodesService;
+    }
+
+    protected function getDriveIndexTasksService(): DriveIndexTasksService
+    {
+        /** @var DriveIndexTasksService $driveIndexTasksService */
+        $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+        return $driveIndexTasksService;
     }
 }

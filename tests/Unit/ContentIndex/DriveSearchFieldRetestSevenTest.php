@@ -74,7 +74,10 @@ class DriveSearchFieldRetestSevenTest extends TestCase
         $driveContentSearchRun->candidates = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, 0.60, true], [DriveContentSearchHit::RANK_CLASS_MEANING, 0.70, false]]);
         $this->assertFalse($driveContentSearchRun->hasStrongTranslationHitsAboveCut(0.48), 'below the cut, or a meaning hit');
         $driveContentSearchRun->candidates = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, null, false]]);
-        $this->assertFalse($driveContentSearchRun->hasStrongTranslationHitsAboveCut(0.0), 'no similarity: not known to be close');
+        $this->assertTrue($driveContentSearchRun->hasStrongTranslationHitsAboveCut(0.0), 'threshold 0 (default): any translation hit above the cut, it holds the term as whole words');
+        $this->assertFalse($driveContentSearchRun->hasStrongTranslationHitsAboveCut(0.48), 'no similarity: not known to be close');
+        $driveContentSearchRun->candidates = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, 0.4922, false]]);
+        $this->assertTrue($driveContentSearchRun->hasStrongTranslationHitsAboveCut(0.0), '"zahn" in the field: 0.4922');
     }
 
     /** @param array<int, array{0: string, 1: float|null, 2: bool}> $rows (method-local test rows) */

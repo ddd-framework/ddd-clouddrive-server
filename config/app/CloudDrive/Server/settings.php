@@ -309,7 +309,7 @@ return [
             // set it between the bestMeaningSimilarity of known wrong and right answers once a value separates them
             'meaningFloor' => 0.0,
             // a translation hit above the cut this close by meaning makes the query a word, no typo: no spelling offer
-            'translationUnderstoodMinSimilarity' => 0.5,
+            'translationUnderstoodMinSimilarity' => 0.0,
             // how the floor applies (3.15.2): FIXED (meaningFloor for every hit); RELATIVE (a hit needs meaningFloorMin
             // and at most meaningFloorMargin below the answer's best MEANING hit); TEXT_LENGTH (the floor rises with the
             // file's text from meaningFloorShortText, an empty text, to meaningFloor at meaningFloorFullTextCharacters:

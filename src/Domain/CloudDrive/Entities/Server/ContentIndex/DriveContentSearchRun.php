@@ -108,16 +108,17 @@ class DriveContentSearchRun extends ValueObject
     }
 
     /**
-     * Whether a translation hit above the cut is as close to the query by meaning as a meaning hit must be
-     * (`meaningSimilarity` at least `$minMeaningSimilarity`): the query is a word the translations understood ("zahn":
-     * tooth pictures at 0.60), not a typo to offer a correction for
+     * Whether a translation hit above the cut makes the query a word the translations understood, not a typo to offer
+     * a correction for: a translation hit holds the translated term as whole words (its passage or its name), so with
+     * `$minMeaningSimilarity` 0 (the default from 3.15.3) any one above the cut counts ("zahn": 13 tooth pictures, the
+     * best at 0.49); above 0 it must also be at least that close by meaning (`meaningSimilarity`)
      */
     public function hasStrongTranslationHitsAboveCut(float $minMeaningSimilarity): bool
     {
         foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
             if (!$driveContentSearchHit->isBelowCut && $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS
-                && $driveContentSearchHit->meaningSimilarity !== null && $driveContentSearchHit->meaningSimilarity >= $minMeaningSimilarity) {
+                && ($minMeaningSimilarity <= 0.0 || ($driveContentSearchHit->meaningSimilarity !== null && $driveContentSearchHit->meaningSimilarity >= $minMeaningSimilarity))) {
                 return true;
             }
         }

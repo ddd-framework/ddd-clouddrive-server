@@ -35,6 +35,32 @@
 - **docs**: operations.md › Content index › Self-healing (the sweep line, the read-back), › Throughput under a backlog
   (`--now`); skill troubleshooting rows for a sweep that does not move and for `--now` running nothing.
 
+### Search: the meaning cut follows similarity, owed index work of the places, "zahn" without "zahl", the client the answer needs
+
+- **fix(search): a scanned word list no longer sets the bar of meaning hits**
+  (`DriveContentSearchService::MEANING_RELATIVE_REFERENCE_RANK_CLASSES`): a MEANING hit had to be at most
+  `meaningRelativeMargin` below the best similarity of ANY candidate, so a scan holding one word of the query at 0.50
+  cut the right file at 0.45. The bar is the best of the MEANING hits and of the hits holding every word.
+- **fix(search): the MEANING hits above the cut are the closest ones** (`DriveContentSearchService::markMeaningCutBySimilarity()`):
+  no MEANING hit above the cut is less similar than one below it.
+- **fix(search): MEANING hits of code are ordered by their similarity too**: a style file at 0.47 stood behind a PDF
+  at 0.43 (code passages last applies to word hits only).
+- **fix(search): "zahn" offers no "zahl" beside its translation hits**: `qualityCut.translationUnderstoodMinSimilarity`
+  is 0 (0.5 in 3.15.2): any translation hit above the cut makes the query a word understood (it holds the translated
+  term as whole words); the field's 13 tooth pictures reached 0.49 at best.
+- **feat(search): owed index work of the searched places** (`contentIndexPendingFileCount`,
+  `contentWordsPendingFileCount`; `DriveIndexTasksService::countPendingFilesOfSpaces()`, `DriveIndexPendingFileCounts`):
+  a file uploaded a minute ago and not found yet is explained, also when it is not among the hits.
+- **fix(deps): mgamadeus/ddd-clouddrive ^2.17.0**: the answer is built into the installed client's classes and a
+  field it does not declare is dropped; 3.15.2 locked 2.14.0, so `meaningPendingFileCount`, `isMeaningPending` and a
+  null `isReadByOcr` (past `search.passageHitsPerPage`) never reached an answer: a scan past the first 20 hits
+  answered `isReadByOcr` false with no passage. A test now fails when the client lacks a field the service sets.
+- **docs**: operations.md › Content index › Throughput under a backlog: `shares.drive_index` first (a tenant without
+  an entry runs one index job at a time), then embedder pods and consumers; a troubleshooting row in the skill.
+
+Host notes: nothing to change; a host that set `translationUnderstoodMinSimilarity` keeps its value. Hosts take
+mgamadeus/ddd-clouddrive 2.17.0 to see the new counts.
+
 ## 3.15.2 (2026-12-13)
 
 ### Index queue compaction, lost jobs per task

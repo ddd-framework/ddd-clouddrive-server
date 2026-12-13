@@ -71,11 +71,11 @@ class DriveSearchFieldRetestSixTest extends TestCase
         $this->assertFalse(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($real, $settings, ['bild', 'wutenden', 'kind']));
     }
 
-    public function testFoundByMeaningMarkdownNotesRankLikeAnyDocumentAndCodeStaysLast(): void
+    public function testFoundByMeaningMarkdownNotesAndCodeRankLikeAnyDocument(): void
     {
         $this->assertSame(1, DriveContentSearchService::findMatchedPartOrder($this->buildPassageCandidate(DriveContentSearchHit::RANK_CLASS_MEANING, DriveFileFamily::FAMILY_TEXT, 'md')), 'kampagnen-notizen.md');
         $this->assertSame(1, DriveContentSearchService::findMatchedPartOrder($this->buildPassageCandidate(DriveContentSearchHit::RANK_CLASS_MEANING, DriveFileFamily::FAMILY_PDF, 'pdf')), 'rel-6.pdf');
-        $this->assertSame(2, DriveContentSearchService::findMatchedPartOrder($this->buildPassageCandidate(DriveContentSearchHit::RANK_CLASS_MEANING, DriveFileFamily::FAMILY_CODE, 'css')));
+        $this->assertSame(1, DriveContentSearchService::findMatchedPartOrder($this->buildPassageCandidate(DriveContentSearchHit::RANK_CLASS_MEANING, DriveFileFamily::FAMILY_CODE, 'css')), 'by meaning code is ordered by its similarity too (3.15.3)');
         $this->assertSame(2, DriveContentSearchService::findMatchedPartOrder($this->buildPassageCandidate(DriveContentSearchHit::RANK_CLASS_ALL_WORDS, DriveFileFamily::FAMILY_TEXT, 'md')), 'a literal hit in markup stays last ("zahn")');
     }
 
