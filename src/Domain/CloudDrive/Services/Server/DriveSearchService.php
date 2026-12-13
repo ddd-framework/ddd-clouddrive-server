@@ -752,6 +752,10 @@ class DriveSearchService extends Service
         if (property_exists($driveSearchRequest, 'unreadable')) {
             $driveNodeListQuery->unreadableKinds = array_values(array_intersect((array)$driveSearchRequest->unreadable, DriveNodeListQuery::UNREADABLE_KINDS));
         }
+        // the type filter by family (`families`, `family`), every search route (a client that declares it)
+        if (property_exists($driveSearchRequest, 'families')) {
+            $driveNodeListQuery->families = array_values(array_unique([...$driveNodeListQuery->families, ...$driveSearchRequest->families]));
+        }
         if ($driveSearchRequest instanceof ServerDriveSearchRequest) {
             $driveNodeListQuery->origins = $driveSearchRequest->origins;
             $driveNodeListQuery->belowFolderNodeId = $driveSearchRequest->belowFolderNodeId;

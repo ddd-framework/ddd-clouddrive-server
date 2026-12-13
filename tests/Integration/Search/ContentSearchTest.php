@@ -989,6 +989,28 @@ class ContentSearchTest extends ServerApiTestCase
         }
         $ranked = static::json($this->callApi('GET', '/api/drive/search?kinds=TEXT&query=notes', null, $claims));
         $this->assertNull($ranked['orderedBy'] ?? null, 'a search with words is ranked');
+        // nothing matched without words: no match reason on the hits
+        foreach (static::elements(static::json($this->callApi('GET', '/api/drive/search?kinds=TEXT&inContent=true', null, $claims))['items']) as $item) {
+            $this->assertNull($item['matchedBy'] ?? null, json_encode($item));
+            $this->assertNull($item['rankClass'] ?? null);
+        }
+        // the type filter by either name on every route
+        if (property_exists(DriveSearchRequest::class, 'families')) {
+            foreach ([
+                'all spaces, families' => '/api/drive/search?spaceIds=' . $space['id'] . '&families=IMAGE',
+                'all spaces, family' => '/api/drive/search?family=IMAGE',
+                'all spaces, kinds' => '/api/drive/search?kinds=IMAGE',
+                'space, families' => '/api/drive/spaces/' . $space['id'] . '/search?families=IMAGE',
+                'space, kinds' => '/api/drive/spaces/' . $space['id'] . '/search?kinds=IMAGE',
+            ] as $route => $path) {
+                $response = $this->callApi('GET', $path, null, $claims);
+                $this->assertSame(200, $response->getStatusCode(), $route . ': ' . $response->getContent());
+                $this->assertSame(['picture.png'], array_column(static::elements(static::json($response)['items']), 'name'), $route);
+            }
+            $unknown = $this->callApi('GET', '/api/drive/search?families=SCAN', null, $claims);
+            $this->assertSame(400, $unknown->getStatusCode());
+            $this->assertStringContainsString('SCAN', (string)$unknown->getContent());
+        }
     }
 
     public function testAllSpacesSearchAnswersItsStagesAndRunsOnce(): void
