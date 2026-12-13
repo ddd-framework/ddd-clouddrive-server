@@ -75,6 +75,15 @@ class DriveContentIndexService extends Service
 
     public const string QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX = 'clouddrive.queryEmbedderPaused.';
 
+    /**
+     * Seconds the index tasks send no document vector request after the document embedder REFUSED or failed a call
+     * (not a slow answer): a file's task writes its facts and words without the vectors and leaves them to its CONTENT
+     * task; a CONTENT task is put back for these seconds without an attempt counted. Per embedder URL and profile.
+     */
+    public const int DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS = 15;
+
+    public const string DOCUMENT_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX = 'clouddrive.documentEmbedderPaused.';
+
     public const string QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY = 'clouddrive.queryEmbedderSharesIndexLane';
 
     /** Seconds the measured seconds per passage of the embedder are kept (the size of the next run's first batch) */
@@ -160,9 +169,9 @@ class DriveContentIndexService extends Service
      * line, ends it. A file whose passages are
      * not all embedded after `maxPassagesPerTaskRun` keeps its progress next to the blob and its task is queued again
      * behind the other jobs ({@see DriveIndexTasksService::requeueTask()}), so a large file never holds the queue. The
-     * search service or the embedder not answering throws for the queue's retry; past `taskMaxAttempts`, or when the
-     * tenant's collection is not provisioned, the task is FAILED (the provisioning and the reconcile run take it up
-     * again).
+     * search service or the embedder not answering puts the task back with a short back-off, no attempt counted
+     * ({@see DriveIndexTasksService::deferTask()}); when the tenant's collection is not provisioned or the index not
+     * configured, the task is FAILED (the provisioning and the reconcile run take it up again).
      *
      * @throws DriveContentIndexUnavailableException
      */
@@ -192,6 +201,14 @@ class DriveContentIndexService extends Service
                 $driveIndexTasksService->requeueTask($driveIndexTask);
             }
         } catch (DriveContentIndexUnavailableException $exception) {
+            if (in_array($exception->reasonCode, DriveIndexTask::TRANSIENT_REASON_CODES, true)) {
+                if ($exception->reasonCode === DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE && !$exception->isTimeout) {
+                    $this->pauseDocumentEmbedderAfterFailure($driveContentIndexSettings, $exception);
+                }
+                // passes by itself: back after a short back-off, no attempt counted, no retry of the queue
+                $driveIndexTasksService->deferTask($driveIndexTask, $exception->reasonCode);
+                return;
+            }
             $isGivenUp = in_array($exception->reasonCode, [DriveContentIndexUnavailableException::REASON_NOT_PROVISIONED, DriveContentIndexUnavailableException::REASON_NOT_CONFIGURED], true)
                 ? $driveIndexTasksService->recordFailedAttempt($driveIndexTask, $exception->reasonCode, 1)
                 : $driveIndexTasksService->recordFailedAttempt($driveIndexTask, $exception->reasonCode, $driveContentIndexSettings->taskMaxAttempts);
@@ -334,6 +351,12 @@ class DriveContentIndexService extends Service
         $driveTextEmbedder = $this->createTextEmbedder($driveContentIndexSettings);
         // a file's text never leaves the cluster: an embedder marked as outside it makes no document vectors
         $isDenseAllowed = $driveTextEmbedder !== null && !$driveTextEmbedder->isLeavingCluster();
+        // the embedder refused a call moments ago: a NODE task writes facts and words without asking it, a CONTENT
+        // task (only vectors) is put back without an attempt ({@see runTaskById()})
+        $isDocumentEmbedderPaused = $isFactsFirst && $isDenseAllowed && $this->isDocumentEmbedderPaused($driveContentIndexSettings);
+        if ($isContentTask && $isDocumentEmbedderPaused) {
+            throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, 'The document embedder failed moments ago; the vectors of this file wait for the end of its pause.');
+        }
         $tenantId = $driveContentIndex->getTenantId();
         $factsPointId = DriveIndexPoint::buildPointId($tenantId, (int)$driveNode->id, DriveIndexPointPayload::KIND_FACTS, 0);
         // the file's facts point as indexed: its vector, and the blob the file was indexed from (vector reuse)
@@ -379,6 +402,7 @@ class DriveContentIndexService extends Service
         $factsPoint->payload = clone $basePayload;
         $factsPoint->payload->kind = DriveIndexPointPayload::KIND_FACTS;
         $factsPoint->sparseVector = DriveSparseTextEncoder::encode($factsText);
+        $isFactsVectorOwed = false;
         if ($isDenseAllowed) {
             $factsInput = $driveContentIndexSettings->documentPrefix . $factsText;
             $factsInputSha256 = static::buildDenseInputSha256($factsInput, $driveContentIndexSettings);
@@ -386,10 +410,27 @@ class DriveContentIndexService extends Service
                 && $indexedFactsPoint->payload->denseInputSha256 === $factsInputSha256
                 && is_array($indexedFactsPoint->denseVector)
                 && count($indexedFactsPoint->denseVector) === $driveContentIndexSettings->dimensions;
-            $factsPoint->denseVector = $isIndexedVectorKept
-                ? $indexedFactsPoint->denseVector
-                : static::embedBatchRetryingInHalvesOnTimeout($driveTextEmbedder, [$factsInput], (float)$driveContentIndexSettings->embedderTimeoutSeconds)[0];
-            $factsPoint->payload->denseInputSha256 = $factsInputSha256;
+            if ($isIndexedVectorKept) {
+                $factsPoint->denseVector = $indexedFactsPoint->denseVector;
+            } elseif ($isFactsFirst && !$isContentTask && $isDocumentEmbedderPaused) {
+                $isFactsVectorOwed = true;
+            } else {
+                try {
+                    $factsPoint->denseVector = static::embedBatchRetryingInHalvesOnTimeout($driveTextEmbedder, [$factsInput], (float)$driveContentIndexSettings->embedderTimeoutSeconds)[0];
+                } catch (DriveContentIndexUnavailableException $exception) {
+                    if (!$isFactsFirst || $isContentTask || $exception->reasonCode !== DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE) {
+                        throw $exception;
+                    }
+                    // facts first: the words are written now, the vector is owed to the file's CONTENT task
+                    if (!$exception->isTimeout) {
+                        $this->pauseDocumentEmbedderAfterFailure($driveContentIndexSettings, $exception);
+                    }
+                    $isFactsVectorOwed = true;
+                }
+            }
+            if (!$isFactsVectorOwed) {
+                $factsPoint->payload->denseInputSha256 = $factsInputSha256;
+            }
         }
         $driveIndexPoints->add($factsPoint);
         foreach ($contentPoints->getElements() as $contentPoint) {
@@ -401,7 +442,7 @@ class DriveContentIndexService extends Service
             $keptPointIds[] = $driveIndexPoint->pointId;
         }
         $driveContentIndex->deletePointsOfNode((int)$driveNode->id, $keptPointIds);
-        if ($isFactsFirst && $owedPassageCount > 0) {
+        if ($isFactsFirst && ($owedPassageCount > 0 || $isFactsVectorOwed)) {
             if ($isContentTask) {
                 // more vectors are owed: this CONTENT task is queued again behind the other jobs
                 return false;
@@ -542,6 +583,44 @@ class DriveContentIndexService extends Service
      * {@see QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS}; the cause is logged once, when the pause starts (a second process
      * that finds the pause set logs nothing)
      */
+    /** Whether the document embedder is in its pause after a failure ({@see DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS}) */
+    public function isDocumentEmbedderPaused(DriveContentIndexSettings $driveContentIndexSettings): bool
+    {
+        try {
+            return (bool)Cache::instance()->get(static::buildDocumentEmbedderPauseCacheKey($driveContentIndexSettings));
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Starts the document embedder's pause after a refusal or failure (logged once per pause); true when this call
+     * started it, false when it was running already
+     */
+    public function pauseDocumentEmbedderAfterFailure(DriveContentIndexSettings $driveContentIndexSettings, DriveContentIndexUnavailableException $exception): bool
+    {
+        $pauseCacheKey = static::buildDocumentEmbedderPauseCacheKey($driveContentIndexSettings);
+        try {
+            if (Cache::instance()->get($pauseCacheKey)) {
+                return false;
+            }
+            Cache::instance()->set($pauseCacheKey, true, self::DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS);
+        } catch (Throwable) {
+        }
+        DDDService::instance()->getLogger()->warning(sprintf(
+            '[CloudDrive] the document embedder failed (%s); index tasks write facts and words without vectors for %d s: %s',
+            $exception->reasonCode,
+            self::DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS,
+            substr($exception->getMessage(), 0, 300)
+        ));
+        return true;
+    }
+
+    protected static function buildDocumentEmbedderPauseCacheKey(DriveContentIndexSettings $driveContentIndexSettings): string
+    {
+        return self::DOCUMENT_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX . static::buildEmbedderRateKey(DriveContentIndexSettings::findEmbedderUrl(), $driveContentIndexSettings->getEmbeddingProfileKey());
+    }
+
     protected function pauseQueryEmbedderAfterFailure(string $pauseCacheKey, DriveContentIndexUnavailableException $exception): void
     {
         try {

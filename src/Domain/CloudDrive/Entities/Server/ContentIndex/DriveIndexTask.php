@@ -84,6 +84,24 @@ class DriveIndexTask extends Entity
         DriveContentIndexUnavailableException::REASON_NOT_CONFIGURED,
     ];
 
+    /**
+     * Causes outside the file that pass by themselves (the search service or the embedder not answering): the task is
+     * put back with a short back-off ({@see TRANSIENT_RETRY_DELAYS_SECONDS}), no attempt counted, never FAILED for them
+     */
+    public const array TRANSIENT_REASON_CODES = [
+        DriveContentIndexUnavailableException::REASON_ENGINE_UNAVAILABLE,
+        DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE,
+    ];
+
+    /**
+     * Seconds until a task put back for a transient cause runs again, by its number of put-backs in a row (the last
+     * value for every further one): within about a minute of the cause passing every owed task has run again
+     */
+    public const array TRANSIENT_RETRY_DELAYS_SECONDS = [15, 30, 60];
+
+    /** Marks the put-backs of a transient cause in {@see $lastErrorCode} (`EMBEDDER_UNAVAILABLE (deferred 3)`) */
+    public const string DEFERRAL_MARKER = 'deferred ';
+
     /** The final reason of a task the maintenance retried `heal.maxRetries` times without success (put before the last error) */
     public const string REASON_RETRIES_EXHAUSTED = 'RETRIES_EXHAUSTED';
 

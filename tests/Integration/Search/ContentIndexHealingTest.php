@@ -63,6 +63,7 @@ class ContentIndexHealingTest extends ServerApiTestCase
         Config::overrideSettingForTest('CloudDrive.Server.settings.heal.retryPauseHours', 6);
         Config::overrideSettingForTest('CloudDrive.Server.settings.heal.maxRetries', 1);
         $this->outageDriveContentIndexService = new OutageDriveContentIndexService(64);
+        $this->outageDriveContentIndexService->endDocumentEmbedderPause();
         $this->getContentIndexService()->provisionTenant();
         $this->deleteQueuedJobs();
     }
@@ -70,6 +71,8 @@ class ContentIndexHealingTest extends ServerApiTestCase
     protected function tearDown(): void
     {
         try {
+            // the pause lives in the cache, beyond this test
+            $this->outageDriveContentIndexService?->endDocumentEmbedderPause();
             if ($this->collectionPrefix !== '') {
                 static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, (string)getenv(ContentSearchTest::QDRANT_URL_TEST_ENV_NAME));
                 $this->getContentIndexService()->dropTenant();
@@ -92,6 +95,8 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $this->runQueues(static fn (DriveIndexTask $driveIndexTask): bool => $driveIndexTask->scope === DriveIndexTask::SCOPE_CONTENT);
         $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = true;
         $this->runQueues();
+        // from 3.15.0 the task waits with a back-off instead; an older release left it FAILED
+        $this->failDeferredTasksAsAnOlderRelease();
         $this->assertSame(1, $this->countPointsWithDenseVector($driveNodeId), 'only the facts have their vector');
         $this->assertSame(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, $this->findLastErrorCodeOfNode($driveNodeId));
         $failureCounts = $this->getIndexTasksService()->countTasks()->getFailureCounts();
@@ -111,6 +116,7 @@ class ContentIndexHealingTest extends ServerApiTestCase
         // the embedder is back; after the pause the maintenance's own run puts the task back and its job fills them
         $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = false;
         $this->ageTasks(7 * 3600);
+        $this->passEmbedderPause();
         $resultLines = $this->runMaintenance();
         $this->assertStringContainsString('1 FAILED tasks of an outage put back', implode("\n", $resultLines));
         $this->assertSame(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE . ' (' . DriveIndexTask::MAINTENANCE_RETRY_MARKER . '1)', $this->findLastErrorCodeOfNode($driveNodeId));
@@ -118,6 +124,56 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $this->assertSame(1 + self::PASSAGES, $this->countPointsWithDenseVector($driveNodeId), 'every vector filled');
         $this->assertSame(0, $this->countTasks());
         $this->assertSame(0, $this->runHealing()->pointsWithoutVector);
+    }
+
+    /**
+     * The embedder is down when a file arrives: its task writes the facts and the passages by their words at once (found
+     * by a word of its text, no attempt counted), the vectors wait for the CONTENT task, which is put back with a short
+     * back-off (15 s, 30 s, then 60 s; no attempt, never FAILED) and fills them within that back-off once the embedder
+     * is back, without any command
+     */
+    public function testANewFileIsFoundByItsWordsWhileTheEmbedderIsDown(): void
+    {
+        $space = $this->createSpace('heal-words', ['heal-words']);
+        $claims = static::writerClaims('account:1', ['heal-words']);
+        $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = true;
+        $text = ContentIndexPriorityTest::buildPassagesText(3, 'birds', []) . "\n\nThe puffin colony nests on the cliffs of the northern island.\n";
+        $driveNodeId = (int)$this->uploadFile((int)$space['id'], 'seabirds.md', $text, $claims, [], 'words')['driveNode']['id'];
+        $this->runQueues();
+
+        $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('puffin colony'), null, $claims));
+        $items = static::elements($answer['items'] ?? []);
+        $this->assertSame('seabirds.md', $items[0]['name'] ?? null, 'found by a word of its text: ' . json_encode($answer));
+        $this->assertStringContainsString('puffin colony', (string)($items[0]['passage'] ?? ''));
+        $this->assertSame(0, $this->countPointsWithDenseVector($driveNodeId), 'no vector yet');
+        $points = $this->scrollPointsOfNode($driveNodeId);
+        $this->assertGreaterThan(1, count($points), 'the facts and the passages are written');
+        $contentTask = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+            'SELECT "state", "attempts", "lastErrorCode" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "driveNodeId" = ? AND "scope" = ?',
+            [$driveNodeId, DriveIndexTask::SCOPE_CONTENT]
+        );
+        $this->assertSame(DriveIndexTask::STATE_PENDING, $contentTask['state'] ?? null, 'the vectors are owed to the CONTENT task');
+        $this->assertSame(0, (int)$contentTask['attempts'], 'put back for the pause without an attempt');
+        $this->assertSame(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE . ' (' . DriveIndexTask::DEFERRAL_MARKER . '1)', $contentTask['lastErrorCode']);
+        $this->assertEqualsWithDelta(15, $this->findSecondsUntilNextIndexJob(), 3, 'first back-off 15 s');
+
+        // still down when it comes due: the back-off grows, still no attempt
+        $this->passEmbedderPause();
+        $this->runQueues();
+        $this->assertSame(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE . ' (' . DriveIndexTask::DEFERRAL_MARKER . '2)', $this->findLastErrorCodeOfNode($driveNodeId));
+        $this->assertEqualsWithDelta(30, $this->findSecondsUntilNextIndexJob(), 3, 'second back-off 30 s');
+        $this->assertSame(60, DriveIndexTasksService::findTransientRetryDelaySeconds(7), 'capped at a minute');
+        $this->assertNull(EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT "id" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "driveNodeId" = ? AND "scope" = ?',
+            [$driveNodeId, DriveIndexTask::SCOPE_NODE]
+        ) ?: null, 'the file\'s own task is done');
+
+        // the embedder is back: the job put back comes due within its back-off and fills the vectors, no command
+        $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = false;
+        $this->passEmbedderPause();
+        $this->runQueues();
+        $this->assertSame(count($points), $this->countPointsWithDenseVector($driveNodeId), 'every vector filled');
+        $this->assertSame(0, $this->countTasks());
     }
 
     public function testPointsWithoutAVectorAndNoTaskAreQueuedAndAFileWithoutPointsIsSwept(): void
@@ -155,9 +211,12 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $driveNodeId = (int)$this->uploadFile((int)$space['id'], 'guide.md', ContentIndexPriorityTest::buildPassagesText(4, 'guide', []), $claims, [], 'capped')['driveNode']['id'];
         $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = true;
         $this->runQueues();
+        $this->failDeferredTasksAsAnOlderRelease();
         $this->ageTasks(7 * 3600);
         $this->assertSame(1, $this->runHealing()->getFailedTaskRetries()->retriedTaskCount, 'heal.maxRetries 1: one retry');
+        $this->passEmbedderPause();
         $this->runQueues();
+        $this->failDeferredTasksAsAnOlderRelease();
         $this->assertStringStartsWith(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE . ' (' . DriveIndexTask::MAINTENANCE_RETRY_MARKER . '1)', (string)$this->findLastErrorCodeOfNode($driveNodeId), 'the outage lasts');
         $this->ageTasks(7 * 3600);
         $driveIndexHealing = $this->runHealing();
@@ -242,7 +301,8 @@ class ContentIndexHealingTest extends ServerApiTestCase
                     DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('derive'), $this->getDocumentTextService()->deriveTextOfBlob(...), (int)$fields['driveBlobId'], (string)($fields['fileName'] ?? ''));
                 }
             }
-            $row = $connection->fetchAssociative('SELECT "id", "body" FROM "messenger_messages" WHERE "queue_name" = ? ORDER BY "available_at", "id" LIMIT 1', ['drive_index']);
+            // a job put back for the embedder's pause waits for its time, as in the queue
+            $row = $connection->fetchAssociative('SELECT "id", "body" FROM "messenger_messages" WHERE "queue_name" = ? AND "available_at" <= now() ORDER BY "available_at", "id" LIMIT 1', ['drive_index']);
             if ($row === false) {
                 return;
             }
@@ -264,6 +324,36 @@ class ContentIndexHealingTest extends ServerApiTestCase
             }
         }
         $this->fail('the queues did not drain');
+    }
+
+    /** The embedder's pause ends and the tasks put back and their jobs are due (the seconds of the back-off passing) */
+    protected function passEmbedderPause(): void
+    {
+        $this->outageDriveContentIndexService->endDocumentEmbedderPause();
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('UPDATE "messenger_messages" SET "available_at" = now() - interval \'1 second\' WHERE "queue_name" = ?', ['drive_index']);
+        $connection->executeStatement('UPDATE "' . DBDriveIndexTaskModel::getTableName() . '" SET "updated" = now() WHERE "updated" > clock_timestamp()');
+    }
+
+    /** The tasks put back for the outage end FAILED as a release before 3.15.0 left them (`taskMaxAttempts` used up) */
+    protected function failDeferredTasksAsAnOlderRelease(): void
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement(
+            'UPDATE "' . DBDriveIndexTaskModel::getTableName() . '" SET "state" = ?, "attempts" = 2, "updated" = now(), '
+            . '"lastErrorCode" = regexp_replace("lastErrorCode" COLLATE "C", \' \\(' . DriveIndexTask::DEFERRAL_MARKER . '[0-9]+\\)\', \'\') WHERE "state" = ? AND "lastErrorCode" COLLATE "C" LIKE ?',
+            [DriveIndexTask::STATE_FAILED, DriveIndexTask::STATE_PENDING, '%(' . DriveIndexTask::DEFERRAL_MARKER . '%']
+        );
+        $connection->executeStatement('DELETE FROM "messenger_messages" WHERE "queue_name" = ?', ['drive_index']);
+    }
+
+    /** Seconds until the next `drive_index` job is due */
+    protected function findSecondsUntilNextIndexJob(): float
+    {
+        return (float)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT EXTRACT(EPOCH FROM min("available_at") - now()) FROM "messenger_messages" WHERE "queue_name" = ?',
+            ['drive_index']
+        );
     }
 
     protected function findTask(int $driveIndexTaskId): ?DriveIndexTask

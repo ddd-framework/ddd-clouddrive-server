@@ -46,6 +46,47 @@ host's `CloudDrive/Server/settings.php` (per stage if needed). `meaningBesideNam
 behaviour for short queries. Hits past the 20th of a page come without `passage`, `page`, `line`: a screen showing
 50 hits shows the match line of the first 20 (`search.passageHitsPerPage` 0 restores every passage, at its cost).
 
+### Words of new files during an embedder outage
+
+- **fix: a new file is found by the words of its text while the embedder is down.** The file's index task asked the
+  embedder for its facts' vector before writing anything, so an outage failed the task as a whole: in the field two
+  new files were found by name but not by a word of their text, and the CONTENT tasks of the backlog failed too (about
+  90 `EMBEDDER_UNAVAILABLE` in 6 minutes). Now the task writes the facts and the passages by their words at once and
+  owes the facts' vector to the file's CONTENT task (counted as points without a vector by the self-healing).
+- **fix: a short back-off for transient causes, no attempts burnt.** A refused or failed document vector call starts
+  a 15 s pause per embedder URL and profile (`DriveContentIndexService::DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS`,
+  `DriveContentIndexService::DOCUMENT_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX`, `DriveContentIndexService::isDocumentEmbedderPaused()`,
+  `DriveContentIndexService::pauseDocumentEmbedderAfterFailure()`): file tasks send no vector request within it. A
+  task that meets the embedder or the search service not answering (`DriveIndexTask::TRANSIENT_REASON_CODES`) is put
+  back by `DriveIndexTasksService::deferTask()` with no attempt counted and no retry of the queue, due after 15 s,
+  30 s, then every 60 s (`DriveIndexTask::TRANSIENT_RETRY_DELAYS_SECONDS`, `DriveIndexTask::DEFERRAL_MARKER`
+  `(deferred n)` in `lastErrorCode`); it is never FAILED for such a cause. In the field two tasks tried once during
+  an outage waited 13+ minutes after the recovery for the stale rule (30 min); now every owed task runs within about a
+  minute after the embedder answers, with no command (docs/operations.md › Content index › Throughput under a backlog).
+  The stale rule stays for lost jobs.
+
+Operator: nothing to change.
+
+### Preview lane from the delivery URL
+
+- **fix: the preview lane no longer depends on a header the host forwards.** In the field 14 of 45 thumbnail reads of
+  a host in `x-accel` mode landed on the 14 main slots and drew 429 `refusal=slots`: the lane was chosen only from
+  `X-Drive-Call-Class`, and the documented host line `proxy_set_header X-Drive-Call-Class
+  $upstream_http_x_drive_call_class;` sends nothing (inside `proxy_set_header` the variable already names the new
+  upstream). E3 now answers a derivative, a `THUMBNAIL` read and an issue sent as `preview` with
+  `/drive-content/deliveries/preview?token=…` (`DriveContentTokensService::PREVIEW_DELIVERY_PATH`,
+  `DriveContentTokensService::buildDeliveryUrl()` with `$isPreviewLane`; `DriveContentGrantsService::isPreviewCallOfCurrentRequest()`);
+  the token carries the lane (`DriveDeliveryToken::$isPreviewLane`, claim `l`) and the lane's path serves no other
+  token (403 `TOKEN_INVALID`). The shipped nginx maps `$drive_delivery_lane` from `$uri` first, the header second
+  (`location ~ ^/drive-content/deliveries(/preview)?$`). URLs issued before keep working on `/drive-content/deliveries`.
+- **feat: the access log names the lane** (`lane=$drive_delivery_lane` at the end of the `drive` `log_format`).
+
+Host / operator: an image of this release needs no host change; the lane survives the host's `X-Accel-Redirect`
+(internal prefix + the path after `/drive-content`). Every `x-accel` host still replaces the one-line form by
+`set $drive_call_class $upstream_http_x_drive_call_class;` and `proxy_set_header X-Drive-Call-Class $drive_call_class;`
+in its internal location (docs/api.md 1.7): the header stays the fallback for URLs issued before. An nginx
+configuration of your own maps the lane from the path as the shipped one does (and adds `lane=` to its log format).
+
 ## 3.14.0 (2026-12-13)
 
 ### Scanned PDFs after the sandbox failure, filter-only search, ranking, facets

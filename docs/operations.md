@@ -174,8 +174,11 @@ operator changes:
    `docker/php-fpm.conf`, the slot file of `docker/entrypoint.sh`; › Web gateway › Preview lane). **An nginx or FPM
    configuration of your own** adds the same; the web pod may run up to 24 more small FPM children (about 40–80 MiB
    each): check its memory limit, or lower `pm.max_children` of `preview`.
-2. **Host in `x-accel` mode:** `proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;` in the
-   internal location (docs/api.md 1.7); without it previews stay interactive, as before.
+2. **Host in `x-accel` mode:** `set $drive_call_class $upstream_http_x_drive_call_class;` and
+   `proxy_set_header X-Drive-Call-Class $drive_call_class;` in the internal location (docs/api.md 1.7; the one-line
+   form `proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;` sends nothing: inside
+   `proxy_set_header` the variable already names the new upstream). From 3.15.0 the lane comes from the delivery's
+   path and the header is only a fallback; without either previews stay interactive, as before.
 3. **Settings** (› Content index › Settings): new defaults need no action (`embedder.batchSize` 8,
    `embedder.timeoutSeconds` derived, `embedder.maxBatchSeconds` 15, `embedder.queryTimeoutSeconds` 6,
    `maxPassagesPerTaskRun` 64, `meaningDeadlineMilliseconds` 4000, `factsMeaningScoreFloor` 0.5); a value you set
@@ -1615,13 +1618,21 @@ queue; the slots, not the children, are the bound of the lane, so the share is c
 keep a quarter (16). The access log of the shipped nginx names each refusal (`refusal=slots` or `refusal=rate` on a
 429, `refusal=-` otherwise; `X-Drive-Refusal`). The credential, the delivery token and
 the tenant are checked as on every route, and the read counts against the tenant's preview budget
-(`previewRequestsPerMinute`, Tenants › Limits; up to 3.6.0 the interactive `requestsPerMinute`). Without the
-header (an older client) a delivery read is interactive on the main slots, as before; `preview` on any other path is
-interactive. Memory: the pool adds up to 24 children (about 40–80 MiB each for a derivative read); a pod tight on
+(`previewRequestsPerMinute`, Tenants › Limits; up to 3.6.0 the interactive `requestsPerMinute`). From 3.15.0 the
+lane is in the URL itself: E3 answers a derivative, a `THUMBNAIL` read and an issue sent as `preview` with
+`/drive-content/deliveries/preview?token=…` (the token carries the lane, `DriveDeliveryToken::$isPreviewLane`; the
+lane's path serves only such a token, else 403 `TOKEN_INVALID`, so the lane's slots and budget cannot be taken by a
+download), and nginx maps `$drive_delivery_lane` from `$uri` first (`location ~ ^/drive-content/deliveries(/preview)?$`),
+the header second. A host in `x-accel` mode keeps the path (its `X-Accel-Redirect` is its internal prefix + the path
+after `/drive-content`), so no header has to be forwarded: in the field a host whose nginx dropped the header sent 14
+of 45 thumbnail reads to the 14 main slots (429 `slots`). The access log names the lane (`lane=preview` / `lane=main`).
+Without the path and the header (a URL issued before, an older client) a delivery read is interactive on the main
+slots, as before; `preview` on any other path is interactive. Memory: the pool adds up to 24 children (about 40–80 MiB each for a derivative read); a pod tight on
 memory lowers `pm.max_children` of `preview` (the slots may stay at 64). Alternative considered: serving the immutable
 derivatives straight from the gateway (nginx reading the store) would move the token, rights and tenant checks into
 nginx; the lane keeps them in PHP and was chosen as the safer one. In `x-accel` mode the host's nginx forwards the
-class its PHP named: `proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;` (docs/api.md 1.7).
+class its PHP named as a fallback, copied in the rewrite phase: `set $drive_call_class $upstream_http_x_drive_call_class;`
+then `proxy_set_header X-Drive-Call-Class $drive_call_class;` (docs/api.md 1.7; the one-line form sends nothing).
 
 Outside the shipped nginx (tests, a kernel of your own) the FastCGI parameter `DRIVE_GATEWAY` is missing and nothing of
 this applies.
@@ -2291,6 +2302,25 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   scope `CONTENT` 15 below the file's task, at most `maxPassagesPerTaskRun` and `maxSecondsPerTaskRun` per job, the
   points written again after each. A backlog of 5,800 files becomes searchable by words in the time of 5,800 facts
   (about 0.1–0.3 s of the embedder each), before any passage vector.
+- **Words during an embedder outage**: the facts' vector never holds up the words. When the document embedder refuses
+  or fails the facts' call (`EMBEDDER_UNAVAILABLE`, not a slow answer), the file's task still writes its facts and every
+  passage by their words, counts no attempt, and owes the facts' vector to the file's `CONTENT` task too (the points
+  without a vector are what the self-healing counts). The failure starts a pause of 15 s per embedder URL and profile
+  (`DriveContentIndexService::DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS`, `DriveContentIndexService::isDocumentEmbedderPaused()`,
+  `DriveContentIndexService::pauseDocumentEmbedderAfterFailure()`, cache key `DriveContentIndexService::DOCUMENT_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX`; logged once per pause): within it a file's task
+  sends no vector request at all, and a `CONTENT` task waits.
+- **Short back-off for transient causes**: a task that meets the embedder or the search service not answering
+  (`DriveIndexTask::TRANSIENT_REASON_CODES`: `EMBEDDER_UNAVAILABLE`, `ENGINE_UNAVAILABLE`, the embedder's pause
+  included) is put back by `DriveIndexTasksService::deferTask()`: PENDING, no attempt counted, never FAILED for it,
+  no retry of the queue; due again after 15 s, 30 s, then every 60 s (`DriveIndexTask::TRANSIENT_RETRY_DELAYS_SECONDS`,
+  `DriveIndexTasksService::findTransientRetryDelaySeconds()`; no other job takes it earlier), its put-backs in a row
+  in `lastErrorCode` (`EMBEDDER_UNAVAILABLE (deferred 3)`, `DriveIndexTask::DEFERRAL_MARKER`). The pause keeps the
+  retries from asking the embedder more than about once in 15 s, so a long outage costs a few cheap jobs per task and
+  minute, and every owed task has run within about a minute after the embedder answers again: a file uploaded during
+  an outage has its words at once and its vectors about a minute after the recovery, with no command. The 30 minutes
+  of `stalePendingTaskMinutes` stay for lost jobs only. Up to 3.14.0 the file's task failed as a whole (a new file was
+  found by its name, not by a word of its text), each failure counted an attempt (in the field about 90 failures in 6
+  minutes), and a task tried once waited for the stale rule of the maintenance (up to 45 minutes).
 - **No vector twice** (`reuseVectors`): the facts keep their vector while their text is the same (a reconcile or a
   caption-less change costs no embedder call); a passage takes the vector stored next to its blob (also after a change
   of `chunk.maxPerFile`), of the file's previous version (only the changed passages of a new version are embedded),
@@ -2374,7 +2404,7 @@ vectors are owed).
 | `captions.enabled`, `captions.maxCandidatesPerPage` | true, 200 | machine captions of pictures (below; tenant overlay: switch); K19's page |
 | `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
 | `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
-| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts (an outside cause is retried by the maintenance, › Self-healing); a lost job is dispatched again by `app:drive:maintain` |
+| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts (from 3.15.0 the embedder or the search service not answering counts none: the task waits with a short back-off, › Throughput under a backlog; a FAILED task of an outside cause is retried by the maintenance, › Self-healing); a lost job is dispatched again by `app:drive:maintain` |
 
 **Search settings** (`CloudDrive.Server.settings.search`, 3.10.0, search release 2; `docs/api.md` 4.16.1): `queryLanguages`
 (de, en; English is always read; per tenant `search.queryLanguages`) — the languages whose type and time words
@@ -2496,7 +2526,9 @@ at once.
    their job sent; the last error counts the retries (`EMBEDDER_UNAVAILABLE (maintenance retry 1)`). After
    `heal.maxRetries` retries a task is final: its last error starts with `RETRIES_EXHAUSTED: ` and the maintenance
    leaves it (a change of its file revives it with its retries reset; `app:drive:index:reconcile` or `provision` take
-   it up). A task whose own work threw (`FAILED: <class>`) is final at once.
+   it up). A task whose own work threw (`FAILED: <class>`) is final at once. From 3.15.0 the embedder or the search
+   service not answering no longer fails a task (it waits with a short back-off, › Throughput under a backlog): this
+   step takes up the tasks an older release left FAILED and those of `NOT_PROVISIONED` / `NOT_CONFIGURED`.
 2. **Points without a meaning vector** (passages written by their words while the embedder was down, or before a
    vector existed; passages left without one on purpose, `isDenseSkipped`, are not counted): their files are queued at
    backfill priority, `heal.vectorsRatePerMinute` × 15 files per run, a file with a task row left to its task; their

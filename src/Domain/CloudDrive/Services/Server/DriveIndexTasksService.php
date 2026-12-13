@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use Symfony\Component\Messenger\Stamp\DelayStamp;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Services\EntitiesService;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent as ClientDriveChangeEvent;
@@ -259,8 +260,10 @@ class DriveIndexTasksService extends EntitiesService
             // the highest priority waiting, read through the index (state, priority, updated); then its oldest row
             $row = $connection->fetchAssociative(
                 'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = now() WHERE "id" = ('
-                . 'SELECT "id" FROM "' . $tableName . '" WHERE "state" = ? AND "attempts" = 0 AND "priority" = ('
-                . 'SELECT max("priority") FROM "' . $tableName . '" WHERE "state" = ? AND "attempts" = 0) '
+                // a task put back for a transient cause is due at its `updated` (deferTask()); a second of slack for the
+                // column's whole seconds (a fresh row's now() may round up past the clock)
+                . 'SELECT "id" FROM "' . $tableName . '" WHERE "state" = ? AND "attempts" = 0 AND "updated" <= clock_timestamp() + interval \'1 second\' AND "priority" = ('
+                . 'SELECT max("priority") FROM "' . $tableName . '" WHERE "state" = ? AND "attempts" = 0 AND "updated" <= clock_timestamp() + interval \'1 second\') '
                 . 'ORDER BY ("id" = ?) DESC, "updated", "id" LIMIT 1 FOR UPDATE SKIP LOCKED)' . $returning,
                 [DriveIndexTask::STATE_RUNNING, DriveIndexTask::STATE_PENDING, DriveIndexTask::STATE_PENDING, $preferredTaskId]
             );
@@ -269,7 +272,7 @@ class DriveIndexTasksService extends EntitiesService
             // the rows of that priority are being taken by other jobs: the job's own task, else any waiting one
             $row = $connection->fetchAssociative(
                 'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = now() WHERE "id" = ('
-                . 'SELECT "id" FROM "' . $tableName . '" WHERE "state" = ? AND ("attempts" = 0 OR "id" = ?) '
+                . 'SELECT "id" FROM "' . $tableName . '" WHERE "state" = ? AND (("attempts" = 0 AND "updated" <= clock_timestamp() + interval \'1 second\') OR "id" = ?) '
                 . 'ORDER BY ("id" = ?) DESC, "priority" DESC, "updated", "id" LIMIT 1 FOR UPDATE SKIP LOCKED)' . $returning,
                 [DriveIndexTask::STATE_RUNNING, DriveIndexTask::STATE_PENDING, $preferredTaskId, $preferredTaskId]
             );
@@ -345,6 +348,43 @@ class DriveIndexTasksService extends EntitiesService
         }
         $this->dispatchTask((int)$driveIndexTask->id);
         return true;
+    }
+
+    /**
+     * Puts a running task back for a transient cause ({@see DriveIndexTask::TRANSIENT_REASON_CODES}: the search service
+     * or the embedder not answering, or the embedder in its pause) without counting an attempt: PENDING, its error and
+     * its put-backs in a row noted (`EMBEDDER_UNAVAILABLE (deferred 2)`, a retry count of the maintenance kept behind),
+     * due after the back-off of {@see DriveIndexTask::TRANSIENT_RETRY_DELAYS_SECONDS} (`updated` set to that time, so no
+     * other job takes it earlier) with its job delayed as long. The answer is the delay in seconds; null (no job) when
+     * the row is gone or no longer RUNNING.
+     */
+    public function deferTask(DriveIndexTask $driveIndexTask, string $errorCode): ?int
+    {
+        $connection = $this->getConnection();
+        $tableName = DBDriveIndexTaskModel::getTableName();
+        $previousErrorCode = (string)$connection->fetchOne('SELECT "lastErrorCode" FROM "' . $tableName . '" WHERE "id" = ?', [(int)$driveIndexTask->id]);
+        $deferralCount = preg_match('/\(' . preg_quote(DriveIndexTask::DEFERRAL_MARKER, '/') . '(\d{1,6})\)/', $previousErrorCode, $deferralMatch) === 1 ? (int)$deferralMatch[1] : 0;
+        $delaySeconds = static::findTransientRetryDelaySeconds($deferralCount);
+        $errorCodeWithCounts = mb_substr($errorCode, 0, 150) . ' (' . DriveIndexTask::DEFERRAL_MARKER . ($deferralCount + 1) . ')';
+        if (preg_match('/' . preg_quote(DriveIndexTask::MAINTENANCE_RETRY_MARKER, '/') . '\d{1,4}/', $previousErrorCode, $maintenanceMatch) === 1) {
+            $errorCodeWithCounts .= ' (' . $maintenanceMatch[0] . ')';
+        }
+        $updatedCount = $connection->executeStatement(
+            'UPDATE "' . $tableName . '" SET "state" = ?, "updated" = clock_timestamp() + make_interval(secs => ?), "lastErrorCode" = ? WHERE "id" = ? AND "state" = ?',
+            [DriveIndexTask::STATE_PENDING, $delaySeconds, mb_substr($errorCodeWithCounts, 0, 255), (int)$driveIndexTask->id, DriveIndexTask::STATE_RUNNING]
+        );
+        if ($updatedCount !== 1) {
+            return null;
+        }
+        (new DriveIndexTaskMessage((int)$driveIndexTask->id))->dispatch([new DelayStamp($delaySeconds * 1000)]);
+        return $delaySeconds;
+    }
+
+    /** The back-off of a task put back `$deferralCount` times in a row before ({@see DriveIndexTask::TRANSIENT_RETRY_DELAYS_SECONDS}) */
+    public static function findTransientRetryDelaySeconds(int $deferralCount): int
+    {
+        $delays = DriveIndexTask::TRANSIENT_RETRY_DELAYS_SECONDS;
+        return (int)$delays[min(max(0, $deferralCount), count($delays) - 1)];
     }
 
     /**
