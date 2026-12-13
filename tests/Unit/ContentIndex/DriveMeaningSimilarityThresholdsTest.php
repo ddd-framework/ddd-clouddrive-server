@@ -19,15 +19,15 @@ use PHPUnit\Framework\TestCase;
  */
 class DriveMeaningSimilarityThresholdsTest extends TestCase
 {
-    public function testTheDefaultsLeaveTheFloorsOffAndCutMeaningBesideShortNameQueries(): void
+    public function testTheDefaultsSetTheFloorOfTheShippedEmbedderAndCutMeaningBesideShortNameQueries(): void
     {
         $settings = DriveContentIndexSettings::fromArray([]);
-        $this->assertSame(0.0, $settings->meaningFloor);
+        $this->assertSame(0.48, $settings->meaningFloor);
         $this->assertSame(0.0, $settings->meaningBesideWordsMinSimilarity);
         $this->assertSame(5, $settings->meaningBesideNamePrefixMaxLetters);
-        // "e-bike leasing": only weak meaning hits; with the floor off they stay
+        // "e-bike leasing": only weak meaning hits; with the floor switched off (3.15.0) they stay
         $weakOnly = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_MEANING, 0.41], [DriveContentSearchHit::RANK_CLASS_MEANING, 0.38], [DriveContentSearchHit::RANK_CLASS_MEANING, 0.37]]);
-        $this->assertFalse(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($weakOnly, $settings, ['e', 'bike', 'leasing']));
+        $this->assertFalse(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($weakOnly, DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningFloor' => 0]]), ['e', 'bike', 'leasing']));
         $this->assertSame([false, false, false], $this->findBelowCutFlags($weakOnly));
     }
 

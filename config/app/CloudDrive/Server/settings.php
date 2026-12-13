@@ -300,8 +300,10 @@ return [
             // the meaning thresholds by cosine similarity (DriveNodeListItem::$meaningSimilarity, the answer's
             // bestMeaningSimilarity / meaningSimilarityAtRank5): a MEANING hit below meaningFloor lies below the cut
             // (none left above it: isMeaningUncertain); beside a file found by the query's own words a MEANING hit
-            // needs meaningBesideWordsMinSimilarity; 0 = off until the field values are known
-            'meaningFloor' => 0.0,
+            // needs meaningBesideWordsMinSimilarity; 0 = off. meaningFloor 0.48 is the shipped embedder's
+            // (qwen3-embedding:0.6b; wrong meaning answers 0.31 to 0.445, right ones from 0.52): another model has another
+            // scale, set it between the bestMeaningSimilarity of known wrong and right answers
+            'meaningFloor' => 0.48,
             'meaningBesideWordsMinSimilarity' => 0.0,
             // a one-word query of at most this many letters that names files ("lernk"): no MEANING hit above the cut
             'meaningBesideNamePrefixMaxLetters' => 5,

@@ -118,9 +118,11 @@ class DriveContentIndexSettings extends ValueObject
 
     /**
      * `qualityCut.meaningFloor`: a MEANING hit whose cosine similarity is below this lies below the cut; when no hit
-     * stays above it, the answer says `isMeaningUncertain` (0 = off until the field values are known)
+     * stays above it, the answer says `isMeaningUncertain` (0 = off). The value is the shipped embedder's
+     * (`qwen3-embedding:0.6b`): field answers had wrong meaning hits at 0.31 to 0.445 and right ones at 0.52 and above.
+     * Another model has another scale: re-tune it from `bestMeaningSimilarity` of known wrong and right answers.
      */
-    public const float DEFAULT_MEANING_FLOOR = 0.0;
+    public const float DEFAULT_MEANING_FLOOR = 0.48;
 
     /**
      * `qualityCut.meaningBesideWordsMinSimilarity`: beside a file found by the query's own words (a literal class), a

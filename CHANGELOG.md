@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### The meaning floor is on
+
+- **fix(search): `qualityCut.meaningFloor` 0.48 by default** (`DriveContentIndexSettings::DEFAULT_MEANING_FLOOR`; was
+  0, off). Field similarities of 3.15.0 with the shipped embedder (`qwen3-embedding:0.6b`): wrong meaning answers
+  "e-bike leasing" 0.4449, "Papageientaucher" 0.4418, "quantenphysik" 0.4211, "Brot backen in der Nacht" 0.3646,
+  "Sauerteig" 0.3135; right ones "Bild von einem wütenden Kind" 0.6481, the spring question 0.5208. The cut is now
+  monotonic: before, 0.4449 was cut by the spread guard while 0.4211 and 0.3328 came through. Translation hits
+  (`TRANSLATED_WORDS`: "zahn" finds tooth pictures at 0.47 to 0.60) and word hits are never cut by it.
+
+Host notes: the floor is the shipped embedder's. A host with another embedder model sets
+`contentIndex.qualityCut.meaningFloor` between the `bestMeaningSimilarity` of its known wrong and right answers (0 =
+off, the behaviour of 3.15.0).
+
 ### Lost index jobs only, most urgent first; a stopped self-healing shows
 
 - **fix(index): the maintenance re-sends only lost jobs, most urgent first** (`DriveIndexTasksService::dispatchStaleTasks()`,
