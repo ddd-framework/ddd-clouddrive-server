@@ -28,6 +28,9 @@ use Symfony\Component\Validator\Constraints\Length;
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'expiresAt'])]
 // the uploader filter of file lists and C18 (the creators of a space): server-only, the drive's tables live here
 #[DatabaseIndex(indexType: DatabaseIndex::TYPE_INDEX, indexColumns: ['driveSpaceId', 'createdByPrincipalKey'])]
+// the name search (`LIKE '%word%'` on DRIVE_FOLDED_NAME(nameFolded)): Core's NAME fulltext index, on PostgreSQL a trigram
+// GIN index over `ddd_fold(nameFolded) COLLATE "C"`, the expression of the search's predicate
+#[DatabaseIndex(indexType: DatabaseIndex::TYPE_FULLTEXT, indexColumns: ['nameFolded'])]
 #[LazyLoadRepo(LazyLoadRepo::DB, DBDriveNode::class)]
 class DriveNode extends ClientDriveNode
 {

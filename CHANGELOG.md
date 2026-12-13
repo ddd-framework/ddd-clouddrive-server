@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Name search on the index (S0):** the name search (C3, C4, the `query` of C1) runs `LIKE '%word%'` on
+  `DRIVE_FOLDED_NAME(nameFolded)` (`ddd_fold(nameFolded) COLLATE "C"`, `DriveFoldedName`,
+  `DriveNodesService::applyFoldedNameContains()`), the expression of a new trigram index on `DriveNodes.nameFolded`
+  (Core's NAME fulltext index, `gin_trgm_ops`): a space of 100,000 nodes is searched by the index, not by a scan. The
+  hits are those of before, a word inside a name included.
+- **C4 `origin`:** the search over several spaces takes `origin` like the file lists (files only; unknown = 400);
+  before it was ignored (server `DriveSearchRequest` with `origins`).
+
+### Host / operator
+
+- **Schema:** `app:drive:schema:apply` adds one index (`CREATE INDEX … USING gin ((ddd_fold("nameFolded") COLLATE "C")
+  gin_trgm_ops)` on `DriveNodes`), additive. On a large table it builds while the table is locked for writes:
+  apply it in a quiet minute.
+
 ## 3.4.0
 
 ### Added

@@ -8,7 +8,7 @@ use Doctrine\ORM\Configuration;
 
 /**
  * The DQL functions of the drive's file lists (PostgreSQL only, like the service): `DRIVE_NATURAL` (natural order of
- * names) and `DRIVE_EXTENSION` (the extension of a name). Registered on the entity manager's configuration before a
+ * names), `DRIVE_EXTENSION` (the extension of a name) and `DRIVE_FOLDED_NAME` (the expression of the trigram name index). Registered on the entity manager's configuration before a
  * list query is built ({@see register()} is idempotent).
  */
 class DriveDqlFunctions
@@ -25,6 +25,7 @@ class DriveDqlFunctions
 
     public const string FUNCTION_NATURAL = 'DRIVE_NATURAL';
     public const string FUNCTION_EXTENSION = 'DRIVE_EXTENSION';
+    public const string FUNCTION_FOLDED_NAME = 'DRIVE_FOLDED_NAME';
 
     public static function register(Configuration $configuration): void
     {
@@ -33,6 +34,9 @@ class DriveDqlFunctions
         }
         if ($configuration->getCustomStringFunction(self::FUNCTION_EXTENSION) === null) {
             $configuration->addCustomStringFunction(self::FUNCTION_EXTENSION, DriveFileExtension::class);
+        }
+        if ($configuration->getCustomStringFunction(self::FUNCTION_FOLDED_NAME) === null) {
+            $configuration->addCustomStringFunction(self::FUNCTION_FOLDED_NAME, DriveFoldedName::class);
         }
     }
 }

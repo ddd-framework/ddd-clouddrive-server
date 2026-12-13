@@ -34,7 +34,10 @@ class ServerEntityParityTest extends TestCase
             'DatabaseIndex {"indexType":"INDEX","indexColumns":["uploadAttemptsSweepAfter"]}',
         ],
         // the uploader filter of file lists and C18 (the creators of a space); server-only
-        'DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode' => ['DatabaseIndex {"indexType":"INDEX","indexColumns":["driveSpaceId","createdByPrincipalKey"]}'],
+        'DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode' => [
+            'DatabaseIndex {"indexType":"FULLTEXT INDEX","indexColumns":["nameFolded"]}',
+            'DatabaseIndex {"indexType":"INDEX","indexColumns":["driveSpaceId","createdByPrincipalKey"]}',
+        ],
     ];
 
     /**

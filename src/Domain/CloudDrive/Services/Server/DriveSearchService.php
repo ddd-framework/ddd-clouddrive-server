@@ -9,6 +9,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchRequest as ServerDriveSearchRequest;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
@@ -108,7 +109,7 @@ class DriveSearchService extends Service
         return $driveSearchRequest->inContent === true ? [DriveSearchRequest::FILTER_IN_CONTENT] : [];
     }
 
-    /** The list query of a request: the whole space, the words of the name, kinds, change window, size range */
+    /** The list query of a request: the whole space, the words of the name, kinds, change window, size range, origins */
     public function buildListQuery(DriveSearchRequest $driveSearchRequest): DriveNodeListQuery
     {
         $driveNodeListQuery = new DriveNodeListQuery();
@@ -119,6 +120,9 @@ class DriveSearchService extends Service
         $driveNodeListQuery->modifiedTo = $driveSearchRequest->changedUntil;
         $driveNodeListQuery->minSizeBytes = $driveSearchRequest->minSizeBytes;
         $driveNodeListQuery->maxSizeBytes = $driveSearchRequest->maxSizeBytes;
+        if ($driveSearchRequest instanceof ServerDriveSearchRequest) {
+            $driveNodeListQuery->origins = $driveSearchRequest->origins;
+        }
         return $driveNodeListQuery;
     }
 

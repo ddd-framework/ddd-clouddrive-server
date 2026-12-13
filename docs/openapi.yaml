@@ -572,6 +572,12 @@ paths:
         schema:
           type: boolean
         description: System nodes (work/, .agent/); true in every searched space, false in none, not given only in the spaces the caller has MANAGE on (4.13)
+      - name: origin
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Only files of these node origins, one or a comma list (UPLOAD, AGENT, COPY, IMPORT, MIGRATED; unknown answers 400); folders are then left out
       - name: query
         in: query
         required: false

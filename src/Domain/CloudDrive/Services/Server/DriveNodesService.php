@@ -687,18 +687,31 @@ class DriveNodesService extends EntitiesService
 
     /**
      * The name condition and the order of {@see searchNodesByName()}: one LIKE per word of the folded query, all of
-     * them required, and files (`FILE`) before folders (`FOLDER`) before links, then by name.
+     * them required, and files (`FILE`) before folders (`FOLDER`) before links, then by name. Each LIKE runs on the
+     * expression of the trigram index on `nameFolded` ({@see applyFoldedNameContains()}), so an inner word (`port` in
+     * `report`) is found by the index, not by a scan.
      */
     public static function applyNameSearch(DoctrineQueryBuilder $queryBuilder, string $alias, string $foldedQuery): void
     {
         $words = array_slice(array_values(array_unique(array_filter(explode(' ', $foldedQuery), static fn (string $word): bool => $word !== ''))), 0, static::MAX_NAME_SEARCH_WORDS);
         foreach ($words as $index => $word) {
-            $queryBuilder->andWhere("{$alias}.nameFolded LIKE :foldedQueryWord{$index}")
-                ->setParameter('foldedQueryWord' . $index, '%' . addcslashes($word, '%_\\') . '%');
+            static::applyFoldedNameContains($queryBuilder, $alias, $word, 'foldedQueryWord' . $index);
         }
         // the node types sort FILE, FOLDER, LINK
         $queryBuilder->orderBy("{$alias}.nodeType", 'ASC')
             ->addOrderBy("{$alias}.nameSlot", 'ASC');
+    }
+
+    /**
+     * `nameFolded` contains `$foldedText` (a folded word or phrase): `DRIVE_FOLDED_NAME(nameFolded) LIKE
+     * DRIVE_FOLDED_NAME('%text%')`, the expression of the trigram index on the column (PostgreSQL `gin_trgm_ops`
+     * over `ddd_fold(nameFolded) COLLATE "C"`), with `%`, `_` and the backslash of the text escaped.
+     */
+    public static function applyFoldedNameContains(DoctrineQueryBuilder $queryBuilder, string $alias, string $foldedText, string $parameterName): void
+    {
+        DriveDqlFunctions::register($queryBuilder->getEntityManager()->getConfiguration());
+        $queryBuilder->andWhere("DRIVE_FOLDED_NAME({$alias}.nameFolded) LIKE DRIVE_FOLDED_NAME(:{$parameterName})")
+            ->setParameter($parameterName, '%' . addcslashes($foldedText, '%_\\') . '%');
     }
 
     /**
@@ -771,8 +784,7 @@ class DriveNodesService extends EntitiesService
         }
         $foldedQuery = $driveNodeListQuery->nameQuery !== null ? DriveNode::foldName($driveNodeListQuery->nameQuery) : '';
         if ($foldedQuery !== '') {
-            $queryBuilder->andWhere("{$alias}.nameFolded LIKE :foldedQuery")
-                ->setParameter('foldedQuery', '%' . addcslashes($foldedQuery, '%_\\') . '%');
+            static::applyFoldedNameContains($queryBuilder, $alias, $foldedQuery, 'foldedQuery');
         }
         static::applyFamiliesFilter($queryBuilder, $alias, $driveNodeListQuery->findFamilies());
         static::applyKindsFilter($queryBuilder, $alias, $driveNodeListQuery->kinds);
@@ -1019,6 +1031,7 @@ class DriveNodesService extends EntitiesService
         }
         static::applyFamiliesFilter($queryBuilder, $alias, $driveNodeListQuery->findFamilies());
         static::applyKindsFilter($queryBuilder, $alias, $driveNodeListQuery->kinds);
+        static::applyOriginsFilter($queryBuilder, $alias, $driveNodeListQuery->origins, false);
         static::applyCreationFilters($queryBuilder, $alias, $driveNodeListQuery);
         static::applySearchFilters($queryBuilder, $alias, $driveNodeListQuery);
         $queryBuilder->addOrderBy("{$alias}.id", 'ASC')
