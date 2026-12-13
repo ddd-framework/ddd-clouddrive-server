@@ -55,6 +55,15 @@ class DriveDocumentTextService extends Service
     /** The reason the text backfill takes: a PDF without a text layer that OCR has not read */
     public const string BACKFILL_REASON_NO_TEXT_LAYER = DriveDocumentText::REASON_NO_TEXT_LAYER;
 
+    /**
+     * The reason for PDFs whose extraction failed (`FAILED` with `EXTRACTION_FAILED` or `SANDBOX_UNAVAILABLE`: a
+     * sandbox that could not start, a tool that broke off): read again as a whole, OCR included
+     */
+    public const string BACKFILL_REASON_EXTRACTION_FAILED = DriveDocumentText::REASON_EXTRACTION_FAILED;
+
+    /** The reasons the text backfill takes */
+    public const array BACKFILL_REASONS = [self::BACKFILL_REASON_NO_TEXT_LAYER, self::BACKFILL_REASON_EXTRACTION_FAILED];
+
     /** The families the text backfill takes (OCR reads PDFs only) */
     public const array BACKFILL_FAMILIES = [DriveFileFamily::FAMILY_PDF];
 
@@ -235,18 +244,21 @@ class DriveDocumentTextService extends Service
 
     /**
      * Released PDFs that are the current version of a file and whose stored text has no text layer and was never read
-     * by OCR (or OCR was off or unavailable then: {@see DriveDocumentText::isWaitingForOcr()}) get their text derived
+     * by OCR (or OCR was off or unavailable then: {@see DriveDocumentText::isWaitingForOcr()}), or with
+     * EXTRACTION_FAILED whose extraction failed ({@see isBackfillCandidate()}), get their text derived
      * again, newest first, at most `$limit`; the job reads them by OCR and writes the index tasks of their files. A
      * PDF without a stored text is left to the index's own run. A dry run sends nothing. Nothing where the content
      * index or OCR is off for the tenant, or derived objects may not be written. `app:drive:index:text-backfill`.
      *
      * @param string[] $families {@see BACKFILL_FAMILIES}
+     * @param string $reason {@see BACKFILL_REASONS}
      * @throws BadRequestException another reason or family
      */
     public function backfillTexts(string $reason, array $families, int $limit, bool $isDryRun = false): DriveDocumentTextBackfill
     {
-        if (strtoupper(trim($reason)) !== self::BACKFILL_REASON_NO_TEXT_LAYER) {
-            throw new BadRequestException(sprintf('"%s" is no reason of the text backfill: %s', $reason, self::BACKFILL_REASON_NO_TEXT_LAYER));
+        $reason = strtoupper(trim($reason));
+        if (!in_array($reason, self::BACKFILL_REASONS, true)) {
+            throw new BadRequestException(sprintf('"%s" is no reason of the text backfill: %s', $reason, implode(', ', self::BACKFILL_REASONS)));
         }
         foreach ($families as $family) {
             if (!in_array(strtoupper(trim($family)), self::BACKFILL_FAMILIES, true)) {
@@ -281,7 +293,7 @@ class DriveDocumentTextService extends Service
                 $driveBlob->id = (int)$row['id'];
                 $driveBlob->storageKey = (string)$row['storageKey'];
                 $driveDocumentText = $this->findTextOfBlob($driveBlob);
-                if (!$driveDocumentText instanceof DriveDocumentText || !$driveDocumentText->isWaitingForOcr()) {
+                if (!$driveDocumentText instanceof DriveDocumentText || !static::isBackfillCandidate($driveDocumentText, $reason)) {
                     continue;
                 }
                 if (!$isDryRun) {
@@ -294,6 +306,20 @@ class DriveDocumentTextService extends Service
             }
         }
         return $driveDocumentTextBackfill;
+    }
+
+    /**
+     * Whether a stored text is read again by the backfill of a reason: NO_TEXT_LAYER a text waiting for OCR
+     * ({@see DriveDocumentText::isWaitingForOcr()}), EXTRACTION_FAILED a failed extraction (`EXTRACTION_FAILED` or
+     * `SANDBOX_UNAVAILABLE`). A backfill that fails again leaves the same state: the next run takes the PDF again.
+     */
+    public static function isBackfillCandidate(DriveDocumentText $driveDocumentText, string $reason): bool
+    {
+        if ($reason === self::BACKFILL_REASON_EXTRACTION_FAILED) {
+            return $driveDocumentText->state === DriveDocumentText::STATE_FAILED
+                && in_array($driveDocumentText->reason, [DriveDocumentText::REASON_EXTRACTION_FAILED, DriveDocumentText::REASON_SANDBOX_UNAVAILABLE], true);
+        }
+        return $driveDocumentText->isWaitingForOcr();
     }
 
     /**

@@ -29,6 +29,7 @@ use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
 use DDD\Domain\CloudDrive\Services\Server\DriveSearchService;
 use Symfony\Component\Process\ExecutableFinder;
+use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Symfony\Commands\CloudDrive\DriveIndexFillMissingVectors;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
@@ -446,6 +447,45 @@ class ContentSearchTest extends ServerApiTestCase
     }
 
     /**
+     * A scanned PDF whose extraction failed (field case: a sandbox that could not start a second time in one working
+     * directory) is taken by `--reason=EXTRACTION_FAILED`, not by NO_TEXT_LAYER, and read with OCR; once read it is
+     * taken by neither. Needs tesseract and pdftoppm.
+     */
+    public function testAPdfWhoseExtractionFailedIsReadAgainByTheBackfillOfItsReason(): void
+    {
+        $executableFinder = new ExecutableFinder();
+        if ($executableFinder->find('tesseract') === null || $executableFinder->find('pdftoppm') === null) {
+            $this->markTestSkipped('Needs tesseract and pdftoppm.');
+        }
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.ocr.enabled', true);
+        $space = $this->createSpace('failedscans', ['failedscans']);
+        $claims = static::writerClaims('account:1', ['failedscans']);
+        $upload = $this->uploadFile((int)$space['id'], 'scan.pdf', DrivePdfFixtures::buildScannedPdf(['Cover of the folder', 'The heat pump needs service']), $claims, [], 'scan');
+        $this->runIndexJobs();
+        $driveBlob = new DriveBlob();
+        $driveBlob->storageKey = static::findStorageKeyOfNode((int)$upload['driveNode']['id']);
+        // the stored state of the field's 45 PDFs
+        $this->getBlobsService()->getObjectStorage()->putObject(
+            DriveDocumentTextService::buildTextStorageKey((string)$driveBlob->storageKey),
+            DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_EXTRACTION_FAILED)->toStoredJson(),
+            'application/json'
+        );
+        $this->assertSame(0, $this->getDocumentTextService()->backfillTexts('NO_TEXT_LAYER', ['PDF'], 10, true)->requestedBlobCount, 'the default reason does not take it');
+        $this->assertSame(1, $this->getDocumentTextService()->backfillTexts('EXTRACTION_FAILED', ['PDF'], 10, true)->requestedBlobCount);
+        $this->assertSame(1, $this->getDocumentTextService()->backfillTexts('extraction_failed', ['PDF'], 10)->requestedBlobCount);
+        $this->runDeriveJobs();
+        $this->runIndexJobs();
+
+        $readText = $this->getDocumentTextService()->findTextOfBlob($driveBlob);
+        $this->assertTrue($readText?->isReady(), (string)$readText?->toStoredJson());
+        $this->assertSame([1, 2], $readText->ocrPageNumbers);
+        $this->assertSame(0, $this->getDocumentTextService()->backfillTexts('EXTRACTION_FAILED', ['PDF'], 10, true)->requestedBlobCount, 'read: taken by neither reason');
+        $this->assertSame(0, $this->getDocumentTextService()->backfillTexts('NO_TEXT_LAYER', ['PDF'], 10, true)->requestedBlobCount);
+        $this->expectException(BadRequestException::class);
+        $this->getDocumentTextService()->backfillTexts('TOO_LARGE', ['PDF'], 10, true);
+    }
+
+    /**
      * A scanned PDF stored while OCR was off waits with NO_TEXT_LAYER; the backfill (dry run first) reads it by OCR, its
      * file is indexed again and found by a word of the scan, with page and OCR flag (when the client knows the flag).
      * Needs tesseract and pdftoppm.
@@ -824,6 +864,27 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertNull($real['correctedQuery'] ?? null);
     }
 
+    public function testATypoFoundOnlyByItsTranslationIsCorrected(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'autoCorrect')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        $space = $this->createSpace('lernkatren', ['lernkatren']);
+        $claims = static::writerClaims('account:1', ['lernkatren']);
+        $this->uploadFile((int)$space['id'], 'Lernkarten-Biologie.md', 'Zellen, Gewebe und Organe.', $claims, [], 'karten');
+        $this->uploadFile((int)$space['id'], 'vocabulary.md', 'Flashcards for the English lesson.', $claims, [], 'flash');
+        $this->runIndexJobs();
+        $base = '/api/drive/search?inContent=true&autoCorrect=true';
+
+        // field case: the model translated the typo to something else ("flashcards"), one TRANSLATED_WORDS hit
+        foreach (['lernkatren', 'lernkarrten'] as $typo) {
+            $answer = static::json($this->callApi('GET', $base . '&query=' . $typo . '&translatedTerms=flashcards', null, $claims));
+            $this->assertSame('lernkarten', $answer['correctedQuery'] ?? null, $typo . ': ' . json_encode($answer));
+            $names = array_column(static::elements($answer['items']), 'name');
+            $this->assertSame('Lernkarten-Biologie.md', $names[0] ?? null, $typo);
+        }
+    }
+
     public function testALiteralHitOnlyInCodeOrMarkupRanksAfterATranslationInTheFacts(): void
     {
         if (!property_exists(DriveSearchRequest::class, 'translatedTerms')) {
@@ -897,6 +958,37 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertEquals($unfiltered['facets']['families'], $filtered['facets']['families'], json_encode([$unfiltered['facets'], $filtered['facets']]));
         $periodsByValue = array_column(static::elements($filtered['facets']['recentPeriods']), 'count', 'value');
         $this->assertSame(1, $periodsByValue['TODAY'] ?? null, 'the periods count under the type filter');
+    }
+
+    public function testAFilterOnlySearchListsEveryMatchNewestChangeFirstInEveryScope(): void
+    {
+        if (!property_exists(DriveSearchResult::class, 'orderedBy')) {
+            $this->markTestSkipped('Needs a client that declares orderedBy.');
+        }
+        $space = $this->createSpace('filteronly', ['filteronly']);
+        $claims = static::writerClaims('account:1', ['filteronly']);
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $hoursAgoByName = ['old.md' => 72, 'newest.md' => 1, 'middle.md' => 24, 'picture.png' => 2];
+        foreach ($hoursAgoByName as $name => $hoursAgo) {
+            $upload = $this->uploadFile((int)$space['id'], $name, 'Notes about ' . $name, $claims, [], 'fo' . $hoursAgo);
+            $connection->executeStatement('UPDATE "DriveNodes" SET "updated" = NOW() - (? || \' hours\')::interval WHERE "id" = ?', [(string)$hoursAgo, (int)$upload['driveNode']['id']]);
+        }
+        $this->runIndexJobs();
+        $expected = ['newest.md', 'middle.md', 'old.md'];
+        $paths = [
+            'space' => '/api/drive/spaces/' . $space['id'] . '/search?kinds=TEXT',
+            'all spaces' => '/api/drive/search?kinds=TEXT',
+            'all spaces, content and translations asked' => '/api/drive/search?kinds=TEXT&inContent=true&autoCorrect=true&recognizeFilters=true&translatedTerms=notes',
+        ];
+        foreach ($paths as $scope => $path) {
+            $answer = static::json($this->callApi('GET', $path, null, $claims));
+            $this->assertSame($expected, array_column(static::elements($answer['items']), 'name'), $scope . ': ' . json_encode($answer));
+            $this->assertSame('MODIFIED', $answer['orderedBy'] ?? null, $scope);
+            $this->assertNull($answer['correctedQuery'] ?? null, $scope);
+            $this->assertNull($answer['didYouMean'] ?? null, $scope);
+        }
+        $ranked = static::json($this->callApi('GET', '/api/drive/search?kinds=TEXT&query=notes', null, $claims));
+        $this->assertNull($ranked['orderedBy'] ?? null, 'a search with words is ranked');
     }
 
     public function testAllSpacesSearchAnswersItsStagesAndRunsOnce(): void

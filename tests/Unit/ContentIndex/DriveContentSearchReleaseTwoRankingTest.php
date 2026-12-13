@@ -7,6 +7,7 @@ namespace DDD\Tests\CloudDriveServer\Unit\ContentIndex;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchCandidate;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchCandidates;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchOutcome;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHit;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode;
@@ -37,6 +38,15 @@ class DriveContentSearchReleaseTwoRankingTest extends TestCase
         $this->assertFalse(DriveContentSearchService::isMeaningSeparationWeak([0.5], 0.1, 0.35));
         $this->assertTrue(DriveContentSearchService::isMeaningSeparationWeak([0.33], 0.1, 0.35), 'below the floor');
         $this->assertTrue(DriveContentSearchService::isMeaningSeparationWeak([0.62, 0.61, 0.60, 0.60, 0.59], 0.1, 0.35), 'close together');
+    }
+
+    public function testOnlyLongQueriesAreCorrectedOverTheirTranslations(): void
+    {
+        $this->assertTrue(DriveSearchOutcome::isLongEnoughToCorrectOverTranslations('lernkatren'));
+        $this->assertTrue(DriveSearchOutcome::isLongEnoughToCorrectOverTranslations('frühjarsaktion'));
+        $this->assertFalse(DriveSearchOutcome::isLongEnoughToCorrectOverTranslations('zahn'));
+        $this->assertFalse(DriveSearchOutcome::isLongEnoughToCorrectOverTranslations('lernkatren bio'));
+        $this->assertFalse(DriveSearchOutcome::isLongEnoughToCorrectOverTranslations(' - '));
     }
 
     public function testOnlyMeaningHitsCloseTogetherGoBelowTheCut(): void

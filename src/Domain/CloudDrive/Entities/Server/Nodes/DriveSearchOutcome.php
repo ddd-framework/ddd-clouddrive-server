@@ -18,6 +18,12 @@ class DriveSearchOutcome extends ValueObject
 
     public ?DriveContentSearchPage $contentSearchPage = null;
 
+    /**
+     * A query found only by its translations or by meaning is corrected when each of its words has at least this many
+     * letters ({@see isCorrectionAllowed()}); a shorter one is more often a real word of its own (offered only)
+     */
+    public const int MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS = 7;
+
     public static function create(DriveSearchResult $driveSearchResult, ?DriveContentSearchPage $contentSearchPage = null): static
     {
         $driveSearchOutcome = new static();
@@ -31,11 +37,29 @@ class DriveSearchOutcome extends ValueObject
      * name search: no file at all). A real word without a hit of its own whose translations hit ("zahn" by "tooth")
      * keeps its hits; the correction is offered as `didYouMean` only.
      */
-    public function isCorrectionAllowed(): bool
+    public function isCorrectionAllowed(?string $query = null): bool
     {
-        return $this->contentSearchPage?->run !== null
-            ? !$this->contentSearchPage->run->hasWordHits()
-            : $this->driveSearchResult->items->count() === 0;
+        if ($this->contentSearchPage?->run === null) {
+            return $this->driveSearchResult->items->count() === 0;
+        }
+        if (!$this->contentSearchPage->run->hasWordHits()) {
+            return true;
+        }
+        // only translations or meaning found it, and the typed words are long: a typo the model translated
+        // ("lernkatren" -> "flashcards") far more often than a word of its own (a short one: "zahn" -> "tooth")
+        return $query !== null && !$this->contentSearchPage->run->hasOwnWordHits() && static::isLongEnoughToCorrectOverTranslations($query);
+    }
+
+    /** A query of {@see MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS} letters or more in every word */
+    public static function isLongEnoughToCorrectOverTranslations(string $query): bool
+    {
+        $words = preg_split('/[^\p{L}\p{N}]+/u', $query, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($words as $word) {
+            if (mb_strlen($word) < static::MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS) {
+                return false;
+            }
+        }
+        return $words !== [];
     }
 
     /** Whether a hit above the cut matched the query as typed (by name or words, not by a translation); a name search: any hit */

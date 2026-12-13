@@ -16,10 +16,10 @@ class OcrTestDriveDocumentTextService extends DriveDocumentTextService
     {
     }
 
-    public function readPdfTextWithOcrForTest(string $workingDirectory, DriveContentIndexSettings $driveContentIndexSettings): DriveDocumentText
+    public function readPdfTextWithOcrForTest(string $workingDirectory, DriveContentIndexSettings $driveContentIndexSettings, bool $isMultiTenantMode = false): DriveDocumentText
     {
-        $driveDocumentText = $this->readPdfTextOfWorkingDirectory($workingDirectory, $driveContentIndexSettings, false);
-        return $this->addOcrTextOfPagesWithoutTextLayer($driveDocumentText, $workingDirectory, $driveContentIndexSettings, false);
+        $driveDocumentText = $this->readPdfTextOfWorkingDirectory($workingDirectory, $driveContentIndexSettings, $isMultiTenantMode);
+        return $this->addOcrTextOfPagesWithoutTextLayer($driveDocumentText, $workingDirectory, $driveContentIndexSettings, $isMultiTenantMode);
     }
 
     protected function getDriveOcrService(): DriveOcrService

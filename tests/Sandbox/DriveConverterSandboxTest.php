@@ -21,6 +21,11 @@ use DDD\Tests\CloudDriveServer\Support\OpenDocumentFixture;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use DDD\Tests\CloudDriveServer\Support\SmallAddressSpaceDriveTextMergeService;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
+use DDD\Tests\CloudDriveServer\Support\DrivePdfFixtures;
+use DDD\Tests\CloudDriveServer\Support\FakeToolsDriveOcrService;
+use DDD\Tests\CloudDriveServer\Support\OcrTestDriveDocumentTextService;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -499,6 +504,29 @@ class DriveConverterSandboxTest extends TestCase
             false,
             DriveConverterSandboxRequest::create($scratchBytes, $maxOutputBytes)
         );
+    }
+
+    /**
+     * Field case (mgamadeus/ddd 4.7.0): the second sandbox run in one working directory could not create its info file,
+     * so pdftotext and then the OCR of every page failed. Two runs in one directory both run, and a scanned PDF of two
+     * pages (pdftotext, then a render and tesseract per page: five runs) is read in the sandbox.
+     */
+    public function testSeveralSandboxRunsInOneWorkingDirectory(): void
+    {
+        $workingDirectory = IsolatedProcess::createWorkingDirectory('sandbox-runs');
+        $this->createdDirectories[] = $workingDirectory;
+        foreach ([1, 2] as $runNumber) {
+            $process = IsolatedProcess::createSandboxed('true', [], $workingDirectory, null, 30)->process;
+            $process->run();
+            $this->assertTrue($process->isSuccessful(), 'run ' . $runNumber . ': ' . $process->getErrorOutput());
+        }
+        file_put_contents($workingDirectory . '/source.pdf', DrivePdfFixtures::buildScannedPdf(['Cover of the folder', 'The heat pump needs service']));
+        $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
+        $driveContentIndexSettings->ocr->isEnabled = true;
+        $ocrTestDriveDocumentTextService = new OcrTestDriveDocumentTextService(new FakeToolsDriveOcrService());
+        $driveDocumentText = $ocrTestDriveDocumentTextService->readPdfTextWithOcrForTest($workingDirectory, $driveContentIndexSettings, true);
+        $this->assertSame(DriveDocumentText::OCR_STATE_READ, $driveDocumentText->ocrState, (string)$driveDocumentText->toStoredJson());
+        $this->assertStringContainsStringIgnoringCase('heat pump', $driveDocumentText->getJoinedText());
     }
 
     protected function enterTenant(string $tenantId): void

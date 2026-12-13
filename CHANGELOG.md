@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+### Scanned PDFs after the sandbox failure, filter-only search, ranking, facets
+
+- **fix: OCR and text extraction run again in multi-tenant mode** (`mgamadeus/ddd` floor `^4.7.1`): with 4.7.0 the
+  second sandbox run in one working directory failed ("The sandbox info file cannot be created exclusively"), so
+  pdftotext, then the render and tesseract of every page failed and scanned PDFs were stored `FAILED` /
+  `EXTRACTION_FAILED`.
+- **feat: `app:drive:index:text-backfill --reason=EXTRACTION_FAILED`** reads those PDFs again, OCR included
+  (`DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED`, `BACKFILL_REASONS`, `isBackfillCandidate()`); the
+  default `NO_TEXT_LAYER` is unchanged. A run that fails again leaves the same state: the next run takes the PDF again.
+- **fix: a tool OCR cannot start leaves the PDF waiting for OCR** (`ocrState` UNAVAILABLE, taken by the backfill)
+  instead of failing the whole extraction.
+- **feat: a search without words is a filter-only list in every scope**: every match, newest change first (files,
+  then folders; `COALESCE(updated, created)`), no ranking, translation, correction or meaning; the answer says
+  `orderedBy` `MODIFIED` (`DriveSearchService::ORDERED_BY_MODIFIED`). One space: unless the caller chose `orderBy`.
+- **fix: `searchTimings`, `skippedStages` and the other release 2 answer fields reach the host**: the lock held
+  `mgamadeus/ddd-clouddrive` 2.10.0, which does not declare them, so the service left them out (the host showed its
+  own stages only). Floor `^2.13`.
+- **fix: a typo found only by its translation is corrected**: when the typed words found nothing of their own (only
+  translation or meaning hits) and each has at least 7 letters (`DriveSearchOutcome::MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS`,
+  `DriveSearchOutcome::isLongEnoughToCorrectOverTranslations()`, `DriveContentSearchRun::hasOwnWordHits()`), the
+  `didYouMean` replaces the query as with no hit ("lernkatren" with "flashcards" -> `correctedQuery` lernkarten), the
+  translations searched beside it. A shorter real word keeps its translation hits ("zahn" -> "tooth"; "zahl" offered).
+- **fix: a literal hit only in passages of code or markup files (html, md, css, js, json, …) ranks after a
+  translation found in a name, caption, description or tags** ("zahn": the picture captioned "tooth" before
+  source.html and page.md; `DriveContentSearchService::findRankClassOrder()`, `isCodeOrMarkupPassageHit()`). Literal
+  hits in other documents keep ranking above translations.
+- **perf: facets of a type or time filtered search count from the page run's candidates** (gathered once without
+  those filters, `DriveContentSearchRun::$unfilteredRun`; one query by id for the page): no second counting run.
+  Locally (61 files, `kinds=PDF`): facets 31 -> 12 ms.
+
+Host notes: after deploying, per tenant `app:drive:index:text-backfill --reason=EXTRACTION_FAILED --dryRun`, then
+without `--dryRun`. A screen may show "newest first" when an answer carries `orderedBy` `MODIFIED` (client 2.13.1).
+
 ## 3.13.0 (2026-12-13)
 
 ### Field retest of 3.12.0

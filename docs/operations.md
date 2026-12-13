@@ -2371,7 +2371,13 @@ the enrichments are left out; the ranking and the quality cut always run. The an
 (`skippedStages`: `DriveSearchService::SKIPPED_STAGE_MEANING`, `DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES`,
 `DriveSearchService::SKIPPED_STAGE_MEANING_SENTENCES`, `DriveSearchService::SKIPPED_STAGE_PLACE_COUNTS`,
 `DriveSearchService::SKIPPED_STAGE_FACETS`; the page's own in `DriveContentSearchPage::$skippedStages`) and carries the
-`Server-Timing` value as `searchTimings` (for a host route that does not pass the header on). The spelling-correction
+`Server-Timing` value as `searchTimings` (for a host route that does not pass the header on). A search without words (filters only) lists every match, newest
+change first (files, then folders), without ranking, translation, correction or meaning, and answers `orderedBy`
+`MODIFIED` (`DriveSearchService::ORDERED_BY_MODIFIED`). Facets of a type or time filtered search count from the page
+run's own candidates, ranked once more without those filters (`DriveContentSearchRun::$unfilteredRun`; `DriveSearchService::hasTypeOrTimeFilter()`, `DriveSearchService::buildListQueryWithoutTypeAndTime()`). A file that
+holds all the words only in a passage of a code or markup file ranks right after the translation hits
+(`DriveContentSearchService::findRankClassOrder()`, `DriveContentSearchService::isCodeOrMarkupPassageHit()`,
+`DriveContentSearchService::MARKUP_TEXT_EXTENSIONS`, `DriveContentSearchService::MARKUP_TEXT_CONTENT_TYPES`). The spelling-correction
 run, the place counts and the facets reuse the page run's query embedding (`DriveContentSearchRun::$queryEmbedding`):
 one embedder call per request. Inside a rank class a file found by its facts comes before one found in a passage, a
 code or markup file's passage last (`DriveContentSearchService::findMatchedPartOrder()`). A host translation that is
@@ -2455,7 +2461,12 @@ again: `app:drive:index:text-backfill --reason=NO_TEXT_LAYER [--family=PDF] [--l
 `--tenant=<id>` or `--all-tenants`) reads every released PDF's stored text, newest first, and sends the derivation of
 those still without text and never read by OCR to `drive_derive`; the job reads them by OCR and indexes their files
 again. `--dryRun` counts and lists the blobs. A PDF without text after the backfill is marked unreadable
-(`unreadableFileCount`, docs/api.md 4.16).
+(`unreadableFileCount`, docs/api.md 4.16). PDFs whose extraction failed (stored `FAILED` with `EXTRACTION_FAILED` or
+`SANDBOX_UNAVAILABLE`: e.g. a sandbox that could not start, as with mgamadeus/ddd 4.7.0, where the second sandbox run in
+one working directory failed) are taken by `--reason=EXTRACTION_FAILED` (`DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED`,
+`DriveDocumentTextService::BACKFILL_REASONS`, `DriveDocumentTextService::isBackfillCandidate()`); a run that fails again
+leaves the same state, so the next run takes the PDF again. A tool OCR cannot start (no sandbox, no binary) leaves the
+PDF waiting for OCR (`ocrState` UNAVAILABLE), never FAILED.
 
 **Machine captions of pictures** (docs/api.md 4.17): the host's vision model captions pictures without description
 through K19 / K20; the service keeps the caption per blob (a derivative row CAPTION, no object, no schema step) and

@@ -351,7 +351,8 @@ OCR and captions in detail: the setting `DriveContentIndexSettings::$ocr`; the s
 `DriveDocumentText::$ocrState` (`DriveDocumentText::OCR_STATE_READ`, `DriveDocumentText::OCR_STATE_EMPTY`,
 `DriveDocumentText::OCR_STATE_OFF`, `DriveDocumentText::OCR_STATE_UNAVAILABLE`, `DriveDocumentText::OCR_STATE_FAILED`;
 a backfill reads again the states of `DriveDocumentText::OCR_STATES_WORTH_RETRYING`), `DriveDocumentText::$ocrLanguages`;
-the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `DriveDocumentTextService::BACKFILL_FAMILIES`,
+the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED`
+(`--reason=EXTRACTION_FAILED`: PDFs whose extraction failed), `DriveDocumentTextService::BACKFILL_FAMILIES`,
 `DriveDocumentTextService::BACKFILL_PAGE_SIZE`, `DriveDocumentTextService::BACKFILL_MAX_EXAMINED_BLOBS`;
 `DriveDocumentTextService::findPagesWithoutTextLayer()`; the rows `DriveBlobDerivative::VARIANT_CAPTION`,
 `DriveBlobDerivative::VARIANT_TEXT_STATE`; a search hit's `DriveContentSearchHit::$isReadByOcr`,

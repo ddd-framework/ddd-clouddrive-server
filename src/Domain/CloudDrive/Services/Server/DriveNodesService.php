@@ -1132,10 +1132,11 @@ class DriveNodesService extends EntitiesService
         if ($foldedQuery !== '') {
             static::applyNameSearch($queryBuilder, $alias, $foldedQuery);
         } else {
-            // a search without words (filters only, e.g. "*.pdf"): files, folders, links, newest change first, then by name
-            $queryBuilder->orderBy("{$alias}.nodeType", 'ASC')
-                ->addOrderBy("{$alias}.updated", 'DESC')
-                ->addOrderBy("{$alias}.created", 'DESC')
+            // a search without words (filters only, e.g. "*.pdf"): files, folders, links, newest change first (a node
+            // never changed by its creation), then by name
+            $queryBuilder->addSelect("COALESCE({$alias}.updated, {$alias}.created) AS HIDDEN changedOrCreated")
+                ->orderBy("{$alias}.nodeType", 'ASC')
+                ->addOrderBy('changedOrCreated', 'DESC')
                 ->addOrderBy("{$alias}.nameSlot", 'ASC');
         }
         static::applyFamiliesFilter($queryBuilder, $alias, $driveNodeListQuery->findFamilies());

@@ -163,6 +163,11 @@ class DriveNodesController extends DriveServiceController
         if (property_exists($driveSearchRequest, 'unreadable')) {
             $driveNodeListQuery->unreadableKinds = array_values(array_intersect($driveSearchRequest->unreadable, DriveNodeListQuery::UNREADABLE_KINDS));
         }
+        // filters only (no words): every match, newest change first, unless the caller chose an order
+        if (trim($driveSearchRequest->query) === '' && ($requestDto->orderBy ?? '') === '' && !$driveNodeListQuery->isPlainFolderListing()) {
+            $driveNodeListQuery->orderBy = DriveNodeListQuery::ORDER_BY_UPDATED;
+            $driveNodeListQuery->orderDirection = DriveNodeListQuery::DIRECTION_DESC;
+        }
         return $driveNodeListQuery;
     }
 
@@ -202,6 +207,9 @@ class DriveNodesController extends DriveServiceController
         $driveNodeListQuery->isRecursive = true;
         $driveNodeListQuery->nameQuery = $query !== '' ? $query : null;
         $responseDto = static::buildDriveNodesListResponse($driveSpace, $driveNodeListQuery, $driveSearchRequest->continuation, $driveNodesService);
+        if (trim($query) === '' && $driveNodeListQuery->orderBy === DriveNodeListQuery::ORDER_BY_UPDATED) {
+            DriveSearchService::setPropertyWhenKnown($responseDto, 'orderedBy', DriveSearchService::ORDERED_BY_MODIFIED);
+        }
         $responseDto->nextContinuation = $responseDto->nextCursor;
         $responseDto->supportedSearchFilters = $supportedSearchFilters;
         $responseDto->unsupportedFilters = $driveSearchService->findUnsupportedFilters($driveSearchRequest);
@@ -238,7 +246,8 @@ class DriveNodesController extends DriveServiceController
     {
         $answerNamesByResultName = ['isContentSearchAvailable' => 'isContentSearchAvailable', 'isMeaningSearchAvailable' => 'isMeaningSearchAvailable', 'isMeaningSkipped' => 'meaningSkipped', 'meaningSkippedReason' => 'meaningSkippedReason', 'isQualityCutApplied' => 'isQualityCutApplied', 'belowCutCount' => 'belowCutCount', 'unreadableFileCount' => 'unreadableFileCount',
             'unreadableFiles' => 'unreadableFiles', 'isMeaningUncertain' => 'isMeaningUncertain', 'didYouMean' => 'didYouMean', 'correctedQuery' => 'correctedQuery', 'originalQueryHadNoHits' => 'originalQueryHadNoHits',
-            'recognizedFilters' => 'recognizedFilters', 'placeCounts' => 'placeCounts', 'facets' => 'facets', 'skippedStages' => 'skippedStages', 'searchTimings' => 'searchTimings'];
+            'recognizedFilters' => 'recognizedFilters', 'placeCounts' => 'placeCounts', 'facets' => 'facets', 'skippedStages' => 'skippedStages', 'searchTimings' => 'searchTimings',
+            'orderedBy' => 'orderedBy'];
         foreach ($answerNamesByResultName as $resultName => $answerName) {
             if (property_exists($driveSearchResult, $resultName)) {
                 DriveSearchService::setPropertyWhenKnown($responseDto, $answerName, $driveSearchResult->{$resultName});

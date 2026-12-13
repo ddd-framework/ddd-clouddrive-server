@@ -104,6 +104,21 @@ class DriveContentSearchRun extends ValueObject
         return false;
     }
 
+    /**
+     * Whether any candidate (above or below the cut) was found by a word typed (some, all, the phrase, the name, the
+     * description), not only by a translation or by meaning. A typo has none: "lernkatren" is found only by its
+     * translation "flashcards".
+     */
+    public function hasOwnWordHits(): bool
+    {
+        foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
+            if (!in_array($driveContentSearchCandidate->hit->rankClass, [DriveContentSearchHit::RANK_CLASS_MEANING, DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The candidates above the quality cut */
     public function countHitsAboveCut(): int
     {

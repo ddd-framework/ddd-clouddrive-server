@@ -62,6 +62,9 @@ class DriveSearchService extends Service
 
     public const string SKIPPED_STAGE_FACETS = 'FACETS';
 
+    /** The answer's `orderedBy` for a search without words: newest change first (the client's `DriveSearchResult::ORDERED_BY_MODIFIED`) */
+    public const string ORDERED_BY_MODIFIED = 'MODIFIED';
+
     /** @var int The most spaces one search covers; more readable spaces mark the answer as cut */
     public const int MAX_SPACES = 500;
 
@@ -127,13 +130,16 @@ class DriveSearchService extends Service
             $isCorrectionNamedByTranslations = $correctedQuery !== null && ($spellingOfTranslations !== null || static::findSpellingOfTranslatedTerms($driveSearchRequest->query, static::findTranslatedTermsOfRequest($driveSearchRequest)) === $correctedQuery
                 || in_array(DriveContentSearchService::foldTermWithoutSeparators($correctedQuery), array_map([DriveContentSearchService::class, 'foldTermWithoutSeparators'], static::findTranslatedTermsOfRequest($driveSearchRequest)), true));
             $correctedOutcome = null;
-            if ($correctedQuery !== null && (bool)($driveSearchRequest->autoCorrect ?? false) && ($isCorrectionNamedByTranslations || $driveSearchOutcome->isCorrectionAllowed())) {
+            // a typo found only by its translations ("lernkatren" -> "flashcards"): its translations say what was meant
+            $isTypoFoundByTranslations = $correctedQuery !== null && $driveSearchOutcome->contentSearchPage?->run?->hasWordHits() === true
+                && $driveSearchOutcome->isCorrectionAllowed($driveSearchRequest->query);
+            if ($correctedQuery !== null && (bool)($driveSearchRequest->autoCorrect ?? false) && ($isCorrectionNamedByTranslations || $driveSearchOutcome->isCorrectionAllowed($driveSearchRequest->query))) {
                 $correctedRequest = clone $driveSearchRequest;
                 $correctedRequest->query = $correctedQuery;
                 // translations of the misspelt word are searched beside a correction the model gave (they translate the
                 // same thing); else they were made of the misspelt word and are left out
                 if (property_exists($correctedRequest, 'translatedTerms')) {
-                    $correctedRequest->translatedTerms = $isCorrectionNamedByTranslations
+                    $correctedRequest->translatedTerms = $isCorrectionNamedByTranslations || $isTypoFoundByTranslations
                         ? array_values(array_filter(static::findTranslatedTermsOfRequest($driveSearchRequest), static fn (string $term): bool => DriveContentSearchService::foldTermWithoutSeparators($term) !== DriveContentSearchService::foldTermWithoutSeparators($correctedQuery)))
                         : [];
                 }
@@ -328,6 +334,10 @@ class DriveSearchService extends Service
             $includeSystemOfSpaceIds
         );
         $driveSearchResult->items = $this->withoutHitsOutsideSearchedSpaces($this->buildListItemsOfSpaces($foundNodes, $searchedSpaces), $searchedSpaces);
+        if (trim($driveSearchRequest->query) === '') {
+            // filters only: every match, newest change first (no ranking, translation, correction or meaning)
+            static::setPropertyWhenKnown($driveSearchResult, 'orderedBy', static::ORDERED_BY_MODIFIED);
+        }
         if ($foundNodes->count() >= $limit) {
             $driveSearchResult->nextContinuation = (string)($offset + $limit);
         }

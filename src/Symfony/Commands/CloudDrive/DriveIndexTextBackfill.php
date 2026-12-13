@@ -16,7 +16,8 @@ use Throwable;
 
 /**
  * Scanned PDFs stored before OCR (or while it was off or unavailable) get their text derived again, now with OCR
- * ({@see DriveDocumentTextService::backfillTexts()}): `--reason=NO_TEXT_LAYER` (the only reason), `--family=PDF` (the
+ * ({@see DriveDocumentTextService::backfillTexts()}): `--reason=NO_TEXT_LAYER` (default) or `--reason=EXTRACTION_FAILED`
+ * (PDFs whose extraction failed, e.g. a sandbox that could not start), `--family=PDF` (the
  * only family), `--limit` (default 1000 PDFs), `--dryRun` counts and lists, changes nothing. The `drive_derive`
  * consumers read them (CPU: `contentIndex.ocr` caps each document). Multi-tenant: `--tenant=<id>` or `--all-tenants`.
  */
@@ -33,7 +34,7 @@ class DriveIndexTextBackfill extends Command
     protected function configure(): void
     {
         $this
-            ->addOption('reason', null, InputOption::VALUE_REQUIRED, 'The reason the stored text has none: ' . DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER, DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER)
+            ->addOption('reason', null, InputOption::VALUE_REQUIRED, 'Which PDFs: ' . DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER . ' (no text layer, OCR not read) or ' . DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED . ' (the extraction failed)', DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER)
             ->addOption('family', null, InputOption::VALUE_REQUIRED | InputOption::VALUE_IS_ARRAY, 'Families: ' . implode(', ', DriveDocumentTextService::BACKFILL_FAMILIES) . ' (default: all)')
             ->addOption('limit', null, InputOption::VALUE_REQUIRED, 'The most documents requested in this run', (string)self::DEFAULT_LIMIT)
             ->addOption('dryRun', null, InputOption::VALUE_NONE, 'Count and list the documents that would be read again, change nothing');
@@ -68,7 +69,7 @@ class DriveIndexTextBackfill extends Command
             $symfonyStyle->success(sprintf(
                 '%d PDFs %s.',
                 $driveDocumentTextBackfill->requestedBlobCount,
-                $isDryRun ? 'would be read again with OCR (dry run)' : 'requested: the drive_derive consumers read them with OCR'
+                $isDryRun ? 'would be read again (dry run)' : 'requested: the drive_derive consumers read them again, with OCR'
             ));
             return Command::SUCCESS;
         } catch (Throwable $throwable) {

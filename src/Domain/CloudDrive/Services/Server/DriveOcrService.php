@@ -7,6 +7,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveOcrResult;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveOcrSettings;
+use DDD\Infrastructure\Exceptions\InternalErrorException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
@@ -132,7 +133,14 @@ class DriveOcrService extends Service
                 break;
             }
             $timeoutSeconds = min($driveOcrSettings->pageTimeoutSeconds, $remainingSeconds);
-            $pageText = $this->readPageByOcr($workingDirectory, $pageNumber, $driveOcrSettings, $timeoutSeconds, $isMultiTenantMode);
+            try {
+                $pageText = $this->readPageByOcr($workingDirectory, $pageNumber, $driveOcrSettings, $timeoutSeconds, $isMultiTenantMode);
+            } catch (InternalErrorException $internalErrorException) {
+                // the tools could not be started (no sandbox, no binary): not the document's fault, OCR is unavailable
+                // and the PDF stays waiting for it (the text backfill takes it again)
+                DDDService::instance()->getLogger()->warning('[CloudDrive] OCR could not start a tool: ' . substr($internalErrorException->getMessage(), 0, 300));
+                return DriveOcrResult::withState(DriveDocumentText::OCR_STATE_UNAVAILABLE);
+            }
             if ($pageText === null) {
                 $failedPageCount++;
                 continue;

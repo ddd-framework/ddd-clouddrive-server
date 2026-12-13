@@ -7342,6 +7342,10 @@ components:
         searchTimings:
           type: [string, 'null']
           description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'
+        orderedBy:
+          type: [string, 'null']
+          enum: [MODIFIED, null]
+          description: 'From the client release that declares it (2.13.1): MODIFIED for a search without words (filters only: every match, newest change first, no ranking); null for a ranked search (docs/api.md 4.16.1)'
     DriveFoldersGetResponseDto:
       type: object
       description: The folder tree
@@ -7420,6 +7424,10 @@ components:
         searchTimings:
           type: [string, 'null']
           description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'
+        orderedBy:
+          type: [string, 'null']
+          enum: [MODIFIED, null]
+          description: 'From the client release that declares it (2.13.1): MODIFIED for a search without words (filters only: every match, newest change first, no ranking); null for a ranked search (docs/api.md 4.16.1)'
     DriveLocationResolveResponseDto:
       type: object
       description: Where a location points
