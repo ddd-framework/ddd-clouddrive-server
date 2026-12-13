@@ -69,6 +69,13 @@ class DriveIndexHealingService extends Service
 
     public const string SKIPPED_ENGINE_UNAVAILABLE = 'the search service does not answer or the collection is not provisioned';
 
+    /**
+     * The code of a run stopped because the search service did not answer (kept in the state, `app:drive:index:status`
+     * `healLastStoppedReason`, metric `drive_index_heal_stopped_runs`): the maintenance pod cannot reach it (a
+     * NetworkPolicy without the search service) or it is down
+     */
+    public const string STOP_REASON_ENGINE_UNAVAILABLE = 'ENGINE_UNAVAILABLE';
+
     public const string SKIPPED_NO_DOCUMENT_EMBEDDER = 'no document embedder (none configured, or it leaves the cluster)';
 
     public const string SKIPPED_RATE_ZERO = 'switched off (rate 0)';
@@ -98,12 +105,19 @@ class DriveIndexHealingService extends Service
         }
         $driveContentIndex = $this->getDriveContentIndexService()->createContentIndex($driveContentIndexSettings);
         if (!$driveContentIndex->isAvailable()) {
-            // no retry is spent and no file looked at while the search service is known to be down
+            // no retry is spent and no file looked at while the search service is known to be down; the stop is kept so
+            // that runs on end of it show (status, metrics)
             $driveIndexHealing->skippedReason = self::SKIPPED_ENGINE_UNAVAILABLE;
+            if (!$isDryRun) {
+                $driveIndexHealingState = $this->findHealingState();
+                $driveIndexHealingState->noteStoppedRun(self::STOP_REASON_ENGINE_UNAVAILABLE, time());
+                $this->storeHealingState($driveIndexHealingState);
+            }
             return $driveIndexHealing;
         }
         $driveHealSettings = DriveHealSettings::fromConfig();
         $driveIndexHealingState = $this->findHealingState();
+        $driveIndexHealingState->noteCompletedRun();
         DDDService::instance()->deactivateEntityRightsRestrictions();
         try {
             $driveIndexHealing->failedTaskRetries = $this->getDriveIndexTasksService()->retryFailedTasksOfOutsideCauses(
@@ -118,6 +132,7 @@ class DriveIndexHealingService extends Service
             } catch (DriveContentIndexUnavailableException) {
                 // went down meanwhile: the rest waits for the next run (the sweep keeps its place)
                 $driveIndexHealing->skippedReason = self::SKIPPED_ENGINE_UNAVAILABLE;
+                $driveIndexHealingState->noteStoppedRun(self::STOP_REASON_ENGINE_UNAVAILABLE, time());
             }
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();

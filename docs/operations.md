@@ -114,6 +114,11 @@ its 64 slots. What an operator changes:
 4. **Expect once after the update:** index tasks, texts and previews that FAILED during an earlier outage (FAILED longer
    than `heal.retryPauseHours` ago: at once) are retried by the first maintenance runs; to keep them as they are, set
    `heal.maxRetries` 0. An alert on FAILED counts may meet the new reason code `RETRIES_EXHAUSTED`.
+5. **Network: the maintenance reaches the search service.** The self-healing reads and counts index points in
+   `app:drive:maintain`: the maintenance loop (`drive-maintain`) needs egress to the search service (Qdrant) like the
+   `drive_index` consumers and web. Without it every run logs `content index healing: stopped: the search service does
+   not answer or the collection is not provisioned` and heals nothing (› Content index › Self-healing; the stop shows
+   in `app:drive:index:status` `healLastStoppedReason` and `/metrics` `drive_index_heal_stopped_runs`).
 5. **An nginx configuration of your own** adds `refusal=$sent_http_x_drive_refusal` to its `log_format` to tell a
    429 for slots from one for the request budget (the shipped `docker/nginx.conf` has it).
 
@@ -1700,7 +1705,8 @@ proxy and monitoring to port 8080; nothing else.
   `drive_scanner_problem`, `drive_transfers_stale`, `drive_renditions_problem`; with the content index on,
   `drive_index_tasks_failed{reason_code,final}` (`final="0"`: an outage the maintenance retries),
   `drive_index_points_without_vector` (the maintenance's last count), `drive_index_heal_last_sweep_timestamp_seconds`
-  and `drive_index_heal_last_pass_completed_timestamp_seconds` (Content index › Self-healing). Suggested alerts: `drive_failed` > 0,
+  and `drive_index_heal_last_pass_completed_timestamp_seconds`, `drive_index_heal_stopped_runs{reason}` (Content index › Self-healing). Suggested alerts: `drive_failed` > 0,
+  `drive_index_heal_stopped_runs` > 2 (the maintenance cannot reach the search service),
   a queue whose oldest message waits too long, `drive_scanner_up == 0`, `drive_transfers_stale > 0`.
 - `drive_queue_oldest_age_seconds{queue_name}`: seconds since the oldest message **ready for a consumer** became
   available, per queue; 0 when the queue has none (and before `messenger_messages` exists, like the count). Ready means
@@ -2339,9 +2345,19 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   retries from asking the embedder more than about once in 15 s, so a long outage costs a few cheap jobs per task and
   minute, and every owed task has run within about a minute after the embedder answers again: a file uploaded during
   an outage has its words at once and its vectors about a minute after the recovery, with no command. The 30 minutes
-  of `stalePendingTaskMinutes` stay for lost jobs only. Up to 3.14.0 the file's task failed as a whole (a new file was
+  of `stalePendingTaskMinutes` stay for lost jobs only (below: Lost jobs). Up to 3.14.0 the file's task failed as a whole (a new file was
   found by its name, not by a word of its text), each failure counted an attempt (in the field about 90 failures in 6
   minutes), and a task tried once waited for the stale rule of the maintenance (up to 45 minutes).
+- **Lost jobs** (`DriveIndexTasksService::dispatchStaleTasks()`, every `app:drive:maintain` run): a RUNNING task
+  untouched for `stalePendingTaskMinutes` lost its worker and gets a new job. A PENDING task untouched as long is lost
+  only when no job for it can still wait: every `drive_index` job runs the most urgent waiting task, so the maintenance
+  sends at most as many jobs as PENDING tasks exceed the undelivered `drive_index` jobs
+  (`DriveIndexTasksService::countLostPendingJobs()`; a delayed job of a back-off counts). A backlog whose jobs wait
+  behind a slow embedder gets no duplicates. The lost ones go most urgent first: highest `priority`, then the longest
+  untouched (at most 1000 per run). A task put back for its back-off (`updated` ahead) is never taken. Up to 3.15.0 the
+  rule took the 1000 oldest ids of every PENDING task untouched for 30 minutes: with a backlog of about 1,500 tasks
+  each run sent hundreds of duplicate jobs, and two tasks of a person's change waited behind it for more than 45
+  minutes.
 - **No vector twice** (`reuseVectors`): the facts keep their vector while their text is the same (a reconcile or a
   caption-less change costs no embedder call); a passage takes the vector stored next to its blob (also after a change
   of `chunk.maxPerFile`), of the file's previous version (only the changed passages of a new version are embedded),
@@ -2569,7 +2585,16 @@ at once.
    OCR have their own backfill.
 
 Nothing runs while the content index is off, without the task table, under a READ_ONLY credential, or while the search
-service does not answer (the line `content index healing: stopped: …`; no retry is spent on a known outage). Where the
+service does not answer (the line `content index healing: stopped: …`; no retry is spent on a known outage). From
+3.14.0 the maintenance itself talks to the search service: the maintenance loop needs network egress to it (Qdrant,
+HTTP port 6333 by default) like the `drive_index` consumers; a NetworkPolicy without it stops the healing in every run
+with `content index healing: stopped: the search service does not answer or the collection is not provisioned`
+(`docs/examples/kubernetes-multi-tenant.yaml`, `search-egress` and `search-egress-index`). A stop is kept with its runs in a row
+(`DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE`; `DriveIndexHealingState::$lastStoppedReason`,
+`DriveIndexHealingState::$lastStoppedAt`, `DriveIndexHealingState::$stoppedRunCount`,
+`DriveIndexHealingState::noteStoppedRun()`, `DriveIndexHealingState::noteCompletedRun()`): `app:drive:index:status`
+shows `healLastStoppedReason`, `healLastStoppedAt`, `healStoppedRuns`, `/metrics` has
+`drive_index_heal_stopped_runs{reason}` (0 after a run that did its work; alert above 2). Where the
 sweep stands, when it last ran and finished a pass, and the last count of points without a vector are kept in the
 tenant's store (`_maintenance/content.index-healing.json`; deleted by `app:drive:index:drop`). `--dryRun` counts what
 a run would do. `app:drive:index:status` shows what is still owed: `pointsWithoutVector` (counted now),

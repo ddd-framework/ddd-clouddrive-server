@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Lost index jobs only, most urgent first; a stopped self-healing shows
+
+- **fix(index): the maintenance re-sends only lost jobs, most urgent first** (`DriveIndexTasksService::dispatchStaleTasks()`,
+  `DriveIndexTasksService::countLostPendingJobs()`). It took the 1000 oldest ids of every PENDING task untouched for
+  `stalePendingTaskMinutes`: tasks whose jobs still waited behind a slow embedder got duplicate jobs (in the field 555,
+  623, 911 per run), and two tasks of a person's change waited behind a backlog of about 1,500 for more than 45
+  minutes. A PENDING task now counts as lost only as far as the PENDING tasks exceed the undelivered `drive_index` jobs
+  (a delayed job of a back-off counts); the lost ones go by `priority` (highest first), then the longest untouched; a
+  RUNNING task of a dead worker as before. A task waiting for its back-off is never taken. No schema change; without
+  the `priority` column the order is the longest untouched.
+- **feat(index): a stopped self-healing is kept and shown**: a run that stops because the search service does not
+  answer is noted in the healing state (`DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE`,
+  `DriveIndexHealingState::$lastStoppedReason`, `$lastStoppedAt`, `$stoppedRunCount`, `noteStoppedRun()`,
+  `noteCompletedRun()`); `app:drive:index:status` shows `healLastStoppedReason`, `healLastStoppedAt`,
+  `healStoppedRuns`, `/metrics` `drive_index_heal_stopped_runs{reason}` (0 after a run that did its work).
+- **docs: from 3.14.0 the maintenance loop needs network egress to the search service** (Qdrant) for the self-healing:
+  a NetworkPolicy without it logs `content index healing: stopped: the search service does not answer …` every run.
+  operations.md (3.14.0 rollout step 5, Content index › Self-healing, Monitoring), the Kubernetes example
+  (`search-egress`, `search-egress-index`) and a troubleshooting row in the skill.
+
 ## 3.15.0 (2026-12-13)
 
 ### Meaning similarities and thresholds, the type filter across spaces

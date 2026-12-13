@@ -127,6 +127,11 @@ class DriveMetricsController extends HttpController
         if ($driveIndexHealingState->lastSweepAt !== null) {
             static::addGauge($lines, 'drive_index_heal_last_sweep_timestamp_seconds', 'When the maintenance\'s sweep over the files for missing index points and texts last ran (Unix seconds).', [[[], $driveIndexHealingState->lastSweepAt]]);
         }
+        // 0 after a run that did its work; per stop reason while runs stop (alert: > 2, the search service not reachable)
+        static::addGauge($lines, 'drive_index_heal_stopped_runs', 'Runs in a row of the maintenance\'s self-healing that stopped before their work, by reason (ENGINE_UNAVAILABLE: the search service did not answer, e.g. a NetworkPolicy without it); 0 after a run that did its work.', [[
+            $driveIndexHealingState->lastStoppedReason !== null ? ['reason' => $driveIndexHealingState->lastStoppedReason] : [],
+            $driveIndexHealingState->stoppedRunCount,
+        ]]);
         if ($driveIndexHealingState->lastSweepPassCompletedAt !== null) {
             static::addGauge($lines, 'drive_index_heal_last_pass_completed_timestamp_seconds', 'When the sweep last went through every file (Unix seconds).', [[[], $driveIndexHealingState->lastSweepPassCompletedAt]]);
         }

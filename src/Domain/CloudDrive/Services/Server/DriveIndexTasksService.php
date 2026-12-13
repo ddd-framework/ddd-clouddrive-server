@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskHandler;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use Symfony\Component\Messenger\Stamp\DelayStamp;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\Base\Services\EntitiesService;
@@ -510,28 +512,77 @@ class DriveIndexTasksService extends EntitiesService
     }
 
     /**
-     * Dispatches again the PENDING tasks untouched for `$staleMinutes` and the RUNNING ones of a worker that died
-     * (lost jobs); with `$includeFailed` the FAILED ones too (the reconcile run). The number dispatched.
+     * Dispatches again the tasks whose job was lost: the RUNNING ones untouched for `$staleMinutes` (a worker that died;
+     * with `$includeFailed` the FAILED ones too, the reconcile run), and of the PENDING ones untouched as long only as
+     * many as have no job waiting in `drive_index` ({@see countLostPendingJobs()}: every job runs the most urgent waiting
+     * task, so a waiting backlog with its jobs queued is not lost). Most urgent first: highest priority, then the
+     * longest untouched. A task put back for its back-off ({@see deferTask()}: `updated` ahead) is never taken. At most
+     * `$limit`; the number dispatched.
      */
     public function dispatchStaleTasks(int $staleMinutes, bool $includeFailed = false, int $limit = 1000): int
     {
         if (!$this->isTaskTablePresent()) {
             return 0;
         }
-        $states = [DriveIndexTask::STATE_PENDING, DriveIndexTask::STATE_RUNNING];
+        $limit = max(1, $limit);
+        $orderBy = ($this->isPriorityColumnPresent() ? '"priority" DESC, ' : '') . '"updated", "id"';
+        $states = [DriveIndexTask::STATE_RUNNING];
         if ($includeFailed) {
             $states[] = DriveIndexTask::STATE_FAILED;
         }
-        $taskIds = $this->getConnection()->fetchFirstColumn(
-            'UPDATE "' . DBDriveIndexTaskModel::getTableName() . '" SET "state" = ?, "attempts" = CASE WHEN "state" = ? THEN 0 ELSE "attempts" END, "updated" = now() '
-            . 'WHERE "id" IN (SELECT "id" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "state" = ANY(CAST(? AS text[])) '
-            . 'AND ("state" = ? OR "updated" < now() - make_interval(mins => ?)) ORDER BY "id" LIMIT ' . max(1, $limit) . ') RETURNING "id"',
-            [DriveIndexTask::STATE_PENDING, DriveIndexTask::STATE_FAILED, '{' . implode(',', $states) . '}', $includeFailed ? DriveIndexTask::STATE_FAILED : '-', $staleMinutes]
+        $taskIds = $this->markStaleTasksPending(
+            '"state" = ANY(CAST(? AS text[])) AND ("state" = ? OR "updated" < now() - make_interval(mins => ?))',
+            ['{' . implode(',', $states) . '}', $includeFailed ? DriveIndexTask::STATE_FAILED : '-', $staleMinutes],
+            $orderBy,
+            $limit
         );
+        $lostPendingCount = min($limit - count($taskIds), $this->countLostPendingJobs());
+        if ($lostPendingCount > 0) {
+            $taskIds = [...$taskIds, ...$this->markStaleTasksPending(
+                '"state" = ? AND "updated" < now() - make_interval(mins => ?)',
+                [DriveIndexTask::STATE_PENDING, $staleMinutes],
+                $orderBy,
+                $lostPendingCount
+            )];
+        }
         foreach ($taskIds as $taskId) {
             $this->dispatchTask((int)$taskId);
         }
         return count($taskIds);
+    }
+
+    /**
+     * The PENDING tasks without a job waiting for them: the waiting tasks less the undelivered `drive_index` jobs (a
+     * delayed one included); every waiting task when the job table is missing
+     */
+    public function countLostPendingJobs(): int
+    {
+        $connection = $this->getConnection();
+        $pendingTaskCount = (int)$connection->fetchOne('SELECT count(*) FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "state" = ?', [DriveIndexTask::STATE_PENDING]);
+        if ($pendingTaskCount === 0 || !(bool)$connection->fetchOne('SELECT pg_catalog.to_regclass(?) IS NOT NULL', [DriveDoctrineTransportFactory::TABLE_NAME])) {
+            return $pendingTaskCount;
+        }
+        $waitingJobCount = (int)$connection->fetchOne(
+            'SELECT count(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ? AND delivered_at IS NULL',
+            [DriveIndexTaskHandler::TRANSPORT]
+        );
+        return max(0, $pendingTaskCount - $waitingJobCount);
+    }
+
+    /**
+     * Marks up to `$limit` tasks of `$condition` PENDING (attempts reset for a FAILED one), most urgent first; their ids
+     *
+     * @param array<int, mixed> $parameters the condition's parameters
+     * @return int[]
+     */
+    protected function markStaleTasksPending(string $condition, array $parameters, string $orderBy, int $limit): array
+    {
+        $tableName = DBDriveIndexTaskModel::getTableName();
+        return array_map('intval', $this->getConnection()->fetchFirstColumn(
+            'UPDATE "' . $tableName . '" SET "state" = ?, "attempts" = CASE WHEN "state" = ? THEN 0 ELSE "attempts" END, "updated" = now() '
+            . 'WHERE "id" IN (SELECT "id" FROM "' . $tableName . '" WHERE ' . $condition . ' ORDER BY ' . $orderBy . ' LIMIT ' . max(1, $limit) . ' FOR UPDATE SKIP LOCKED) RETURNING "id"',
+            [DriveIndexTask::STATE_PENDING, DriveIndexTask::STATE_FAILED, ...$parameters]
+        ));
     }
 
     /**

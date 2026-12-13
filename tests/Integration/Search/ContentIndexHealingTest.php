@@ -176,6 +176,32 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $this->assertSame(0, $this->countTasks());
     }
 
+    /**
+     * A maintenance that cannot reach the search service (a NetworkPolicy without it) stops its healing every run: the
+     * stop is kept with its runs in a row and shown by `app:drive:index:status` and `/metrics`; a run that does its
+     * work clears it
+     */
+    public function testAStoppedHealingIsKeptAndShown(): void
+    {
+        static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, 'http://127.0.0.1:9');
+        $this->assertSame(DriveIndexHealingService::SKIPPED_ENGINE_UNAVAILABLE, $this->runHealing()->skippedReason);
+        $this->runHealing();
+        $healingState = $this->getHealingService()->findHealingState();
+        $this->assertSame(DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE, $healingState->lastStoppedReason);
+        $this->assertSame(2, $healingState->stoppedRunCount);
+        $status = $this->runStatusCommand();
+        $this->assertSame(DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE, $status['healLastStoppedReason']);
+        $this->assertSame(2, $status['healStoppedRuns']);
+        $this->assertNotNull($status['healLastStoppedAt']);
+
+        static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, (string)getenv(ContentSearchTest::QDRANT_URL_TEST_ENV_NAME));
+        $this->assertNull($this->runHealing()->skippedReason);
+        $healingState = $this->getHealingService()->findHealingState();
+        $this->assertNull($healingState->lastStoppedReason);
+        $this->assertSame(0, $healingState->stoppedRunCount);
+        $this->assertNotNull($healingState->lastStoppedAt, 'the time of the last stop stays');
+    }
+
     public function testPointsWithoutAVectorAndNoTaskAreQueuedAndAFileWithoutPointsIsSwept(): void
     {
         $space = $this->createSpace('heal-lost', ['heal-lost']);

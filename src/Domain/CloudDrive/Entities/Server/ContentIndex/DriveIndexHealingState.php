@@ -43,6 +43,33 @@ class DriveIndexHealingState extends ValueObject
     /** @var int|null When they were counted (Unix seconds) */
     public ?int $pointsWithoutVectorCountedAt = null;
 
+    /**
+     * @var string|null Why the last run stopped before its work ({@see \DDD\Domain\CloudDrive\Services\Server\DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE});
+     *     null when the last run did its work
+     */
+    public ?string $lastStoppedReason = null;
+
+    /** @var int|null When a run last stopped (Unix seconds) */
+    public ?int $lastStoppedAt = null;
+
+    /** @var int The runs in a row that stopped (0 after a run that did its work) */
+    public int $stoppedRunCount = 0;
+
+    /** Notes a run that stopped before its work for `$reason` */
+    public function noteStoppedRun(string $reason, int $now): void
+    {
+        $this->lastStoppedReason = $reason;
+        $this->lastStoppedAt = $now;
+        $this->stoppedRunCount++;
+    }
+
+    /** Notes a run that did its work: the stop is over (its time stays) */
+    public function noteCompletedRun(): void
+    {
+        $this->lastStoppedReason = null;
+        $this->stoppedRunCount = 0;
+    }
+
     /** Starts the next pass over the files */
     public function startNextPass(int $now): void
     {
@@ -66,6 +93,9 @@ class DriveIndexHealingState extends ValueObject
             'passFinalTextCount' => $this->passFinalTextCount,
             'pointsWithoutVector' => $this->pointsWithoutVector,
             'pointsWithoutVectorCountedAt' => $this->pointsWithoutVectorCountedAt,
+            'lastStoppedReason' => $this->lastStoppedReason,
+            'lastStoppedAt' => $this->lastStoppedAt,
+            'stoppedRunCount' => $this->stoppedRunCount,
         ]);
     }
 
@@ -86,6 +116,9 @@ class DriveIndexHealingState extends ValueObject
         $driveIndexHealingState->passFinalTextCount = max(0, (int)($decoded['passFinalTextCount'] ?? 0));
         $driveIndexHealingState->pointsWithoutVector = static::readOptionalInteger($decoded['pointsWithoutVector'] ?? null);
         $driveIndexHealingState->pointsWithoutVectorCountedAt = static::readOptionalInteger($decoded['pointsWithoutVectorCountedAt'] ?? null);
+        $driveIndexHealingState->lastStoppedReason = is_string($decoded['lastStoppedReason'] ?? null) ? $decoded['lastStoppedReason'] : null;
+        $driveIndexHealingState->lastStoppedAt = static::readOptionalInteger($decoded['lastStoppedAt'] ?? null);
+        $driveIndexHealingState->stoppedRunCount = max(0, (int)($decoded['stoppedRunCount'] ?? 0));
         return $driveIndexHealingState;
     }
 

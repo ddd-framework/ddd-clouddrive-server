@@ -88,6 +88,10 @@ class DriveIndexStatus extends Command
             'healPassQueuedFiles' => $driveIndexHealingState?->passQueuedFileCount,
             'healPassRequestedTexts' => $driveIndexHealingState?->passRequestedTextCount,
             'healPassFinalTexts' => $driveIndexHealingState?->passFinalTextCount,
+            // a stop of the maintenance's self-healing (the search service not reachable from it) and its runs in a row
+            'healLastStoppedReason' => $driveIndexHealingState?->lastStoppedReason,
+            'healLastStoppedAt' => $formatTime($driveIndexHealingState?->lastStoppedAt),
+            'healStoppedRuns' => $driveIndexHealingState?->stoppedRunCount,
         ];
         if ($input->getOption('format') === 'json') {
             $output->writeln((string)json_encode($status, JSON_PRETTY_PRINT));

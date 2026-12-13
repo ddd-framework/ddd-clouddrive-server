@@ -676,6 +676,30 @@ spec:
     - to: [{ipBlock: {cidr: <object-store-address>/32}}]
       ports: [{port: 443, protocol: TCP}]
 ---
+# With the content index on: the search service (Qdrant) and the embedder for web (searches), the drive_index
+# consumers (transport drive_index, not shown above) and the maintenance loop; never the render pods. The maintenance's
+# self-healing (from 3.14.0) reads index points: without this egress every run logs "content index healing: stopped:
+# the search service does not answer…" and heals nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: search-egress, namespace: clouddrive}
+spec:
+  podSelector: {matchExpressions: [{key: app, operator: In, values: [clouddrive-server]}, {key: role, operator: In, values: [web, loop]}]}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: <search-namespace>}}}]
+      ports: [{port: 6333, protocol: TCP}, {port: <embedder-port>, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: search-egress-index, namespace: clouddrive}
+spec:
+  podSelector: {matchLabels: {app: clouddrive-server, transport: drive_index}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: <search-namespace>}}}]
+      ports: [{port: 6333, protocol: TCP}, {port: <embedder-port>, protocol: TCP}]
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: ingest-egress-clamd, namespace: clouddrive}
