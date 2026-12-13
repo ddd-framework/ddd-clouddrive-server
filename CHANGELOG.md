@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.14.0 (2026-12-13)
 
 ### Scanned PDFs after the sandbox failure, filter-only search, ranking, facets
 
