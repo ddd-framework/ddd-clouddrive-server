@@ -1293,7 +1293,6 @@ class DriveContentSearchService extends Service
             && $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_FACTS;
     }
 
-    /** PASSAGE (a passage of the text) or DESCRIPTION (the facts: name, path, description, tags); null for a name hit */
     /** Extensions of markup text files: a literal hit only in their passages ranks like one in code ({@see isCodeOrMarkupPassageHit()}) */
     public const array MARKUP_TEXT_EXTENSIONS = ['md', 'markdown', 'mdx', 'rst', 'adoc', 'asciidoc', 'tex', 'textile'];
 
@@ -1331,7 +1330,7 @@ class DriveContentSearchService extends Service
     /**
      * The order of a candidate inside its rank class by where it matched: 0 its facts (name, caption, description,
      * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}; a MEANING hit
-     * only for code); a candidate without an index hit (found by its name only) counts as facts
+     * only for code: found by meaning, markup is prose); a candidate without an index hit (found by its name only) counts as facts
      */
     public static function findMatchedPartOrder(DriveContentSearchCandidate $driveContentSearchCandidate): int
     {
@@ -1360,6 +1359,7 @@ class DriveContentSearchService extends Service
         return $wordCount - $contentWordCount > $contentWordCount;
     }
 
+    /** PASSAGE (a passage of the text) or DESCRIPTION (the facts: name, path, description, tags); null for a name hit */
     public static function findMatchedPart(?DriveIndexHit $driveIndexHit): ?string
     {
         if ($driveIndexHit === null) {

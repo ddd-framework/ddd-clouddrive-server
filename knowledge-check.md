@@ -1,130 +1,118 @@
-# Knowledge check 3.14.0
+# Knowledge check 3.15.0
 
-Version: 3.14.0
-Since: v3.13.0
+Version: 3.15.0
+Since: v3.14.0
 
 ## Changelog entries
 
-- **fix: OCR and text extraction run again in multi-tenant mode** (`mgamadeus/ddd` floor `^4.7.1`): with 4.7.0 the second sandbox run in one working directory failed ("The sandbox info file cannot be created exclusively"), so pdftotext, then the render and tesseract of every page failed and scanned PDFs were stored `FAILED` / `EXTRACTION_FAILED`. — docs/operations.md › Rollout / Upgrade › 3.14.0 (floor 4.7.1, this pass) and › OCR of scanned PDFs (the 4.7.0 failure); skill `ddd-module-clouddrive-server-specialist` row "OCR and captions" and troubleshooting row "scanned PDFs are not found by their text" (this pass)
-- **feat: `app:drive:index:text-backfill --reason=EXTRACTION_FAILED`** reads those PDFs again, OCR included (`DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED`, `BACKFILL_REASONS`, `isBackfillCandidate()`); the default `NO_TEXT_LAYER` is unchanged. A run that fails again leaves the same state: the next run takes the PDF again. — docs/operations.md › OCR of scanned PDFs (`BACKFILL_REASON_EXTRACTION_FAILED`, `BACKFILL_REASONS`, `isBackfillCandidate()`) and › Rollout / Upgrade › 3.14.0 step 2 (this pass); skill `ddd-module-clouddrive-server-specialist` rows "OCR and captions" and troubleshooting (this pass); `references/code-map.md` (OCR detail and commands, this pass)
-- **fix: a tool OCR cannot start leaves the PDF waiting for OCR** (`ocrState` UNAVAILABLE, taken by the backfill) instead of failing the whole extraction. — docs/operations.md › OCR of scanned PDFs (`ocrState` UNAVAILABLE, never FAILED); skill `ddd-module-clouddrive-server-specialist` row "OCR and captions" (this pass); `references/code-map.md` (`DriveDocumentText::OCR_STATE_UNAVAILABLE`, `isWaitingForOcr()`)
-- **feat: a search without words is a filter-only list in every scope**: every match, newest change first (files, then folders; `COALESCE(updated, created)`), no ranking, translation, correction or meaning; the answer says `orderedBy` `MODIFIED` (`DriveSearchService::ORDERED_BY_MODIFIED`). One space: unless the caller chose `orderBy`. — docs/api.md 4.16.1 (a search without words, every scope, `orderedBy` from 3.14.0: version corrected in this pass); docs/openapi.yaml C3 `DriveNodesGetResponseDto` and C4 `DriveCrossSpaceSearchGetResponseDto` `orderedBy` (enum MODIFIED); docs/operations.md › Search latency; skill `ddd-module-clouddrive-server-specialist` row "Content search" 3.14.0 and `references/code-map.md` › Filter-only search (this pass)
-- **fix: `searchTimings`, `skippedStages` and the other release 2 answer fields reach the host**: the lock held `mgamadeus/ddd-clouddrive` 2.10.0, which does not declare them, so the service left them out (the host showed its own stages only). Floor `^2.13.1` (the filter-only search's `orderedBy`, the empty `query` of a space search). — docs/openapi.yaml C3 / C4 (`skippedStages`, `searchTimings`, `orderedBy` "from the client release that declares it (2.13.1)"); docs/api.md 4.16.1; docs/operations.md › Rollout / Upgrade › 3.14.0 (floor, this pass); skill `ddd-module-clouddrive-server-specialist` row "Content search" (hosts see them with ddd-clouddrive 2.13.1, this pass)
-- **fix: a typo found only by its translation is corrected**: when the typed words found nothing of their own (only translation or meaning hits) and each has at least 7 letters (`DriveSearchOutcome::MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS`, `DriveSearchOutcome::isLongEnoughToCorrectOverTranslations()`, `DriveContentSearchRun::hasOwnWordHits()`), the `didYouMean` replaces the query as with no hit ("lernkatren" with "flashcards" -> `correctedQuery` lernkarten), the translations searched beside it. A shorter real word keeps its translation hits ("zahn" -> "tooth"; "zahl" offered). — docs/api.md 4.16.1 `autoCorrect` row (from 3.14.0: version corrected in this pass, `MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS`, `isLongEnoughToCorrectOverTranslations()`, `hasOwnWordHits()`); skill `ddd-module-clouddrive-server-specialist` row "Content search" 3.14.0 and `references/code-map.md` › Filter-only search, correction over translations (this pass)
-- **fix: a literal hit only in passages of code or markup files (html, md, css, js, json, …) ranks after a translation found in a name, caption, description or tags** ("zahn": the picture captioned "tooth" before source.html and page.md; `DriveContentSearchService::findRankClassOrder()`, `isCodeOrMarkupPassageHit()`). Literal hits in other documents keep ranking above translations. — docs/api.md 4.16 `rankClass` row (the exception for code and markup passages, this pass); docs/operations.md › Search latency (`findRankClassOrder()`, `isCodeOrMarkupPassageHit()`, `MARKUP_TEXT_EXTENSIONS`, `MARKUP_TEXT_CONTENT_TYPES`); skill `ddd-module-clouddrive-server-specialist` row "Content search" 3.14.0 and `references/code-map.md` (this pass)
-- **perf: facets of a type or time filtered search count from the page run's candidates** (gathered once without those filters, `DriveContentSearchRun::$unfilteredRun`; one query by id for the page): no second counting run. Locally (61 files, `kinds=PDF`): facets 31 -> 12 ms. — docs/operations.md › Search latency (`DriveContentSearchRun::$unfilteredRun`, `hasTypeOrTimeFilter()`, `buildListQueryWithoutTypeAndTime()`); docs/api.md 4.16.1 `facets` row (this pass); skill `ddd-module-clouddrive-server-specialist` row "Content search" 3.14.0 and `references/code-map.md` (this pass); internal, no API change
-- **feat: FAILED index tasks of an outside cause come back.** A task FAILED `EMBEDDER_UNAVAILABLE`, `ENGINE_UNAVAILABLE`, `NOT_PROVISIONED` or `NOT_CONFIGURED` (a timeout answers as one of the first two) goes back to PENDING after `heal.retryPauseHours`, at backfill priority, at most `heal.maxRetries` times; then it is final, its last error starting with `RETRIES_EXHAUSTED: ` (`DriveIndexTasksService::retryFailedTasksOfOutsideCauses()`). The retry count is kept in `lastErrorCode` (` (maintenance retry 2)`): no schema change. A change of the file resets it. A task whose own work threw (`FAILED: <class>`) stays final. Not while the search service does not answer. — docs/operations.md › Content index › Self-healing step 1 and settings table; skill `ddd-module-clouddrive-server-specialist` row "Maintenance" and troubleshooting row "index tasks FAILED … after an outage"; `references/code-map.md` rows `DriveIndexTasksService`, `DriveIndexHealingService`
-- **feat: points without a meaning vector are queued by the maintenance.** Their files (without a task row) at backfill priority, `heal.vectorsRatePerMinute` × 15 per run; passages left without a vector on purpose (`isDenseSkipped`) never count; nothing while no document embedder is configured. `app:drive:index:fill-missing-vectors` stays for all at once. — docs/operations.md › Content index › Self-healing step 2 and › Points without meaning vectors (the maintenance does it from 3.14.0, this pass); skill `ddd-module-clouddrive-server-specialist` troubleshooting row "points lack meaning vectors"; `references/code-map.md` row `DriveIndexHealingService`
-- **feat: a slow sweep over the files.** `heal.sweepRatePerMinute` × 15 files per run, a pass after another: a file that should be indexed but has no point is queued; a missing text is derived; a text whose extraction FAILED (`EXTRACTION_FAILED`, `SANDBOX_UNAVAILABLE`: a tool, the sandbox or a timeout) is derived again after `heal.retryPauseHours` until it failed `heal.maxRetries` + 1 times, then it is final with its reason (a damaged file). At most `heal.textRequestsPerRun` text derivations per run. The stored text counts the failures in a row (`DriveDocumentText::$failedExtractionCount`, `DriveDocumentText::$failedAt`; a text stored before counts as one and is retried at once). — docs/operations.md › Content index › Self-healing step 3; skill `ddd-module-clouddrive-server-specialist` row "Maintenance"; `references/code-map.md` rows `DriveIndexHealingService` and `DriveDocumentText` (`$failedExtractionCount`, `$failedAt`)
-- **feat: previews FAILED `ATTEMPTS_EXHAUSTED` get the same retry** (`DriveBlobDerivativesService::retryExhaustedDerivatives()`): after `heal.retryPauseHours`, at most `heal.maxRetries` times, then final with the new reason `RETRIES_EXHAUSTED` (`DriveBlobDerivative::FAILURE_RETRIES_EXHAUSTED`). File-caused reasons stay final. — docs/operations.md › Previews › Retry after an outage; skill `ddd-module-clouddrive-server-specialist` rows "Maintenance" and troubleshooting; `references/code-map.md` row `DriveBlobDerivativesService`
-- **feat: what the maintenance still owes is visible.** `app:drive:index:status` adds `pointsWithoutVector`, `failedTasksAwaitingRetry`, `failedTasksFinal`, `failedTasksByReason`, `healLastSweepAt`, `healLastSweepPassCompletedAt` and the pass counts; `/metrics` adds `drive_index_tasks_failed{reason_code,final}`, `drive_index_points_without_vector`, `drive_index_heal_last_sweep_timestamp_seconds`, `drive_index_heal_last_pass_completed_timestamp_seconds`. The sweep's place is kept in the tenant's store (`_maintenance/content.index-healing.json`, deleted by `app:drive:index:drop`). — docs/operations.md › Content index › Self-healing (status fields, metrics) and › Monitoring (`/metrics` names); skill `ddd-module-clouddrive-server-specialist` troubleshooting rows; `references/code-map.md` (`DriveMetricsController::buildContentIndexHealingLines()`, `DriveIndexHealingService::findHealingState()`)
-- **fix: one tenant's page of preview tiles is no longer refused.** The preview lane's share of one tenant was 75 % of the lane's slots or the pool's children, whichever was fewer (18 of 24): a page of 40 thumbnails drew 14 × 429 `slots`, although reads beyond the 24 children only wait a moment in the pool's queue. It is now 75 % of the lane's slots (48 of the shipped 64; `DriveAdmissionSlotFile::isAdmissibleCall()`, docs/operations.md › Web gateway › Preview lane). — docs/operations.md › Web gateway › Preview lane (48 of 64; the old 18 of 24 as history); docs/api.md preview lane paragraph (stale "18" replaced, this pass); skill `ddd-module-clouddrive-server-specialist` row "Web gateway" (this pass); `references/code-map.md` (`DriveAdmissionSlotFile::PREVIEW_LANE_TENANT_SHARE_PERCENT`)
-- **feat: the access log names the refusal.** The `drive` `log_format` of the shipped `docker/nginx.conf` ends in `refusal=$sent_http_x_drive_refusal`: `slots` (no free slot) or `rate` (the request budget) on a 429, `-` otherwise. Host / operator: an nginx configuration of your own adds the same field to tell the two apart. — docs/operations.md › Web gateway › Preview lane (`refusal=slots` / `rate` / `-`) and › Rollout / Upgrade › 3.14.0 step 5 (this pass); `docker/nginx.conf` comment; skill `ddd-module-clouddrive-server-specialist` row "Web gateway" (this pass)
+- **feat: the raw cosine similarity of the meaning search on the answer** (`meaningSimilarity`, `bestMeaningSimilarity`, `meaningSimilarityAtRank5`; client 2.14.0). — docs/api.md 4.16 `meaningSimilarity` row (`DriveContentSearchHit::$meaningSimilarity`, `DriveContentSearchPage::$bestMeaningSimilarity`, `DriveContentSearchPage::$meaningSimilarityAtRank5`, `DriveContentSearchRun::findTopMeaningSimilarities()`); docs/openapi.yaml `DriveNodeListItem` `meaningSimilarity`, C3 / C4 answers `bestMeaningSimilarity`, `meaningSimilarityAtRank5`; skill row "Content search" 3.15.0 (this pass)
+- **feat: meaning thresholds by similarity** (`qualityCut.meaningFloor`, `meaningBesideWordsMinSimilarity`, `meaningBesideNamePrefixMaxLetters`). — docs/operations.md › Content index › Settings row (`DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut()`, `DriveContentIndexSettings::$meaningFloor` and the defaults, how to tune) and › Rollout / Upgrade › 3.15.0 step 2 (this pass); `config/app/CloudDrive/Server/settings.php` comment; skill row "Content search" 3.15.0 (this pass)
+- **fix: the all-areas search takes the type filter as `families`** (`family` adds one). — docs/api.md › C. Nodes, lists, search, row C4 (families, `DriveSearchRequest::$families`); docs/openapi.yaml C4 `family` / `families` parameters (this pass: they were missing); skill row "Content search" 3.15.0 (this pass)
+- **fix(search): a question is not keywords** (`isQuestionQuery()`, `QUESTION_MIN_WORDS`, `DriveContentSearchRun::$isQuestion`). — docs/api.md 4.16.1 uncertainty paragraph (`DriveContentSearchService::QUESTION_MIN_WORDS`, `DriveContentSearchService::isQuestionQuery()`); docs/operations.md › Search latency (`DriveContentSearchRun::$isQuestion`); skill row "Content search" 3.15.0 (this pass)
+- **fix(search): a markdown file found by meaning ranks like any document**. — `DriveContentSearchService::findMatchedPartOrder()` docblock (this pass: "found by meaning, markup is prose"); skill row "Content search" 3.15.0 (this pass); the 3.14.0 text in docs/api.md `rankClass` row names literal hits only and holds
+- **fix(search): a `MEANING` hit says `matchedBy` `MEANING`**. — docs/api.md 4.16 `matchedBy` row ("too few of the query's words for a words class: every `rankClass` `MEANING` hit, from 3.15.0")
+- **perf(search): passages of the first 20 hits of a page** (`search.passageHitsPerPage`). — docs/operations.md › Search latency settings (`DriveContentSearchService::DEFAULT_PASSAGE_HITS_PER_PAGE`, `DriveContentSearchService::findPassageHitsPerPage()`) and › Rollout / Upgrade › 3.15.0 step 2 (this pass); docs/api.md 4.16 `passage` row; docs/openapi.yaml `passage` (this pass); skill rows "Content search" and troubleshooting "content search slow" (this pass)
+- **fix(search): the place counts and facets are kept** (passages outside the budget, a folder search counts from the run of every space). — docs/operations.md › Search latency (`DriveContentSearchPage::$enrichmentMilliseconds`, `DriveContentSearchService::findRunOfSpaces()`, `DriveContentSearchService::markQualityCutOfRun()`, `DriveSearchService::isSameIdSet()`); docs/api.md 4.16.1 budget sentence; skill rows "Content search" and "content search slow" (this pass)
+- **chore(deps): `mgamadeus/ddd-clouddrive` `^2.14.0`**. — docs/operations.md › Rollout / Upgrade › 3.15.0 (floor and step 1, this pass); skill row "Content search" "3.15.0 (client 2.14.0)" (this pass)
+- **fix: a new file is found by the words of its text while the embedder is down.** — docs/operations.md › Content index › Throughput under a backlog "Words during an embedder outage" (`DriveContentIndexService::DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS`, `isDocumentEmbedderPaused()`, `pauseDocumentEmbedderAfterFailure()`, `DOCUMENT_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX`), "Facts first" (this pass: the facts' vector owed during an outage); `references/code-map.md` row `DriveContentIndexService`; skill row "Content search" (`factsFirst`) and troubleshooting "new or changed files are not found by content" (this pass)
+- **fix: a short back-off for transient causes, no attempts burnt** (15 s, 30 s, then 60 s). — docs/operations.md › Throughput under a backlog "Short back-off for transient causes" (`DriveIndexTask::TRANSIENT_REASON_CODES`, `DriveIndexTask::TRANSIENT_RETRY_DELAYS_SECONDS`, `DriveIndexTask::DEFERRAL_MARKER`, `DriveIndexTasksService::deferTask()`, `findTransientRetryDelaySeconds()`), settings row `taskMaxAttempts` / `stalePendingTaskMinutes`, "Without the search service…" (this pass), Self-healing step 1 and › Rollout / Upgrade › 3.15.0 step 3 (this pass); `references/code-map.md` row `DriveIndexTasksService`; skill rows "Content search", "Maintenance" and troubleshooting "index tasks FAILED … after an outage" (this pass)
+- **fix: the preview lane no longer depends on a header the host forwards** (`/drive-content/deliveries/preview`, token claim `l`, 403 for other tokens). — docs/api.md 1.7 (two-line `set` form, the path kept by `X-Accel-Redirect`), › E. Content row E3, 4.6 Limits › preview lane; docs/operations.md › Web gateway › Preview lane and › Rollout / Upgrade › 3.5.1 step 2 and › 3.15.0 step 4 (this pass); docs/openapi.yaml new path `/drive-content/deliveries/preview` (`getDriveContentOfPreviewLane`) and E3's `url` (this pass); `docker/nginx.conf`; `references/code-map.md` (`DriveContentBytesController::streamDriveDeliveryOfPreviewLane()`, `DriveContentGrantsService::isPreviewCallOfCurrentRequest()`, `DriveContentTokensService::DELIVERY_PATH`, `PREVIEW_DELIVERY_PATH`); skill row "Web gateway" and troubleshooting "a folder page of tiles draws 429" (this pass); README upgrade line 3.5.1 (this pass)
+- **feat: the access log names the lane** (`lane=$drive_delivery_lane`). — docs/operations.md › Web gateway › Preview lane (`lane=preview` / `lane=main`) and › Rollout / Upgrade › 3.15.0 step 4 (this pass); `docker/nginx.conf` `log_format`; skill troubleshooting "a folder page of tiles draws 429" (this pass)
 
 ## New symbols
 
 | Symbol | Declared in | Knowledge |
 |---|---|---|
-| `DriveBlobDerivative::FAILURE_RETRIES_EXHAUSTED` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesMaintenance::$finalRows` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivativesMaintenance.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesMaintenance::$retriedRows` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivativesMaintenance.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::markRetriedExhaustedDerivativesFinal()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveBlobDerivativesService::retryExhaustedDerivatives()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveContentSearchRun::$unfilteredRun` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchRun.php | docs/operations.md |
-| `DriveContentSearchRun::hasOwnWordHits()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchRun.php | docs/api.md |
-| `DriveContentSearchService::MARKUP_TEXT_CONTENT_TYPES` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveContentSearchService::MARKUP_TEXT_EXTENSIONS` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveContentSearchService::findRankClassOrder()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveContentSearchService::isCodeOrMarkupPassageHit()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveDocumentText::$failedAt` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentText::$failedExtractionCount` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentText::countFailedExtractions()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentText::isExtractionRetriedByMaintenance()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentText::isFailedExtraction()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentTextService::BACKFILL_REASONS` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | docs/operations.md |
-| `DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentTextService::isBackfillCandidate()` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | docs/operations.md |
-| `DriveHealSettings` | src/Domain/CloudDrive/Entities/Server/Settings/DriveHealSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexFailedTaskRetries` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexFailedTaskRetries.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexHealing` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexHealing.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexHealingService` | src/Domain/CloudDrive/Services/Server/DriveIndexHealingService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveIndexHealingState` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexHealingState.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTask::MAINTENANCE_RETRY_MARKER` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTask::OUTSIDE_FAILURE_REASON_CODES` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTask::REASON_FAILED` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTask::REASON_RETRIES_EXHAUSTED` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTask::REASON_UNKNOWN` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTaskCounts::$failureCounts` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTaskCounts.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTaskCounts::getFailureCounts()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTaskCounts.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTaskFailureCount` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTaskFailureCount.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTaskFailureCounts` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTaskFailureCounts.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTasksService::countFailedTasksByReason()` | src/Domain/CloudDrive/Services/Server/DriveIndexTasksService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTasksService::findNodeIdsWithTask()` | src/Domain/CloudDrive/Services/Server/DriveIndexTasksService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexTasksService::retryFailedTasksOfOutsideCauses()` | src/Domain/CloudDrive/Services/Server/DriveIndexTasksService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveMaintenanceService::healContentIndex()` | src/Domain/CloudDrive/Services/Server/DriveMaintenanceService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveMetricsController::buildContentIndexHealingLines()` | src/Presentation/Api/Server/CloudDrive/DriveMetricsController.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveSearchOutcome::MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveSearchOutcome.php | docs/api.md |
-| `DriveSearchOutcome::isLongEnoughToCorrectOverTranslations()` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveSearchOutcome.php | docs/api.md |
-| `DriveSearchService::ORDERED_BY_MODIFIED` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/api.md |
-| `DriveSearchService::buildListQueryWithoutTypeAndTime()` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
-| `DriveSearchService::hasTypeOrTimeFilter()` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
+| `DriveContentBytesController::streamDriveDeliveryOfPreviewLane()` | src/Presentation/Api/Server/CloudDrive/DriveContentBytesController.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentGrantsService::isPreviewCallOfCurrentRequest()` | src/Domain/CloudDrive/Services/Server/DriveContentGrantsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentIndexService::DOCUMENT_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX` | src/Domain/CloudDrive/Services/Server/DriveContentIndexService.php | docs/operations.md |
+| `DriveContentIndexService::DOCUMENT_EMBEDDER_FAILURE_PAUSE_SECONDS` | src/Domain/CloudDrive/Services/Server/DriveContentIndexService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentIndexService::isDocumentEmbedderPaused()` | src/Domain/CloudDrive/Services/Server/DriveContentIndexService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentIndexService::pauseDocumentEmbedderAfterFailure()` | src/Domain/CloudDrive/Services/Server/DriveContentIndexService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentIndexSettings::$meaningBesideNamePrefixMaxLetters` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
+| `DriveContentIndexSettings::$meaningBesideWordsMinSimilarity` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
+| `DriveContentIndexSettings::$meaningFloor` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
+| `DriveContentIndexSettings::DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
+| `DriveContentIndexSettings::DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
+| `DriveContentIndexSettings::DEFAULT_MEANING_FLOOR` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
+| `DriveContentSearchHit::$meaningSimilarity` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | docs/api.md |
+| `DriveContentSearchPage::$bestMeaningSimilarity` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | docs/api.md |
+| `DriveContentSearchPage::$enrichmentMilliseconds` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | docs/operations.md |
+| `DriveContentSearchPage::$meaningSimilarityAtRank5` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | docs/api.md |
+| `DriveContentSearchRun::$isQuestion` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchRun.php | docs/operations.md |
+| `DriveContentSearchRun::findTopMeaningSimilarities()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchRun.php | docs/api.md |
+| `DriveContentSearchService::DEFAULT_PASSAGE_HITS_PER_PAGE` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
+| `DriveContentSearchService::QUESTION_MIN_WORDS` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/api.md |
+| `DriveContentSearchService::findPassageHitsPerPage()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
+| `DriveContentSearchService::findRunOfSpaces()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
+| `DriveContentSearchService::isQuestionQuery()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/api.md |
+| `DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
+| `DriveContentSearchService::markQualityCutOfRun()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
+| `DriveContentTokensService::DELIVERY_PATH` | src/Domain/CloudDrive/Services/Server/DriveContentTokensService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentTokensService::PREVIEW_DELIVERY_PATH` | src/Domain/CloudDrive/Services/Server/DriveContentTokensService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveDeliveryToken::$isPreviewLane` | src/Domain/CloudDrive/Entities/Server/Tokens/DriveDeliveryToken.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveIndexTask::DEFERRAL_MARKER` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveIndexTask::TRANSIENT_REASON_CODES` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveIndexTask::TRANSIENT_RETRY_DELAYS_SECONDS` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexTask.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveIndexTasksService::deferTask()` | src/Domain/CloudDrive/Services/Server/DriveIndexTasksService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveIndexTasksService::findTransientRetryDelaySeconds()` | src/Domain/CloudDrive/Services/Server/DriveIndexTasksService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveSearchService::isSameIdSet()` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
 
 ## Knowledge pass (a fresh session, not the one that built the change)
 
-Checked by a session that did not build the change, over `git diff v3.13.0..HEAD` (af38cf9), `## Unreleased`, the
-module skill and `references/code-map.md`, `docs/api.md` 4.15–4.16.1, `docs/openapi.yaml` (C3 / C4 answers),
-`docs/operations.md` (Rollout / Upgrade, Previews, Web gateway › Preview lane, Monitoring, Content index › Search
-latency, Self-healing, OCR of scanned PDFs), `config/app/CloudDrive/Server/settings.php` and `docker/nginx.conf`, against
-`DriveIndexHealingService`, `DriveHealSettings`, `DriveIndexTasksService`, `DriveBlobDerivativesService`,
-`DriveDocumentTextService`, `DriveDocumentText`, `DriveSearchService`, `DriveSearchOutcome`, `DriveContentSearchService`,
-`DriveContentSearchRun`, `DriveNodesController`, `DriveMetricsController` and `DriveAdmissionSlotFile`.
+Checked by a session that did not build the change, over `git diff v3.14.0..HEAD` (dbfe8c4), `## Unreleased`, the
+module skill and `references/code-map.md`, `docs/api.md`, `docs/openapi.yaml`, `docs/operations.md`, README,
+`config/app/CloudDrive/Server/settings.php` and `docker/nginx.conf`, against `DriveContentSearchService`,
+`DriveContentSearchRun`, `DriveContentSearchPage`, `DriveContentIndexSettings`, `DriveSearchService`,
+`DriveContentIndexService`, `DriveIndexTask`, `DriveIndexTasksService`, `DriveContentTokensService`,
+`DriveContentGrantsService`, `DriveDeliveryToken` and `DriveContentBytesController`.
 
-- **ddd-standards:** the new `heal.*` values are settings in `CloudDrive.Server.settings.heal` (the package default in
-  `config/app/CloudDrive/Server/settings.php`, read by `DriveHealSettings::fromConfig()` through the server's settings
-  reader), never env; no env variable, token, link format or secret in the diff. The letter threshold (7) and the
-  markup lists are constants. No standard concern has an own variant.
-- **Host / operator steps** (CHANGELOG "Host / operator" and "Host notes", docs/operations.md › Rollout / Upgrade ›
-  3.14.0): no schema change, no new env; per tenant `app:drive:index:text-backfill --reason=EXTRACTION_FAILED --dryRun`,
-  then without; `heal.*` defaults (`vectorsRatePerMinute` 20, `sweepRatePerMinute` 20, `textRequestsPerRun` 10,
-  `retryPauseHours` 6, `maxRetries` 3) need no action; old outage failures come back once in the first maintenance runs
-  after the update (`heal.maxRetries` 0 keeps them); an own nginx adds `refusal=` to its `log_format`.
+- **ddd-standards:** the new values are settings (`contentIndex.qualityCut.*`, `search.passageHitsPerPage` in
+  `config/app/CloudDrive/Server/settings.php`), no env variable; the preview lane rides on the existing delivery token
+  (one claim `l` more), no own token or link format, no new secret.
+- **Host / operator steps:** docs/operations.md › Rollout / Upgrade › 3.15.0 (new in this pass): image, client 2.14.0,
+  optional thresholds and `passageHitsPerPage`, nothing for the index, the preview lane needs no host change for the
+  image's nginx; an own nginx maps the lane from `$uri` and adds `lane=`; an `x-accel` host still moves to the two-line
+  header form for URLs issued before.
 - Skills new or updated, their `description` triggers: `ddd-module-clouddrive-server-specialist` — with the change:
-  rows "Maintenance", two troubleshooting rows (points without vectors, FAILED after an outage), trigger "index
-  backlog/healing"; this pass: row "Content search" 3.14.0 (filter-only search, correction over translations, code and
-  markup passages, facets from the candidates, client 2.13.1), row "OCR and captions" and its troubleshooting row
-  (`--reason=EXTRACTION_FAILED`, `ocrState` UNAVAILABLE, the Core floor), row "Web gateway" (48 of 64, `refusal=`). The
-  description (1022 of 1024 characters) already routes "weak/slow search", "index backlog/healing", "scans not found
-  by text", "no previews" and "429 … before the body"; no room and no need for a new trigger, left unchanged.
-- References and READMEs updated: with the change `docs/operations.md` (Self-healing, Previews › Retry after an
-  outage, Preview lane, Monitoring, Search latency, OCR backfill), `docs/api.md` (filter-only search, `autoCorrect`),
-  `docs/openapi.yaml` (`orderedBy` on C3 and C4), `references/code-map.md` (healing, retries, failed texts); this pass:
-  `docs/operations.md` › Rollout / Upgrade › 3.14.0 (new: the operator steps) and › Points without meaning vectors (the
-  maintenance does it), `docs/api.md` (`rankClass` code/markup exception, `facets` counting, preview lane share),
-  `references/code-map.md` › Filter-only search, correction over translations, code passages, facets (3.14.0) and the
-  text-backfill reasons, CHANGELOG "Host / operator" (the per-tenant backfill and the one-time retry after the update).
-- Stale knowledge removed: `docs/api.md` named "from 3.13.1" for the correction over translations and for `orderedBy`
-  (no 3.13.1 exists; now 3.14.0; the meaning work is not in this release and no text names it); `docs/api.md`'s
-  preview lane said one tenant holds 18 (of the 24 children) — now 48 of 64 with the old rule as history; the skill's
-  "one tenant ≤ 75 %" now names what it counts; the skill and code-map named only `--reason=NO_TEXT_LAYER` for the
-  text backfill — now both reasons; "a task is FAILED after its attempts" (final) now points at the maintenance's
-  retry; `fill-missing-vectors` was the only way to fill vectors — now the maintenance does it, the command does all
-  at once. No text says a search needs a query: `query` is optional on C3 / C4 in `docs/openapi.yaml`, and a query
-  without words is documented as the filter-only list. The client package `mgamadeus/ddd-clouddrive` documents
-  `orderedBy` itself (2.13.1); no package linking here names the changed behaviour otherwise.
-- Release field for the tag: the skill's `metadata.version` (3.13.0) moves with the release commit, as in 3.13.0.
+  row "Web gateway" (preview lane path) and the tiles troubleshooting row; this pass: row "Content search" 3.15.0
+  (similarities, thresholds, question rule, markdown by meaning, `families` on C4, `passageHitsPerPage`, the budget,
+  place counts from the run of every space) and its `factsFirst` clause (outage, back-off), row "Maintenance" (the
+  retry now takes up legacy FAILED and `NOT_PROVISIONED` / `NOT_CONFIGURED`), troubleshooting rows "content search
+  slow", "index tasks FAILED … after an outage", "new or changed files are not found by content", "a folder page of
+  tiles draws 429" (`lane=`). The description (1022 of 1024 characters) already routes "weak/slow search", "index
+  backlog/healing", "429 … before the body", "no previews"; left unchanged. `metadata.version` (3.14.0) moves with the
+  release commit.
+- References and READMEs updated: with the change docs/api.md (1.7 two-line form, 4.6 lane path, C4 `families`,
+  4.16 `meaningSimilarity` / `passage` / `matchedBy`, 4.16.1 question rule and budget), docs/operations.md (Preview
+  lane, Throughput under a backlog: words during an outage and the back-off, Settings rows, Search latency),
+  docs/openapi.yaml (similarity fields), `references/code-map.md`; this pass: docs/openapi.yaml (C4 `family` /
+  `families` were missing, the new path `/drive-content/deliveries/preview`, E3's `url`, `passage` past the first
+  20), docs/operations.md (Rollout / Upgrade › 3.15.0, "Facts first" and "Without the search service…" for the
+  outage), README (3.5.1 upgrade line: two-line form, lane from the path), the module skill rows above.
+- Stale knowledge removed: "Facts first" said a file's task writes its facts "with their vector" in one job — now
+  without it while the document embedder refuses (owed to the `CONTENT` task); "Tasks wait and are dispatched again"
+  now names the 15 / 30 / 60 s back-off; `stalePendingTaskMinutes` is documented for lost jobs only (no text left that
+  has it retry outage tasks); the skill's troubleshooting row for FAILED outage tasks and the "Maintenance" row now
+  say an outage fails no task from 3.15.0 and the healing retry takes up legacy FAILED rows; the one-line nginx form
+  appears only as the form that sends nothing (docs/api.md 1.7, operations 3.5.1 step 2, the skill), the README's
+  "forwards `X-Drive-Call-Class`" now names the two-line form; passages for every hit: docs/api.md, openapi and the
+  skill now say the first `search.passageHitsPerPage` hits. No text in the client package documents server behaviour
+  changed here beyond its own 2.14.0 fields.
+- Code (docblocks only): `DriveContentSearchService` — the docblock of `findMatchedPart()` ("PASSAGE or DESCRIPTION
+  …") stood above `MARKUP_TEXT_EXTENSIONS`, stacked on that constant's own docblock; moved to `findMatchedPart()`.
+  `findMatchedPartOrder()`'s docblock now says why markup found by meaning counts as a passage.
 
 ## Trigger questions
 
 | Question | Skill picked |
 |---|---|
-| "Scanned PDFs uploaded last week are stored FAILED `EXTRACTION_FAILED` with "The sandbox info file cannot be created exclusively": how do I get them read again?" | `ddd-module-clouddrive-server-specialist` (row "OCR and captions", troubleshooting "scanned PDFs are not found by their text"; operations › OCR of scanned PDFs: `--reason=EXTRACTION_FAILED`) |
-| "OCR's tesseract could not start in the sandbox: is the PDF lost or does it wait?" | `ddd-module-clouddrive-server-specialist` (row "OCR and captions": `ocrState` UNAVAILABLE, taken by the backfill) |
-| "The embedder was down for a night and index tasks stand FAILED `EMBEDDER_UNAVAILABLE`: do I have to requeue them by hand?" | `ddd-module-clouddrive-server-specialist` (troubleshooting "index tasks FAILED … after an outage"; operations › Content index › Self-healing, `heal.*`) |
-| "`app:drive:index:status` shows `failedTasksFinal` with `RETRIES_EXHAUSTED: …` and `/metrics` `drive_index_tasks_failed{final="1"}`: what now?" | `ddd-module-clouddrive-server-specialist` (row "Maintenance"; reconcile / provision or a change of the file revive them) |
-| "Previews stand FAILED `ATTEMPTS_EXHAUSTED` after a store outage: will they come back?" | `ddd-module-clouddrive-server-specialist` (operations › Previews › Retry after an outage) |
-| "A search with only `*.pdf` and no words: what order does it answer, and how does the screen know it is not ranked?" | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.14.0; docs/api.md 4.16.1 `orderedBy` `MODIFIED`; docs/openapi.yaml C3 / C4) |
-| "`lernkatren` found only translation hits for `flashcards` and stayed uncorrected, while `zahn` should keep `tooth`: what decides?" | `ddd-module-clouddrive-server-specialist` (docs/api.md `autoCorrect` row: 7 letters, `DriveSearchOutcome::MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS`) |
-| "Searching `zahn` lists source.html and page.md before the picture captioned `tooth`: why, and is it fixed?" | `ddd-module-clouddrive-server-specialist` (docs/api.md `rankClass` row; `DriveContentSearchService::findRankClassOrder()`) |
-| "The host's search screen never shows `searchTimings` or `skippedStages` although the server sends `Server-Timing`." | `ddd-module-clouddrive-server-specialist` (row "Content search": hosts see them with ddd-clouddrive 2.13.1; floor in 3.14.0) |
-| "One tenant's folder of 40 thumbnails draws 429 `slots` on the preview lane; how do I tell slots from the rate budget in the nginx log?" | `ddd-module-clouddrive-server-specialist` (row "Web gateway": 48 of 64, `refusal=slots` / `rate`; operations › Web gateway › Preview lane) |
+| "How do I see how close a meaning hit really was, and where do I set a floor so far-off meaning hits drop below the cut?" | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.15.0; operations › Content index › Settings `qualityCut.meaningFloor`; docs/api.md `meaningSimilarity`) |
+| "A question like 'Was gibt es bei der Aktion im Frühling zu gewinnen?' returns OCR scans first and says meaning is uncertain: why?" | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.15.0, question rule; docs/api.md 4.16.1) |
+| "`/search?families=PDF` over all spaces answers 'A search needs words or a filter'." | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.15.0: `families` on C4 with client 2.14.0; docs/openapi.yaml C4) |
+| "Hits past the 20th in our search list have no passage or line: bug?" | `ddd-module-clouddrive-server-specialist` (troubleshooting "content search slow": `search.passageHitsPerPage`, 0 = all) |
+| "Search answers often lack place counts and facets although ranking was fast." | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.15.0: the budget covers ranking only; operations › Search latency) |
+| "The embedder was down for an hour; are new uploads searchable, and do the index tasks burn their attempts?" | `ddd-module-clouddrive-server-specialist` (troubleshooting "index tasks FAILED … after an outage" and "new or changed files are not found by content"; operations › Throughput under a backlog) |
+| "Index tasks show `EMBEDDER_UNAVAILABLE (deferred 4)` in `lastErrorCode`: stuck?" | `ddd-module-clouddrive-server-specialist` (row "Content search" `factsFirst` clause; operations › Short back-off for transient causes) |
+| "Our host in x-accel mode still sends thumbnails to the main slots and gets 429 `slots`; how do I see which lane a read took?" | `ddd-module-clouddrive-server-specialist` (row "Web gateway" 3.15.0 lane path; troubleshooting tiles row: `lane=` in the access log) |
+| "A delivery to `/drive-content/deliveries/preview` answers 403 `TOKEN_INVALID`." | `ddd-module-clouddrive-server-specialist` (row "Web gateway": the lane's path serves only a token issued for it; docs/openapi.yaml) |

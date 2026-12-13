@@ -79,6 +79,27 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.15.0** (no schema change, no new env; floor mgamadeus/ddd-clouddrive 2.14.0): meaning similarities on the search
+answer and meaning thresholds by similarity, `families` on the search over all spaces, faster pages (passages of the
+first 20 hits, place counts and facets no longer skipped), words of new files written during an embedder outage with a
+short back-off instead of failed tasks, and the preview lane taken from the delivery URL. What an operator changes:
+1. **Image:** the image of this version for every role. Hosts take `mgamadeus/ddd-clouddrive` 2.14.0 to see
+   `meaningSimilarity`, `bestMeaningSimilarity`, `meaningSimilarityAtRank5` and to send `families` on every search route
+   (an older client drops them).
+2. **Settings (optional):** `contentIndex.qualityCut.meaningFloor` and `meaningBesideWordsMinSimilarity` are 0 (off)
+   until set from the field values (› Content index › Settings); `meaningBesideNamePrefixMaxLetters` 5 is on (0 = as
+   before); `search.passageHitsPerPage` 20 (0 = a passage for every hit, at its cost): a screen showing more than 20
+   hits shows the match line of the first 20.
+3. **Nothing for the index:** a task meeting the embedder or the search service not answering waits 15 s, 30 s, then
+   every 60 s with no attempt counted (› Content index › Throughput under a backlog); tasks an older release left FAILED
+   for such a cause are still taken up by the self-healing.
+4. **Preview lane:** no host change for the image's nginx: E3 answers `/drive-content/deliveries/preview?token=…` for
+   previews and nginx takes the lane from the path (the host's `X-Accel-Redirect` keeps it). A host in `x-accel` mode
+   still replaces the one-line header form by the two-line form (step 2 of 3.5.1, docs/api.md 1.7) for URLs issued
+   before. **An nginx configuration of your own** maps the lane from `$uri` first (`location ~
+   ^/drive-content/deliveries(/preview)?$`, › Web gateway › Preview lane) and adds `lane=$drive_delivery_lane` to its
+   `log_format`.
+
 **3.14.0** (no schema change, `app:drive:schema:apply` is a no-op; no new env; floors mgamadeus/ddd 4.7.1 and
 mgamadeus/ddd-clouddrive 2.13.1): scanned PDFs read again after the sandbox failure of mgamadeus/ddd 4.7.0, the
 content index heals itself in `app:drive:maintain`, filter-only searches, the preview lane's tenant share counted of
@@ -2297,8 +2318,8 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   `drive_index` job runs the most urgent waiting task (highest priority, then the longest waiting), not the one it was
   sent for; the jobs in the queue still cover every waiting task. A retried task keeps its back-off. Tenants keep
   their shares of the consumers as before (`DriveTenantQueueSelector`): the priority orders the tasks within a tenant.
-- **Facts first** (`factsFirst`): a file's task writes its facts (with their vector) and every passage by its words
-  in one job: the file is found by name and words within seconds of its text. Its passage vectors follow in a task of
+- **Facts first** (`factsFirst`): a file's task writes its facts (with their vector; from 3.15.0 without it while the
+  document embedder refuses, the vector then owed to the `CONTENT` task) and every passage by its words in one job: the file is found by name and words within seconds of its text. Its passage vectors follow in a task of
   scope `CONTENT` 15 below the file's task, at most `maxPassagesPerTaskRun` and `maxSecondsPerTaskRun` per job, the
   points written again after each. A backlog of 5,800 files becomes searchable by words in the time of 5,800 facts
   (about 0.1–0.3 s of the embedder each), before any passage vector.
@@ -2515,7 +2536,8 @@ when it answers (a hit PostgreSQL does not accept any more is never shown meanwh
 **Without the search service, the embedder or the table** the drive works as before: uploads and changes never wait
 for the index; the search answers by name and names `inContent` unsupported (search service missing) or answers by
 words and names with `isMeaningSearchAvailable: false` (embedder missing); never an error. Tasks wait and are
-dispatched again; the maintenance heals what an outage left (below); `app:drive:index:reconcile` fills in everything
+dispatched again (from 3.15.0 after 15 s, 30 s, then every 60 s, no attempt counted, never FAILED for the outage; ›
+Throughput under a backlog); the maintenance heals what an outage left (below); `app:drive:index:reconcile` fills in everything
 at once.
 
 **Self-healing.** After an outage of the embedder or the search service nothing needs an operator: every

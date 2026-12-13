@@ -646,6 +646,18 @@ paths:
         required: false
         schema:
           type: string
+      - name: family
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'From 3.15.0 and a client from 2.14.0: one family, added to families'
+      - name: families
+        in: query
+        required: false
+        schema:
+          type: string
+        description: 'From 3.15.0 and a client from 2.14.0 (an older client drops it): the type filter by family as on C3, a comma list, case ignored: PDF, SPREADSHEET, DOCUMENT, PRESENTATION, CODE, TEXT, IMAGE, VECTOR, VIDEO, AUDIO, ARCHIVE, OTHER; applied with kinds; unknown 400'
       - name: kinds
         in: query
         required: false
@@ -1750,6 +1762,45 @@ paths:
           $ref: '#/components/responses/NotFound'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '206':
+          description: One range
+        '304':
+          description: Not modified (If-None-Match)
+        '416':
+          description: Range not satisfiable
+      security:
+      - serviceCredential: []
+        deliveryToken: []
+  /drive-content/deliveries/preview:
+    get:
+      operationId: getDriveContentOfPreviewLane
+      summary: E4 DriveContent Stream Preview
+      tags:
+      - Content
+      x-drive-mode: credential+token
+      x-drive-operation-key: false
+      description: 'From 3.15.0: E4 on the preview lane (its own slots, FPM pool and request budget, chosen by nginx from this path, no header needed). E3 answers this URL for a derivative, a THUMBNAIL read and an issue sent with X-Drive-Call-Class: preview; the token carries the lane (claim l). Served only for such a token: any other token 403 TOKEN_INVALID. Otherwise as /drive-content/deliveries (credential, 60 s, ranges)'
+      parameters:
+      - $ref: '#/components/parameters/token'
+      - $ref: '#/components/parameters/Range'
+      responses:
+        '200':
+          description: The bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: 'No free slot of the preview lane (X-Drive-Refusal: slots) or the tenant past its preview budget (X-Drive-Refusal: rate)'
         '503':
           $ref: '#/components/responses/Unavailable'
         '206':
@@ -5107,7 +5158,7 @@ components:
           description: 'The first lines of a released text, code, CSV or Markdown file as plain text (at most 8 lines, 600 characters; controls written as <U+XXXX>); foreign text, shown as text, never as markup (api.md 4.15)'
         passage:
           type: [string, 'null']
-          description: 'Content search (inContent): the text around the hit, foreign text; null for a name hit'
+          description: 'Content search (inContent): the text around the hit, foreign text; null for a name hit and, from 3.15.0, for hits past the first search.passageHitsPerPage (20) of a page (with page and line)'
         page:
           type: [integer, 'null']
           description: 'Content search: the 1-based page of the passage in a document with pages'
@@ -7699,7 +7750,7 @@ components:
       properties:
         url:
           type: string
-          description: /drive-content/deliveries?token=…; the host streams it with its credential or maps it to its X-Accel-Redirect location
+          description: '/drive-content/deliveries?token=…, from 3.15.0 /drive-content/deliveries/preview?token=… for the preview lane (a derivative, a THUMBNAIL read, an issue sent as preview); the host streams it with its credential or maps it to its X-Accel-Redirect location (the path after /drive-content kept)'
         expiresAt:
           type: string
           format: date-time
