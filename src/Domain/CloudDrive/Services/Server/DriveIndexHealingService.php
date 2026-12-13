@@ -82,6 +82,15 @@ class DriveIndexHealingService extends Service
 
     public const string SKIPPED_NO_POINT_READER = 'the engine cannot read points by id';
 
+    /** Why a sweep ended before its batch was through: the run's `heal.textRequestsPerRun` text derivations were requested */
+    public const string SWEEP_STOP_TEXT_BUDGET = 'the text derivations of the run (heal.textRequestsPerRun) are requested';
+
+    /**
+     * Why a sweep handled nothing: the batch query answered files at or below the cursor, so storing its last file would
+     * not move the cursor; the state stays as it was
+     */
+    public const string SWEEP_STOP_BATCH_NOT_AFTER_CURSOR = 'the batch query answered files at or below the cursor';
+
     /**
      * One run of the self-healing (rights lifted: a system job over every space). A dry run counts and lists, writes
      * and sends nothing and keeps the sweep where it stands.
@@ -111,7 +120,7 @@ class DriveIndexHealingService extends Service
             if (!$isDryRun) {
                 $driveIndexHealingState = $this->findHealingState();
                 $driveIndexHealingState->noteStoppedRun(self::STOP_REASON_ENGINE_UNAVAILABLE, time());
-                $this->storeHealingState($driveIndexHealingState);
+                $driveIndexHealing->stateStoreProblem = $this->storeHealingState($driveIndexHealingState);
             }
             return $driveIndexHealing;
         }
@@ -141,7 +150,7 @@ class DriveIndexHealingService extends Service
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }
         if (!$isDryRun) {
-            $this->storeHealingState($driveIndexHealingState);
+            $driveIndexHealing->stateStoreProblem = $this->storeHealingState($driveIndexHealingState);
         }
         return $driveIndexHealing;
     }
@@ -211,6 +220,16 @@ class DriveIndexHealingService extends Service
         }
         $now = time();
         $sweptFileRows = $this->findSweptFileRows($driveIndexHealingState->sweepAfterNodeId, $sweepFilesPerRun);
+        $driveIndexHealing->sweepFromNodeId = $driveIndexHealingState->sweepAfterNodeId;
+        $driveIndexHealing->sweepToNodeId = $driveIndexHealingState->sweepAfterNodeId;
+        foreach ($sweptFileRows as $sweptFileRow) {
+            if ((int)$sweptFileRow['id'] <= $driveIndexHealingState->sweepAfterNodeId) {
+                // a cursor that cannot move is never stored as progress: the run says so and leaves the state as it was
+                $driveIndexHealing->sweepStopReason = self::SWEEP_STOP_BATCH_NOT_AFTER_CURSOR;
+                DDDService::instance()->getLogger()->warning(sprintf('[CloudDrive] the sweep of the content index self-healing read node %d after the cursor %d: nothing handled', (int)$sweptFileRow['id'], $driveIndexHealingState->sweepAfterNodeId));
+                return;
+            }
+        }
         $candidateRows = [];
         $factsPointIdsByNodeId = [];
         $tenantId = $driveContentIndex->getTenantId();
@@ -247,10 +266,15 @@ class DriveIndexHealingService extends Service
                     // the selection of `app:drive:index:text-backfill --reason=EXTRACTION_FAILED`, paced and capped here
                     $isFailedExtraction = !$isMissing && DriveDocumentTextService::isBackfillCandidate($driveDocumentText, DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED);
                     $isRetried = $isFailedExtraction && $driveDocumentText->isExtractionRetriedByMaintenance($driveHealSettings->maxRetries, $driveHealSettings->retryPauseHours * 3600, $now);
-                    if ($isMissing || $isRetried) {
+                    if (($isMissing || $isRetried) && $driveHealSettings->textRequestsPerRun < 1) {
+                        // no text derivation in any run: the file waits for a later pass, the sweep goes on (a budget
+                        // of 0 that stopped here would hold the cursor at this file for ever)
+                        $driveIndexHealing->sweepOwedTextCount++;
+                    } elseif ($isMissing || $isRetried) {
                         if ($requestedTextCount >= $driveHealSettings->textRequestsPerRun) {
                             // the budget of text derivations is spent: this file is the next run's first
                             $isBudgetReached = true;
+                            $driveIndexHealing->sweepStopReason = self::SWEEP_STOP_TEXT_BUDGET;
                             break;
                         }
                         if (!$isDryRun) {
@@ -269,6 +293,7 @@ class DriveIndexHealingService extends Service
             $driveIndexHealing->sweepCheckedFileCount++;
             $lastHandledNodeId = $driveNodeId;
         }
+        $driveIndexHealing->sweepToNodeId = $lastHandledNodeId;
         $driveIndexHealingState->lastSweepAt = $now;
         $driveIndexHealingState->passCheckedFileCount += $driveIndexHealing->sweepCheckedFileCount;
         $driveIndexHealingState->passQueuedFileCount += $driveIndexHealing->sweepQueuedFileCount;
@@ -388,14 +413,36 @@ class DriveIndexHealingService extends Service
         return DriveIndexHealingState::fromStoredJson(is_string($storedJson) ? $storedJson : null);
     }
 
-    /** Stores the state (a failing store is logged: the next run starts where the last stored state stands) */
-    protected function storeHealingState(DriveIndexHealingState $driveIndexHealingState): void
+    /**
+     * Stores the state and reads it back. A failing write, or a store that answers another object than the one just
+     * written (a cache or a lagging replica in front of the bucket: the next run would start at the old cursor), is
+     * logged and answered; null when the state reads back as written. A second maintenance run of the tenant writing
+     * between the two calls shows the same way.
+     */
+    protected function storeHealingState(DriveIndexHealingState $driveIndexHealingState): ?string
     {
+        $storedJson = $driveIndexHealingState->toStoredJson();
         try {
-            $this->getDriveBlobsService()->getObjectStorage()->putObject(self::STATE_STORAGE_KEY, $driveIndexHealingState->toStoredJson(), 'application/json');
+            $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+            $objectStorage->putObject(self::STATE_STORAGE_KEY, $storedJson, 'application/json');
+            $readBackJson = $objectStorage->getObjectContent(self::STATE_STORAGE_KEY);
         } catch (Throwable $throwable) {
-            DDDService::instance()->getLogger()->warning('[CloudDrive] the state of the content index self-healing was not stored: ' . substr($throwable->getMessage(), 0, 300));
+            $stateStoreProblem = 'the state was not stored: ' . substr($throwable->getMessage(), 0, 300);
+            DDDService::instance()->getLogger()->warning('[CloudDrive] content index self-healing: ' . $stateStoreProblem);
+            return $stateStoreProblem;
         }
+        if ($readBackJson === $storedJson) {
+            return null;
+        }
+        $readBackState = DriveIndexHealingState::fromStoredJson(is_string($readBackJson) ? $readBackJson : null);
+        $stateStoreProblem = sprintf(
+            'the store answers another state than the one written (%s): cursor %d written, %d read back; the next run starts at the cursor it reads',
+            self::STATE_STORAGE_KEY,
+            $driveIndexHealingState->sweepAfterNodeId,
+            $readBackState->sweepAfterNodeId
+        );
+        DDDService::instance()->getLogger()->warning('[CloudDrive] content index self-healing: ' . $stateStoreProblem);
+        return $stateStoreProblem;
     }
 
     protected function getDriveContentIndexService(): DriveContentIndexService

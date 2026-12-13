@@ -8,6 +8,7 @@ use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHealing;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHealingState;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
 use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTaskModel;
@@ -26,6 +27,10 @@ use DDD\Tests\CloudDriveServer\Support\MidRunOutageDriveIndexHealingService;
 use DDD\Tests\CloudDriveServer\Support\OutageDriveContentIndexService;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use DDD\Tests\CloudDriveServer\Support\StaleStateReadingDriveBlobsService;
+use DDD\Tests\CloudDriveServer\Support\StaleStateReadingDriveIndexHealingService;
+use DDD\Tests\CloudDriveServer\Support\StaleStateReadingObjectStorage;
+use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Console\Tester\CommandTester;
 
 /**
@@ -302,6 +307,133 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $this->assertSame(0, $driveIndexHealing->sweepRetriedTextCount);
         $this->assertSame(1, $driveIndexHealing->sweepFinalTextCount, 'final');
         $this->assertSame(DriveDocumentText::REASON_EXTRACTION_FAILED, $this->findTextOfNode((int)$file['driveNode']['id'])?->reason, 'its reason stays');
+    }
+
+    /**
+     * The sweep moves its cursor run after run over many files and ends its pass at the last one (a field drive kept
+     * its cursor at the 300th file run after run)
+     */
+    public function testTheSweepCursorMovesOverManyFilesRunAfterRun(): void
+    {
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.sweepRatePerMinute', 1);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.vectorsRatePerMinute', 0);
+        $space = $this->createSpace('heal-cursor', ['heal-cursor']);
+        $claims = static::writerClaims('account:1', ['heal-cursor']);
+        $templateNodeId = (int)$this->uploadFile((int)$space['id'], 'template.md', ContentIndexPriorityTest::buildPassagesText(2, 'template', []), $claims, [], 'cursor')['driveNode']['id'];
+        $this->runQueues();
+        $copiedNodeIds = $this->copyFileNodeRows($templateNodeId, 40);
+        $this->assertCount(40, $copiedNodeIds);
+        $sweepFilesPerRun = 15;
+
+        $driveIndexHealing = $this->runHealing();
+        $healingState = $this->getHealingService()->findHealingState();
+        $this->assertSame($sweepFilesPerRun, $driveIndexHealing->sweepCheckedFileCount);
+        $this->assertSame(0, $driveIndexHealing->sweepFromNodeId);
+        $this->assertSame($copiedNodeIds[13], $healingState->sweepAfterNodeId, 'the template and 14 copies');
+        $this->assertSame($copiedNodeIds[13], $driveIndexHealing->sweepToNodeId);
+
+        $driveIndexHealing = $this->runHealing();
+        $healingState = $this->getHealingService()->findHealingState();
+        $this->assertSame($copiedNodeIds[13], $driveIndexHealing->sweepFromNodeId);
+        $this->assertSame($copiedNodeIds[28], $healingState->sweepAfterNodeId, 'the second run goes on after the first');
+        $this->assertSame(2 * $sweepFilesPerRun, $healingState->passCheckedFileCount);
+        $this->assertNull($healingState->lastSweepPassCompletedAt);
+
+        $driveIndexHealing = $this->runHealing();
+        $healingState = $this->getHealingService()->findHealingState();
+        $this->assertSame(11, $driveIndexHealing->sweepCheckedFileCount, 'the rest');
+        $this->assertTrue($driveIndexHealing->isSweepPassCompleted);
+        $this->assertSame($copiedNodeIds[39], $driveIndexHealing->sweepToNodeId);
+        $this->assertSame(0, $healingState->sweepAfterNodeId);
+        $this->assertNotNull($healingState->lastSweepPassCompletedAt);
+        $this->assertStringContainsString('from node ' . $copiedNodeIds[28] . ' to ' . $copiedNodeIds[39], implode("\n", $this->runMaintenanceAfterReset($copiedNodeIds[28])));
+    }
+
+    /**
+     * `heal.textRequestsPerRun` 0 asks for no text derivation: a file that owes its text is counted and the sweep goes on
+     * (it stopped at that file, run after run, and kept its cursor)
+     */
+    public function testAZeroTextBudgetNeverHoldsTheSweepCursor(): void
+    {
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.sweepRatePerMinute', 1);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.vectorsRatePerMinute', 0);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.textRequestsPerRun', 0);
+        $space = $this->createSpace('heal-budget', ['heal-budget']);
+        $claims = static::writerClaims('account:1', ['heal-budget']);
+        $driveNodeId = (int)$this->uploadFile((int)$space['id'], 'agenda.md', ContentIndexPriorityTest::buildPassagesText(2, 'agenda', []), $claims, [], 'budget')['driveNode']['id'];
+        $this->runQueues();
+        $this->assertNotNull($this->findTextOfNode($driveNodeId));
+        // the stored text was lost: the sweep owes it
+        $this->getBlobsService()->getObjectStorage()->deleteObject(DriveDocumentTextService::buildTextStorageKey($this->findStorageKeyOfNode($driveNodeId)));
+
+        $driveIndexHealing = $this->runHealing();
+        $this->assertSame(1, $driveIndexHealing->sweepOwedTextCount);
+        $this->assertSame(0, $driveIndexHealing->sweepRequestedTextCount);
+        $this->assertNull($driveIndexHealing->sweepStopReason);
+        $this->assertTrue($driveIndexHealing->isSweepPassCompleted, 'the sweep went past the file');
+        $this->assertSame($driveNodeId, $driveIndexHealing->sweepToNodeId);
+        $this->assertStringContainsString('1 texts owed (heal.textRequestsPerRun 0)', implode("\n", $this->runMaintenance()));
+    }
+
+    /**
+     * A store that answers an older state than the one just written (a cache or a lagging replica before the bucket)
+     * would start every run at the old cursor: the run reads its state back and says so
+     */
+    public function testAStoreAnsweringAnOlderStateIsSaid(): void
+    {
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.sweepRatePerMinute', 1);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.vectorsRatePerMinute', 0);
+        $space = $this->createSpace('heal-stale', ['heal-stale']);
+        $claims = static::writerClaims('account:1', ['heal-stale']);
+        $templateNodeId = (int)$this->uploadFile((int)$space['id'], 'template.md', ContentIndexPriorityTest::buildPassagesText(2, 'template', []), $claims, [], 'stale')['driveNode']['id'];
+        $this->runQueues();
+        $copiedNodeIds = $this->copyFileNodeRows($templateNodeId, 20);
+        $storeDirectory = sys_get_temp_dir() . '/clouddrive-stale-state-' . bin2hex(random_bytes(6));
+        $staleStateReadingObjectStorage = new StaleStateReadingObjectStorage($storeDirectory);
+        $staleStateReadingObjectStorage->putObject(DriveIndexHealingService::STATE_STORAGE_KEY, (new DriveIndexHealingState())->toStoredJson(), 'application/json');
+        $staleStateReadingDriveIndexHealingService = new StaleStateReadingDriveIndexHealingService(new StaleStateReadingDriveBlobsService($staleStateReadingObjectStorage));
+        try {
+            $driveIndexHealing = DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('maintain'), $staleStateReadingDriveIndexHealingService->runHealing(...), false);
+        } finally {
+            (new Filesystem())->remove($storeDirectory);
+        }
+        $this->assertSame($copiedNodeIds[13], $driveIndexHealing->sweepToNodeId);
+        $this->assertStringContainsString('cursor ' . $copiedNodeIds[13] . ' written, 0 read back', (string)$driveIndexHealing->stateStoreProblem);
+        $this->assertNull($this->runHealing()->stateStoreProblem, 'the suite\'s own store reads back what it wrote');
+    }
+
+    /** Stores a sweep cursor and runs the maintenance's self-healing step; its lines */
+    protected function runMaintenanceAfterReset(int $sweepAfterNodeId): array
+    {
+        $healingState = $this->getHealingService()->findHealingState();
+        $healingState->sweepAfterNodeId = $sweepAfterNodeId;
+        $this->getBlobsService()->getObjectStorage()->putObject(DriveIndexHealingService::STATE_STORAGE_KEY, $healingState->toStoredJson(), 'application/json');
+        return $this->runMaintenance();
+    }
+
+    /**
+     * Copies the row of a file node `$count` times under new names (the same current version): many files without
+     * uploading them; the new ids in order
+     *
+     * @return int[]
+     */
+    protected function copyFileNodeRows(int $driveNodeId, int $count): array
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $columnNames = $connection->fetchFirstColumn(
+            'SELECT "column_name" FROM "information_schema"."columns" WHERE "table_schema" = current_schema() AND "table_name" = ? AND "column_name" NOT IN (?, ?, ?, ?) AND "is_generated" = ? ORDER BY "ordinal_position"',
+            ['DriveNodes', 'id', 'name', 'nameSlot', 'nameFolded', 'NEVER']
+        );
+        $columnNames = array_values(array_filter($columnNames, static fn (string $columnName): bool => !str_starts_with($columnName, 'virtual')));
+        $columnList = implode(', ', array_map(static fn (string $columnName): string => '"' . $columnName . '"', $columnNames));
+        $copiedNodeIds = [];
+        for ($copyNumber = 1; $copyNumber <= $count; $copyNumber++) {
+            $copiedNodeIds[] = (int)$connection->fetchOne(
+                'INSERT INTO "DriveNodes" (' . $columnList . ', "name", "nameSlot", "nameFolded") SELECT ' . $columnList . ', ?, ?, ? FROM "DriveNodes" WHERE "id" = ? RETURNING "id"',
+                ['copy-' . $copyNumber . '.md', 'copy-' . $copyNumber . '.md', 'copy-' . $copyNumber . '.md', $driveNodeId]
+            );
+        }
+        return $copiedNodeIds;
     }
 
     protected function runHealing(): DriveIndexHealing

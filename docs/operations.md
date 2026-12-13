@@ -2459,7 +2459,10 @@ the first hours, and a new upload, text or caption indexed within a minute, what
 6. To check chosen files or a folder at once (a captioned folder, an OCR result):
    `app:drive:index:reindex --nodes=<id>[,<id>…] [--now] [--maxSeconds=600]` — without `--now` their tasks get the
    operator's priority and the next job takes them; with `--now` the command runs them itself (files below a named
-   folder and their passage vectors included) and reports what is left. A file whose text is not read yet gets its
+   folder and their passage vectors included) and reports what is left. A named node's PENDING task runs whatever its
+   attempts and back-off (a failed attempt in the queue's retry, a task put back for an outage); up to 3.15.2 `--now`
+   skipped such a task and answered `0 tasks run … nothing left.` A task that fails again in the command is not run a
+   second time there (it waits for its back-off and counts as left); the files below a named folder run when due. A file whose text is not read yet gets its
    words when `drive_derive` delivers it (also ahead of the backlog).
 
 `app:drive:index:status` shows `pendingChangeTasks` and `oldestChangeTaskAgeSeconds` (how long a new upload waits;
@@ -2654,9 +2657,27 @@ at once.
    `app:drive:index:text-backfill --reason=EXTRACTION_FAILED` reads all at once) is derived again once it
    failed longer than `heal.retryPauseHours` ago, until it failed `heal.maxRetries` + 1 times: then it is final and
    keeps its reason (a damaged file). A FAILED text stored before the count existed counts as one failure and is retried at once. At most
-   `heal.textRequestsPerRun` text derivations per run (`drive_derive` has no priority). A refusal of the file itself
+   `heal.textRequestsPerRun` text derivations per run (`drive_derive` has no priority): past them the run stops at the
+   file before and the next run goes on there. With `textRequestsPerRun` 0 no text is derived and the sweep goes on: the
+   files are counted as owed (`texts owed (heal.textRequestsPerRun 0)`); up to 3.15.2 such a run stopped at the first
+   file that owed a text and the cursor never moved again. A refusal of the file itself
    (NOT_APPLICABLE: too large, unsupported type, a scan without a text layer) is never retried here; scans waiting for
-   OCR have their own backfill.
+   OCR have their own backfill. A file with a task row is left to its task: a task that waits in a back-off for hours
+   keeps its file out of the sweep (`app:drive:index:reindex --nodes=<id> --now` runs it at once).
+
+Every run that sweeps says where (from 3.15.3; `DriveIndexHealing::$sweepFromNodeId`, `DriveIndexHealing::$sweepToNodeId`,
+`DriveIndexHealing::$sweepStopReason`, `DriveIndexHealing::$sweepOwedTextCount`; the budget's stop reason
+`DriveIndexHealingService::SWEEP_STOP_TEXT_BUDGET`):
+`content index healing: sweep from node <after> to <last> looked at <n> files: …; the next run goes on after node <last>`
+(or `pass over every file complete, the next starts at the first`, or `stopped early (<reason>), …`); a sweep switched
+off says `sweep skipped: <reason>`. Two runs whose lines name the same `from` node mean the cursor does not move:
+`stopped early (the text derivations of the run (heal.textRequestsPerRun) are requested)` at the same node, a batch
+read at or below the cursor (`DriveIndexHealingService::SWEEP_STOP_BATCH_NOT_AFTER_CURSOR`, a warning names the node;
+the state stays as it was), or the line `content index healing: state not kept: …`. That line comes from the state read
+back after each write (`DriveIndexHealing::$stateStoreProblem`): a write the store refused, or a store that answers
+another object than the one just written (`cursor <written> written, <read> read back`: a cache or a lagging replica in
+front of the bucket; every run would start at the cursor it reads). Up to 3.15.2 nothing said either, and a run with
+nothing to report wrote no sweep line at all.
 
 Nothing runs while the content index is off, without the task table, under a READ_ONLY credential, or while the search
 service does not answer (the line `content index healing: stopped: …`; no retry is spent on a known outage). From
@@ -2791,7 +2812,7 @@ locks every larger upload until step 3.
 | `app:drive:queue:check-control-store` | the consumers' readiness probe: the control store with the pod's credentials (login, schema, trust boundary); `CONTROL_STORE_AVAILABLE` exit 0, else `<reasonCode>: <detail>` exit 1; no issues log (Job queue › Control store alerts) |
 | `app:drive:queue:discard-failed --id <id>… \| --all [--deleteUnverified] [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted; a row whose identity cannot be authenticated is kept (exit 1) unless `--deleteUnverified` (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
 | `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status [--format=json]`, `app:drive:index:drop --confirm` | the content index of a tenant: its collection, a task for every file, the tasks and the search service, the collection of a retired tenant (Content index) |
-| `app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds=600]` | the named files or folders indexed again ahead of every waiting task; `--now` runs their tasks (and the files below a folder, and their vectors) in the command (Content index › Throughput under a backlog). Multi-tenant: `--tenant=<id>` |
+| `app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds=600]` | the named files or folders indexed again ahead of every waiting task; `--now` runs their tasks (a named node's PENDING task whatever its attempts and back-off, and the files below a folder, and their vectors) in the command (Content index › Throughput under a backlog). Multi-tenant: `--tenant=<id>` |
 | `app:drive:index:compact-queue [--dryRun] [--limit=100000] [--format=json]` | the `drive_index` queue compacted by hand (3.15.2; every `app:drive:maintain` does it too): undelivered jobs of tasks gone, RUNNING or FAILED deleted, one kept per PENDING task; `--dryRun` counts only (Content index › Throughput under a backlog › Queue compaction) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:control-store:apply [--dryRun]`, `app:drive:tenants:probe`, `app:drive:tenants:fingerprint <id>`, `app:drive:tenants:breaker-reset <id>`, `app:drive:tenants:queue-unpause <id> <queue>` | multi-tenant platform commands (Tenants › Commands, Breaker and prober, Job queue); every tenant command takes `--tenant=<id>` or `--all-tenants [--parallel=<n>]` there |

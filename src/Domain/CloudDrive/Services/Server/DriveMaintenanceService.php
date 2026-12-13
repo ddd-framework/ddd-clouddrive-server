@@ -233,16 +233,32 @@ class DriveMaintenanceService extends Service
         if ($driveIndexHealing->pointsWithoutVector !== null && $driveIndexHealing->pointsWithoutVector > 0) {
             $resultLines[] = $prefix . sprintf('%d points without a meaning vector, %d files queued', $driveIndexHealing->pointsWithoutVector, $driveIndexHealing->vectorQueuedFileCount);
         }
-        if ($driveIndexHealing->sweepQueuedFileCount + $driveIndexHealing->sweepRequestedTextCount + $driveIndexHealing->sweepRetriedTextCount + $driveIndexHealing->sweepFinalTextCount > 0 || $driveIndexHealing->isSweepPassCompleted) {
+        $isSweepRun = $driveIndexHealing->sweepCheckedFileCount > 0 || $driveIndexHealing->isSweepPassCompleted || $driveIndexHealing->sweepStopReason !== null;
+        if ($isSweepRun) {
+            // every run names where the sweep stands, so a cursor that does not move shows in the log
+            if ($driveIndexHealing->isSweepPassCompleted) {
+                $sweepOutcome = '; pass over every file complete, the next starts at the first';
+            } elseif ($driveIndexHealing->sweepStopReason !== null) {
+                $sweepOutcome = sprintf('; stopped early (%s), the next run goes on after node %d', $driveIndexHealing->sweepStopReason, $driveIndexHealing->sweepToNodeId);
+            } else {
+                $sweepOutcome = sprintf('; the next run goes on after node %d', $driveIndexHealing->sweepToNodeId);
+            }
             $resultLines[] = $prefix . sprintf(
-                'sweep looked at %d files: %d without any point queued, %d texts derived, %d failed texts derived again, %d failed texts final%s',
+                'sweep from node %d to %d looked at %d files: %d without any point queued, %d texts derived, %d failed texts derived again, %d failed texts final%s',
+                $driveIndexHealing->sweepFromNodeId,
+                $driveIndexHealing->sweepToNodeId,
                 $driveIndexHealing->sweepCheckedFileCount,
                 $driveIndexHealing->sweepQueuedFileCount,
                 $driveIndexHealing->sweepRequestedTextCount,
                 $driveIndexHealing->sweepRetriedTextCount,
                 $driveIndexHealing->sweepFinalTextCount,
-                $driveIndexHealing->isSweepPassCompleted ? '; pass over every file complete' : ''
+                ($driveIndexHealing->sweepOwedTextCount > 0 ? sprintf(', %d texts owed (heal.textRequestsPerRun 0)', $driveIndexHealing->sweepOwedTextCount) : '') . $sweepOutcome
             );
+        } elseif ($driveIndexHealing->sweepSkippedReason !== null) {
+            $resultLines[] = $prefix . 'sweep skipped: ' . $driveIndexHealing->sweepSkippedReason;
+        }
+        if ($driveIndexHealing->stateStoreProblem !== null) {
+            $resultLines[] = $prefix . 'state not kept: ' . $driveIndexHealing->stateStoreProblem;
         }
         if ($driveIndexHealing->skippedReason !== null) {
             $resultLines[] = $prefix . 'stopped: ' . $driveIndexHealing->skippedReason;

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Self-healing sweep that says where it stands, `reindex --now` past a back-off
+
+- **fix(index): the self-healing sweep never holds its cursor on a text budget of 0, and every run names where it
+  stands** (`DriveIndexHealingService::sweepFiles()`): with `heal.textRequestsPerRun` 0 a run stopped at the first file
+  that owed a text, so the cursor (`healSweepAfterNodeId`) stayed at the same node run after run, the pass never
+  completed and nothing was logged; such files are now counted as owed and the sweep goes on. The line of
+  `app:drive:maintain` names the cursor every run (`sweep from node <a> to <b> looked at <n> files: …; the next run
+  goes on after node <b>`, `stopped early (<reason>)`, or the pass complete; `DriveIndexHealing::$sweepFromNodeId`,
+  `$sweepToNodeId`, `$sweepStopReason`, `$sweepOwedTextCount`; a sweep switched off says `sweep skipped: <reason>`).
+  The state is read back after each write (`DriveIndexHealing::$stateStoreProblem`, the line `content index healing:
+  state not kept: …`): a refused write, or a store that answers an older object than the one just written (`cursor <w>
+  written, <r> read back`), which also starts every run at the same place. A batch read at or below the cursor stores
+  nothing as progress (`DriveIndexHealingService::SWEEP_STOP_BATCH_NOT_AFTER_CURSOR`, with a warning).
+- **fix(index): `app:drive:index:reindex --now` runs a named node's PENDING task whatever its attempts and back-off**
+  (`DriveIndexTasksService::findPendingTaskIds()`, `$isBackOffOfNamedNodesIgnored`): a task in the queue's retry after
+  a failed attempt was skipped and the command answered `0 tasks run … nothing left.`; a task that fails again in the
+  command is not run twice there and is reported as left. The files below a named folder run when due (a task put back
+  for an outage waits for its back-off).
+- **docs**: operations.md › Content index › Self-healing (the sweep line, the read-back), › Throughput under a backlog
+  (`--now`); skill troubleshooting rows for a sweep that does not move and for `--now` running nothing.
+
 ## 3.15.2 (2026-12-13)
 
 ### Index queue compaction, lost jobs per task

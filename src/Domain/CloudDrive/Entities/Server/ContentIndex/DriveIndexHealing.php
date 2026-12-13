@@ -51,6 +51,27 @@ class DriveIndexHealing extends ValueObject
     /** @var bool Whether the sweep finished its pass over every file in this run (the next starts at the first) */
     public bool $isSweepPassCompleted = false;
 
+    /** @var int The node id the sweep of this run started after (0: the first file) */
+    public int $sweepFromNodeId = 0;
+
+    /** @var int The node id the sweep of this run handled last (its cursor for the next run unless the pass completed) */
+    public int $sweepToNodeId = 0;
+
+    /**
+     * @var string|null Why the sweep of this run ended before its batch was through
+     *     ({@see \DDD\Domain\CloudDrive\Services\Server\DriveIndexHealingService::SWEEP_STOP_TEXT_BUDGET}); null when it was
+     */
+    public ?string $sweepStopReason = null;
+
+    /** @var int Files the sweep left for a later pass because the run may request no text derivation (`heal.textRequestsPerRun` 0) */
+    public int $sweepOwedTextCount = 0;
+
+    /**
+     * @var string|null Why the state of this run is not where the next run reads it: the store refused the write, or
+     *     reads an older object back (the next run would start at the old cursor); null when it reads back as written
+     */
+    public ?string $stateStoreProblem = null;
+
     public function getFailedTaskRetries(): DriveIndexFailedTaskRetries
     {
         return $this->failedTaskRetries ?? new DriveIndexFailedTaskRetries();
