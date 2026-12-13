@@ -53,7 +53,7 @@ interface DriveContentIndex
 
     /**
      * The points of the tenant without a dense vector (meaning), of one kind (`FACTS`, `CONTENT`) or all kinds: their
-     * count, for `app:drive:index:missing-vectors`
+     * count, for `app:drive:index:fill-missing-vectors`
      */
     public function countPointsWithoutDenseVector(?string $kind = null): int;
 

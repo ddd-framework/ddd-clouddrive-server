@@ -45,7 +45,7 @@ HTTP to applications that install the client [mgamadeus/ddd-clouddrive](https://
   drawn by `pdftoppm` as an isolated process (sandboxed in multi-tenant mode), served cacheable through a delivery
   ([docs/operations.md](docs/operations.md) › Previews, [docs/api.md](docs/api.md) › 4.15). Office documents get the
   pictures of their first page through their PDF rendition where renditions are on, text files a plain-text excerpt
-  of their first lines (Unreleased; `app:drive:derivatives:backfill` with `--dryRun`).
+  of their first lines (3.8.0; `app:drive:derivatives:backfill` with `--dryRun`).
 - **Large files scanned whole (3.5.0):** the scan limit follows the largest accepted file; clamd.conf is sized to it
   ([docs/operations.md](docs/operations.md) › Malware scan › Large files).
 

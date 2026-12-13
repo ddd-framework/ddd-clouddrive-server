@@ -48,15 +48,17 @@
 
 ### Host / operator
 
-- An image step only. **An nginx configuration of your own** adds the location `= /api/drive/deliveries` as the
+- **An nginx configuration of your own** adds the location `= /api/drive/deliveries` as the
   delivery read's (`auth_request /internal/drive-admit-delivery`, `fastcgi_pass $drive_delivery_upstream`, the lane's
-  `DRIVE_SLOT_*` parameters); without it the issues stay on the main slots as before. `mgamadeus/ddd-clouddrive` from
-  its next release also sends a gateway refusal of an issue again instead of failing the tile.
+  `DRIVE_SLOT_*` parameters); without it the issues stay on the main slots as before. `mgamadeus/ddd-clouddrive` 2.8.0
+  also sends a gateway refusal of an issue again instead of failing the tile.
 - **Switch:** Office pictures need `officeRenditions.enabled` on (platform or tenant file; off by default). Only then
   do Office documents get pictures; a tenant switches the conversion at upload off with
   `derivatives.office.enabled: false` (renditions stay on demand). Text excerpts need nothing.
 - **Image:** the image already carries LibreOffice and the converter sandbox (Converter isolation); an own image
-  needs both for Office pictures, nothing new for excerpts. No schema step (`app:drive:schema:apply` is a no-op).
+  needs both for Office pictures, nothing new for excerpts. Previews need no schema step; the release's only schema
+  change is the index of the staged-changes mark (Fixed above: `app:drive:schema:apply` before the image, as always;
+  the code runs before it exists). All steps in order: `docs/operations.md` › Rollout / Upgrade › 3.8.0.
 - **Backfill per tenant:** after switching renditions on, `app:drive:derivatives:backfill --tenant=<id> --family=OFFICE
   --dryRun` counts the documents, then the same without `--dryRun`, in steps with `--limit`; `--family=TEXT` for the
   excerpts of existing text files (cheap). Otherwise `app:drive:maintain` backfills `backfill.ratePerMinute` × 15
@@ -104,8 +106,8 @@
 4. **Embedder:** Qwen3-Embedding-0.6B keeps working; for clearly separated one-word cross-language hits switch to
    `qwen3-embedding:4b` (`embedder.model`, `dimensions` 2560; a new embedding profile, full reindex by
    `app:drive:index:reconcile`). docs/operations.md › Content index.
-5. The answer fields reach clients with mgamadeus/ddd-clouddrive carrying them (the next release after 2.7.0); an
-   older client ignores them.
+5. The answer fields reach clients with mgamadeus/ddd-clouddrive 2.8.0, which carries them; an older client ignores
+   them.
 
 ## 3.7.2
 

@@ -889,11 +889,11 @@ joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::fi
   PDF is `FAILED` (`PDF_UNRENDERABLE`), never tried again; no pdftoppm, or no sandbox in multi-tenant mode, is
   `NOT_APPLICABLE`. A PDF larger than `derivatives.maxPdfSourceBytes` (512 MiB, never more than
   `ingest.localScratchBytes`) is skipped: no job, and its list item and card carry no preview fields.
-- **Office documents (Unreleased):** where Office renditions are on (`officeRenditions.enabled`), a released docx, xlsx,
+- **Office documents (3.8.0):** where Office renditions are on (`officeRenditions.enabled`), a released docx, xlsx,
   pptx, odt, ods or odp gets the same three kinds from page 1 of its PDF rendition (made once at upload, reused by
   readers); a document the converter refuses is `FAILED` (`OFFICE_UNCONVERTIBLE`). Without renditions, or over
   `officeRenditions.maxSourceBytes`: no preview fields, as before. doc, xls, ppt get none.
-- **Text excerpts (Unreleased):** a released text, code, CSV, Markdown, JSON or YAML file gets no picture but an
+- **Text excerpts (3.8.0):** a released text, code, CSV, Markdown, JSON or YAML file gets no picture but an
   EXCERPT: `previewExcerpt` holds its first lines as plain text (at most `derivatives.excerpt.maxLines` 8 lines and
   `maxCharacters` 600; control, text-direction and invisible characters written as `<U+XXXX>`), `previewState` the
   excerpt's state (`NOT_APPLICABLE` for a file without a printable line), `previewKinds` stays empty. Foreign text: a
@@ -913,7 +913,7 @@ joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::fi
   and rows; the maintenance deletes those of a blob that is no longer released, sends lost jobs again (`FAILED` with
   `ATTEMPTS_EXHAUSTED` after `derivatives.maxAttempts`), and backfills released pictures without previews
   (`derivatives.backfill.ratePerMinute` × 15 per run; PDFs from 3.6.0 included, text files and Office documents
-  from Unreleased; `app:drive:derivatives:backfill` at once). A READ_ONLY credential never writes them.
+  from 3.8.0; `app:drive:derivatives:backfill` at once). A READ_ONLY credential never writes them.
 
 ### 4.16 Content search (`inContent`, `passage`, `matchedBy`, `rankClass`, quality cut)
 

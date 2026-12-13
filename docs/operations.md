@@ -79,6 +79,32 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.8.0** (schema: the index `DriveWorkingCopyEntries (driveSpaceId, driveNodeId)` only; the code runs before it
+exists, a file list's staged-changes mark is only slower; no breaking change, no re-embedding): ranked content search
+with a quality cut, Office first-page pictures, text excerpts, the preview lane for the issue of a delivery. What an
+operator changes:
+1. **Schema, then image:** `app:drive:schema:apply --dryRun`, then `app:drive:schema:apply` with the new image (it adds
+   the index), then the image of this version for every role.
+2. **An nginx configuration of your own** adds `location = /api/drive/deliveries` like the delivery read's
+   (`auth_request /internal/drive-admit-delivery`, `fastcgi_pass $drive_delivery_upstream`, the lane's `DRIVE_SLOT_*`
+   parameters; the shipped `docker/nginx.conf` has it). Without it the issues of a page of tiles stay on the main
+   slots and can draw 429 `slots` (› Web gateway, preview lane).
+3. **Content index settings:** remove an explicit `contentIndex.factsMeaningScoreFloor: 0.5` (and an explicit
+   `denseScoreThreshold: 0.35`, `meaningDeadlineMilliseconds: 4000` or an own `embedder.queryPrefix`) unless you want
+   them: a value you set wins over the new defaults, and 0.5 drops every one-word cross-language hit. The new
+   `contentIndex.qualityCut.*` keys need nothing (› Content index).
+4. **Per tenant, once:** `app:drive:index:fill-missing-vectors --dryRun --tenant=<id>` (or `--all-tenants`); when
+   `factsPointsWithoutVector` or `contentPointsWithoutVector` is above 0 and the embedder answers, run it without
+   `--dryRun` and let the `drive_index` workers drain. Needs Qdrant 1.13 or later.
+5. **Previews of existing files:** `app:drive:derivatives:backfill --tenant=<id> --family=TEXT --dryRun`, then without
+   `--dryRun` (cheap). Office pictures only after `officeRenditions.enabled` is on (off by default; a tenant switches
+   the conversion at upload off with `derivatives.office.enabled: false`): `--family=OFFICE --dryRun` counts the
+   documents, then run it in steps with `--limit` (one LibreOffice conversion each, 2–10 s of one core in the
+   `drive_render` consumer). Otherwise `app:drive:maintain` backfills them at `backfill.ratePerMinute`.
+6. **Clients:** the answer fields (`rankClass`, highlights, `isBelowCut`, `belowCutCount`, `scope`) and
+   `previewExcerpt` reach a host with mgamadeus/ddd-clouddrive 2.8.0 (an older client ignores them; it also retries a
+   gateway refusal of the delivery issue).
+
 **3.7.2** (no schema change, `app:drive:schema:apply` is a no-op; an image step only; mgamadeus/ddd 4.7.0 is the
 floor): the image no longer limits ImageMagick's time. Its `docker/imagemagick-policy.xml` drops the `time` resource
 (60 s), and Core's `RasterImageDecoder` no longer sets one (it lifts a finite one before every read). On ImageMagick 6
@@ -717,7 +743,7 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   the backfill's rate (`backfill.ratePerMinute`) bounds what existing PDFs cost after the upgrade. A PDF larger than
   `maxPdfSourceBytes` (512 MiB, at most `ingest.localScratchBytes`) is skipped: no rows, no job, no preview fields;
   raising the limit lets the backfill pick it up.
-- **Office documents (Unreleased):** where Office renditions are on for the tenant (`officeRenditions.enabled`, off by
+- **Office documents (3.8.0):** where Office renditions are on for the tenant (`officeRenditions.enabled`, off by
   default; the image carries LibreOffice and runs it in the converter sandbox, › Converter isolation), a released
   docx, xlsx, pptx, odt, ods or odp gets the same three kinds from page 1 of its PDF rendition. The job makes the
   rendition at upload (`<blob key>.rendition.pdf`, the object a reader's rendition uses: an existing one is reused, a
@@ -732,7 +758,7 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   typically 2–10 s of one core and up to `officeRenditions.timeoutSeconds` (120) for a large deck or sheet, in the
   `drive_render` consumer; the backfill of a tenant with many Office files is the main cost: run it with `--dryRun`
   first and in steps (`--limit`).
-- **Text excerpts (Unreleased):** a released text, code, CSV, Markdown, JSON or YAML file (a passive `text/*` type or
+- **Text excerpts (3.8.0):** a released text, code, CSV, Markdown, JSON or YAML file (a passive `text/*` type or
   one the drive serves as text; never HTML, XML or JavaScript) gets an EXCERPT in the same job: its first lines as
   plain text (`derivatives.excerpt.maxLines` 8, `maxCharacters` 600), read from the first 16 KiB of the blob (a ranged
   read; independent of the content index, whose stored text exists only where it is on), UTF-8 else Windows-1252,
@@ -1534,7 +1560,7 @@ volume, `DRIVE_SLOT_COUNT` (nginx) and the entrypoint's slot count with it.
 
 **Preview lane (from 3.5.1).** A folder page loads 30–60 lazy tiles at once; on the 14 main slots (3 kept for
 background calls) such a page drew 10–17 × 503 and 3–4 × 429 per load in the field. `GET /drive-content/deliveries` with
-`X-Drive-Call-Class: preview` (docs/api.md 4.6), and from the next release after 3.7.2 also its issue E3
+`X-Drive-Call-Class: preview` (docs/api.md 4.6), and from 3.8.0 also its issue E3
 `POST /api/drive/deliveries` sent as `preview` (a location of its own, `location = /api/drive/deliveries`: before, the
 issues of a page of tiles took the main slots and drew 429 `slots`, which a host answered its browser as 503), now has
 a lane of its own: nginx's exact locations for the delivery reads and their issue map the header to `$drive_delivery_lane` and admits the read through `/internal/drive-admit-delivery` against
