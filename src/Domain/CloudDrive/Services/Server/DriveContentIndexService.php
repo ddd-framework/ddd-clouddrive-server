@@ -706,7 +706,8 @@ class DriveContentIndexService extends Service
 
     /**
      * Writes a task for every file of every space of the tenant (`$driveSpaceIds` empty) or of the given spaces, and
-     * dispatches the tasks that stayed PENDING or FAILED: what the index lacks is filled in, what it holds too much is
+     * dispatches the FAILED and RUNNING tasks and the PENDING ones without a waiting job
+     * ({@see DriveIndexTasksService::dispatchStaleTasks()}): what the index lacks is filled in, what it holds too much is
      * deleted. The number of files.
      */
     public function reconcile(array $driveSpaceIds = []): int

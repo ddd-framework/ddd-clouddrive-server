@@ -79,6 +79,14 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.15.1** (no schema change, no new env, no setting): the maintenance sends again only lost index jobs, most urgent
+first (› Content index › Throughput under a backlog › Lost jobs), and a stopped self-healing shows. What an operator
+changes:
+1. **Image:** the image of this version for the maintenance loop (`drive-maintain`) at least; the other roles as usual.
+2. **Network:** the maintenance loop reaches the search service (3.14.0 step 5; `search-egress` in
+   `docs/examples/kubernetes-multi-tenant.yaml`). Watch `healStoppedRuns` in `app:drive:index:status` and alert on
+   `drive_index_heal_stopped_runs` > 2 (› Monitoring).
+
 **3.15.0** (no schema change, no new env; floor mgamadeus/ddd-clouddrive 2.14.0): meaning similarities on the search
 answer and meaning thresholds by similarity, `families` on the search over all spaces, faster pages (passages of the
 first 20 hits, place counts and facets no longer skipped), words of new files written during an embedder outage with a
@@ -2354,7 +2362,11 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   sends at most as many jobs as PENDING tasks exceed the undelivered `drive_index` jobs
   (`DriveIndexTasksService::countLostPendingJobs()`; a delayed job of a back-off counts). A backlog whose jobs wait
   behind a slow embedder gets no duplicates. The lost ones go most urgent first: highest `priority`, then the longest
-  untouched (at most 1000 per run). A task put back for its back-off (`updated` ahead) is never taken. Up to 3.15.0 the
+  untouched (at most 1000 per run). A task put back for its back-off (`updated` ahead) is never taken. The count reads
+  the package's own job table (`messenger_messages`, transport `drive-doctrine`); without that table every waiting
+  task counts as lost (each sent again at most once per `stalePendingTaskMinutes`, the rule up to 3.15.0).
+  `app:drive:index:reconcile` and `provision` use the same rule without the wait: every RUNNING and FAILED task, and
+  of the PENDING ones only those without a waiting job (a task they write gets its job at once). Up to 3.15.0 the
   rule took the 1000 oldest ids of every PENDING task untouched for 30 minutes: with a backlog of about 1,500 tasks
   each run sent hundreds of duplicate jobs, and two tasks of a person's change waited behind it for more than 45
   minutes.
@@ -2441,7 +2453,7 @@ vectors are owed).
 | `captions.enabled`, `captions.maxCandidatesPerPage` | true, 200 | machine captions of pictures (below; tenant overlay: switch); K19's page |
 | `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
 | `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
-| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts (from 3.15.0 the embedder or the search service not answering counts none: the task waits with a short back-off, › Throughput under a backlog; a FAILED task of an outside cause is retried by the maintenance, › Self-healing); a lost job is dispatched again by `app:drive:maintain` |
+| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts (from 3.15.0 the embedder or the search service not answering counts none: the task waits with a short back-off, › Throughput under a backlog; a FAILED task of an outside cause is retried by the maintenance, › Self-healing); a task whose job was lost (RUNNING, or PENDING beyond the waiting `drive_index` jobs) untouched this long gets a new job from `app:drive:maintain`, most urgent first (› Throughput under a backlog › Lost jobs) |
 
 **Search settings** (`CloudDrive.Server.settings.search`, 3.10.0, search release 2; `docs/api.md` 4.16.1): `queryLanguages`
 (de, en; English is always read; per tenant `search.queryLanguages`) — the languages whose type and time words

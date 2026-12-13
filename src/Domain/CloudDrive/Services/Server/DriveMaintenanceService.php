@@ -158,8 +158,9 @@ class DriveMaintenanceService extends Service
     }
 
     /**
-     * The content index's tasks whose job was lost (PENDING or RUNNING untouched for `contentIndex.stalePendingTaskMinutes`)
-     * get a new job. Nothing while the tenant's content index is off or the task table is missing.
+     * The content index's tasks whose job was lost get a new job, most urgent first ({@see DriveIndexTasksService::dispatchStaleTasks()}):
+     * RUNNING untouched for `contentIndex.stalePendingTaskMinutes`, PENDING untouched as long only as many as have no
+     * waiting `drive_index` job. Nothing while the tenant's content index is off or the task table is missing.
      *
      * @return string[]
      */

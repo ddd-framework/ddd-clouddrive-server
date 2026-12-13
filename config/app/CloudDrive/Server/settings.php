@@ -365,7 +365,8 @@ return [
         'contentWeight' => 1.0,
         // a task that failed this often is FAILED (reported; the reconcile run takes it up again)
         'taskMaxAttempts' => 5,
-        // a PENDING task older than this many minutes is dispatched again by `app:drive:maintain`
+        // a task untouched this many minutes whose job was lost (RUNNING, or PENDING beyond the waiting `drive_index`
+        // jobs) is dispatched again by `app:drive:maintain`, most urgent first
         'stalePendingTaskMinutes' => 30,
     ],
     // system folders of an agent workspace (root folders of a space): hidden from people's lists; `scan` whether their
