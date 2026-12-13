@@ -402,6 +402,17 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
   Translation hits: `DriveContentSearchService::markTranslatedHitsBelowCut()` (`DriveContentIndexSettings::$isTranslationsBesideNameHitsKept`,
   `DriveContentIndexSettings::$translatedOnlyMaxHitsAboveCut`, `DriveContentIndexSettings::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT`);
   translation hits do not count for the spelling decision (`DriveContentSearchRun::hasLiteralHitsAboveCut()`).
+- **Search latency, correction (3.12.0):** stages per search in `DriveSearchService::buildServerTiming()` → request
+  attribute `DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING` → header `Server-Timing`; a warning from
+  `DriveSearchService::SLOW_SEARCH_MILLISECONDS`. `placeCounts` / `facets` reuse the page run when it ranked enough
+  candidates (`DriveContentSearchRun::$candidateLimit`, `DriveSearchService::isRunComplete()`). Enrichments skipped past
+  `DriveContentSearchService::isEnrichmentBudgetSpent()` (`DriveContentSearchService::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS`).
+  The correction: `DriveSearchOutcome::isCorrectionAllowed()` over `DriveContentSearchRun::hasWordHits()`. SOME_WORDS
+  cap: `DriveContentSearchService::markSurplusSomeWordsHitsBelowCut()` (`DriveContentIndexSettings::$someWordsMaxHitsAboveCut`).
+  Query embedder pause after a refusal: `DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS`
+  (`DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX`), shared-lane note once an hour
+  (`DriveContentIndexService::QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY`); matched-sentence pause
+  `DriveContentSearchService::MEANING_SENTENCES_PAUSE_SECONDS` (`DriveContentSearchService::MEANING_SENTENCES_PAUSE_KEY_PREFIX`).
 - **Matched sentence:** `DriveContentSearchService::splitIntoSentences()` (sentences of at least
   `DriveContentSearchService::MIN_MEANING_SENTENCE_CHARACTERS`, at most `DriveContentSearchService::MAX_MEANING_SENTENCES`
   embedded), `DriveContentSearchService::findCosineSimilarity()`, `DriveContentSearchService::setMeaningMatchInPassage()`

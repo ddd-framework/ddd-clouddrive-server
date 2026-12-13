@@ -555,7 +555,7 @@ paths:
       - name: autoCorrect
         in: query
         required: false
-        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits)'
+        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits); only when the query and its translatedTerms found no file by a word (MEANING hits or none) and the corrected query finds a literal hit, else the word is offered as didYouMean only (docs/api.md 4.16.1)'
         schema:
           type: boolean
       - name: literalQuery
@@ -606,6 +606,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DriveNodesGetResponseDto'
+          headers:
+            Server-Timing:
+              $ref: '#/components/headers/ServerTiming'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -696,7 +699,7 @@ paths:
       - name: autoCorrect
         in: query
         required: false
-        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits)'
+        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits); only when the query and its translatedTerms found no file by a word (MEANING hits or none) and the corrected query finds a literal hit, else the word is offered as didYouMean only (docs/api.md 4.16.1)'
         schema:
           type: boolean
       - name: literalQuery
@@ -758,6 +761,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DriveCrossSpaceSearchGetResponseDto'
+          headers:
+            Server-Timing:
+              $ref: '#/components/headers/ServerTiming'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -4290,6 +4296,10 @@ components:
       description: 'Service HMAC token from I8 or I14: issuing host, driveWorkingCopyId, driveSpaceId, principalKey, operations (PUT_STAGED, READ_RESTORE), expiresAt;
         no blob id list: the service checks that the blob belongs to the working copy; at most 4096 chars'
   headers:
+    ServerTiming:
+      description: 'C3 / C4: the search''s stages in milliseconds (understand, spaces, run, spelling, folders, placeCounts, facets, total, and content-* phases of a content search such as content-embed, content-index, content-rank, content-sentences); a search of 1000 ms or more is also logged as a warning (docs/operations.md › Content index › Search latency)'
+      schema:
+        type: string
     OperationReplayed:
       description: true when the answer is a replay of a finished operation (rebuilt from its stored ids)
       schema:
@@ -5134,7 +5144,7 @@ components:
           description: 'For a picture found by its facts: the part of its machine caption the query matched (a sentence, the visible text or a keyword); foreign text; null for any other hit'
         furtherMatches:
           type: ['object', 'null']
-          description: 'Content search: further passages of the same file ({elements: [{passage, page, pageKind, line, highlights}]})'
+          description: 'Content search: further passages of the same file ({elements: [{passage, page, pageKind, line, highlights}]}); null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         meaningMatchRange:
           type: ['object', 'null']
           description: 'Where meaningMatchText stands in passage ({start, length}, UTF-16 code units)'
@@ -7298,7 +7308,7 @@ components:
           $ref: '#/components/schemas/DriveSearchScope'
         facets:
           type: ['object', 'null']
-          description: 'With facets=true: families and recentPeriods (TODAY, LAST_7_DAYS, LAST_30_DAYS, THIS_YEAR) as {elements: [{value, count}]}; spaces and periods reserved'
+          description: 'With facets=true: families and recentPeriods (TODAY, LAST_7_DAYS, LAST_30_DAYS, THIS_YEAR) as {elements: [{value, count}]}; spaces and periods reserved; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         recognizedFilters:
           type: ['object', 'null']
           description: 'With recognizeFilters=true: {elements: [{filterName, value, queryText, recognizedAs}]}'
@@ -7313,7 +7323,7 @@ components:
           description: 'The words as typed found nothing literally; the answer is the one of correctedQuery'
         placeCounts:
           type: ['object', 'null']
-          description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES'
+          description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         isMeaningUncertain:
           type: boolean
           description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise: all lie below the cut (belowCutCount)'
@@ -7367,7 +7377,7 @@ components:
           $ref: '#/components/schemas/DriveSearchScope'
         facets:
           type: ['object', 'null']
-          description: 'With facets=true: families and recentPeriods (TODAY, LAST_7_DAYS, LAST_30_DAYS, THIS_YEAR) as {elements: [{value, count}]}; spaces and periods reserved'
+          description: 'With facets=true: families and recentPeriods (TODAY, LAST_7_DAYS, LAST_30_DAYS, THIS_YEAR) as {elements: [{value, count}]}; spaces and periods reserved; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         recognizedFilters:
           type: ['object', 'null']
           description: 'With recognizeFilters=true: {elements: [{filterName, value, queryText, recognizedAs}]}'
@@ -7382,7 +7392,7 @@ components:
           description: 'The words as typed found nothing literally; the answer is the one of correctedQuery'
         placeCounts:
           type: ['object', 'null']
-          description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES'
+          description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         isMeaningUncertain:
           type: boolean
           description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise: all lie below the cut (belowCutCount)'
