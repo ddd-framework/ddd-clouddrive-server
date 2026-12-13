@@ -768,6 +768,85 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertLessThan(3 * max(50.0, $medianMillisecondsByVariant['plain']), $medianMillisecondsByVariant['all of release 2']);
     }
 
+    public function testACorrectionNeverReplacesARealWordWhoseTranslationsHit(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'autoCorrect')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        $space = $this->createSpace('zahn', ['zahn']);
+        $claims = static::writerClaims('account:1', ['zahn']);
+        $this->uploadFile((int)$space['id'], 'zahl.txt', 'Die Zahl der Teilnehmer steht fest.', $claims, [], 'zahl');
+        $this->uploadFile((int)$space['id'], 'build.py', 'zahl = 42  # die Zahl', $claims, [], 'build');
+        $this->uploadFile((int)$space['id'], 'eye-tooth.md', 'An eye tooth is a canine tooth of the upper jaw.', $claims, [], 'tooth');
+        $this->uploadFile((int)$space['id'], 'gewinnspiel.md', 'Gewinnspiel im Sommer: alle Preise und Teilnahmebedingungen.', $claims, [], 'gewinn');
+        $this->runIndexJobs();
+        $base = '/api/drive/search?inContent=true&autoCorrect=true';
+
+        // field case: "zahn" has no word hit of its own, its translation "tooth" hits: no correction to "zahl"
+        $translated = static::json($this->callApi('GET', $base . '&query=zahn&translatedTerms=tooth', null, $claims));
+        $this->assertNull($translated['correctedQuery'] ?? null, json_encode($translated));
+        $this->assertSame('zahl', $translated['didYouMean'] ?? null, 'offered, not applied');
+        $this->assertContains('eye-tooth.md', array_column(static::elements($translated['items']), 'name'));
+
+        // without translations (none, or none that hit), the correction is searched
+        $untranslated = static::json($this->callApi('GET', $base . '&query=zahn', null, $claims));
+        $this->assertSame('zahl', $untranslated['correctedQuery'] ?? null, json_encode($untranslated));
+        $this->assertContains('zahl.txt', array_column(static::elements($untranslated['items']), 'name'));
+
+        // some of the words hit ("gewinnspiel"): the query is never replaced
+        $someWords = static::json($this->callApi('GET', $base . '&query=' . rawurlencode('gewinnspiel preise'), null, $claims));
+        $this->assertNull($someWords['correctedQuery'] ?? null, json_encode($someWords));
+        $this->assertContains('gewinnspiel.md', array_column(static::elements($someWords['items']), 'name'));
+    }
+
+        public function testAllSpacesSearchAnswersItsStagesAndRunsOnce(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'placeCounts')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        $scopeKeys = [];
+        $spaceIds = [];
+        for ($spaceNumber = 1; $spaceNumber <= 12; ++$spaceNumber) {
+            $scopeKeys[] = 'allspaces' . $spaceNumber;
+            $spaceIds[] = (int)$this->createSpace('allspaces-' . $spaceNumber, ['allspaces' . $spaceNumber])['id'];
+        }
+        $claims = static::writerClaims('account:1', $scopeKeys);
+        foreach ($spaceIds as $spaceIndex => $spaceId) {
+            for ($fileNumber = 1; $fileNumber <= 20; ++$fileNumber) {
+                $this->uploadFile($spaceId, 'pump-' . $spaceIndex . '-' . $fileNumber . '.md', 'Note ' . $fileNumber . ' of area ' . $spaceIndex . ': the water pump in the garden needs a check every ' . ($fileNumber % 7 + 1) . ' weeks.', $claims, [], 'as' . $spaceIndex . 'f' . $fileNumber);
+            }
+        }
+        $this->runIndexJobs();
+        $path = '/api/drive/search?inContent=true&query=' . rawurlencode('water pump') . '&placeCounts=true&facets=true&recognizeFilters=true&autoCorrect=true&timeZone=Europe%2FBerlin&translatedTerms=' . rawurlencode('Wasserpumpe|pump');
+        $this->callApi('GET', $path, null, $claims);
+        $durations = [];
+        $serverTiming = '';
+        for ($run = 0; $run < 5; ++$run) {
+            $startedAt = hrtime(true);
+            $response = $this->callApi('GET', $path, null, $claims);
+            $durations[] = (hrtime(true) - $startedAt) / 1_000_000;
+            $this->assertSame(200, $response->getStatusCode());
+            $serverTiming = (string)$response->headers->get('Server-Timing');
+        }
+        sort($durations);
+        fwrite(STDERR, "\n[all-spaces search, 12 spaces x 20 files, median of 5] " . round($durations[2], 1) . " ms; Server-Timing: " . $serverTiming . "\n");
+        foreach (['spaces', 'run', 'spelling', 'folders', 'placeCounts', 'facets', 'total', 'content-names', 'content-embed', 'content-index', 'content-translated', 'content-accept', 'content-rank', 'content-passages'] as $stage) {
+            $this->assertStringContainsString($stage . ';dur=', $serverTiming);
+        }
+        $answer = json_decode((string)$this->callApi('GET', $path, null, $claims)->getContent(), true);
+        $allSpacesCount = null;
+        foreach ($answer['placeCounts']['elements'] ?? [] as $placeCount) {
+            if ($placeCount['kind'] === 'ALL_SPACES') {
+                $allSpacesCount = $placeCount['count'];
+            }
+        }
+        $this->assertSame(240, $allSpacesCount, 'the page\'s run of 400 candidates counts every searched space');
+        // the page's run counts and gives the facets: no second or third run
+        preg_match('/placeCounts;dur=(\d+)/', $serverTiming, $placeCountsMatch);
+        preg_match('/(?<![a-z-])run;dur=(\d+)/', $serverTiming, $runMatch);
+        $this->assertLessThan(max(20, (int)$runMatch[1] / 2), (int)$placeCountsMatch[1], 'place counts reuse the page\'s run');
+    }
+
     protected function getBlobsService(): DriveBlobsService
     {
         /** @var DriveBlobsService $driveBlobsService */

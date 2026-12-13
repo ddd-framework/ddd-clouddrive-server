@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+### Spelling correction regression, SOME_WORDS cap
+
+- **fix: a correction no longer replaces a real word whose translations hit.** `autoCorrect` searched "zahn" as "zahl"
+  (dropping the eye-tooth file found by the translation "tooth") and "gewinnspiel preise" as "gewinnspiel reise" (0
+  hits). Now the correction replaces the query only when the query and its translations found no file by a word (only
+  `MEANING` hits or none: `DriveSearchOutcome::isCorrectionAllowed()`, `DriveContentSearchRun::hasWordHits()`) AND the
+  corrected query finds a literal hit; else it is offered as `didYouMean` only.
+- **feat: `qualityCut.someWordsMaxHitsAboveCut` (5; 0 = no cap)**: beside a hit of any other class above the cut
+  (meaning included), only the best five hits holding some of the words stay above it
+  (`DriveContentSearchService::markSurplusSomeWordsHitsBelowCut()`); "e-bike leasing" over all spaces showed 47 of
+  them.
+
+### Search latency, embedder refusals
+
+- **feat: every search answers its stages as `Server-Timing`** (`understand`, `spaces`, `run`, `spelling`, `folders`,
+  `placeCounts`, `facets`, `total` and the content phases `content-*`, new `content-rank`;
+  `DriveSearchService::buildServerTiming()`, `DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING`); a search of
+  `DriveSearchService::SLOW_SEARCH_MILLISECONDS` (1000) or more logs them as a warning.
+- **fix: `placeCounts` and `facets` no longer run the search again.** The page run ranks 400 candidates when either is
+  asked and both reuse it (`DriveContentSearchRun::$candidateLimit`, `DriveSearchService::isRunComplete()`,
+  `searchContentPage(..., $minCandidateLimit)`); before, each ran its own 400-candidate run. Measured on 12 spaces x 20
+  files: 545 ms -> 287 ms median (placeCounts 130 -> 3 ms, facets 198 -> 18 ms).
+- **perf: the words and the meaning ranking go to Qdrant at once** (two requests in flight).
+- **feat: `search.enrichmentBudgetMilliseconds` (1500; 0 = no budget)**: past it the page comes without further
+  matches, matched sentences, place counts and facets (`DriveContentSearchService::isEnrichmentBudgetSpent()`).
+- **fix: a refusing query embedder (4xx, 5xx, no connection) answers by words at once and is paused for 15 s**
+  (`DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS`): one attempt, no retry, no request meanwhile, the
+  cause logged once. A timeout keeps the 30 s skip of that query.
+- **fix: no empty text reaches the embedder** (`DriveOpenAiCompatibleTextEmbedder` refuses it before the request).
+- **fix: the matched-sentence step pauses for 300 s after a call past its deadline**
+  (`DriveContentSearchService::MEANING_SENTENCES_PAUSE_SECONDS`, logged once): an aborted call of 32 sentences still
+  occupied a single-slot CPU query embedder, and the next searches' query vectors queued behind it.
+- **feat: query vectors on the index embedder are logged once an hour** (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` not
+  set: searches wait behind index batches).
+
+Host notes: no action needed. Ops: Ollama logs a call the service aborted as `400` with the elapsed time (1.5 s = the
+query deadline `meaningDeadlineMilliseconds`, 300 ms = `meaningMatchDeadlineMilliseconds`); these are not bad inputs.
+Give the query embedder its own CPU (a request of at least one core) and set `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`;
+on a starved embedder set `search.meaningMatchDeadlineMilliseconds` to 0. Read `Server-Timing` in the browser's network
+panel or the warning log to see which stage is slow.
+
 ## 3.11.0 (2026-12-13)
 
 ### Search field retest: whole-word translations, cuts of weak hits, the breaker message

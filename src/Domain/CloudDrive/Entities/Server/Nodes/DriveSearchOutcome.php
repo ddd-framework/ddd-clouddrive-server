@@ -26,6 +26,18 @@ class DriveSearchOutcome extends ValueObject
         return $driveSearchOutcome;
     }
 
+    /**
+     * Whether a spelling correction may REPLACE the query: the query and its translations found no file by a word (a
+     * name search: no file at all). A real word without a hit of its own whose translations hit ("zahn" by "tooth")
+     * keeps its hits; the correction is offered as `didYouMean` only.
+     */
+    public function isCorrectionAllowed(): bool
+    {
+        return $this->contentSearchPage?->run !== null
+            ? !$this->contentSearchPage->run->hasWordHits()
+            : $this->driveSearchResult->items->count() === 0;
+    }
+
     /** Whether a hit above the cut matched the query as typed (by name or words, not by a translation); a name search: any hit */
     public function hasLiteralHits(): bool
     {

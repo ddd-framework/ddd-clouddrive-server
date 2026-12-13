@@ -31,6 +31,7 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndexUnavailableException;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveSparseTextEncoder;
+use DDD\Infrastructure\Cache\Cache;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use Throwable;
@@ -73,6 +74,15 @@ class DriveContentSearchService extends Service
     /** Sentences of a page's meaning passages embedded at most (one embedder call) */
     public const int MAX_MEANING_SENTENCES = 32;
 
+    /**
+     * Seconds the matched sentence is not looked for after its embedder call ran past
+     * `search.meaningMatchDeadlineMilliseconds` or failed: an aborted call still occupies a CPU embedder (Ollama logs
+     * it as 400 and may finish it), so the next searches' query vectors would queue behind it. Logged once per pause.
+     */
+    public const int MEANING_SENTENCES_PAUSE_SECONDS = 300;
+
+    public const string MEANING_SENTENCES_PAUSE_KEY_PREFIX = 'clouddrive.meaningSentencesPaused.';
+
     /** Shorter sentences are joined to the next */
     public const int MIN_MEANING_SENTENCE_CHARACTERS = 20;
 
@@ -89,10 +99,11 @@ class DriveContentSearchService extends Service
      * @param bool $includeBelowCut answer the hits below the quality cut too (after the others, `isBelowCut`)
      * @param string[] $translatedTerms the host's translations of the query ({@see runCandidateSearch()})
      */
-    public function searchContentPage(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $offset, int $limit, bool $includeBelowCut = false, array $translatedTerms = []): ?DriveContentSearchPage
+    public function searchContentPage(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $offset, int $limit, bool $includeBelowCut = false, array $translatedTerms = [], ?int $minCandidateLimit = null): ?DriveContentSearchPage
     {
         $startedAt = hrtime(true);
-        $candidateLimit = max(self::MIN_CANDIDATES, min(self::MAX_CANDIDATES, ($offset + $limit) * 2));
+        $candidateLimit = max(self::MIN_CANDIDATES, $minCandidateLimit ?? 0, min(self::MAX_CANDIDATES, ($offset + $limit) * 2));
+        $candidateLimit = min(self::MAX_CANDIDATES, $candidateLimit);
         $driveContentSearchRun = $this->runCandidateSearch($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, $candidateLimit, $translatedTerms);
         if ($driveContentSearchRun === null) {
             return null;
@@ -121,11 +132,17 @@ class DriveContentSearchService extends Service
         $driveBlobDocumentTexts = $this->addPassagesOfPage($pageCandidates, $driveContentSearchRun->currentBlobsByNodeId);
         $this->addCaptionMatchesOfPage($pageCandidates, $query);
         $passagesMilliseconds = static::findElapsedMilliseconds($phaseStartedAt);
+        // past the enrichment budget the page comes without further matches and matched sentences
+        $isWithinBudget = !static::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt));
         $phaseStartedAt = hrtime(true);
-        $this->addFurtherMatchesOfPage($pageCandidates, $driveContentSearchRun, $driveBlobDocumentTexts);
+        if ($isWithinBudget) {
+            $this->addFurtherMatchesOfPage($pageCandidates, $driveContentSearchRun, $driveBlobDocumentTexts);
+        }
         $furtherMilliseconds = static::findElapsedMilliseconds($phaseStartedAt);
         $phaseStartedAt = hrtime(true);
-        $this->addMeaningSentencesOfPage($pageCandidates, $driveContentSearchRun);
+        if ($isWithinBudget) {
+            $this->addMeaningSentencesOfPage($pageCandidates, $driveContentSearchRun);
+        }
         $meaningSentenceMilliseconds = static::findElapsedMilliseconds($phaseStartedAt);
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
@@ -266,6 +283,7 @@ class DriveContentSearchService extends Service
         $acceptedNodesById = $this->findAcceptedNodesById(array_keys($fusedScores), $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds);
         $driveContentSearchRun->currentBlobsByNodeId = $this->findCurrentBlobsOfNodes(array_values(array_unique([...array_keys($indexHitsByNodeId), ...array_keys($translatedIndexHitsByNodeId)])));
         $phaseMilliseconds['accept'] = static::findElapsedMilliseconds($phaseStartedAt);
+        $phaseStartedAt = hrtime(true);
         $nameRankedNodeIdSet = array_flip($nameRankedNodeIds);
         $foldedQuery = DriveNode::foldName($query);
         $driveContentSearchCandidates = $driveContentSearchRun->candidates;
@@ -347,6 +365,7 @@ class DriveContentSearchService extends Service
             static::markHitsBelowQualityCut($driveContentSearchCandidates, $driveContentIndexSettings);
             static::markMeaningHitsBesideWordHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
             static::markTranslatedHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
+            static::markSurplusSomeWordsHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
             $driveContentSearchRun->isQualityCutApplied = true;
             $driveContentSearchRun->isMeaningUncertain = static::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
         }
@@ -359,6 +378,8 @@ class DriveContentSearchService extends Service
             : (float)$fusedPositions[$driveContentSearchHit->driveNodeId];
         $driveContentSearchCandidates->sort(static fn (DriveContentSearchCandidate $first, DriveContentSearchCandidate $second): int => [$first->hit->isBelowCut, $rankClassOrder[$first->hit->rankClass], $orderInClass($first->hit)]
             <=> [$second->hit->isBelowCut, $rankClassOrder[$second->hit->rankClass], $orderInClass($second->hit)]);
+        $phaseMilliseconds['rank'] = static::findElapsedMilliseconds($phaseStartedAt);
+        $driveContentSearchRun->candidateLimit = $candidateLimit;
         $driveContentSearchRun->phaseTimings = implode(' ', array_map(static fn (string $phase, int $milliseconds): string => $phase . '=' . $milliseconds, array_keys($phaseMilliseconds), $phaseMilliseconds));
         return $driveContentSearchRun;
     }
@@ -457,15 +478,22 @@ class DriveContentSearchService extends Service
         if ($sentenceTexts === []) {
             return;
         }
+        $pauseCacheKey = null;
         try {
             $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
+            $pauseCacheKey = self::MEANING_SENTENCES_PAUSE_KEY_PREFIX . DriveContentIndexService::buildEmbedderRateKey(DriveContentIndexSettings::findQueryEmbedderUrl(), $driveContentIndexSettings->getEmbeddingProfileKey());
+            if (Cache::instance()->get($pauseCacheKey)) {
+                return;
+            }
             $driveTextEmbedder = $this->getDriveContentIndexService()->createQueryTextEmbedder($driveContentIndexSettings);
             if ($driveTextEmbedder === null || $driveTextEmbedder->isLeavingCluster()) {
                 return;
             }
             $sentenceVectors = $driveTextEmbedder->embedTexts(array_map(static fn (string $sentence): string => $driveContentIndexSettings->documentPrefix . $sentence, $sentenceTexts), $deadlineMilliseconds / 1000);
-        } catch (Throwable) {
-            // past the deadline or a failing embedder: the hits keep their passage without the sentence
+        } catch (Throwable $throwable) {
+            // past the deadline or a failing embedder: the hits keep their passage without the sentence, and the step
+            // pauses (an aborted call still occupies the embedder the query vectors need)
+            $this->pauseMeaningSentences($pauseCacheKey, count($sentenceTexts), $deadlineMilliseconds, $throwable);
             return;
         }
         $bestSimilarities = [];
@@ -482,6 +510,29 @@ class DriveContentSearchService extends Service
                 static::setMeaningMatchInPassage($driveContentSearchHit, $sentence);
             }
         }
+    }
+
+    /** Pauses the matched-sentence step for {@see MEANING_SENTENCES_PAUSE_SECONDS}; logs the cause once per pause */
+    protected function pauseMeaningSentences(?string $pauseCacheKey, int $sentenceCount, int $deadlineMilliseconds, Throwable $throwable): void
+    {
+        if ($pauseCacheKey === null) {
+            return;
+        }
+        try {
+            if (Cache::instance()->get($pauseCacheKey)) {
+                return;
+            }
+            Cache::instance()->set($pauseCacheKey, true, self::MEANING_SENTENCES_PAUSE_SECONDS);
+        } catch (Throwable) {
+            return;
+        }
+        DDDService::instance()->getLogger()->warning(sprintf(
+            '[CloudDrive] the matched sentence of meaning hits is paused for %d s: %d sentences did not come within %d ms from the query embedder (%s)',
+            self::MEANING_SENTENCES_PAUSE_SECONDS,
+            $sentenceCount,
+            $deadlineMilliseconds,
+            substr($throwable->getMessage(), 0, 300)
+        ));
     }
 
     /** The meaning match of a hit and its place in the hit's passage (UTF-16 code units, the unit of the highlights) */
@@ -642,6 +693,40 @@ class DriveContentSearchService extends Service
         usort($translatedHits, static fn (DriveContentSearchHit $first, DriveContentSearchHit $second): int => $second->score <=> $first->score);
         foreach (array_slice($translatedHits, $maxHitsAboveCut) as $translatedHit) {
             $translatedHit->isBelowCut = true;
+        }
+    }
+
+    /**
+     * The cap of hits holding only some of the query's words (SOME_WORDS): beside a hit of any other class above the
+     * cut (name, words, translation, description or meaning), only the best `someWordsMaxHitsAboveCut` (by fused
+     * score) stay above it. "e-bike leasing" over all spaces found 47 files holding only "leasing" beside three
+     * better hits; they are counted below the cut. With nothing better they all stay.
+     */
+    public static function markSurplusSomeWordsHitsBelowCut(DriveContentSearchCandidates $driveContentSearchCandidates, DriveContentIndexSettings $driveContentIndexSettings): void
+    {
+        $maxHitsAboveCut = $driveContentIndexSettings->someWordsMaxHitsAboveCut;
+        if ($maxHitsAboveCut <= 0) {
+            return;
+        }
+        $hasBetterHit = false;
+        $someWordsHits = [];
+        foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            if ($driveContentSearchHit->isBelowCut) {
+                continue;
+            }
+            if ($driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_SOME_WORDS) {
+                $someWordsHits[] = $driveContentSearchHit;
+            } elseif ($driveContentSearchHit->rankClass !== null) {
+                $hasBetterHit = true;
+            }
+        }
+        if (!$hasBetterHit || count($someWordsHits) <= $maxHitsAboveCut) {
+            return;
+        }
+        usort($someWordsHits, static fn (DriveContentSearchHit $first, DriveContentSearchHit $second): int => $second->score <=> $first->score);
+        foreach (array_slice($someWordsHits, $maxHitsAboveCut) as $someWordsHit) {
+            $someWordsHit->isBelowCut = true;
         }
     }
 
@@ -851,6 +936,19 @@ class DriveContentSearchService extends Service
                 $driveContentSearchHit->isBelowCut = true;
             }
         }
+    }
+
+    /** `settings.search.enrichmentBudgetMilliseconds` when not set */
+    public const int DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS = 1500;
+
+    /**
+     * Whether a search that took `$elapsedMilliseconds` so far skips what only adds to its page (further matches, the
+     * matched sentence, place counts, facets): `settings.search.enrichmentBudgetMilliseconds` (0 = never)
+     */
+    public static function isEnrichmentBudgetSpent(int $elapsedMilliseconds): bool
+    {
+        $budgetMilliseconds = (int)(static::readSearchSetting('enrichmentBudgetMilliseconds') ?? self::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS);
+        return $budgetMilliseconds > 0 && $elapsedMilliseconds >= $budgetMilliseconds;
     }
 
     /** A setting of `settings.search` (null when not set or not readable) */

@@ -302,6 +302,9 @@ return [
             // at most translatedOnlyMaxHitsAboveCut stay above it, the best first (0 = no cap)
             'translationsBesideNameHits' => false,
             'translatedOnlyMaxHitsAboveCut' => 10,
+            // hits holding only some of the query's words (SOME_WORDS): beside a hit of a better class or a meaning hit,
+            // at most this many stay above the cut, the best first (0 = no cap)
+            'someWordsMaxHitsAboveCut' => 5,
             'minWordCoverage' => 0.5,
             'maxWordCoverageGap' => 0.25,
         ],
@@ -380,6 +383,10 @@ return [
         'meaningMatchDeadlineMilliseconds' => 300,
         // further passages of a content hit in the same file (`furtherMatches`; one index query per page); 0 = off
         'furtherMatchesPerHit' => 3,
+        // a search whose own ranking took this many milliseconds skips what only adds to its page: further matches,
+        // the matched sentence, the places' counts and the facets (null in the answer: the screen hides them); 0 = no
+        // budget
+        'enrichmentBudgetMilliseconds' => 1500,
     ],
     'systemFolders' => [
         // the sandbox's scratch: not scanned (released at once), 7 days

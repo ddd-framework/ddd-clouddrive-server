@@ -81,6 +81,9 @@ class DriveRequestSubscriber implements EventSubscriberInterface
     /** Request attribute: the request ends 503 TENANT_UNAVAILABLE (answered with a Retry-After) */
     public const string ATTRIBUTE_TENANT_UNAVAILABLE = '_drive_tenant_unavailable';
 
+    /** The stages of a search, answered as the `Server-Timing` header ({@see \DDD\Domain\CloudDrive\Services\Server\DriveSearchService::buildServerTiming()}) */
+    public const string ATTRIBUTE_SERVER_TIMING = '_drive_server_timing';
+
     /** The only paths a TRANSFER credential reaches (the transfer proxy's working-copy bytes) */
     public const string TRANSFER_CREDENTIAL_PATH_PREFIX = '/drive-content/workingCopies/';
 
@@ -259,6 +262,10 @@ class DriveRequestSubscriber implements EventSubscriberInterface
         }
         if ($request->attributes->get(self::ATTRIBUTE_RETRY_AFTER)) {
             $event->getResponse()->headers->set('Retry-After', '1');
+        }
+        $serverTiming = $request->attributes->get(self::ATTRIBUTE_SERVER_TIMING);
+        if (is_string($serverTiming) && $serverTiming !== '') {
+            $event->getResponse()->headers->set('Server-Timing', $serverTiming);
         }
         if ($request->attributes->get(self::ATTRIBUTE_TENANT_UNAVAILABLE)) {
             $event->getResponse()->headers->set('Retry-After', (string)DriveTenantUnavailableException::RETRY_AFTER_SECONDS);

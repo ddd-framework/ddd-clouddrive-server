@@ -2328,6 +2328,7 @@ vectors are owed).
 | `qualityCut.meaningUncertainMinSpread` / `meaningUncertainBestScoreFloor` | 0.1 / 0 (3.10.0) | a search with only meaning hits keeps them above the cut only when the best stands this share above the fifth best meaning candidate and reaches the floor; else all go below the cut and the answer says `isMeaningUncertain` (`docs/api.md` 4.16.1); 0 = that check off; raise the floor for your embedder, above `meaningMinScore` |
 | `qualityCut.meaningBesideWordsMinShare` | 0.9 (3.11.0) | beside a file found by its words (name, text, caption, translation, description) a `MEANING` hit stays above the cut only with this share of the best similarity of those files; when none of them has a similarity, only when the meaning hits stand apart (`meaningUncertainMinSpread`); 0 = off |
 | `qualityCut.translationsBesideNameHits` / `translatedOnlyMaxHitsAboveCut` | false / 10 (3.11.0) | translation hits (`TRANSLATED_WORDS`, terms matched as whole words, a term of several words needs all of them) go below the cut beside a file found by its name (`EXACT_NAME`, `NAME_PREFIX`; true keeps them); without a name or all-words hit at most this many stay above it, the best first (0 = no cap) |
+| `qualityCut.someWordsMaxHitsAboveCut` | 5 | hits holding only some of the query's words (`SOME_WORDS`) beside a hit of any other class above the cut (meaning included): the best this many stay above it (`DriveContentSearchService::markSurplusSomeWordsHitsBelowCut()`, `DriveContentIndexSettings::DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT`, `DriveContentIndexSettings::$someWordsMaxHitsAboveCut`; 0 = no cap) |
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
 | `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
 | `maxExtractedTextBytes`, `maxExtractedPages` | 16 MB, 1000 | a PDF's text is read from `pdftotext` up to these (the process is stopped at the byte cap, its error output discarded); the text read so far is kept |
@@ -2344,7 +2345,9 @@ vectors are owed).
 `recognizeFilters` reads; `spelling.enabled` (true; per tenant), `spelling.minWordSimilarity` (0.5),
 `spelling.minWordLength` (4) — `didYouMean` / `autoCorrect` from pg_trgm on the names (no schema step: pg_trgm is
 already required); `meaningMatchDeadlineMilliseconds` (300; 0 = off) — the matched sentence of a meaning hit;
-`furtherMatchesPerHit` (3; 0 = off). An own `DriveContentIndex` adds `findFurtherPassagesOfNodes()` (an empty set is a
+`furtherMatchesPerHit` (3; 0 = off); `enrichmentBudgetMilliseconds` (1500; 0 = no budget) — a search whose ranking
+took that long answers without further matches, matched sentences, `placeCounts` and `facets` (null: the screen hides
+them). An own `DriveContentIndex` adds `findFurtherPassagesOfNodes()` (an empty set is a
 valid answer). The parameters reach a screen through mgamadeus/ddd-clouddrive 2.10.0 or later; query translation
 (`translatedTerms`) runs in the host.
 
@@ -2352,6 +2355,33 @@ valid answer). The parameters reach a screen through mgamadeus/ddd-clouddrive 2.
 own `contentIndexToken` file in its secret directory), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`,
 `PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY` (when it wants one). Web pods and the two consumers need them. Optional on the
 web pods: `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (a query-only embedder with the same model and settings; above).
+
+**Search latency.** Every search answers its stages as `Server-Timing` (`understand`, `spaces`, `run`,
+`spelling`, `folders`, `placeCounts`, `facets`, `total`, and the content run's phases `content-names`, `content-embed`,
+`content-index`, `content-translated`, `content-accept`, `content-rank`, `content-passages`, `content-further`,
+`content-sentences`); a search of `DriveSearchService::SLOW_SEARCH_MILLISECONDS` (1000) or more logs the same line as a
+warning (`[CloudDrive] search took … ms`; the header is set from the request attribute
+`DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING`). All spaces are ONE index query (a filter on the space ids, never one query
+per space) with ONE query vector per request (cached per tenant, profile and query for 600 s); the words and the
+meaning ranking are sent at once. With `placeCounts` or `facets` the page run ranks 400 candidates once and the counts
+and facets reuse it (before: one more run of 400 for each; `DriveContentSearchRun::$candidateLimit`,
+`DriveSearchService::isRunComplete()`). Past `search.enrichmentBudgetMilliseconds`
+(`DriveContentSearchService::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS`, `DriveContentSearchService::isEnrichmentBudgetSpent()`)
+the enrichments are left out. The query embedder:
+- one attempt, never a retry, within `meaningDeadlineMilliseconds` (1500); past it the search answers by words and
+  names (`meaningSkippedReason` `DEADLINE`) and the same query skips the embedder for 30 s;
+- a refusal or failure (4xx, 5xx, no connection) answers by words at once (`EMBEDDER_UNAVAILABLE`) and pauses the
+  query embedder for every query for `DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS` (15), the cause
+  logged once (`[CloudDrive] the query embedder failed …`; cache key `DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX`);
+- no empty text is ever sent (`DriveOpenAiCompatibleTextEmbedder` refuses it before the request);
+- without `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` query vectors go to the index embedder and wait behind its batches:
+  logged once an hour (`DriveContentIndexService::QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY`).
+Ollama logs a call the service aborted at its deadline as `400` with the elapsed time (a query at 1.5 s, the matched
+sentences at 300 ms): such 400s are the service's own deadlines, not bad input. The matched-sentence step (up to 32
+sentences of the page in one call to the query embedder) pauses for `DriveContentSearchService::MEANING_SENTENCES_PAUSE_SECONDS`
+(300; `DriveContentSearchService::MEANING_SENTENCES_PAUSE_KEY_PREFIX`) after a call past its deadline, logged once: an aborted call still occupies a single-slot CPU embedder. Give the
+query embedder its own CPU (a request of at least one core; a query is about 40 tokens) or set
+`meaningMatchDeadlineMilliseconds` to 0.
 
 **Tenant isolation.** One collection per tenant; on top, every point carries `tenantId` and every query, count and
 delete of the adapter (`DriveQdrantContentIndex`) has the must-condition `tenantId = <active tenant>` first; a hit naming

@@ -106,6 +106,37 @@ class DriveContentSearchFieldRetestTest extends TestCase
         return array_values(DriveQdrantContentIndex::fuseRankings([['id' => 'd' . $driveNodeId, 'score' => $denseScore, 'payload' => $payload]], [], 10, 't')->getElements())[0];
     }
 
+    public function testSomeWordsHitsAreCappedBesideBetterOrMeaningHits(): void
+    {
+        $settings = DriveContentIndexSettings::fromArray([]);
+        $this->assertSame(5, $settings->someWordsMaxHitsAboveCut);
+        // "e-bike leasing" over all spaces: three meaning hits and 47 files holding only "leasing"
+        $candidates = [];
+        for ($driveNodeId = 1; $driveNodeId <= 3; ++$driveNodeId) {
+            $candidates[] = $this->buildCandidate($driveNodeId, DriveContentSearchHit::RANK_CLASS_MEANING, null);
+        }
+        for ($driveNodeId = 10; $driveNodeId < 57; ++$driveNodeId) {
+            $candidate = $this->buildCandidate($driveNodeId, DriveContentSearchHit::RANK_CLASS_SOME_WORDS, null);
+            $candidate->hit->score = 1.0 / $driveNodeId;
+            $candidates[] = $candidate;
+        }
+        $driveContentSearchCandidates = DriveContentSearchCandidates::fromCandidates($candidates);
+        DriveContentSearchService::markSurplusSomeWordsHitsBelowCut($driveContentSearchCandidates, $settings);
+        $this->assertSame([1, 2, 3, 10, 11, 12, 13, 14], $this->findNodeIdsAboveCut($driveContentSearchCandidates), 'the best five of the some-words hits');
+
+        // only some-words hits: nothing better to show, all stay
+        $someWordsOnly = [];
+        for ($driveNodeId = 1; $driveNodeId <= 9; ++$driveNodeId) {
+            $someWordsOnly[] = $this->buildCandidate($driveNodeId, DriveContentSearchHit::RANK_CLASS_SOME_WORDS, null);
+        }
+        $someWordsOnlyCandidates = DriveContentSearchCandidates::fromCandidates($someWordsOnly);
+        DriveContentSearchService::markSurplusSomeWordsHitsBelowCut($someWordsOnlyCandidates, $settings);
+        $this->assertCount(9, $this->findNodeIdsAboveCut($someWordsOnlyCandidates));
+        $uncapped = DriveContentSearchCandidates::fromCandidates(array_map(fn (DriveContentSearchCandidate $candidate) => $this->buildCandidate($candidate->hit->driveNodeId, (string)$candidate->hit->rankClass, null), $candidates));
+        DriveContentSearchService::markSurplusSomeWordsHitsBelowCut($uncapped, DriveContentIndexSettings::fromArray(['qualityCut' => ['someWordsMaxHitsAboveCut' => 0]]));
+        $this->assertCount(50, $this->findNodeIdsAboveCut($uncapped), '0 = no cap');
+    }
+
     public function testTranslationHitsGoBelowTheCutBesideANameHitAndAreCappedWithoutWordHits(): void
     {
         $settings = DriveContentIndexSettings::fromArray([]);

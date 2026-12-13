@@ -13,6 +13,7 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQuery;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
 use Symfony\Component\HttpClient\HttpClient;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Symfony\Contracts\HttpClient\ResponseInterface;
 use Throwable;
 
 /**
@@ -131,12 +132,15 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
     public function query(DriveIndexQuery $driveIndexQuery): DriveIndexHits
     {
         $filter = $this->buildQueryFilter($driveIndexQuery);
-        $sparseRanking = !$driveIndexQuery->sparseVector->isEmpty()
-            ? $this->queryGroupsByNode(['indices' => $driveIndexQuery->sparseVector->indices, 'values' => $driveIndexQuery->sparseVector->values], self::SPARSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, null)
-            : [];
-        $denseRanking = $driveIndexQuery->denseVector !== null
-            ? $this->queryGroupsByNode(array_values($driveIndexQuery->denseVector), self::DENSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, $driveIndexQuery->denseScoreThreshold)
-            : [];
+        // the words and the meaning ranking at once (two requests in flight, read when both are under way)
+        $sparseResponse = !$driveIndexQuery->sparseVector->isEmpty()
+            ? $this->startGroupsQuery(['indices' => $driveIndexQuery->sparseVector->indices, 'values' => $driveIndexQuery->sparseVector->values], self::SPARSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, null)
+            : null;
+        $denseResponse = $driveIndexQuery->denseVector !== null
+            ? $this->startGroupsQuery(array_values($driveIndexQuery->denseVector), self::DENSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, $driveIndexQuery->denseScoreThreshold)
+            : null;
+        $sparseRanking = $sparseResponse !== null ? static::readGroupsRanking($this->readResponse($sparseResponse, 'POST', 'points/query/groups')) : [];
+        $denseRanking = $denseResponse !== null ? static::readGroupsRanking($this->readResponse($denseResponse, 'POST', 'points/query/groups')) : [];
         return static::fuseRankings($denseRanking, $sparseRanking, $driveIndexQuery->limit, $this->tenantId);
     }
 
@@ -388,11 +392,33 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
      */
     protected function queryGroupsByNode(array $queryVector, string $vectorName, array $filter, int $limit, ?float $scoreThreshold): array
     {
+        return static::readGroupsRanking($this->readResponse($this->startGroupsQuery($queryVector, $vectorName, $filter, $limit, $scoreThreshold), 'POST', 'points/query/groups'));
+    }
+
+    /**
+     * Starts one grouped query (the request is sent, not read: several run at once)
+     *
+     * @param array<int|string, mixed> $queryVector
+     * @param array<string, mixed> $filter
+     * @throws DriveContentIndexUnavailableException
+     */
+    protected function startGroupsQuery(array $queryVector, string $vectorName, array $filter, int $limit, ?float $scoreThreshold): ResponseInterface
+    {
         $body = ['query' => $queryVector, 'using' => $vectorName, 'filter' => $filter, 'group_by' => 'driveNodeId', 'group_size' => 1, 'limit' => max(1, $limit), 'with_payload' => true];
         if ($scoreThreshold !== null) {
             $body['score_threshold'] = $scoreThreshold;
         }
-        $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/query/groups', $body);
+        return $this->startRequest('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/query/groups', $body);
+    }
+
+    /**
+     * The best hit of each group of a grouped query's answer, in the engine's order
+     *
+     * @param array<string, mixed>|null $answer
+     * @return array<int, array<string, mixed>> engine hits (wire shape, method-local)
+     */
+    protected static function readGroupsRanking(?array $answer): array
+    {
         $ranking = [];
         foreach (is_array($answer['result']['groups'] ?? null) ? $answer['result']['groups'] : [] as $group) {
             $bestHit = $group['hits'][0] ?? null;
@@ -418,6 +444,17 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
      */
     protected function request(string $method, string $path, ?array $body = null, bool $isMissingAllowed = false): ?array
     {
+        return $this->readResponse($this->startRequest($method, $path, $body), $method, $path, $isMissingAllowed);
+    }
+
+    /**
+     * Sends one call of the engine's REST API without waiting for its answer ({@see readResponse()} reads it)
+     *
+     * @param array<string, mixed>|null $body
+     * @throws DriveContentIndexUnavailableException
+     */
+    protected function startRequest(string $method, string $path, ?array $body = null): ResponseInterface
+    {
         $headers = ['Accept' => 'application/json'];
         if ($this->apiKey !== null && $this->apiKey !== '') {
             $headers['api-key'] = $this->apiKey;
@@ -427,7 +464,21 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
             $options['json'] = $body;
         }
         try {
-            $response = $this->getHttpClient()->request($method, $this->baseUrl . $path, $options);
+            return $this->getHttpClient()->request($method, $this->baseUrl . $path, $options);
+        } catch (Throwable $throwable) {
+            throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_ENGINE_UNAVAILABLE, $throwable->getMessage());
+        }
+    }
+
+    /**
+     * The answer of a call started by {@see startRequest()}; null for a 404 when `$isMissingAllowed`
+     *
+     * @return array<string, mixed>|null the decoded answer (engine wire shape, method-local)
+     * @throws DriveContentIndexUnavailableException
+     */
+    protected function readResponse(ResponseInterface $response, string $method, string $path, bool $isMissingAllowed = false): ?array
+    {
+        try {
             $statusCode = $response->getStatusCode();
             if ($statusCode === 404 && $isMissingAllowed) {
                 return null;

@@ -133,6 +133,28 @@ class ContentSearchLaneTest extends ServerApiTestCase
         }
     }
 
+    public function testARefusingQueryEmbedderAnswersByWordsAtOnceAndIsPausedWithoutRetry(): void
+    {
+        $space = $this->createSpace('refused', ['refused']);
+        $claims = static::writerClaims('account:1', ['refused']);
+        $uploaded = $this->uploadFile((int)$space['id'], 'pump.md', 'The heat pump in the basement needs maintenance every spring.', $claims, [], 'refused');
+        $this->runIndexJobs();
+        // field finding: the query embedder answered 400
+        static::setEnvironmentValue(DriveContentIndexSettings::EMBEDDER_QUERY_URL_ENV_NAME, $this->fakeEmbedderTestServer->buildStatusBaseUrl(400));
+        $startedAt = microtime(true);
+        $driveContentSearchPage = $this->getContentSearchService()->searchContentPage('refused heat pump', new DriveNodeListQuery(), [(int)$space['id']], [], 0, 20);
+        $this->assertLessThan(1.0, microtime(true) - $startedAt, 'a refusal is not waited for');
+        $this->assertNotNull($driveContentSearchPage);
+        $this->assertSame(DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE, $driveContentSearchPage->meaningSkippedReason);
+        $this->assertNotNull($driveContentSearchPage->hits->findHitOfNode((int)$uploaded['driveNode']['id']), 'found by its words');
+        $refusedRequestCount = fn (): int => count(array_filter($this->fakeEmbedderTestServer->findRequestPaths(), static fn (string $path): bool => str_starts_with($path, '/status-400/')));
+        $this->assertSame(1, $refusedRequestCount(), 'one attempt, no retry');
+        // another query within the pause: words only, no request at all
+        $otherPage = $this->getContentSearchService()->searchContentPage('basement maintenance', new DriveNodeListQuery(), [(int)$space['id']], [], 0, 20);
+        $this->assertSame(DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE, $otherPage?->meaningSkippedReason);
+        $this->assertSame(1, $refusedRequestCount(), 'paused after the refusal');
+    }
+
     public function testOneQueryVectorPerRequestAcrossSpaces(): void
     {
         $claims = static::writerClaims('account:1', ['lane-a', 'lane-b', 'lane-c']);

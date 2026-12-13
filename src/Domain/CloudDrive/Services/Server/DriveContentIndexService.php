@@ -66,6 +66,17 @@ class DriveContentIndexService extends Service
 
     public const string QUERY_SKIP_CACHE_KEY_PREFIX = 'clouddrive.indexQuerySkipped.';
 
+    /**
+     * Seconds every query answers by words and name at once after the query embedder REFUSED or failed a call (an
+     * answer of 4xx or 5xx, a connection failure; not a slow answer): no request is sent meanwhile, the cause is logged
+     * once when the pause starts. Per embedder URL and profile.
+     */
+    public const int QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS = 15;
+
+    public const string QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX = 'clouddrive.queryEmbedderPaused.';
+
+    public const string QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY = 'clouddrive.queryEmbedderSharesIndexLane';
+
     /** Seconds the measured seconds per passage of the embedder are kept (the size of the next run's first batch) */
     public const int EMBEDDER_RATE_CACHE_SECONDS = 3600;
 
@@ -486,14 +497,30 @@ class DriveContentIndexService extends Service
         } catch (Throwable) {
             // a cache outage only costs the call
         }
+        if (trim($query) === '') {
+            // nothing to embed: words and name only, no request
+            return DriveQueryEmbedding::skipped(DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE);
+        }
+        $pauseCacheKey = self::QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX . static::buildEmbedderRateKey(DriveContentIndexSettings::findQueryEmbedderUrl(), $driveContentIndexSettings->getEmbeddingProfileKey());
+        try {
+            if (Cache::instance()->get($pauseCacheKey)) {
+                return DriveQueryEmbedding::skipped(DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE);
+            }
+        } catch (Throwable) {
+        }
+        $this->logOnceWhenQueriesShareTheIndexLane($driveContentIndexSettings);
         $timeoutSeconds = max(0.1, min($driveContentIndexSettings->queryEmbedderTimeoutSeconds, $deadlineSeconds));
         $startedAt = microtime(true);
         try {
+            // one attempt, never a retry: a refusal or a failure answers by words at once
             $queryVector = $driveTextEmbedder->embedTexts([$driveContentIndexSettings->queryPrefix . $query], $timeoutSeconds)[0] ?? null;
             $skippedReason = is_array($queryVector) ? null : DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE;
         } catch (DriveContentIndexUnavailableException $exception) {
             $queryVector = null;
             $skippedReason = $exception->isTimeout ? DriveQueryEmbedding::SKIPPED_REASON_DEADLINE : DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE;
+            if (!$exception->isTimeout) {
+                $this->pauseQueryEmbedderAfterFailure($pauseCacheKey, $exception);
+            }
         }
         if ($skippedReason === null && microtime(true) - $startedAt > $deadlineSeconds) {
             // answered, but past the deadline (a client without its own cap): kept for the next call, skipped now
@@ -508,6 +535,48 @@ class DriveContentIndexService extends Service
         } catch (Throwable) {
         }
         return $skippedReason !== null ? DriveQueryEmbedding::skipped($skippedReason) : DriveQueryEmbedding::withVector($queryVector);
+    }
+
+    /**
+     * After a refusal or failure of the query embedder (not a timeout): every query answers by words for
+     * {@see QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS}; the cause is logged once, when the pause starts (a second process
+     * that finds the pause set logs nothing)
+     */
+    protected function pauseQueryEmbedderAfterFailure(string $pauseCacheKey, DriveContentIndexUnavailableException $exception): void
+    {
+        try {
+            if (Cache::instance()->get($pauseCacheKey)) {
+                return;
+            }
+            Cache::instance()->set($pauseCacheKey, true, self::QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS);
+        } catch (Throwable) {
+        }
+        DDDService::instance()->getLogger()->warning(sprintf(
+            '[CloudDrive] the query embedder failed (%s); searches answer by words and names for %d s: %s',
+            $exception->reasonCode,
+            self::QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS,
+            substr($exception->getMessage(), 0, 300)
+        ));
+    }
+
+    /**
+     * Logs once an hour that query vectors go to the index's embedder (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` not
+     * set): a search then waits behind index batches up to its deadline
+     */
+    protected function logOnceWhenQueriesShareTheIndexLane(DriveContentIndexSettings $driveContentIndexSettings): void
+    {
+        if ($driveContentIndexSettings->embedderAdapter !== DriveContentIndexSettings::EMBEDDER_OPEN_AI_COMPATIBLE || DriveContentIndexSettings::findQueryEmbedderUrl() !== DriveContentIndexSettings::findEmbedderUrl()) {
+            return;
+        }
+        try {
+            if (Cache::instance()->get(self::QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY)) {
+                return;
+            }
+            Cache::instance()->set(self::QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY, true, 3600);
+        } catch (Throwable) {
+            return;
+        }
+        DDDService::instance()->getLogger()->warning('[CloudDrive] query vectors go to the index embedder (' . DriveContentIndexSettings::EMBEDDER_QUERY_URL_ENV_NAME . ' is not set): searches wait behind index batches up to their deadline');
     }
 
     /**

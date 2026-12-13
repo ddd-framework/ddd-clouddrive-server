@@ -122,6 +122,12 @@ class DriveContentIndexSettings extends ValueObject
      */
     public const int DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT = 10;
 
+    /**
+     * `qualityCut.someWordsMaxHitsAboveCut`: beside a hit of a better class or a meaning hit above the cut, at most this
+     * many hits holding only some of the query's words (SOME_WORDS) stay above it, the best first (0 = no cap)
+     */
+    public const int DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT = 5;
+
     /** Quality cut: a hit holding some, not all, of the query's words holds at least this share of them */
     public const float DEFAULT_MIN_WORD_COVERAGE = 0.5;
 
@@ -195,6 +201,9 @@ class DriveContentIndexSettings extends ValueObject
 
     /** `qualityCut.translatedOnlyMaxHitsAboveCut` ({@see DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT}) */
     public int $translatedOnlyMaxHitsAboveCut = self::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT;
+
+    /** `qualityCut.someWordsMaxHitsAboveCut` ({@see DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT}) */
+    public int $someWordsMaxHitsAboveCut = self::DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT;
 
     /** `qualityCut.translationsBesideNameHits`: translation hits stay above the cut beside a file found by its name (default false) */
     public bool $isTranslationsBesideNameHitsKept = false;
@@ -337,6 +346,7 @@ class DriveContentIndexSettings extends ValueObject
         $settings->meaningUncertainBestScoreFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainBestScoreFloor'] ?? self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR)));
         $settings->meaningBesideWordsMinShare = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinShare'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE)));
         $settings->translatedOnlyMaxHitsAboveCut = max(0, (int)($qualityCutConfig['translatedOnlyMaxHitsAboveCut'] ?? self::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT));
+        $settings->someWordsMaxHitsAboveCut = max(0, (int)($qualityCutConfig['someWordsMaxHitsAboveCut'] ?? self::DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT));
         $settings->isTranslationsBesideNameHitsKept = ($qualityCutConfig['translationsBesideNameHits'] ?? false) === true;
         $settings->minWordCoverage = max(0.0, min(1.0, (float)($qualityCutConfig['minWordCoverage'] ?? self::DEFAULT_MIN_WORD_COVERAGE)));
         $settings->maxWordCoverageGap = max(0.0, min(1.0, (float)($qualityCutConfig['maxWordCoverageGap'] ?? self::DEFAULT_MAX_WORD_COVERAGE_GAP)));

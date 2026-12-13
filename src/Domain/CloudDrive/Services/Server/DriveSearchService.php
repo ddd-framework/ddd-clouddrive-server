@@ -29,6 +29,10 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
+use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRequestSubscriber;
+use DDD\DDDBundle;
+use Symfony\Component\DependencyInjection\ContainerInterface;
+use Symfony\Component\HttpFoundation\RequestStack;
 use DateTimeZone;
 use Throwable;
 
@@ -43,6 +47,9 @@ use Throwable;
  */
 class DriveSearchService extends Service
 {
+    /** A search taking this long logs its stages (`[CloudDrive] search took … ms: …`) */
+    public const int SLOW_SEARCH_MILLISECONDS = 1000;
+
     /** @var int The most spaces one search covers; more readable spaces mark the answer as cut */
     public const int MAX_SPACES = 500;
 
@@ -66,52 +73,144 @@ class DriveSearchService extends Service
      */
     public function searchReadableSpaces(DriveSearchRequest $driveSearchRequest, array $onlySpaceIds = [], ?bool $includeSystem = null, ?DriveSpace $scopeSpace = null): DriveSearchResult
     {
+        $startedAt = hrtime(true);
+        $stageMilliseconds = [];
         $driveSearchRequest->requireValidSizes();
         $recognizedFilters = $this->applyQueryUnderstanding($driveSearchRequest);
+        $stageMilliseconds['understand'] = static::findElapsedMilliseconds($startedAt);
         if (trim($driveSearchRequest->query) === '' && !$driveSearchRequest->hasFilters()) {
             throw new BadRequestException('A search needs words or a filter.');
         }
         $offset = static::parseContinuation($driveSearchRequest->continuation);
         $limit = max(1, min(static::MAX_LIMIT, $driveSearchRequest->limit ?? static::DEFAULT_LIMIT));
+        $stageStartedAt = hrtime(true);
         $readableSpaces = $this->findReadableSpaces();
         $searchedSpaces = $this->selectSearchedSpaces($readableSpaces, $onlySpaceIds);
         $includeSystemOfSpaceIds = $this->findSpaceIdsShowingSystemNodes($searchedSpaces, $includeSystem);
-        $driveSearchOutcome = $this->runSearch($driveSearchRequest, $readableSpaces, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
+        $stageMilliseconds['spaces'] = static::findElapsedMilliseconds($stageStartedAt);
+        $stageStartedAt = hrtime(true);
+        // a page that also counts its places or facets ranks the counting run's candidates at once: the one run serves
+        // the page, the count of every searched space and the facets (instead of up to three runs)
+        $countingCandidateLimit = ((bool)($driveSearchRequest->placeCounts ?? false) || (bool)($driveSearchRequest->facets ?? false)) ? DriveContentSearchService::MAX_CANDIDATES : null;
+        $driveSearchOutcome = $this->runSearch($driveSearchRequest, $readableSpaces, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit, $countingCandidateLimit);
+        $stageMilliseconds['run'] = static::findElapsedMilliseconds($stageStartedAt);
+        $stageStartedAt = hrtime(true);
         $driveSearchResult = $driveSearchOutcome->driveSearchResult;
         static::setPropertyWhenKnown($driveSearchResult, 'recognizedFilters', $recognizedFilters);
         $searchedRequest = $driveSearchRequest;
         // nothing found literally (no hit, or only meaning, some-words or description hits): a spelling suggestion
         if ($offset === 0 && !$driveSearchOutcome->hasLiteralHits() && $searchedSpaces->count() > 0) {
             $correctedQuery = $this->findSpellingCorrection($driveSearchRequest, static::findSpaceIds($searchedSpaces));
-            if ($correctedQuery !== null && (bool)($driveSearchRequest->autoCorrect ?? false)) {
-                $searchedRequest = clone $driveSearchRequest;
-                $searchedRequest->query = $correctedQuery;
+            // the correction replaces the query only when the query and its translations found no file by a word;
+            // else (a real word found by its translations, a query of which some words hit) it is offered only
+            $correctedOutcome = null;
+            if ($correctedQuery !== null && (bool)($driveSearchRequest->autoCorrect ?? false) && $driveSearchOutcome->isCorrectionAllowed()) {
+                $correctedRequest = clone $driveSearchRequest;
+                $correctedRequest->query = $correctedQuery;
                 // the host's translations were made of the misspelt word: the corrected one is searched without them
-                if (property_exists($searchedRequest, 'translatedTerms')) {
-                    $searchedRequest->translatedTerms = [];
+                if (property_exists($correctedRequest, 'translatedTerms')) {
+                    $correctedRequest->translatedTerms = [];
                 }
-                $driveSearchOutcome = $this->runSearch($searchedRequest, $readableSpaces, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
-                $driveSearchResult = $driveSearchOutcome->driveSearchResult;
-                static::setPropertyWhenKnown($driveSearchResult, 'recognizedFilters', $recognizedFilters);
-                static::setPropertyWhenKnown($driveSearchResult, 'correctedQuery', $correctedQuery);
-                static::setPropertyWhenKnown($driveSearchResult, 'originalQueryHadNoHits', true);
-            } elseif ($correctedQuery !== null) {
+                $correctedOutcome = $this->runSearch($correctedRequest, $readableSpaces, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit, $countingCandidateLimit);
+                // a correction that finds nothing by its words either is no answer: the query's own result stays
+                if ($correctedOutcome->hasLiteralHits()) {
+                    $searchedRequest = $correctedRequest;
+                    $driveSearchOutcome = $correctedOutcome;
+                    $driveSearchResult = $driveSearchOutcome->driveSearchResult;
+                    static::setPropertyWhenKnown($driveSearchResult, 'recognizedFilters', $recognizedFilters);
+                    static::setPropertyWhenKnown($driveSearchResult, 'correctedQuery', $correctedQuery);
+                    static::setPropertyWhenKnown($driveSearchResult, 'originalQueryHadNoHits', true);
+                } else {
+                    $correctedQuery = null;
+                }
+            }
+            if ($correctedQuery !== null && $driveSearchOutcome !== $correctedOutcome) {
                 static::setPropertyWhenKnown($driveSearchResult, 'didYouMean', $correctedQuery);
             }
         }
+        $stageMilliseconds['spelling'] = static::findElapsedMilliseconds($stageStartedAt);
         if ($searchedSpaces->count() === 0) {
+            $this->noteSearchTimings($stageMilliseconds, $driveSearchOutcome, $startedAt);
             return $driveSearchResult;
         }
+        $stageStartedAt = hrtime(true);
         $this->getDriveNodesService()->applyFolderNamesToListItems($driveSearchResult->items);
+        $stageMilliseconds['folders'] = static::findElapsedMilliseconds($stageStartedAt);
         $driveNodeListQuery = $this->buildListQuery($searchedRequest);
         $contentSearchPage = $driveSearchOutcome->contentSearchPage;
-        if ((bool)($searchedRequest->placeCounts ?? false)) {
+        // past the enrichment budget the answer comes without place counts and facets (null: the screen hides them)
+        $isWithinBudget = !DriveContentSearchService::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt));
+        if ((bool)($searchedRequest->placeCounts ?? false) && $isWithinBudget) {
+            $stageStartedAt = hrtime(true);
             static::setPropertyWhenKnown($driveSearchResult, 'placeCounts', $this->countSearchPlaces($searchedRequest, $driveNodeListQuery, $scopeSpace, $scopeSpace !== null ? $driveNodeListQuery->belowFolderNodeId : null, $includeSystem, $onlySpaceIds, $contentSearchPage?->run));
+            $stageMilliseconds['placeCounts'] = static::findElapsedMilliseconds($stageStartedAt);
         }
-        if ((bool)($searchedRequest->facets ?? false)) {
+        if ((bool)($searchedRequest->facets ?? false) && $isWithinBudget) {
+            $stageStartedAt = hrtime(true);
             static::setPropertyWhenKnown($driveSearchResult, 'facets', $this->findSearchFacets($searchedRequest, $driveNodeListQuery, static::findSpaceIds($searchedSpaces), $includeSystemOfSpaceIds, $contentSearchPage));
+            $stageMilliseconds['facets'] = static::findElapsedMilliseconds($stageStartedAt);
         }
+        $this->noteSearchTimings($stageMilliseconds, $driveSearchOutcome, $startedAt);
         return $driveSearchResult;
+    }
+
+    /**
+     * Whether a run's count is as good as a counting run's: it did not stop at its candidate limit, or it ranked
+     * {@see DriveContentSearchService::MAX_CANDIDATES} (a counting run stops there too)
+     */
+    public static function isRunComplete(DriveContentSearchRun $driveContentSearchRun): bool
+    {
+        return !$driveContentSearchRun->isCandidateLimitReached || $driveContentSearchRun->candidateLimit >= DriveContentSearchService::MAX_CANDIDATES;
+    }
+
+    /** Milliseconds since a `hrtime(true)` start */
+    protected static function findElapsedMilliseconds(int|float $startedAtNanoseconds): int
+    {
+        return (int)round((hrtime(true) - $startedAtNanoseconds) / 1_000_000);
+    }
+
+    /**
+     * The stages of a search as a `Server-Timing` header value (`spaces;dur=4, run;dur=120, names;dur=3, …`): the
+     * search's own stages, then the content run's phases (`names`, `embed`, `index`, `translated`, `accept`, `rank`,
+     * `passages`, `further`, `sentences`) prefixed `content-`
+     *
+     * @param array<string, int> $stageMilliseconds stage => milliseconds (method-local map)
+     */
+    public static function buildServerTiming(array $stageMilliseconds, string $contentPhaseTimings): string
+    {
+        $entries = [];
+        foreach ($stageMilliseconds as $stage => $milliseconds) {
+            $entries[] = $stage . ';dur=' . $milliseconds;
+        }
+        foreach (preg_split('/\s+/', trim($contentPhaseTimings)) ?: [] as $phaseTiming) {
+            if (preg_match('/^([a-z]+)=(\d+)$/i', $phaseTiming, $matches) === 1 && $matches[1] !== 'total') {
+                $entries[] = 'content-' . $matches[1] . ';dur=' . $matches[2];
+            }
+        }
+        return implode(', ', $entries);
+    }
+
+    /**
+     * The search's stages on the response (`Server-Timing`, {@see DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING}) and,
+     * past {@see SLOW_SEARCH_MILLISECONDS}, in the log
+     *
+     * @param array<string, int> $stageMilliseconds (method-local map)
+     */
+    protected function noteSearchTimings(array $stageMilliseconds, DriveSearchOutcome $driveSearchOutcome, int|float $startedAt): void
+    {
+        $stageMilliseconds['total'] = static::findElapsedMilliseconds($startedAt);
+        $serverTiming = static::buildServerTiming($stageMilliseconds, $driveSearchOutcome->contentSearchPage?->phaseTimings ?? '');
+        try {
+            $requestStack = DDDBundle::getContainer()->get('request_stack', ContainerInterface::NULL_ON_INVALID_REFERENCE);
+            if ($requestStack instanceof RequestStack) {
+                $requestStack->getMainRequest()?->attributes->set(DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING, $serverTiming);
+            }
+        } catch (Throwable) {
+            // no request (a command, a test): the log only
+        }
+        if ($stageMilliseconds['total'] >= static::SLOW_SEARCH_MILLISECONDS) {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] search took ' . $stageMilliseconds['total'] . ' ms: ' . $serverTiming);
+        }
     }
 
     /**
@@ -120,7 +219,7 @@ class DriveSearchService extends Service
      * @param int[] $includeSystemOfSpaceIds
      * @throws BadRequestException
      */
-    protected function runSearch(DriveSearchRequest $driveSearchRequest, DriveSpaces $readableSpaces, DriveSpaces $searchedSpaces, array $includeSystemOfSpaceIds, int $offset, int $limit): DriveSearchOutcome
+    protected function runSearch(DriveSearchRequest $driveSearchRequest, DriveSpaces $readableSpaces, DriveSpaces $searchedSpaces, array $includeSystemOfSpaceIds, int $offset, int $limit, ?int $candidateLimit = null): DriveSearchOutcome
     {
         $driveSearchResult = new DriveSearchResult();
         $driveSearchResult->supportedSearchFilters = DriveSearchRequest::OWN_SPACE_FILTERS;
@@ -142,7 +241,8 @@ class DriveSearchService extends Service
                 $offset,
                 $limit,
                 (bool)($driveSearchRequest->includeBelowCut ?? false),
-                static::findTranslatedTermsOfRequest($driveSearchRequest)
+                static::findTranslatedTermsOfRequest($driveSearchRequest),
+                $candidateLimit
             );
             if ($driveContentSearchPage !== null) {
                 return DriveSearchOutcome::create($this->buildContentSearchResult($driveSearchResult, $driveContentSearchPage, $driveNodeListQuery, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit), $driveContentSearchPage);
@@ -254,8 +354,9 @@ class DriveSearchService extends Service
                 if ($placeSpaceIds === []) {
                     $count = 0;
                 } elseif ($isContentSearch) {
-                    // the page's run serves the narrowest place (the scope) when it was complete
-                    $driveContentSearchRun = $placeIndex === 0 && $scopeRun !== null && !$scopeRun->isCandidateLimitReached
+                    // the page's run serves the narrowest place (the scope) when it was complete or ranked as many
+                    // candidates as a counting run
+                    $driveContentSearchRun = $placeIndex === 0 && $scopeRun !== null && static::isRunComplete($scopeRun)
                         ? $scopeRun
                         : $this->getDriveContentSearchService()->countContentHits(trim($driveSearchRequest->query), $placeListQuery, $placeSpaceIds, $placeIncludeSystemOfSpaceIds, static::findTranslatedTermsOfRequest($driveSearchRequest));
                     if ($driveContentSearchRun !== null) {
@@ -295,7 +396,7 @@ class DriveSearchService extends Service
             if ($driveContentSearchPage?->run !== null) {
                 $hasTypeOrTimeFilter = $driveNodeListQuery->kinds !== [] || $driveNodeListQuery->findFamilies() !== [] || $driveNodeListQuery->modifiedFrom !== null || $driveNodeListQuery->modifiedTo !== null;
                 $driveContentSearchRun = $driveContentSearchPage->run;
-                if ($hasTypeOrTimeFilter || $driveContentSearchRun->isCandidateLimitReached) {
+                if ($hasTypeOrTimeFilter || !static::isRunComplete($driveContentSearchRun)) {
                     $unfilteredListQuery = clone $facetListQuery;
                     $unfilteredListQuery->kinds = [];
                     $unfilteredListQuery->family = null;

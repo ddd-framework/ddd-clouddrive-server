@@ -33,6 +33,13 @@ class DriveOpenAiCompatibleTextEmbedder implements DriveTextEmbedder
         if ($texts === []) {
             return [];
         }
+        // never an empty input on the wire (an empty list or a null is a 400 at Ollama, an empty text one at
+        // text-embeddings-inference): refused here, before any request
+        foreach (array_values($texts) as $textIndex => $text) {
+            if (!is_string($text) || trim($text) === '') {
+                throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, "text {$textIndex} is empty: not sent to the embedder");
+            }
+        }
         $headers = ['Accept' => 'application/json'];
         if ($this->apiKey !== null && $this->apiKey !== '') {
             $headers['Authorization'] = 'Bearer ' . $this->apiKey;

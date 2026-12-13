@@ -52,6 +52,12 @@ class FakeEmbedderTestServer
     }
 
     /** A base URL whose calls answer only after `$milliseconds` */
+    /** A base URL whose embeddings answer `$statusCode` at once */
+    public function buildStatusBaseUrl(int $statusCode): string
+    {
+        return $this->baseUrl . '/status-' . $statusCode;
+    }
+
     public function buildSlowBaseUrl(int $milliseconds): string
     {
         return $this->baseUrl . '/slow-' . $milliseconds;

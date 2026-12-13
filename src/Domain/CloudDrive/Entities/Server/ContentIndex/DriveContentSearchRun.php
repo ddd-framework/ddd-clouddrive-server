@@ -45,6 +45,9 @@ class DriveContentSearchRun extends ValueObject
     /** Whether a ranking stopped at its candidate limit: more hits may exist than the run holds (a count is "at least") */
     public bool $isCandidateLimitReached = false;
 
+    /** The candidate limit the run ranked with: a run at {@see \DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService::MAX_CANDIDATES} serves the counts and facets too */
+    public int $candidateLimit = 0;
+
     /** @var string `phase=milliseconds` pairs of the run */
     public string $phaseTimings = '';
 
@@ -72,6 +75,20 @@ class DriveContentSearchRun extends ValueObject
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
             if (!$driveContentSearchHit->isBelowCut && in_array($driveContentSearchHit->rankClass, DriveContentSearchHit::LITERAL_RANK_CLASSES, true)
                 && $driveContentSearchHit->rankClass !== DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether any candidate (above or below the cut) was found by a word: of the query (some, all, in the description)
+     * or of a translation; only meaning hits or none: false. A spelling correction replaces the query only without one.
+     */
+    public function hasWordHits(): bool
+    {
+        foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
+            if ($driveContentSearchCandidate->hit->rankClass !== DriveContentSearchHit::RANK_CLASS_MEANING) {
                 return true;
             }
         }
