@@ -330,7 +330,9 @@ spec:
   ports: [{name: http, port: 8080, targetPort: http}]
 ---
 # ------------------------------------------------------------------------------------------------------------- consumers
-# The image's config/system/workers.yaml: drive_ingest 2, drive_ingest_bulk 1, drive_render 1, drive_transfer 1, the
+# The image's config/system/workers.yaml: drive_ingest 2, drive_ingest_bulk 1, drive_render 1 (also the picture
+# previews), drive_transfer 1, drive_derive 1 and drive_index 1 (the content index: their Deployments and
+# platform.consumers {drive_derive: 1, drive_index: 1} in kubernetes-content-index.yaml, only when it is on), the
 # maintenance loop every 900 s; consumer command app:drive:queue:supervise, readiness = the control store check.
 # Replicas = platform.consumers of the tenant file. Each consumer repeats the web pod's env, envFrom, volumes and the
 # php container's mounts (YAML anchors do not cross documents; a templating tool keeps them in one place).

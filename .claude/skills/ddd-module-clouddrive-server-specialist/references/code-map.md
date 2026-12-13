@@ -231,13 +231,23 @@ and runs as SYSTEM (rights were checked at enqueue). Failed messages land in `dr
 ## Entities and value objects (`src/Domain/CloudDrive/Entities/Server/`)
 
 Content index (`ContentIndex/`): `DriveContentIndexSettings` (`contentIndex` settings, `findPlaceRule()`, `findDepth()`,
-`getEmbeddingProfileKey()`, `buildCollectionName()`), `DriveIndexDepthRule(s)`, `DriveIndexTask(s)` (entity, table
-`DriveIndexTasks`), `DriveIndexTaskCounts`, `DriveIndexPoint(s)`, `DriveIndexPointPayload`, `DriveSparseVector`,
-`DriveIndexQuery`, `DriveIndexHit(s)`, `DriveTextChunk(s)`, `DriveDocumentText`, `DriveContentSearchHit(s)`,
-`DriveContentSearchPage`. Engine and embedder (`Services/Server/ContentIndex/`): `DriveContentIndex` (contract),
-`DriveQdrantContentIndex` (tenant must-condition first in every filter, `fuseRankings()` drops foreign hits),
-`DriveNoContentIndex`, `DriveContentIndexUnavailableException`, `DriveTextEmbedder` (contract),
-`DriveOpenAiCompatibleTextEmbedder`, `DriveFakeTextEmbedder` (tests), `DriveSparseTextEncoder`, `DriveTextChunker`.
+`getEmbeddingProfileKey()`, `buildCollectionName()`), `DriveIndexDepthRule` / `DriveIndexDepthRules` (the place rules),
+`DriveIndexTask` / `DriveIndexTasks` (entity, table `DriveIndexTasks`), `DriveIndexTaskCounts`, `DriveIndexPoint` /
+`DriveIndexPoints`, `DriveIndexPointPayload`, `DriveSparseVector`, `DriveIndexQuery`, `DriveIndexHit` / `DriveIndexHits`
+(the adapter's points and hits), `DriveTextChunk` / `DriveTextChunks` (the passages), `DriveDocumentText`,
+`DriveContentSearchHit` / `DriveContentSearchHits`, `DriveContentSearchPage`. Engine and embedder
+(`Services/Server/ContentIndex/`): `DriveContentIndex` (contract), `DriveQdrantContentIndex` (tenant must-condition
+first in every filter, `fuseRankings()` drops foreign hits), `DriveNoContentIndex`, `DriveContentIndexUnavailableException`,
+`DriveTextEmbedder` (contract), `DriveOpenAiCompatibleTextEmbedder`, `DriveFakeTextEmbedder` (tests),
+`DriveSparseTextEncoder`, `DriveTextChunker`.
+
+Search wiring: the name search (S0) runs on `DriveFoldedName` (DQL `DriveDqlFunctions::FUNCTION_FOLDED_NAME`, the
+expression of the trigram index) through `DriveNodesService::applyFoldedNameContains()`; the content search takes the
+server's `DriveSearchRequest` (`origins`, `belowFolderNodeId` from `inFolderId`,
+`DriveNodesService::findFolderSubtreeIdsOfSpaceId()`), C3 returns the hits' nodes in the items' order
+(`DriveNodesController::findNodesOfItemsInItemOrder()`), the answer's flags reach only a client that has them
+(`DriveSearchService::setPropertyWhenKnown()`), and lost index jobs are sent again by
+`DriveMaintenanceService::dispatchStaleIndexTasks()`.
 
 
 Every persisted entity of the client has a server class here (e.g. `DriveBlob` with its own `uploadAttemptsSweepAfter`, `DriveWorkingCopyEntry`, `DriveFileWrite`)

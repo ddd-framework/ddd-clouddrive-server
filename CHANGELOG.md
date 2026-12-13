@@ -72,7 +72,7 @@
 - **Tenant isolation of the index:** one collection per tenant (`<prefix>_<tenant>_a`); every query, count and delete
   carries `tenantId` as its first must-condition, a foreign hit is dropped, an adapter without a tenant cannot be
   built.
-- **Index tasks and jobs:** a change writes its task in its own transaction (`DriveIndexTasks`, `DriveIndexTasksService`
+- **Index tasks and jobs:** a change writes its task in the change's transaction (`DriveIndexTasks`, `DriveIndexTasksService`
   from `DriveChangesService`); `drive_index` (`DriveIndexTaskMessage`) brings a node's points in line (FACTS point,
   CONTENT points per passage of 1200 characters, deletes for trash, purge, system folders, depth `off`); `drive_derive`
   (`DriveDeriveTextMessage`) stores the text of a blob (`pdftotext`, text files; Office through Core's document text
@@ -96,55 +96,77 @@
 
 ### Host / operator
 
-- **Side-by-side writes:** nothing to configure. A host may now write into one folder from several workers at once
-  (`ddd-clouddrive` `agentCopies.maxSideBySideCopies`, default 4 from the release that needs this server; against an
-  older server it falls back to one copy at a time after a deadlock 500).
-- **Removing a tenant with the content index:** `app:drive:index:drop --tenant=<id> --confirm` before the entry goes
-  (its collection and the index's objects in its store; `docs/operations.md` › Tenants › Removing a tenant, › Content
-  index › Deletes).
-- **Malware scan of large files** (`docs/operations.md` › Malware scan › Large files): clamd.conf must take the
-  largest accepted file (default 250 MB): `StreamMaxLength` and `MaxFileSize` a little above it, `MaxScanSize` about
-  4×, `AlertExceedsMax yes`, `MaxScanTime` in ms. 100 MB: 110M / 110M / 400M, MaxScanTime 300000, MaxThreads 4, temp
-  emptyDir 1Gi; 250 MB: 260M / 260M / 1000M, 300000, MaxThreads 3, 2Gi; 1 GiB: 1030M / 1030M / 4000M, 600000,
-  MaxThreads 2, 4Gi. Memory: signatures 1.2–1.5 GiB RSS, about twice during a reload with
-  `ConcurrentDatabaseReload yes` (`no` on a small node: no scans for that minute); requests/limits for up to 1 GiB
-  2Gi / 5Gi, CPU request 100m–250m with a burst limit of 1–2. Settings left unset take the drive's largest file; a
-  deployment that set `streamMaxLength: 25M` etc. keeps its values.
-- **Rollout:** 1. raise clamd.conf, clamd's memory and emptyDir, roll out clamd (wait for PONG); 2. deploy the server;
-  3. the next `app:drive:maintain` round puts files locked `SCAN_TOO_LARGE` back to the scan, or run
-  `app:drive:scan:rescan-blocked-by-scan-limit` (multi-tenant `--all-tenants`). L1 `scanLimitProblem` names what is
-  still too low.
-- **Schema:** `app:drive:schema:apply` adds one index (`CREATE INDEX … USING gin ((ddd_fold("nameFolded") COLLATE "C")
-  gin_trgm_ops)` on `DriveNodes`), additive. On a large table it builds while the table is locked for writes:
-  apply it in a quiet minute.
-- **Schema:** `app:drive:schema:apply` creates the table `DriveBlobDerivatives` (additive). The code runs before it;
-  the first maintenance after the schema step starts the backfill (`derivatives.backfill.ratePerMinute`, default 20 a
-  minute = 300 per 15-minute run, newest first).
-- **Workers:** no new consumer or deployment: the `drive_render` consumer makes the previews (it must run; its
-  `memoryLimit` 1024M covers a 50-megapixel picture). **Image:** the shipped image now installs `librsvg2-bin`
-  (`rsvg-convert`, with `prlimit` the renderer of SVG previews); an own image without it leaves SVG previews
-  NOT_APPLICABLE. HEIC needs ImageMagick with HEIC support.
-- **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds` (edge and quality per kind),
-  `maxSourceBytes` (64 MiB), `maxSourcePixels` (50 M), `urlWindowSeconds` (3600), `backfill.ratePerMinute` (20),
-  `pendingResendSeconds` (900), `maxAttempts` (5).
-- **Callers:** `mgamadeus/ddd-clouddrive` with previews mints the preview URLs and sends `derivative` / `cacheUntil`;
-  an older client ignores the new list fields and keeps its thumbnails of the original. An older server ignores
-  `derivative` and serves the original (a client checks `previewState` before it asks for a preview).
-- **Schema:** `app:drive:schema:apply` creates `DriveIndexTasks` (additive). Without it everything works as before.
-- **Image:** `poppler-utils` (`pdftotext`).
-- **Platform values and secrets:** `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a
-  tenant's `contentIndexToken` file), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`, `PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY`
-  (optional); on web pods and the `drive_derive` / `drive_index` consumers.
-- **Settings:** `contentIndex.enabled`, `engine: qdrant`, `embedder.adapter: openAiCompatible` (model, dimensions,
-  prefixes), `depthRules`, `defaultDepth`; per tenant overridable: `contentIndex.enabled`, `contentIndex.depthRules`,
-  `contentIndex.defaultDepth`.
-- **Workers:** `drive_derive` (1) and `drive_index` (1) (`config/system/workers.yaml`; multi-tenant:
-  `platform.consumers`); `drive_derive` of a multi-tenant deployment parses PDFs only in the converter sandbox (give
-  it drive-render's runtime).
-- **Rollout per tenant:** Qdrant and the embedder (`docs/examples/kubernetes-content-index.yaml`), the image, the
-  schema, the consumers, env and settings, `app:drive:index:provision`, `app:drive:index:reconcile`.
-- **Hosts (client):** the screens show `passage` / `page` / `matchedBy` of a content search; ddd-clouddrive reranks the
-  page with ddd-ai when installed. No new route.
+Two schema additions, two new consumers, two new images beside the service (Qdrant, an embedder), new env values and
+settings. Everything new is off or inert until switched on: the image runs on a 3.4.0 schema without errors (no
+preview, no content search, scans as before), so the binding order (schema, then deployments) holds as always.
+Details: `docs/operations.md` › Rollout / Upgrade › 3.5.0, › Previews, › Content index, › Malware scan › Large files.
+
+**Rollout order** (per tenant where it says so; multi-tenant: `--tenant=<id>` or `--all-tenants`):
+
+1. **Qdrant** (1.10 or later; one StatefulSet, a key from a secret, no egress): `docs/examples/kubernetes-content-index.yaml`.
+2. **The embedder** inside the cluster: Ollama serving `qwen3-embedding:0.6b` (Q8_0, 1024 dimensions) from a derived
+   model with `PARAMETER num_thread 4` (without it llama.cpp starts a thread per host core and ignores the CPU limit);
+   OpenAI-compatible `POST /v1/embeddings`. The fallback on TEI is EmbeddingGemma-300M (settings in
+   `docs/operations.md` › Content index › Embedder).
+3. **The image** 3.5.0 for every role. It adds `poppler-utils` (`pdftotext`, the text of PDFs) and `librsvg2-bin`
+   (`rsvg-convert`, the SVG previews; with `prlimit`). An image of your own adds both; without `rsvg-convert` SVG
+   previews are NOT_APPLICABLE, without `pdftotext` PDFs get no text. HEIC previews need ImageMagick with HEIC support.
+4. **Schema:** `app:drive:schema:apply --dryRun`, then `app:drive:schema:apply` with the new image (additive): the
+   tables `DriveBlobDerivatives` and `DriveIndexTasks` and the trigram index on `DriveNodes`
+   (`CREATE INDEX … USING gin ((ddd_fold("nameFolded") COLLATE "C") gin_trgm_ops)`). The index builds while
+   `DriveNodes` is locked for writes: on a large table apply it in a quiet minute. Then switch the deployments.
+5. **Consumers:** `drive_render` must run (it makes the previews now; `memoryLimit` 1024M covers a 50-megapixel
+   picture). New: `drive_derive` (1, the text of a blob; multi-tenant: PDFs only in the converter sandbox, so give it
+   drive-render's runtime) and `drive_index` (1, the index jobs); `config/system/workers.yaml`, multi-tenant also
+   `platform.consumers` in the tenant file. Without them their jobs wait in the queue.
+6. **Env** (platform values and secrets, on the web pods and both new consumers): `PLATFORM_CLOUDDRIVE_QDRANT_URL`,
+   `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a tenant's own `contentIndexToken` file), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`,
+   `PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY` (only when the embedder wants one).
+7. **Settings** `CloudDrive.Server.settings.contentIndex` (off by default): `enabled: true`, `engine: qdrant`,
+   `embedder.adapter: openAiCompatible` (`model`, `dimensions`, `queryPrefix` / `documentPrefix`), `depthRules`,
+   `defaultDepth`; per tenant overridable `contentIndex.enabled`, `contentIndex.depthRules`, `contentIndex.defaultDepth`.
+   Previews are on by default (`derivatives`: `enabled`, `kinds`, `maxSourceBytes` 64 MiB, `maxSourcePixels` 50 M,
+   `urlWindowSeconds` 3600, `backfill.ratePerMinute` 20, `pendingResendSeconds` 900, `maxAttempts` 5); the first
+   `app:drive:maintain` after the schema step starts their backfill (300 per 15-minute run, newest first).
+8. **Index:** `app:drive:index:provision` (the tenant's collection, idempotent; then the tasks that waited for it), then
+   `app:drive:index:reconcile` (a task for every file; `--spaceId` for one space). `app:drive:index:status
+   [--format=json]` shows the backlog: about one passage per second on 4 cores.
+9. **clamd, sized per largest accepted file.** The clamd size settings `maxFileSize`, `maxScanSize`, `streamMaxLength`
+   now ship unset, and unset they follow the largest file the drive accepts (default 250 MB) instead of clamd's own
+   defaults: clamd.conf must take that size, else larger files are locked `SCAN_TOO_LARGE` as before and L1
+   `scanLimitProblem` says what is too low. A deployment that set the values keeps them. clamd.conf per largest file
+   (StreamMaxLength / MaxFileSize / MaxScanSize / MaxScanTime ms / MaxThreads / temp emptyDir): 100 MB 110M / 110M /
+   400M / 300000 / 4 / 1Gi; 250 MB 260M / 260M / 1000M / 300000 / 3 / 2Gi; 1 GiB 1030M / 1030M / 4000M / 600000 / 2 /
+   4Gi; always `AlertExceedsMax yes`, `AlertEncrypted yes`, `DisableCache yes`. Memory: signatures 1.2–1.5 GiB RSS,
+   about twice during a reload with `ConcurrentDatabaseReload yes` (`no` on a small node: no scans for that minute);
+   up to 1 GiB files 2Gi / 5Gi, CPU request 100m–250m with a burst limit of 1–2. `maxScanTimeSeconds` (new, default
+   600) mirrors MaxScanTime; the wait for clamd is at least that + 60 s (before: `timeoutSeconds` 300). Order: raise
+   clamd.conf, its memory and emptyDir, roll out clamd and wait for PONG; then the service; then the next
+   `app:drive:maintain` round puts the locked files back to the scan, or `app:drive:scan:rescan-blocked-by-scan-limit`
+   (`--all-tenants`) at once.
+
+**Nothing to configure:**
+
+- **Side-by-side writes:** writes into one folder now wait for each other; a deadlock is retried and otherwise answers
+  503 `DATABASE_CONTENTION` with `Retry-After: 1`, never 500. A host may write into one folder from several workers
+  (`ddd-clouddrive` `agentCopies.maxSideBySideCopies`, default 4 from the client release that needs this server;
+  against an older server it falls back to one copy at a time after a deadlock 500).
+- **Office text** comes with mgamadeus/ddd 4.5 (`DocumentTextExtractionService`); with an older Core those files keep
+  no text. The floor is not raised.
+
+**Removing a tenant with the content index:** `app:drive:index:drop --tenant=<id> --confirm` before its entry goes (its
+collection and the index's objects in its store; `docs/operations.md` › Tenants › Removing a tenant).
+
+**Callers:** `mgamadeus/ddd-clouddrive` from its release after 2.3.0 mints preview URLs (E3 `derivative`,
+`cacheUntil`), shows `passage` / `page` / `matchedBy` of a content search, reads `latestVersionStateReasonCode` /
+`latestVersionScanLimitBytes` and reranks with ddd-ai when installed. An older client ignores the new fields and keeps
+its thumbnails of the original; an older server ignores `derivative` and serves the original (a client checks
+`previewState` first). No new route.
+
+**Back to 3.4.0:** switch the deployments back without a schema step (3.4.0 ignores the new tables and the index);
+stop `drive_derive` and `drive_index` (3.4.0 has no handler for their jobs). Preview jobs still waiting on
+`drive_render` are refused by a 3.4.0 consumer (an unknown message class: `drive_failed`, `DECODE_REFUSED`); discard
+them, the next 3.5.0 maintenance requests the previews again.
 
 ## 3.4.0
 

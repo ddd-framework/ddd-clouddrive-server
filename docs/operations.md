@@ -78,6 +78,39 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.5.0** (schema: the tables `DriveBlobDerivatives` and `DriveIndexTasks` and a trigram index on `DriveNodes`, all
+additive; the image runs on a 3.4.0 schema without errors: no previews, no content search, scans as before): picture
+previews (› Previews), the content search (› Content index), scans of large files (› Malware scan › Large files),
+side-by-side writes into one folder without a deadlock 500. What an operator changes, in this order (multi-tenant:
+`--tenant=<id>` or `--all-tenants` on every command):
+1. **Qdrant** (1.10 or later) in the cluster: `docs/examples/kubernetes-content-index.yaml`.
+2. **The embedder** in the cluster: Ollama serving `qwen3-embedding:0.6b` from a derived model with
+   `PARAMETER num_thread 4` (› Content index › Embedder).
+3. **Image** 3.5.0 for every role; it adds `poppler-utils` (`pdftotext`) and `librsvg2-bin` (`rsvg-convert`). An image
+   of your own installs both.
+4. **Schema** in the binding order above: `app:drive:schema:apply --dryRun`, `app:drive:schema:apply`, then the
+   deployments. The trigram index (`CREATE INDEX … USING gin ((ddd_fold("nameFolded") COLLATE "C") gin_trgm_ops)`)
+   builds while `DriveNodes` is locked for writes: on a large table in a quiet minute.
+5. **Consumers:** `drive_render` running (it makes the previews); new `drive_derive` (1; multi-tenant: drive-render's
+   runtime, PDFs are parsed only in the sandbox) and `drive_index` (1); multi-tenant also `platform.consumers`.
+6. **Env** on the web pods and both new consumers: `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY`
+   (or a tenant's `contentIndexToken` file), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL` (`PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY`
+   when it wants one).
+7. **Settings** `contentIndex` (› Content index › Settings): `enabled: true`, `engine: qdrant`,
+   `embedder.adapter: openAiCompatible`; per tenant in the tenant file. Previews need no setting (`derivatives`, on).
+8. **Fill the index:** `app:drive:index:provision`, then `app:drive:index:reconcile`; `app:drive:index:status` shows
+   the backlog.
+9. **clamd per largest accepted file** (› Malware scan › Large files, the table there): the clamd size settings
+   `maxFileSize`, `maxScanSize`, `streamMaxLength` of the drive ship unset and, unset, now follow the largest file the
+   drive accepts (default 250 MB) instead of clamd's own defaults. Raise clamd.conf, its memory and temp emptyDir and
+   roll clamd out first (wait for PONG); a file clamd cannot take is locked `SCAN_TOO_LARGE` as before, and L1
+   `scanLimitProblem` names what is still too low. After the raise, `app:drive:scan:rescan-blocked-by-scan-limit` (or
+   the next `app:drive:maintain` round) scans the locked files. Values you set yourself stay as they are.
+
+Back to 3.4.0: the deployments only (the new tables and the index stay); stop `drive_derive` and `drive_index`;
+preview jobs left on `drive_render` are refused by a 3.4.0 consumer (`drive_failed`, `DECODE_REFUSED`) and can be
+discarded.
+
 **3.4.0** (no schema change, `app:drive:schema:apply` is a no-op; an image step only): a tenant past its
 `limits.requestsPerMinute` is answered 429 `REQUEST_RATE_EXCEEDED` with `X-Drive-Refusal: rate` and `Retry-After`
 until the next minute (no free slot stays 429 `TOO_MANY_REQUESTS`, now with `X-Drive-Refusal: slots`), and the new
@@ -1902,7 +1935,7 @@ own `contentIndexToken` file in its secret directory), `PLATFORM_CLOUDDRIVE_EMBE
 delete of the adapter (`DriveQdrantContentIndex`) has the must-condition `tenantId = <active tenant>` first; a hit naming
 another tenant is dropped. An adapter without a tenant cannot be built.
 
-**How it stays current.** A change writes its task in its own transaction (`DriveIndexTasks`: one row per space, node
+**How it stays current.** A change writes its task in the change's transaction (`DriveIndexTasks`: one row per space, node
 and scope while work is owed); the job (`drive_index`) brings the node's points in line: a file's `FACTS` point and,
 at depth `content`, one `CONTENT` point per passage; a trashed or purged file, a file in a system folder or in a place
 of depth `off` loses its points; a folder writes the tasks of the files below it. A missing text is asked for on
@@ -1920,13 +1953,7 @@ while the switch is off.
 | a space erased (K8) | every point of the space, by the SPACE task of SPACE_ERASED | after the commit, with each blob's other derived objects (`DriveMaintenanceService::deleteDerivedObjectsOfErasedSpace()`) |
 | a tenant removed | `app:drive:index:drop --tenant=<id> --confirm` drops its collection | the same command deletes every `.index-` object in its store (`DriveContentIndexService::deleteStoredIndexObjects()`) |
 
-**Code map.** Name search: `DriveFoldedName` (`DriveDqlFunctions::FUNCTION_FOLDED_NAME`),
-`DriveNodesService::applyFoldedNameContains()`. Content search: the server's `DriveSearchRequest` (origins,
-`belowFolderNodeId`; `DriveNodesService::findFolderSubtreeIdsOfSpaceId()`), `DriveContentSearchService` with
-`DriveContentSearchHits`, the adapter's `DriveIndexPoints` / `DriveIndexHits`, the passages `DriveTextChunks`, the
-place rules `DriveIndexDepthRules`; the space route's nodes beside the items
-`DriveNodesController::findNodesOfItemsInItemOrder()`; the answer's flags for an older client
-`DriveSearchService::setPropertyWhenKnown()`; lost jobs `DriveMaintenanceService::dispatchStaleIndexTasks()`.
+The classes behind it: the skill's `references/code-map.md` (Services, Entities and value objects).
 
 The points' delete runs on `drive_index` seconds after the change; while the search service is down it waits and runs
 when it answers (a hit PostgreSQL does not accept any more is never shown meanwhile).
