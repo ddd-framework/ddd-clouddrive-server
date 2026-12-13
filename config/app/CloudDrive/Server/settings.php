@@ -225,12 +225,13 @@ return [
         'embedder' => [
             // none (words and names only) | openAiCompatible (TEI, vLLM, llama.cpp, Ollama) | fake (tests)
             'adapter' => 'none',
-            'model' => 'Qwen/Qwen3-Embedding-0.6B',
+            // the name the embedder serves: Ollama / llama.cpp want it exactly (qwen3-embedding:0.6b), TEI ignores it
+            'model' => 'qwen3-embedding:0.6b',
             'dimensions' => 1024,
             // put before a query / a passage (Qwen3-Embedding wants the instruction on the query only)
             'queryPrefix' => "Instruct: Given a search query, retrieve relevant passages from documents\nQuery: ",
             'documentPrefix' => '',
-            // whether the texts leave the cluster (a provider): then a place that may not leave it gets no dense vector
+            // whether the texts leave the cluster (a provider): then no passage gets a dense vector (only queries)
             'leavesCluster' => false,
             // seconds of one call of the index job / of a search's query vector (past it the search answers by words)
             'timeoutSeconds' => 30,

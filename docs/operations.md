@@ -1851,9 +1851,27 @@ with words (a sparse vector, BM25-like, made in PHP) and meaning (a dense vector
 it is shown (the caller's spaces, trash, system folders, filters, the file's current version). Off by default.
 
 **Pieces.** The search service (Qdrant 1.10 or later: named dense + sparse vectors, `/points/query/groups`), an
-embedder inside the cluster (any OpenAI-compatible `POST /v1/embeddings`, e.g. text-embeddings-inference on CPU), the
+embedder inside the cluster (any OpenAI-compatible `POST /v1/embeddings`; below: Embedder), the
 queues `drive_derive` (the text of a blob) and `drive_index` (the index jobs), the table `DriveIndexTasks` and
 `poppler-utils` in the image (`pdftotext`). Example manifests: `docs/examples/kubernetes-content-index.yaml`.
+
+**Embedder.** Qwen3-Embedding-0.6B (1024 dimensions, the query instruction as `queryPrefix`, no document prefix),
+served by Ollama (llama.cpp, Q8_0) with **4 threads pinned** (`PARAMETER num_thread 4` in a derived model; without it
+llama.cpp starts a thread per host core and ignores the CPU limit: 100 times slower). Measured on CPU (4 cores, 4 GiB,
+arm64; 30 passages German and English, 40 queries of which 20 near misses and across languages):
+
+| Model / server | R@1 base / hard | R@5 | query p50 / p95 | 16 passages of 1200 characters | memory |
+|---|---|---|---|---|---|
+| Qwen3-Embedding-0.6B / Ollama Q8_0 | 1.00 / 0.90 | 1.0 | 73 / 97 ms | 13.5 s | 1.1 GiB |
+| Qwen3-Embedding-0.6B / TEI 1.10.1 (float32) | 0.95 / 0.90 | 1.0 | 445–1011 / 1138 ms | 92 s | 2.4 GiB (`--max-batch-tokens 2048`, else OOM in 4 GiB) |
+| bge-m3 / TEI 1.10.1 | 0.95 / 0.95 | 1.0 | 69 / 107 ms | 21 s | 3.7 GiB |
+| EmbeddingGemma-300M / TEI 1.10.1 (768 dimensions) | 0.95 / 0.95 | 1.0 | 115 / 144 ms | 15 s | 2.5 GiB |
+
+The quality is a tie on this sample; Qwen3 on Ollama is the fastest and the smallest. TEI runs Qwen3 slowly on CPU;
+where the server must be TEI, EmbeddingGemma (`queryPrefix` `task: search result | query: `, `documentPrefix`
+`title: none | text: `, `dimensions` 768) is the fallback. The numbers are arm64; measure once on an amd64 node
+after the rollout (`app:drive:index:status` shows the backlog, a query must stay under `queryTimeoutSeconds`). A
+backfill embeds about one passage per second on 4 cores: 10,000 files of 5 passages take about 14 hours.
 
 **Settings** (`CloudDrive.Server.settings.contentIndex`, per tenant through the tenant file: `contentIndex.enabled`,
 `contentIndex.depthRules`, `contentIndex.defaultDepth`):
@@ -1864,7 +1882,7 @@ queues `drive_derive` (the text of a blob) and `drive_index` (the index jobs), t
 | `engine` | `none` | `qdrant` |
 | `collectionPrefix` | `drive` | collection of a tenant: `<prefix>_<tenant id>_a` (`default` in single-tenant mode) |
 | `embedder.adapter` | `none` | `openAiCompatible` (or `fake` in tests); `none` = words only |
-| `embedder.model`, `dimensions` | `Qwen/Qwen3-Embedding-0.6B`, 1024 | what the embedder serves; a change is a new embedding profile (reindex) |
+| `embedder.model`, `dimensions` | `qwen3-embedding:0.6b`, 1024 | what the embedder serves; a change is a new embedding profile (reindex) |
 | `embedder.queryPrefix` / `documentPrefix` | Qwen3's query instruction / empty | the model's prompt format |
 | `embedder.leavesCluster` | false | an embedder outside the cluster makes no document vectors (a file's text never leaves the cluster) |
 | `embedder.timeoutSeconds` / `queryTimeoutSeconds` / `batchSize` | 30 / 3 / 16 | jobs / the person waiting / passages per call |
@@ -2165,7 +2183,7 @@ does not mount keeps the package default.
 | drive_transfer | 100m | 256Mi / 768Mi |
 | drive_derive, drive_index | 20m | 160Mi / 768Mi |
 | search service (Qdrant, beside) | 100m, limit 2 | 512Mi / 2Gi; ~1.2 KB RAM per passage of 1024 dimensions with int8 quantisation |
-| embedder (CPU, beside) | 250m, limit 4 | 2Gi / 4Gi |
+| embedder (Ollama on CPU, beside) | 250m, limit 4 | 1536Mi / 3Gi |
 | clamd (beside, not in the image) | 250m (100m on a small dev node, limit e.g. 2 for the signature load) | 2Gi / 5Gi for whole-file scans up to 1 GiB (Malware scan › Large files); 1.5Gi / 3Gi with small files and the reload off |
 | database | e.g. `drive_prod` / `drive_dev_<workspace>`, own role, own pooler pool in production; connections: 16 FPM + 5 consumers + 1 loop + the schema job | |
 

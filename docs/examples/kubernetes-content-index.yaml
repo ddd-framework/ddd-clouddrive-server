@@ -1,10 +1,10 @@
 # The content index of clouddrive-server on Kubernetes (docs/operations.md › Content index): the search service
-# (Qdrant), the embedder inside the cluster (an OpenAI-compatible /v1/embeddings server on CPU), and the two consumers of
+# (Qdrant), the embedder inside the cluster (Ollama on CPU, OpenAI-compatible /v1/embeddings), and the two consumers of
 # the index jobs. Every value in angle brackets is a placeholder of your platform. Nothing here leaves the cluster: no
 # egress for qdrant and the embedder (the embedder fetches its model once from an init container or a volume).
 #
 #   qdrant           StatefulSet, one replica, ClusterIP :6333, its key from a secret; a volume for the collections
-#   drive-embedder   Deployment, one replica, ClusterIP :8080; the model of contentIndex.embedder.model
+#   drive-embedder   Deployment, one replica, ClusterIP :8080; Ollama serving contentIndex.embedder.model
 #   drive-derive     consumer of drive_derive: the text of PDFs (pdftotext, in a sandbox in multi-tenant mode), text files
 #   drive-index      consumer of drive_index: the index jobs (reads the text, asks the embedder, writes to qdrant)
 #
@@ -71,18 +71,24 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: embedder
-          # Hugging Face text-embeddings-inference, CPU build (OpenAI-compatible POST /v1/embeddings)
-          image: ghcr.io/huggingface/text-embeddings-inference:<cpu-version>@sha256:<digest>
-          args: [--model-id, <model of contentIndex.embedder.model>, --port, "8080", --max-batch-tokens, "16384", --max-client-batch-size, "32"]
+          # Ollama (llama.cpp) serving qwen3-embedding:0.6b (Q8_0); OpenAI-compatible POST /v1/embeddings on :8080.
+          # The model directory holds the pulled model and a derived one with `PARAMETER num_thread 4` created under
+          # the same name: without it llama.cpp starts a thread per host core and ignores the CPU limit.
+          image: ollama/ollama:<version>@sha256:<digest>
           env:
-            - {name: HF_HUB_OFFLINE, value: "1"}
-            - {name: HUGGINGFACE_HUB_CACHE, value: /data}
+            - {name: OLLAMA_HOST, value: "0.0.0.0:8080"}
+            - {name: OLLAMA_MODELS, value: /data/models}
+            - {name: OLLAMA_KEEP_ALIVE, value: "-1"}
+            - {name: OLLAMA_NUM_PARALLEL, value: "1"}
+            - {name: HOME, value: /data}
           ports: [{containerPort: 8080}]
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 10}
-          resources: {requests: {cpu: 250m, memory: 2Gi}, limits: {cpu: "4", memory: 4Gi}}
+          readinessProbe: {httpGet: {path: /api/version, port: 8080}, periodSeconds: 10}
+          resources: {requests: {cpu: 250m, memory: 1536Mi}, limits: {cpu: "4", memory: 3Gi}}
           volumeMounts: [{name: model, mountPath: /data}]
-      # the model's files, filled once (an init container with egress to the model hub, or a prepared volume)
+      # the model's files, filled once (`ollama pull qwen3-embedding:0.6b` from a job with egress, then the derived model
+      # with num_thread 4); afterwards the pod needs no egress. Alternative: text-embeddings-inference cpu-1.10.1 with
+      # --max-batch-tokens 2048 (slower for Qwen3 on CPU; docs/operations.md › Content index › Embedder)
       volumes: [{name: model, persistentVolumeClaim: {claimName: drive-embedder-model}}]
 ---
 # drive-derive and drive-index: as drive-ingest of kubernetes-multi-tenant.yaml with their transport. drive-derive runs
