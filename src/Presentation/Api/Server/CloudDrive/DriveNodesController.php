@@ -177,7 +177,7 @@ class DriveNodesController extends DriveServiceController
     /** The content search's flags of a result on an answer (when the installed client knows them) */
     protected static function copyContentSearchFlags(DriveSearchResult $driveSearchResult, object $responseDto): void
     {
-        foreach (['isContentSearchAvailable', 'isMeaningSearchAvailable'] as $flagName) {
+        foreach (['isContentSearchAvailable', 'isMeaningSearchAvailable', 'isMeaningSkipped', 'meaningSkippedReason'] as $flagName) {
             if (property_exists($driveSearchResult, $flagName)) {
                 DriveSearchService::setPropertyWhenKnown($responseDto, $flagName, $driveSearchResult->{$flagName});
             }

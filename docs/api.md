@@ -892,14 +892,18 @@ order of the items (as every C3 answer).
 
 | Field | Where | Meaning |
 |---|---|---|
-| `passage` | list item | the text around the hit (up to about 600 characters): foreign text, shown as text, never interpreted; null for a name hit |
+| `passage` | list item | the text around the hit (up to about 600 characters): foreign text, shown as text, never interpreted; for a file found by its facts (`matchedPart` `DESCRIPTION`) its description, else its tags (the match line "matched by its description"); null for a name hit |
 | `page` | list item | the 1-based page of the passage in a document with pages (PDF); null otherwise |
-| `matchedBy` | list item | `WORDS` (the query's words in the text), `MEANING` (the meaning only), `NAME` |
+| `matchedBy` | list item | `WORDS` (a content word of the query in the text or the facts; function words such as `die`, `und`, `the`, `of` never count), `MEANING` (found only by the vectors: no shared content word), `NAME` |
+| `matchedPart` | list item (from the client release that declares it) | `PASSAGE` (a passage of the text), `DESCRIPTION` (the facts: name, path, description, tags); null for a name hit. A file found only by the meaning of its facts needs `contentIndex.factsMeaningScoreFloor` (0.5) and comes after the other hits |
 | `isContentSearchAvailable` | C3, C4 answer | the content was searched; `inContent` is then in `supportedSearchFilters`, not in `unsupportedFilters` |
 | `isMeaningSearchAvailable` | C3, C4 answer | the meaning part answered; false = words and names only (no embedder, or it did not answer in time) |
+| `isMeaningSkipped`, `meaningSkippedReason` | C3, C4 answer (from the client release that declares them) | the meaning part was skipped, the answer is by words and name: `DEADLINE` (the query vector did not come within `contentIndex.meaningDeadlineMilliseconds`, 4000; also for the same query within 30 s after such a miss) or `EMBEDDER_UNAVAILABLE`; false / null when it answered or there is no embedder |
 
 Without the content index, or when it does not answer, the search answers by name and names `inContent` in
 `unsupportedFilters` (never an error). Paging: `nextContinuation` (offset) over the fused list; deep pages cost more
-(the fusion reads up to 400 candidates per ranking). A file's text reaches the index a few seconds to minutes after its
+(the fusion reads up to 400 candidates per ranking). The query is embedded once per request, whatever the number of
+spaces, with one attempt (never a retry) and cached for 600 s per tenant and query; the meaning part never takes
+longer than its deadline. A file's text reaches the index a few seconds to minutes after its
 upload (its jobs on `drive_derive` and `drive_index`). The client reranks the page (ddd-clouddrive, ddd-ai); the
 service does not.

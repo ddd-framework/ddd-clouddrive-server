@@ -22,6 +22,9 @@ class DriveIndexHit extends ValueObject
     /** @var bool Found by the sparse vector (words) */
     public bool $isSparseMatch = false;
 
+    /** @var float The engine's similarity of the node's best dense point (0 without a dense match) */
+    public float $denseScore = 0.0;
+
     public DriveIndexPointPayload $payload;
 
     public function __construct()

@@ -197,6 +197,25 @@ class DriveIndexTasksService extends EntitiesService
     }
 
     /**
+     * Queues a running task again behind the other jobs: a file indexed in slices
+     * (`contentIndex.maxPassagesPerTaskRun`) whose next slice is owed. PENDING with its attempts reset (the slice made
+     * progress), the change count kept, and a new job at the end of `drive_index`; false (no job) when the row is gone
+     * or no longer RUNNING (another job of the same task already queued it).
+     */
+    public function requeueTask(DriveIndexTask $driveIndexTask): bool
+    {
+        $updatedCount = $this->getConnection()->executeStatement(
+            'UPDATE "' . DBDriveIndexTaskModel::getTableName() . '" SET "state" = ?, "attempts" = 0, "updated" = now() WHERE "id" = ? AND "state" = ?',
+            [DriveIndexTask::STATE_PENDING, (int)$driveIndexTask->id, DriveIndexTask::STATE_RUNNING]
+        );
+        if ($updatedCount !== 1) {
+            return false;
+        }
+        $this->dispatchTask((int)$driveIndexTask->id);
+        return true;
+    }
+
+    /**
      * Records a failed attempt; FAILED after `taskMaxAttempts` (true: give up, the reconcile run takes it up again),
      * else PENDING (false: the queue retries).
      */

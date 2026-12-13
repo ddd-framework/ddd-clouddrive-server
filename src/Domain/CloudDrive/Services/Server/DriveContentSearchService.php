@@ -66,8 +66,10 @@ class DriveContentSearchService extends Service
             $driveIndexQuery = new DriveIndexQuery();
             $driveIndexQuery->tenantId = $driveContentIndex->getTenantId();
             $driveIndexQuery->driveSpaceIds = array_values(array_map('intval', $driveSpaceIds));
-            $driveIndexQuery->sparseVector = DriveSparseTextEncoder::encode($query);
-            $driveIndexQuery->denseVector = $driveContentIndexService->embedQuery($query, $driveContentIndexSettings);
+            $driveIndexQuery->sparseVector = DriveSparseTextEncoder::encodeQuery($query);
+            // one query vector per request, whatever the number of spaces (and cached across calls)
+            $driveQueryEmbedding = $driveContentIndexService->embedQueryWithinDeadline($query, $driveContentIndexSettings, $driveContentIndexSettings->meaningDeadlineMilliseconds / 1000);
+            $driveIndexQuery->denseVector = $driveQueryEmbedding->vector;
             $driveIndexQuery->denseScoreThreshold = $driveContentIndexSettings->denseScoreThreshold;
             $driveIndexQuery->candidateLimit = $candidateLimit;
             $driveIndexQuery->limit = $candidateLimit;
@@ -80,6 +82,8 @@ class DriveContentSearchService extends Service
         }
         $driveContentSearchPage = new DriveContentSearchPage();
         $driveContentSearchPage->isMeaningSearchAvailable = $driveIndexQuery->denseVector !== null;
+        $driveContentSearchPage->isMeaningSkipped = $driveQueryEmbedding->isSkipped();
+        $driveContentSearchPage->meaningSkippedReason = $driveQueryEmbedding->skippedReason;
         $nameRankedNodeIds = $this->findNameRankedNodeIds($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, $candidateLimit);
         $indexHitsByNodeId = [];
         foreach ($driveIndexHits->getElements() as $driveIndexHit) {
@@ -90,6 +94,8 @@ class DriveContentSearchService extends Service
         $currentBlobsByNodeId = $this->findCurrentBlobsOfNodes(array_keys($indexHitsByNodeId));
         $nameRankedNodeIdSet = array_flip($nameRankedNodeIds);
         $orderedHits = [];
+        // files found only by the meaning of their facts (no passage, no word, not by name): after the others
+        $factsMeaningHits = [];
         foreach ($fusedScores as $driveNodeId => $fusedScore) {
             if (!isset($acceptedNodeIds[$driveNodeId])) {
                 continue;
@@ -102,12 +108,22 @@ class DriveContentSearchService extends Service
             if ($driveIndexHit === null && !isset($nameRankedNodeIdSet[$driveNodeId])) {
                 continue;
             }
+            $isFactsMeaningOnly = !isset($nameRankedNodeIdSet[$driveNodeId]) && static::isFactsMeaningOnlyHit($driveIndexHit);
+            if ($isFactsMeaningOnly && $driveIndexHit->denseScore < $driveContentIndexSettings->factsMeaningScoreFloor) {
+                continue;
+            }
             $driveContentSearchHit = new DriveContentSearchHit();
             $driveContentSearchHit->driveNodeId = $driveNodeId;
             $driveContentSearchHit->score = $fusedScore;
             $driveContentSearchHit->matchedBy = static::findMatchedBy($driveIndexHit);
-            $orderedHits[] = [$driveContentSearchHit, $driveIndexHit];
+            $driveContentSearchHit->matchedPart = static::findMatchedPart($driveIndexHit);
+            if ($isFactsMeaningOnly) {
+                $factsMeaningHits[] = [$driveContentSearchHit, $driveIndexHit];
+            } else {
+                $orderedHits[] = [$driveContentSearchHit, $driveIndexHit];
+            }
         }
+        $orderedHits = [...$orderedHits, ...$factsMeaningHits];
         $driveContentSearchPage->hasMore = count($orderedHits) > $offset + $limit;
         foreach (array_slice($orderedHits, $offset, $limit) as [$driveContentSearchHit, $driveIndexHit]) {
             if ($driveIndexHit instanceof DriveIndexHit && $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_CONTENT) {
@@ -137,7 +153,30 @@ class DriveContentSearchService extends Service
         return $fusedScores;
     }
 
-    /** MEANING, WORDS or NAME: the words found in the text first (the reader sees them), then the meaning, else the name */
+    /**
+     * Whether a hit was found only by the meaning of a file's facts point (name, path, description, tags): no word,
+     * no passage. Such a hit needs `factsMeaningScoreFloor` and is ranked after the others.
+     */
+    public static function isFactsMeaningOnlyHit(?DriveIndexHit $driveIndexHit): bool
+    {
+        return $driveIndexHit !== null && $driveIndexHit->isDenseMatch && !$driveIndexHit->isSparseMatch
+            && $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_FACTS;
+    }
+
+    /** PASSAGE (a passage of the text) or DESCRIPTION (the facts: name, path, description, tags); null for a name hit */
+    public static function findMatchedPart(?DriveIndexHit $driveIndexHit): ?string
+    {
+        if ($driveIndexHit === null) {
+            return null;
+        }
+        return $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_CONTENT ? DriveContentSearchHit::MATCHED_PART_PASSAGE : DriveContentSearchHit::MATCHED_PART_DESCRIPTION;
+    }
+
+    /**
+     * MEANING, WORDS or NAME: WORDS only when the words part found the hit (the query's content words, never a function
+     * word: {@see DriveSparseTextEncoder::encodeQuery()}; the reader sees them), MEANING for a hit only the vectors
+     * found, else the name.
+     */
     public static function findMatchedBy(?DriveIndexHit $driveIndexHit): string
     {
         if ($driveIndexHit === null) {

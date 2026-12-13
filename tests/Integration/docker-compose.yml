@@ -16,6 +16,10 @@
 # S3 store (SeaweedFS) on 9215 for the store probe (StoreProbeTest); the test makes its own bucket:
 #   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml --profile store up -d --wait
 #   DDD_CLOUDDRIVE_SERVER_TEST_S3=1 php vendor/bin/phpunit --filter StoreProbeTest
+#
+# Search service (Qdrant) on 6336 for the content index tests (tests/Integration/Search; they skip without it):
+#   docker compose -p ddd-clouddrive-server-test -f tests/Integration/docker-compose.yml --profile search up -d --wait
+#   DDD_CLOUDDRIVE_SERVER_TEST_DB=1 DDD_CLOUDDRIVE_SERVER_TEST_QDRANT_URL=http://127.0.0.1:6336 php vendor/bin/phpunit tests/Integration/Search
 services:
   postgres:
     # PostgreSQL 18 with the extensions the framework's schema needs (pg_trgm, unaccent, postgis, pgvector)
@@ -58,3 +62,11 @@ services:
       - "127.0.0.1:${DDD_CLOUDDRIVE_SERVER_TEST_S3_PORT:-9215}:8333"
     tmpfs:
       - /data
+  qdrant:
+    # the search service of the content index (1.10 or later), with nothing kept on disk
+    profiles: ["search"]
+    image: qdrant/qdrant:v1.13.6
+    ports:
+      - "127.0.0.1:${DDD_CLOUDDRIVE_SERVER_TEST_QDRANT_PORT:-6336}:6333"
+    tmpfs:
+      - /qdrant/storage

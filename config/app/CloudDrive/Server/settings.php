@@ -233,12 +233,28 @@ return [
             'documentPrefix' => '',
             // whether the texts leave the cluster (a provider): then no passage gets a dense vector (only queries)
             'leavesCluster' => false,
-            // seconds of one call of the index job / of a search's query vector (past it the search answers by words)
-            'timeoutSeconds' => 30,
-            'queryTimeoutSeconds' => 3,
-            // texts per call
-            'batchSize' => 16,
+            // seconds of one call of the index job; null = derived from the batch size (8 s per passage, at least 30 s:
+            // 64 s for a batch of 8); a number set here always wins. A batch that times out is sent once more in two
+            // halves before the job fails
+            'timeoutSeconds' => null,
+            // seconds of a search's query vector, one attempt (bounded further by meaningDeadlineMilliseconds; the
+            // query vectors may have an embedder of their own: PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL)
+            'queryTimeoutSeconds' => 6,
+            // texts per call (8 holds on a CPU-only embedder: about 2 s per passage)
+            'batchSize' => 8,
+            // seconds one index batch may take: from the measured seconds per passage the next batch is cut to fit
+            // (at least one passage), so a search on the same embedder waits behind one short batch at most (0 = off)
+            'maxBatchSeconds' => 15,
         ],
+        // milliseconds the meaning part of a content search may take (the query vector); past it the search answers
+        // by words and name and says so (isMeaningSkipped, meaningSkippedReason); never an error
+        'meaningDeadlineMilliseconds' => 4000,
+        // a file found only by the meaning of its name, path, description or tags (no passage, no word) needs this
+        // similarity, and is ranked after the hits found by passages, words or name
+        'factsMeaningScoreFloor' => 0.5,
+        // passages one index job embeds for one file at most; past it the progress is stored next to the blob and the
+        // file's task is queued again behind the other jobs, so a large file never holds the queue (0 = whole file)
+        'maxPassagesPerTaskRun' => 64,
         // a dense hit below this cosine similarity is no hit (far-off neighbours never fill the list)
         'denseScoreThreshold' => 0.35,
         // passages of about `characters`, overlapping by `overlapPercent`, at most `maxPerFile` per file (the rest of a

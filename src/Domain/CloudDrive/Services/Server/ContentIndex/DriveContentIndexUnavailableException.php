@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server\ContentIndex;
 
-use RuntimeException;
 use Symfony\Component\DependencyInjection\Attribute\Exclude;
+use Symfony\Contracts\HttpClient\Exception\TimeoutExceptionInterface;
+use RuntimeException;
+use Throwable;
 
 /**
  * The search service or the embedder did not answer, or answered with an error; `reasonCode` is short and stored on
@@ -24,10 +26,21 @@ class DriveContentIndexUnavailableException extends RuntimeException
 
     public string $reasonCode = self::REASON_ENGINE_UNAVAILABLE;
 
-    public static function withReason(string $reasonCode, string $message): static
+    /** @var bool Whether the call timed out (an embedder batch that timed out is sent once more in two halves) */
+    public bool $isTimeout = false;
+
+    public static function withReason(string $reasonCode, string $message, bool $isTimeout = false): static
     {
         $exception = new static($reasonCode . ': ' . $message);
         $exception->reasonCode = $reasonCode;
+        $exception->isTimeout = $isTimeout;
         return $exception;
+    }
+
+    /** Whether a transport failure is a timeout (idle timeout, max duration, curl's "timed out") */
+    public static function isTimeoutThrowable(Throwable $throwable): bool
+    {
+        return $throwable instanceof TimeoutExceptionInterface
+            || preg_match('/timed out|timeout|max duration/i', $throwable->getMessage()) === 1;
     }
 }

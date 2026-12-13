@@ -1907,6 +1907,41 @@ where the server must be TEI, EmbeddingGemma (`queryPrefix` `task: search result
 after the rollout (`app:drive:index:status` shows the backlog, a query must stay under `queryTimeoutSeconds`). A
 backfill embeds about one passage per second on 4 cores: 10,000 files of 5 passages take about 14 hours.
 
+**On a CPU-only node** the embedder can be far slower than that: field data of a starved node with 4 CPUs showed 23–30 s
+for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per passage). The defaults hold there:
+
+- **Index batches** of 8 passages (`embedder.batchSize`) with a timeout derived from the batch size when
+  `embedder.timeoutSeconds` is not set: 8 s per passage, at least 30 s (`DriveContentIndexSettings::deriveEmbedderTimeoutSeconds()`;
+  64 s for 8). An explicit `timeoutSeconds` always wins, also below the derived value. A batch that times out is sent
+  once more in two halves before the job fails (`DriveContentIndexService::embedBatchRetryingInHalvesOnTimeout()`).
+- **Batches bounded by time:** from the measured seconds per passage (kept per tenant and profile for an hour) the next
+  batch holds only what fits `embedder.maxBatchSeconds` (15 s), at least one passage
+  (`DriveContentIndexService::findBatchSizeForTime()`): at 5 s per passage the batches are 3 passages, so a query on
+  the same embedder waits behind 15 s at most.
+- **A large file never holds the queue:** one `drive_index` job embeds at most `maxPassagesPerTaskRun` (64) passages of
+  a file; the vectors made so far are stored next to the blob (the file's `.index-embeddings-<profile>.json`), the
+  file's task goes back to `PENDING` with a new job at the end of `drive_index`
+  (`DriveIndexTasksService::requeueTask()`), and the other files and tenants get their turns between the slices. A
+  file of 400 passages is 7 jobs. The index is written only when every passage has its vector (no half file is
+  searchable; until then the file keeps the points of its last complete run). A new version is a new blob and
+  starts from nothing; its points replace the old version's when it is complete (no stale point, no duplicate). `0`
+  indexes a file in one job, as before 3.5.1; under a credential that may not write derived objects a file is also
+  indexed in one job.
+- **Query vectors on a lane of their own:** a search embeds its query once per request (whatever the number of spaces),
+  with one attempt and never a retry, within `embedder.queryTimeoutSeconds` (6 s) and the meaning deadline
+  `meaningDeadlineMilliseconds` (4000; the smaller of the two bounds the call). Past the deadline the search answers by
+  words and names with `isMeaningSkipped` and `meaningSkippedReason` `DEADLINE`, never an error; the same query then
+  skips the meaning for 30 s (no pile of query requests at a busy embedder). A query vector is cached 600 s per tenant
+  and query.
+- **Keep queries responsive during a backfill:** Ollama with `OLLAMA_NUM_PARALLEL=2` (a query runs beside a batch;
+  `docs/examples/kubernetes-content-index.yaml`), or a second, query-only embedder for the web pods:
+  `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (the query vectors go there, the index jobs keep
+  `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`). It must serve the **same model with the same settings** (`embedder.model`,
+  `dimensions`, the same quantisation and server): the same model and settings give the same vector space, so its
+  query vectors compare with the stored passage vectors. Another model, dimension or quantisation is another vector
+  space and silently ruins the meaning ranking; the prefixes (`queryPrefix`, `documentPrefix`) are applied by the
+  service, not the embedder.
+
 **Settings** (`CloudDrive.Server.settings.contentIndex`, per tenant through the tenant file: `contentIndex.enabled`,
 `contentIndex.depthRules`, `contentIndex.defaultDepth`):
 
@@ -1919,7 +1954,13 @@ backfill embeds about one passage per second on 4 cores: 10,000 files of 5 passa
 | `embedder.model`, `dimensions` | `qwen3-embedding:0.6b`, 1024 | what the embedder serves; a change is a new embedding profile (reindex) |
 | `embedder.queryPrefix` / `documentPrefix` | Qwen3's query instruction / empty | the model's prompt format |
 | `embedder.leavesCluster` | false | an embedder outside the cluster makes no document vectors (a file's text never leaves the cluster) |
-| `embedder.timeoutSeconds` / `queryTimeoutSeconds` / `batchSize` | 30 / 3 / 16 | jobs / the person waiting / passages per call |
+| `embedder.batchSize` | 8 | passages per call of an index job (16 up to 3.5.0) |
+| `embedder.timeoutSeconds` | not set: derived, 8 s per passage of a batch, at least 30 s (64 s for 8) | one call of an index job; a number set here always wins; a batch that times out is sent once more in two halves (30 up to 3.5.0) |
+| `embedder.maxBatchSeconds` | 15 | seconds one index batch may take: the next batch is cut to the measured seconds per passage (at least 1); 0 = by count only |
+| `embedder.queryTimeoutSeconds` | 6 | one attempt of a query vector (3 up to 3.5.0); bounded by `meaningDeadlineMilliseconds` |
+| `maxPassagesPerTaskRun` | 64 | passages one `drive_index` job embeds for one file; the rest in later jobs, queued behind the others; 0 = whole file |
+| `meaningDeadlineMilliseconds` | 4000 | the meaning part of a search; past it: words and names, `isMeaningSkipped` |
+| `factsMeaningScoreFloor` | 0.5 | a file found only by the meaning of its facts (name, path, description, tags) needs this similarity and comes after the other hits |
 | `denseScoreThreshold` | 0.35 | cosine below which a meaning hit is dropped |
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
 | `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
@@ -1930,7 +1971,8 @@ backfill embeds about one passage per second on 4 cores: 10,000 files of 5 passa
 
 **Platform values and secrets:** `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a tenant's
 own `contentIndexToken` file in its secret directory), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`,
-`PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY` (when it wants one). Web pods and the two consumers need them.
+`PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY` (when it wants one). Web pods and the two consumers need them. Optional on the
+web pods: `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (a query-only embedder with the same model and settings; above).
 
 **Tenant isolation.** One collection per tenant; on top, every point carries `tenantId` and every query, count and
 delete of the adapter (`DriveQdrantContentIndex`) has the must-condition `tenantId = <active tenant>` first; a hit naming

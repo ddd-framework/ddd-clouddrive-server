@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchPage;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
@@ -128,6 +129,8 @@ class DriveSearchService extends Service
         $driveSearchResult->unsupportedFilters = array_values(array_diff($driveSearchResult->unsupportedFilters, [DriveSearchRequest::FILTER_IN_CONTENT]));
         static::setPropertyWhenKnown($driveSearchResult, 'isContentSearchAvailable', true);
         static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSearchAvailable', $driveContentSearchPage->isMeaningSearchAvailable);
+        static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSkipped', $driveContentSearchPage->isMeaningSkipped);
+        static::setPropertyWhenKnown($driveSearchResult, 'meaningSkippedReason', $driveContentSearchPage->meaningSkippedReason);
         $hitNodeIds = [];
         foreach ($driveContentSearchPage->hits->getElements() as $driveContentSearchHit) {
             $hitNodeIds[] = $driveContentSearchHit->driveNodeId;
@@ -159,15 +162,33 @@ class DriveSearchService extends Service
             if ($driveContentSearchHit === null) {
                 continue;
             }
-            static::setPropertyWhenKnown($driveNodeListItem, 'passage', $driveContentSearchHit->passage);
+            static::setPropertyWhenKnown($driveNodeListItem, 'passage', $driveContentSearchHit->passage ?? static::buildDescriptionMatchLine($driveContentSearchHit, $driveNodeListItem));
             static::setPropertyWhenKnown($driveNodeListItem, 'page', $driveContentSearchHit->page);
             static::setPropertyWhenKnown($driveNodeListItem, 'matchedBy', $driveContentSearchHit->matchedBy);
+            static::setPropertyWhenKnown($driveNodeListItem, 'matchedPart', $driveContentSearchHit->matchedPart);
         }
         $driveSearchResult->items = $driveNodeListItems;
         if ($driveContentSearchPage->hasMore) {
             $driveSearchResult->nextContinuation = (string)($offset + $limit);
         }
         return $driveSearchResult;
+    }
+
+    /**
+     * The match line of a file found by its facts (`matchedPart` DESCRIPTION, e.g. a picture by its caption): its
+     * description, else its tags (foreign text: shown as text, never interpreted); null for any other hit or a file
+     * without either (its name is the match then).
+     */
+    public static function buildDescriptionMatchLine(DriveContentSearchHit $driveContentSearchHit, object $driveNodeListItem): ?string
+    {
+        if ($driveContentSearchHit->matchedPart !== DriveContentSearchHit::MATCHED_PART_DESCRIPTION) {
+            return null;
+        }
+        $description = trim((string)($driveNodeListItem->description ?? ''));
+        if ($description === '') {
+            $description = trim(implode(', ', array_map('strval', is_array($driveNodeListItem->tags ?? null) ? $driveNodeListItem->tags : [])));
+        }
+        return $description !== '' ? mb_substr($description, 0, DriveContentSearchService::PASSAGE_CHARACTERS) : null;
     }
 
     /**

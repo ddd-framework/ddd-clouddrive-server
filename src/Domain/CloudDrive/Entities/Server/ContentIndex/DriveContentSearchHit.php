@@ -18,6 +18,12 @@ class DriveContentSearchHit extends ValueObject
 
     public const string MATCHED_BY_NAME = 'NAME';
 
+    /** Found in a passage of the file's text */
+    public const string MATCHED_PART_PASSAGE = 'PASSAGE';
+
+    /** Found by the file's facts: its name, path, description or tags ("matched by its description") */
+    public const string MATCHED_PART_DESCRIPTION = 'DESCRIPTION';
+
     public int $driveNodeId = 0;
 
     public float $score = 0.0;
@@ -27,6 +33,9 @@ class DriveContentSearchHit extends ValueObject
     public ?string $passage = null;
 
     public ?int $page = null;
+
+    /** @var string|null Which part of the file the index found (`PASSAGE`, `DESCRIPTION`); null for a name hit */
+    public ?string $matchedPart = null;
 
     public function uniqueKey(): string
     {

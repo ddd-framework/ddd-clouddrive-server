@@ -1,5 +1,64 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The content index holds on a CPU-only embedder:** index batches of 8 passages (`embedder.batchSize`, 16 before)
+  with a timeout derived from the batch size when `embedder.timeoutSeconds` is not set (8 s per passage, at least
+  30 s: 64 s for 8; `DriveContentIndexSettings::deriveEmbedderTimeoutSeconds()`); a batch that times out is sent once
+  more in two halves before the job fails (`DriveContentIndexService::embedBatchRetryingInHalvesOnTimeout()`;
+  `DriveContentIndexUnavailableException::$isTimeout`). Batches are bounded by time as well: from the measured seconds
+  per passage the next batch holds what fits `embedder.maxBatchSeconds` (15 s), at least one passage
+  (`DriveContentIndexService::findBatchSizeForTime()`). Before, a batch of 16 on a 4-CPU node took 23–30 s and the
+  first jobs failed with `EMBEDDER_UNAVAILABLE` at the fixed 30 s.
+- **A large file never holds `drive_index`:** a job embeds at most `contentIndex.maxPassagesPerTaskRun` (64) passages
+  of a file, stores the vectors made so far next to the blob (the `.index-embeddings-<profile>.json` object, no new
+  column) and queues the file's task again behind the other jobs (`DriveIndexTasksService::requeueTask()`), so other
+  files and tenants get turns between the slices. The index is written only when every passage has its vector: no half
+  file is searchable, a new version arriving mid-file starts from nothing and replaces the old points only when it is
+  complete (no stale point, no duplicate). Before, one file of 400 passages held the single consumer for about 10
+  minutes.
+- **A search never waits behind the backfill:** a query vector gets one attempt (never a retry) within
+  `embedder.queryTimeoutSeconds` (6 s, 3 before) and the meaning deadline `contentIndex.meaningDeadlineMilliseconds`
+  (4000); past it the search answers by words and names and says so (`isMeaningSkipped`, `meaningSkippedReason`
+  `DEADLINE` / `EMBEDDER_UNAVAILABLE`; `DriveContentIndexService::embedQueryWithinDeadline()`, `DriveQueryEmbedding`),
+  and the same query skips the meaning for 30 s. One query vector per request whatever the number of spaces, cached
+  600 s per tenant and query. Query vectors may go to an embedder of their own (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`,
+  `DriveContentIndexSettings::findQueryEmbedderUrl()`). Before, `findFiles` took 22–60 s per call during a backfill.
+- **`matchedBy` tells meaning from words:** function words of the query (German and English: `die`, `und`, `the`, `of`,
+  … `DriveSparseTextEncoder::QUERY_STOP_WORDS`, `encodeQuery()`) no longer count as a word match, so a hit that shares
+  no content word with the query is `MEANING`, not `WORDS`. Documents are unchanged (no reindex).
+- **Files found only by the meaning of their facts** (a picture by its caption: name, path, description, tags; no
+  passage, no word) need `contentIndex.factsMeaningScoreFloor` (0.5) and come after the other hits; their match line
+  (`passage`) is their description, else their tags, and the new list item field `matchedPart` says `DESCRIPTION`
+  (`PASSAGE` for a passage; `DriveContentSearchService::isFactsMeaningOnlyHit()`, `findMatchedPart()`,
+  `DriveSearchService::buildDescriptionMatchLine()`).
+
+### Changed
+
+- **Code:** `DriveContentIndexService::runTask()` and `indexFile()` answer `bool` (false: slices of the file are still
+  owed, the task is queued again); a subclass that overrides them declares the return type.
+- **Fields from a client release:** `isMeaningSkipped`, `meaningSkippedReason` (C3, C4 answers) and `matchedPart`
+  (list items) are set when the installed `mgamadeus/ddd-clouddrive` declares them, like the other content search
+  fields; with 2.4 they are left out and the answer is the one 2.4 documents.
+
+### Host / operator
+
+- **New defaults, no action needed:** `embedder.batchSize` 8, `embedder.timeoutSeconds` derived from the batch size
+  (64 s for 8), `embedder.maxBatchSeconds` 15, `embedder.queryTimeoutSeconds` 6, `maxPassagesPerTaskRun` 64,
+  `meaningDeadlineMilliseconds` 4000, `factsMeaningScoreFloor` 0.5 (`config/app/CloudDrive/Server/settings.php`).
+- **An explicit setting always wins:** a deployment that set `embedder.timeoutSeconds` (e.g. 120 with `batchSize` 8)
+  keeps exactly that timeout; the derived value applies only while the key is missing or null. The same for
+  `batchSize`, `queryTimeoutSeconds` and the new keys. Remove an explicit `timeoutSeconds` to get the derived one.
+- **New setting `contentIndex.maxPassagesPerTaskRun`** (64): passages one `drive_index` job embeds for one file; 0
+  restores the whole file in one job. Progress lives in the blob's embeddings object: no schema step, and a 3.5.0 pod
+  during the rollout reads an incomplete object as missing and embeds the whole file (correct, only slower).
+- **Queries during a backfill:** set `OLLAMA_NUM_PARALLEL=2` on the embedder (the example manifest does) or run a
+  second, query-only embedder with the same model and settings and point the web pods at it with
+  `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (same model and settings = same vector space; `docs/operations.md` ›
+  Content index).
+
 ## 3.5.0
 
 ### Changed

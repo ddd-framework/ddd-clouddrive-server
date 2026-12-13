@@ -79,7 +79,9 @@ spec:
             - {name: OLLAMA_HOST, value: "0.0.0.0:8080"}
             - {name: OLLAMA_MODELS, value: /data/models}
             - {name: OLLAMA_KEEP_ALIVE, value: "-1"}
-            - {name: OLLAMA_NUM_PARALLEL, value: "1"}
+            # 2: a query vector runs beside an index batch instead of waiting behind it (or a second, query-only
+            # embedder: PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL on the web pods; docs/operations.md › Content index)
+            - {name: OLLAMA_NUM_PARALLEL, value: "2"}
             - {name: HOME, value: /data}
           ports: [{containerPort: 8080}]
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
@@ -95,7 +97,7 @@ spec:
 # a tenant's PDF in the converter sandbox (multi-tenant mode): give it drive-render's runtime (gVisor). Both need the
 # env PLATFORM_CLOUDDRIVE_QDRANT_URL=http://qdrant:6333, PLATFORM_CLOUDDRIVE_EMBEDDER_URL=http://drive-embedder:8080 and
 # the key PLATFORM_CLOUDDRIVE_QDRANT_API_KEY (from qdrant-key); the web pods too (the search embeds the query and asks
-# qdrant). In multi-tenant mode also platform.consumers {drive_derive: 1, drive_index: 1} in the tenant file.
+# qdrant), optionally with PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL (a query-only embedder, same model and settings). In multi-tenant mode also platform.consumers {drive_derive: 1, drive_index: 1} in the tenant file.
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: drive-index, namespace: clouddrive, labels: {app: clouddrive-server, role: consumer, transport: drive_index}}

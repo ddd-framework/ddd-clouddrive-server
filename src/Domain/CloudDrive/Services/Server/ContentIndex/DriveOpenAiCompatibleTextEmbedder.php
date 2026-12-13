@@ -52,7 +52,7 @@ class DriveOpenAiCompatibleTextEmbedder implements DriveTextEmbedder
         } catch (DriveContentIndexUnavailableException $exception) {
             throw $exception;
         } catch (Throwable $throwable) {
-            throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, $throwable->getMessage());
+            throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, $throwable->getMessage(), DriveContentIndexUnavailableException::isTimeoutThrowable($throwable));
         }
         $vectorsByIndex = [];
         foreach (is_array($decoded['data'] ?? null) ? $decoded['data'] : [] as $position => $embeddingData) {

@@ -14,6 +14,7 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoint;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoints;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveQueryEmbedding;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextChunks;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
@@ -53,6 +54,19 @@ class DriveContentIndexService extends Service
 
     public const string QUERY_VECTOR_CACHE_KEY_PREFIX = 'clouddrive.indexQueryVector.';
 
+    /**
+     * Seconds a query whose vector did not come in time answers by words and name at once (per tenant, profile and
+     * query): a repeated or parallel call never queues another request at a busy embedder
+     */
+    public const int QUERY_SKIP_CACHE_SECONDS = 30;
+
+    public const string QUERY_SKIP_CACHE_KEY_PREFIX = 'clouddrive.indexQuerySkipped.';
+
+    /** Seconds the measured seconds per passage of the embedder are kept (the size of the next run's first batch) */
+    public const int EMBEDDER_RATE_CACHE_SECONDS = 3600;
+
+    public const string EMBEDDER_RATE_CACHE_KEY_PREFIX = 'clouddrive.embedderSecondsPerPassage.';
+
     public function getSettings(): DriveContentIndexSettings
     {
         return DriveContentIndexSettings::fromConfig();
@@ -76,14 +90,18 @@ class DriveContentIndexService extends Service
         return new DriveQdrantContentIndex($qdrantUrl, $this->findQdrantApiKey(), $driveContentIndexSettings->buildCollectionName($tenantId), $tenantId, $timeoutSeconds);
     }
 
-    /** The embedder of the settings; null for `none` or an adapter without its URL */
-    public function createTextEmbedder(?DriveContentIndexSettings $driveContentIndexSettings = null): ?DriveTextEmbedder
+    /**
+     * The embedder of the settings; null for `none` or an adapter without its URL. Query vectors
+     * (`$isForQueries`) go to `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` when it is set (an embedder of their own with
+     * the same model and settings: the same vector space), else to the index's embedder.
+     */
+    public function createTextEmbedder(?DriveContentIndexSettings $driveContentIndexSettings = null, bool $isForQueries = false): ?DriveTextEmbedder
     {
         $driveContentIndexSettings ??= $this->getSettings();
         if ($driveContentIndexSettings->embedderAdapter === DriveContentIndexSettings::EMBEDDER_FAKE) {
             return new DriveFakeTextEmbedder($driveContentIndexSettings->dimensions);
         }
-        $embedderUrl = DriveContentIndexSettings::findEmbedderUrl();
+        $embedderUrl = $isForQueries ? DriveContentIndexSettings::findQueryEmbedderUrl() : DriveContentIndexSettings::findEmbedderUrl();
         if ($driveContentIndexSettings->embedderAdapter !== DriveContentIndexSettings::EMBEDDER_OPEN_AI_COMPATIBLE || $embedderUrl === null) {
             return null;
         }
@@ -92,9 +110,12 @@ class DriveContentIndexService extends Service
     }
 
     /**
-     * Runs one task (the `drive_index` job): claims it, brings the index in line, ends it. The search service or the
-     * embedder not answering throws for the queue's retry; past `taskMaxAttempts`, or when the tenant's collection is
-     * not provisioned, the task is FAILED (the provisioning and the reconcile run take it up again).
+     * Runs one task (the `drive_index` job): claims it, brings the index in line, ends it. A file whose passages are
+     * not all embedded after `maxPassagesPerTaskRun` keeps its progress next to the blob and its task is queued again
+     * behind the other jobs ({@see DriveIndexTasksService::requeueTask()}), so a large file never holds the queue. The
+     * search service or the embedder not answering throws for the queue's retry; past `taskMaxAttempts`, or when the
+     * tenant's collection is not provisioned, the task is FAILED (the provisioning and the reconcile run take it up
+     * again).
      *
      * @throws DriveContentIndexUnavailableException
      */
@@ -115,8 +136,11 @@ class DriveContentIndexService extends Service
             return;
         }
         try {
-            $this->runTask($driveIndexTask, $driveContentIndexSettings);
-            $driveIndexTasksService->finishTask($driveIndexTask);
+            if ($this->runTask($driveIndexTask, $driveContentIndexSettings)) {
+                $driveIndexTasksService->finishTask($driveIndexTask);
+            } else {
+                $driveIndexTasksService->requeueTask($driveIndexTask);
+            }
         } catch (DriveContentIndexUnavailableException $exception) {
             $isGivenUp = in_array($exception->reasonCode, [DriveContentIndexUnavailableException::REASON_NOT_PROVISIONED, DriveContentIndexUnavailableException::REASON_NOT_CONFIGURED], true)
                 ? $driveIndexTasksService->recordFailedAttempt($driveIndexTask, $exception->reasonCode, 1)
@@ -134,11 +158,12 @@ class DriveContentIndexService extends Service
     /**
      * Brings the index in line with PostgreSQL for one task: a space erased (its points deleted) or to be indexed
      * again (a task for each of its files); a node gone (its points and those below it deleted), a folder (a task for
-     * each file below it, or their points deleted when it is trashed), a file ({@see indexFile()}).
+     * each file below it, or their points deleted when it is trashed), a file ({@see indexFile()}). False when a slice
+     * of a file's passages was embedded and more are owed (the task is queued again); true when the task is done.
      *
      * @throws DriveContentIndexUnavailableException
      */
-    public function runTask(DriveIndexTask $driveIndexTask, DriveContentIndexSettings $driveContentIndexSettings): void
+    public function runTask(DriveIndexTask $driveIndexTask, DriveContentIndexSettings $driveContentIndexSettings): bool
     {
         $driveContentIndex = $this->createContentIndex($driveContentIndexSettings);
         DDDService::instance()->deactivateEntityRightsRestrictions();
@@ -147,16 +172,16 @@ class DriveContentIndexService extends Service
                 $driveSpace = $this->getDriveSpacesService()->find((int)$driveIndexTask->driveSpaceId, false);
                 if (!$driveSpace instanceof DriveSpace) {
                     $driveContentIndex->deletePointsOfSpace((int)$driveIndexTask->driveSpaceId);
-                    return;
+                    return true;
                 }
                 $this->getDriveIndexTasksService()->writeTasksForFilesOfSpace((int)$driveSpace->id);
-                return;
+                return true;
             }
             $driveNode = $this->getDriveNodesService()->find((int)$driveIndexTask->driveNodeId, false);
             if (!$driveNode instanceof DriveNode || (int)$driveNode->driveSpaceId !== (int)$driveIndexTask->driveSpaceId) {
                 $driveContentIndex->deletePointsOfNode((int)$driveIndexTask->driveNodeId);
                 $driveContentIndex->deletePointsBelowFolder((int)$driveIndexTask->driveNodeId);
-                return;
+                return true;
             }
             if ($driveNode->isFolder()) {
                 if ($driveNode->trashedAt !== null) {
@@ -164,13 +189,13 @@ class DriveContentIndexService extends Service
                 } else {
                     $this->getDriveIndexTasksService()->writeTasksForFilesBelowFolder((int)$driveNode->driveSpaceId, (int)$driveNode->id);
                 }
-                return;
+                return true;
             }
             if (!$driveNode->isFile()) {
                 $driveContentIndex->deletePointsOfNode((int)$driveNode->id);
-                return;
+                return true;
             }
-            $this->indexFile($driveNode, $driveContentIndex, $driveContentIndexSettings);
+            return $this->indexFile($driveNode, $driveContentIndex, $driveContentIndexSettings);
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }
@@ -182,9 +207,17 @@ class DriveContentIndexService extends Service
      * `TEXT`, one `CONTENT` point per passage. A missing `TEXT` is asked for on `drive_derive` (its job brings the
      * task back). Points of another blob, text or chunk count are deleted after the write.
      *
+     * The passages' vectors are made at most `maxPassagesPerTaskRun` per call: while some are owed, the vectors made so
+     * far are stored next to the blob (the `EMBEDDINGS` object of the profile, keyed by the text's hash and passage
+     * count), the index is not touched (the points of the last complete run stay, no half file is searchable) and the
+     * answer is false; the call that makes the last vectors writes every point and deletes the stale ones. A new
+     * version is a new blob with its own object: its slices start from nothing, the old version's points are replaced
+     * only when the new version is complete.
+     *
+     * @return bool true when the file's points are written (or deleted), false when more slices are owed
      * @throws DriveContentIndexUnavailableException
      */
-    public function indexFile(DriveNode $driveNode, DriveContentIndex $driveContentIndex, DriveContentIndexSettings $driveContentIndexSettings): void
+    public function indexFile(DriveNode $driveNode, DriveContentIndex $driveContentIndex, DriveContentIndexSettings $driveContentIndexSettings): bool
     {
         $driveSpace = $this->getDriveSpacesService()->find((int)$driveNode->driveSpaceId, false);
         $ancestorNodes = array_values($this->getDriveNodesService()->findAncestors($driveNode)->getElements());
@@ -208,13 +241,19 @@ class DriveContentIndexService extends Service
         $driveBlob = $this->findCurrentReleasedBlob($driveNode);
         if (!$driveSpace instanceof DriveSpace || $isTrashed || $driveIndexDepthRule->depth === DriveContentIndexSettings::DEPTH_OFF || $driveBlob === null) {
             $driveContentIndex->deletePointsOfNode((int)$driveNode->id);
-            return;
+            return true;
         }
         $driveTextEmbedder = $this->createTextEmbedder($driveContentIndexSettings);
         // a file's text never leaves the cluster: an embedder marked as outside it makes no document vectors
         $isDenseAllowed = $driveTextEmbedder !== null && !$driveTextEmbedder->isLeavingCluster();
         $tenantId = $driveContentIndex->getTenantId();
         $basePayload = $this->buildBasePayload($driveNode, $driveBlob, $ancestorNodes, $tenantId);
+        // the passages first: while slices are owed nothing else is embedded or written
+        $contentPoints = new DriveIndexPoints();
+        if ($driveIndexDepthRule->depth === DriveContentIndexSettings::DEPTH_CONTENT
+            && !$this->addContentPoints($contentPoints, $driveNode, $driveBlob, $basePayload, $driveContentIndexSettings, $isDenseAllowed ? $driveTextEmbedder : null)) {
+            return false;
+        }
         $driveIndexPoints = new DriveIndexPoints();
         $factsText = trim(implode(' / ', [...$pathSegments, (string)$driveNode->name]) . "\n" . (string)$driveNode->description . "\n" . str_replace(',', ' ', (string)$driveNode->tags));
         $factsPoint = new DriveIndexPoint();
@@ -223,11 +262,11 @@ class DriveContentIndexService extends Service
         $factsPoint->payload->kind = DriveIndexPointPayload::KIND_FACTS;
         $factsPoint->sparseVector = DriveSparseTextEncoder::encode($factsText);
         if ($isDenseAllowed) {
-            $factsPoint->denseVector = $driveTextEmbedder->embedTexts([$driveContentIndexSettings->documentPrefix . $factsText], (float)$driveContentIndexSettings->embedderTimeoutSeconds)[0];
+            $factsPoint->denseVector = static::embedBatchRetryingInHalvesOnTimeout($driveTextEmbedder, [$driveContentIndexSettings->documentPrefix . $factsText], (float)$driveContentIndexSettings->embedderTimeoutSeconds)[0];
         }
         $driveIndexPoints->add($factsPoint);
-        if ($driveIndexDepthRule->depth === DriveContentIndexSettings::DEPTH_CONTENT) {
-            $this->addContentPoints($driveIndexPoints, $driveNode, $driveBlob, $basePayload, $driveContentIndexSettings, $isDenseAllowed ? $driveTextEmbedder : null);
+        foreach ($contentPoints->getElements() as $contentPoint) {
+            $driveIndexPoints->add($contentPoint);
         }
         $driveContentIndex->upsertPoints($driveIndexPoints);
         $keptPointIds = [];
@@ -235,42 +274,72 @@ class DriveContentIndexService extends Service
             $keptPointIds[] = $driveIndexPoint->pointId;
         }
         $driveContentIndex->deletePointsOfNode((int)$driveNode->id, $keptPointIds);
+        return true;
     }
 
     /**
-     * The query vector of a search, cached for {@see QUERY_VECTOR_CACHE_SECONDS} under a key with the tenant and the
-     * profile; null without an embedder or when it did not answer within `queryTimeoutSeconds` (the search then
-     * answers by words and names).
+     * The query vector of a search ({@see embedQueryWithinDeadline()} with the meaning deadline of the settings); null
+     * without an embedder or when it did not answer in time.
      *
      * @return float[]|null
      */
     public function embedQuery(string $query, DriveContentIndexSettings $driveContentIndexSettings): ?array
     {
-        $driveTextEmbedder = $this->createTextEmbedder($driveContentIndexSettings);
+        return $this->embedQueryWithinDeadline($query, $driveContentIndexSettings, $driveContentIndexSettings->meaningDeadlineMilliseconds / 1000)->vector;
+    }
+
+    /**
+     * The query vector of a search: one attempt at the query embedder, never a retry, within the smaller of
+     * `queryTimeoutSeconds` and `$deadlineSeconds`; cached for {@see QUERY_VECTOR_CACHE_SECONDS} under a key with the
+     * tenant and the profile (one vector per query across spaces, mounts and calls). A call that did not answer in
+     * time (or failed) is skipped with its reason, and the same query is skipped at once for
+     * {@see QUERY_SKIP_CACHE_SECONDS} (no queue of query requests at a busy embedder). Without an embedder: no vector,
+     * not skipped.
+     */
+    public function embedQueryWithinDeadline(string $query, DriveContentIndexSettings $driveContentIndexSettings, float $deadlineSeconds): DriveQueryEmbedding
+    {
+        $driveTextEmbedder = $this->createTextEmbedder($driveContentIndexSettings, true);
         if ($driveTextEmbedder === null) {
-            return null;
+            return new DriveQueryEmbedding();
         }
-        $cacheKey = DriveTenantContextService::instance()->buildCacheKey(self::QUERY_VECTOR_CACHE_KEY_PREFIX . $driveContentIndexSettings->getEmbeddingProfileKey() . '.' . sha1($query));
+        $driveTenantContextService = DriveTenantContextService::instance();
+        $querySuffix = $driveContentIndexSettings->getEmbeddingProfileKey() . '.' . sha1($query);
+        $cacheKey = $driveTenantContextService->buildCacheKey(self::QUERY_VECTOR_CACHE_KEY_PREFIX . $querySuffix);
+        $skipCacheKey = $driveTenantContextService->buildCacheKey(self::QUERY_SKIP_CACHE_KEY_PREFIX . $querySuffix);
         try {
             $cachedVector = Cache::instance()->get($cacheKey);
             if (is_array($cachedVector) && count($cachedVector) === $driveContentIndexSettings->dimensions) {
-                return array_map('floatval', $cachedVector);
+                return DriveQueryEmbedding::withVector($cachedVector);
+            }
+            $cachedSkippedReason = Cache::instance()->get($skipCacheKey);
+            if (is_string($cachedSkippedReason) && $cachedSkippedReason !== '') {
+                return DriveQueryEmbedding::skipped($cachedSkippedReason);
             }
         } catch (Throwable) {
             // a cache outage only costs the call
         }
+        $timeoutSeconds = max(0.1, min($driveContentIndexSettings->queryEmbedderTimeoutSeconds, $deadlineSeconds));
+        $startedAt = microtime(true);
         try {
-            $queryVector = $driveTextEmbedder->embedTexts([$driveContentIndexSettings->queryPrefix . $query], $driveContentIndexSettings->queryEmbedderTimeoutSeconds)[0] ?? null;
-        } catch (DriveContentIndexUnavailableException) {
-            return null;
+            $queryVector = $driveTextEmbedder->embedTexts([$driveContentIndexSettings->queryPrefix . $query], $timeoutSeconds)[0] ?? null;
+            $skippedReason = is_array($queryVector) ? null : DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE;
+        } catch (DriveContentIndexUnavailableException $exception) {
+            $queryVector = null;
+            $skippedReason = $exception->isTimeout ? DriveQueryEmbedding::SKIPPED_REASON_DEADLINE : DriveQueryEmbedding::SKIPPED_REASON_EMBEDDER_UNAVAILABLE;
         }
-        if (is_array($queryVector)) {
-            try {
+        if ($skippedReason === null && microtime(true) - $startedAt > $deadlineSeconds) {
+            // answered, but past the deadline (a client without its own cap): kept for the next call, skipped now
+            $skippedReason = DriveQueryEmbedding::SKIPPED_REASON_DEADLINE;
+        }
+        try {
+            if (is_array($queryVector)) {
                 Cache::instance()->set($cacheKey, $queryVector, self::QUERY_VECTOR_CACHE_SECONDS);
-            } catch (Throwable) {
+            } elseif ($skippedReason !== null) {
+                Cache::instance()->set($skipCacheKey, $skippedReason, self::QUERY_SKIP_CACHE_SECONDS);
             }
+        } catch (Throwable) {
         }
-        return $queryVector;
+        return $skippedReason !== null ? DriveQueryEmbedding::skipped($skippedReason) : DriveQueryEmbedding::withVector($queryVector);
     }
 
     /**
@@ -369,28 +438,32 @@ class DriveContentIndexService extends Service
 
     /**
      * The `CONTENT` points of a file: its passages with their vectors (the stored `EMBEDDINGS` of the profile when they
-     * match the text, else made now and stored); a missing or outdated `TEXT` is asked for instead.
+     * match the text, else made now and stored); a missing or outdated `TEXT` is asked for instead. False (no point
+     * added) when a slice of the vectors was made and more are owed ({@see findOrMakeChunkVectors()}).
      *
      * @throws DriveContentIndexUnavailableException
      */
-    protected function addContentPoints(DriveIndexPoints $driveIndexPoints, DriveNode $driveNode, DriveBlob $driveBlob, DriveIndexPointPayload $basePayload, DriveContentIndexSettings $driveContentIndexSettings, ?DriveTextEmbedder $driveTextEmbedder): void
+    protected function addContentPoints(DriveIndexPoints $driveIndexPoints, DriveNode $driveNode, DriveBlob $driveBlob, DriveIndexPointPayload $basePayload, DriveContentIndexSettings $driveContentIndexSettings, ?DriveTextEmbedder $driveTextEmbedder): bool
     {
         $driveDocumentTextService = $this->getDriveDocumentTextService();
         if (!$driveDocumentTextService->isTextExtractable($driveBlob->contentType ?? $driveNode->contentType, (string)$driveNode->name)) {
-            return;
+            return true;
         }
         $driveDocumentText = $driveDocumentTextService->findTextOfBlob($driveBlob);
         if ($driveDocumentText === null || $driveDocumentText->generatorVersion < DriveDocumentText::GENERATOR_VERSION) {
             if (DriveCallContextService::instance()->isDerivedObjectWriteAllowed()) {
                 $driveDocumentTextService->dispatchTextDerivation($driveBlob, (string)$driveNode->name);
             }
-            return;
+            return true;
         }
         if (!$driveDocumentText->isReady()) {
-            return;
+            return true;
         }
         $driveTextChunks = DriveTextChunker::chunkText($driveDocumentText, $driveContentIndexSettings->chunkCharacters, $driveContentIndexSettings->chunkOverlapPercent, $driveContentIndexSettings->maxChunksPerFile);
         $chunkVectors = $driveTextEmbedder !== null ? $this->findOrMakeChunkVectors($driveBlob, $driveDocumentText, $driveTextChunks, $driveContentIndexSettings, $driveTextEmbedder) : [];
+        if ($chunkVectors === null) {
+            return false;
+        }
         $tenantId = $basePayload->tenantId;
         foreach ($driveTextChunks->getElements() as $driveTextChunk) {
             $contentPoint = new DriveIndexPoint();
@@ -406,49 +479,71 @@ class DriveContentIndexService extends Service
             $contentPoint->denseVector = $chunkVectors[$driveTextChunk->chunkNumber] ?? null;
             $driveIndexPoints->add($contentPoint);
         }
+        return true;
     }
 
     /**
      * The vectors of a text's passages: read from the stored `EMBEDDINGS` of the profile when they were made from the
-     * same text and chunks (a rebuild buys no vector twice), else made in batches and stored.
+     * same text and chunks (a rebuild buys no vector twice), else made in batches and stored. With
+     * `maxPassagesPerTaskRun` (and a credential that may write derived objects) at most that many are made per call:
+     * the stored object then holds the vectors made so far (fewer than `chunkCount`; a reader before 3.5.1 sees an
+     * incomplete object and makes them all) and the answer is null while some are owed. Without the right to write,
+     * or with the setting 0, every vector is made in one call, as before.
      *
-     * @return array<int, float[]> vectors by chunk number (method-local)
+     * @return array<int, float[]>|null vectors by chunk number (method-local); null when more slices are owed
      * @throws DriveContentIndexUnavailableException
      */
-    protected function findOrMakeChunkVectors(DriveBlob $driveBlob, DriveDocumentText $driveDocumentText, DriveTextChunks $driveTextChunks, DriveContentIndexSettings $driveContentIndexSettings, DriveTextEmbedder $driveTextEmbedder): array
+    protected function findOrMakeChunkVectors(DriveBlob $driveBlob, DriveDocumentText $driveDocumentText, DriveTextChunks $driveTextChunks, DriveContentIndexSettings $driveContentIndexSettings, DriveTextEmbedder $driveTextEmbedder): ?array
     {
         $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
         $embeddingsKey = static::buildEmbeddingsStorageKey((string)$driveBlob->storageKey, $driveContentIndexSettings->getEmbeddingProfileKey());
         $chunkCount = $driveTextChunks->count();
+        $vectors = [];
         try {
             $stored = json_decode((string)$objectStorage->getObjectContent($embeddingsKey), true);
             if (is_array($stored) && ($stored['textSha256'] ?? null) === $driveDocumentText->textSha256 && (int)($stored['chunkCount'] ?? -1) === $chunkCount && is_array($stored['vectors'] ?? null)) {
-                $vectors = [];
                 foreach ($stored['vectors'] as $chunkNumber => $packedVector) {
                     $unpacked = unpack('g*', (string)base64_decode((string)$packedVector, true));
-                    if (is_array($unpacked) && count($unpacked) === $driveContentIndexSettings->dimensions) {
+                    if ((int)$chunkNumber >= 0 && (int)$chunkNumber < $chunkCount && is_array($unpacked) && count($unpacked) === $driveContentIndexSettings->dimensions) {
                         $vectors[(int)$chunkNumber] = array_values($unpacked);
                     }
-                }
-                if (count($vectors) === $chunkCount) {
-                    return $vectors;
                 }
             }
         } catch (Throwable) {
             // unreadable: made again below
+            $vectors = [];
         }
-        $vectors = [];
-        $chunkTexts = [];
+        $missingChunkTexts = [];
         foreach ($driveTextChunks->getElements() as $driveTextChunk) {
-            $chunkTexts[$driveTextChunk->chunkNumber] = $driveContentIndexSettings->documentPrefix . $driveTextChunk->text;
-        }
-        foreach (array_chunk($chunkTexts, $driveContentIndexSettings->embedderBatchSize, true) as $chunkTextBatch) {
-            $batchVectors = $driveTextEmbedder->embedTexts(array_values($chunkTextBatch), (float)$driveContentIndexSettings->embedderTimeoutSeconds);
-            foreach (array_keys($chunkTextBatch) as $position => $chunkNumber) {
-                $vectors[$chunkNumber] = $batchVectors[$position];
+            if (!isset($vectors[$driveTextChunk->chunkNumber])) {
+                $missingChunkTexts[$driveTextChunk->chunkNumber] = $driveContentIndexSettings->documentPrefix . $driveTextChunk->text;
             }
         }
-        if (DriveCallContextService::instance()->isDerivedObjectWriteAllowed()) {
+        if ($missingChunkTexts === []) {
+            ksort($vectors);
+            return $vectors;
+        }
+        $isDerivedObjectWriteAllowed = DriveCallContextService::instance()->isDerivedObjectWriteAllowed();
+        $isSliced = $isDerivedObjectWriteAllowed && $driveContentIndexSettings->maxPassagesPerTaskRun > 0 && count($missingChunkTexts) > $driveContentIndexSettings->maxPassagesPerTaskRun;
+        $chunkTextsOfThisRun = $isSliced ? array_slice($missingChunkTexts, 0, $driveContentIndexSettings->maxPassagesPerTaskRun, true) : $missingChunkTexts;
+        $rateCacheKey = DriveTenantContextService::instance()->buildCacheKey(self::EMBEDDER_RATE_CACHE_KEY_PREFIX . $driveContentIndexSettings->getEmbeddingProfileKey());
+        $vectors = static::embedTextsInBatches(
+            $driveTextEmbedder,
+            $chunkTextsOfThisRun,
+            $driveContentIndexSettings->embedderBatchSize,
+            (float)$driveContentIndexSettings->embedderTimeoutSeconds,
+            (float)$driveContentIndexSettings->embedderMaxBatchSeconds,
+            $this->findMeasuredSecondsPerPassage($rateCacheKey),
+            static function (float $secondsPerPassage) use ($rateCacheKey): void {
+                try {
+                    Cache::instance()->set($rateCacheKey, $secondsPerPassage, self::EMBEDDER_RATE_CACHE_SECONDS);
+                } catch (Throwable) {
+                    // without a cache each run measures its first batch again
+                }
+            }
+        ) + $vectors;
+        ksort($vectors);
+        if ($isDerivedObjectWriteAllowed) {
             $packedVectors = [];
             foreach ($vectors as $chunkNumber => $vector) {
                 $packedVectors[$chunkNumber] = base64_encode(pack('g*', ...$vector));
@@ -458,7 +553,85 @@ class DriveContentIndexService extends Service
                 'dimensions' => $driveContentIndexSettings->dimensions, 'vectors' => (object)$packedVectors,
             ]), 'application/json');
         }
+        return $isSliced ? null : $vectors;
+    }
+
+    /**
+     * Texts in batches to the embedder, each call with `$timeoutSeconds`; a batch that times out is sent once more in
+     * two halves (a slow embedder answers a smaller batch in time) before the failure is thrown. With
+     * `$maxBatchSeconds` the batches are bounded by time as well: from the seconds per passage measured so far (or
+     * `$secondsPerPassage` of an earlier run) the next batch holds as many passages as fit, at least one, at most
+     * `$batchSize`; `$onSecondsPerPassageMeasured` gets every new measurement (the caller keeps it for the next run).
+     *
+     * @param array<int|string, string> $textsByKey texts by their key (method-local: chunk numbers)
+     * @return array<int|string, float[]> vectors by the same keys
+     * @throws DriveContentIndexUnavailableException
+     */
+    public static function embedTextsInBatches(DriveTextEmbedder $driveTextEmbedder, array $textsByKey, int $batchSize, float $timeoutSeconds, float $maxBatchSeconds = 0.0, ?float $secondsPerPassage = null, ?callable $onSecondsPerPassageMeasured = null): array
+    {
+        $vectorsByKey = [];
+        $remainingTexts = $textsByKey;
+        while ($remainingTexts !== []) {
+            $currentBatchSize = static::findBatchSizeForTime(max(1, $batchSize), $maxBatchSeconds, $secondsPerPassage);
+            $textBatch = array_slice($remainingTexts, 0, $currentBatchSize, true);
+            $remainingTexts = array_slice($remainingTexts, $currentBatchSize, null, true);
+            $startedAt = microtime(true);
+            $batchVectors = static::embedBatchRetryingInHalvesOnTimeout($driveTextEmbedder, array_values($textBatch), $timeoutSeconds);
+            $secondsPerPassage = (microtime(true) - $startedAt) / count($textBatch);
+            if ($onSecondsPerPassageMeasured !== null) {
+                $onSecondsPerPassageMeasured($secondsPerPassage);
+            }
+            foreach (array_keys($textBatch) as $position => $key) {
+                $vectorsByKey[$key] = $batchVectors[$position];
+            }
+        }
+        return $vectorsByKey;
+    }
+
+    /** The passages of the next batch: `$batchSize`, cut to what fits `$maxBatchSeconds` at the measured rate (at least 1) */
+    public static function findBatchSizeForTime(int $batchSize, float $maxBatchSeconds, ?float $secondsPerPassage): int
+    {
+        if ($maxBatchSeconds <= 0.0 || $secondsPerPassage === null || $secondsPerPassage <= 0.0) {
+            return max(1, $batchSize);
+        }
+        return max(1, min($batchSize, (int)floor($maxBatchSeconds / $secondsPerPassage)));
+    }
+
+    /**
+     * One batch to the embedder; on a timeout the same texts once more in two halves (each with the same timeout). A
+     * half that fails again, or any other failure, throws.
+     *
+     * @param string[] $texts
+     * @return array<int, float[]> one vector per text, in order
+     * @throws DriveContentIndexUnavailableException
+     */
+    public static function embedBatchRetryingInHalvesOnTimeout(DriveTextEmbedder $driveTextEmbedder, array $texts, float $timeoutSeconds): array
+    {
+        try {
+            return $driveTextEmbedder->embedTexts($texts, $timeoutSeconds);
+        } catch (DriveContentIndexUnavailableException $exception) {
+            if (!$exception->isTimeout) {
+                throw $exception;
+            }
+        }
+        $vectors = [];
+        foreach (array_chunk($texts, max(1, (int)ceil(count($texts) / 2))) as $halfBatch) {
+            foreach ($driveTextEmbedder->embedTexts($halfBatch, $timeoutSeconds) as $vector) {
+                $vectors[] = $vector;
+            }
+        }
         return $vectors;
+    }
+
+    /** The embedder's seconds per passage measured by an earlier run (cache), null when unknown */
+    protected function findMeasuredSecondsPerPassage(string $rateCacheKey): ?float
+    {
+        try {
+            $secondsPerPassage = Cache::instance()->get($rateCacheKey);
+        } catch (Throwable) {
+            return null;
+        }
+        return is_numeric($secondsPerPassage) && (float)$secondsPerPassage > 0.0 ? (float)$secondsPerPassage : null;
     }
 
     /** @param DriveNode[] $ancestorNodes */

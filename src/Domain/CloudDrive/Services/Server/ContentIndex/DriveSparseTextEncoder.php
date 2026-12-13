@@ -21,10 +21,45 @@ class DriveSparseTextEncoder
 
     public const int MAX_TOKEN_CHARACTERS = 64;
 
+    /**
+     * Function words of German and English (folded like the tokens): never a word match of a query. Documents keep
+     * them (no reindex); a query without them matches only by its content words.
+     */
+    public const array QUERY_STOP_WORDS = [
+        // German
+        'aber', 'alle', 'als', 'also', 'am', 'an', 'auch', 'auf', 'aus', 'bei', 'bin', 'bis', 'bist', 'da', 'damit',
+        'dann', 'das', 'dass', 'dem', 'den', 'denn', 'der', 'des', 'die', 'dies', 'diese', 'diesem', 'diesen', 'dieser',
+        'dieses', 'doch', 'du', 'durch', 'ein', 'eine', 'einem', 'einen', 'einer', 'eines', 'er', 'es', 'etwas', 'fur',
+        'hat', 'hatte', 'hier', 'ich', 'ihr', 'ihre', 'im', 'in', 'ist', 'ja', 'jetzt', 'kann', 'kein', 'keine', 'man',
+        'mit', 'nach', 'nicht', 'noch', 'nur', 'ob', 'oder', 'ohne', 'sein', 'seine', 'sich', 'sie', 'sind', 'so',
+        'uber', 'um', 'und', 'uns', 'unter', 'vom', 'von', 'vor', 'war', 'was', 'wann', 'weil', 'welche', 'wenn', 'wer',
+        'werden', 'wie', 'wir', 'wird', 'wo', 'zu', 'zum', 'zur',
+        // English
+        'about', 'all', 'an', 'and', 'any', 'are', 'as', 'at', 'be', 'been', 'but', 'by', 'can', 'did', 'do', 'does',
+        'for', 'from', 'had', 'has', 'have', 'he', 'her', 'his', 'how', 'if', 'in', 'into', 'is', 'it', 'its', 'me',
+        'my', 'no', 'not', 'of', 'on', 'or', 'our', 'she', 'so', 'than', 'that', 'the', 'their', 'them', 'then',
+        'there', 'these', 'they', 'this', 'to', 'was', 'we', 'were', 'what', 'when', 'where', 'which', 'who', 'why',
+        'will', 'with', 'you', 'your',
+    ];
+
+    /** The sparse vector of a search query: its words without {@see QUERY_STOP_WORDS} (a function word is no match) */
+    public static function encodeQuery(string $query): DriveSparseVector
+    {
+        $stopWords = array_flip(self::QUERY_STOP_WORDS);
+        $contentTokens = array_values(array_filter(static::tokenize($query), static fn (string $token): bool => !isset($stopWords[$token])));
+        return static::encodeTokens($contentTokens);
+    }
+
     public static function encode(string $text): DriveSparseVector
     {
+        return static::encodeTokens(static::tokenize($text));
+    }
+
+    /** @param string[] $tokens folded tokens */
+    public static function encodeTokens(array $tokens): DriveSparseVector
+    {
         $termFrequencies = [];
-        foreach (static::tokenize($text) as $token) {
+        foreach ($tokens as $token) {
             $termId = static::findTermId($token);
             $termFrequencies[$termId] = ($termFrequencies[$termId] ?? 0) + 1;
         }

@@ -46,8 +46,38 @@ class DriveContentIndexSettings extends ValueObject
     /** The embedder's base URL (a platform value): `<url>/v1/embeddings` */
     public const string EMBEDDER_URL_ENV_NAME = 'PLATFORM_CLOUDDRIVE_EMBEDDER_URL';
 
+    /**
+     * The base URL of the embedder for query vectors (a platform value), optional: a second embedder serving the same
+     * model with the same settings, so a search never waits behind index batches; unset = {@see EMBEDDER_URL_ENV_NAME}
+     */
+    public const string EMBEDDER_QUERY_URL_ENV_NAME = 'PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL';
+
     /** The embedder's key (a secret), when it wants one */
     public const string EMBEDDER_API_KEY_ENV_NAME = 'PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY';
+
+    /** Passages per call to the embedder when `embedder.batchSize` is not set (holds on a CPU-only embedder) */
+    public const int DEFAULT_EMBEDDER_BATCH_SIZE = 8;
+
+    /** The derived timeout of one embedder call in a job is at least this many seconds */
+    public const int MIN_DERIVED_EMBEDDER_TIMEOUT_SECONDS = 30;
+
+    /** Seconds per passage of a batch in the derived timeout ({@see deriveEmbedderTimeoutSeconds()}) */
+    public const int DERIVED_EMBEDDER_TIMEOUT_SECONDS_PER_PASSAGE = 8;
+
+    /** Passages a `drive_index` job embeds for one file at most before it queues the file's task again */
+    public const int DEFAULT_MAX_PASSAGES_PER_TASK_RUN = 64;
+
+    /** Seconds one index batch may take at most by default; past the measured rate the batch shrinks */
+    public const int DEFAULT_MAX_BATCH_SECONDS = 15;
+
+    /** Seconds of a query vector's call by default (the meaning deadline bounds it further) */
+    public const float DEFAULT_QUERY_EMBEDDER_TIMEOUT_SECONDS = 6.0;
+
+    /** Milliseconds the meaning part of a content search may take by default; past it the search answers by words and name */
+    public const int DEFAULT_MEANING_DEADLINE_MILLISECONDS = 4000;
+
+    /** A file found only by the meaning of its facts (name, path, description, tags) below this similarity is no hit */
+    public const float DEFAULT_FACTS_MEANING_SCORE_FLOOR = 0.5;
 
     /** The slot S1 uses (plan: two slots per tenant, `a` and `b`) */
     public const string ACTIVE_SLOT = 'a';
@@ -70,11 +100,36 @@ class DriveContentIndexSettings extends ValueObject
 
     public bool $isEmbedderLeavingCluster = false;
 
-    public int $embedderTimeoutSeconds = 30;
+    /**
+     * @var int Seconds of one embedder call in a job: `embedder.timeoutSeconds` when set, else derived from the batch
+     * size ({@see deriveEmbedderTimeoutSeconds()})
+     */
+    public int $embedderTimeoutSeconds = 64;
 
-    public float $queryEmbedderTimeoutSeconds = 3.0;
+    /** @var bool Whether `embedder.timeoutSeconds` is set (an explicit setting always wins over the derived value) */
+    public bool $isEmbedderTimeoutSet = false;
 
-    public int $embedderBatchSize = 16;
+    public float $queryEmbedderTimeoutSeconds = self::DEFAULT_QUERY_EMBEDDER_TIMEOUT_SECONDS;
+
+    /**
+     * @var int Seconds one index batch may take: from the measured seconds per passage the next batch is cut to fit
+     * (at least one passage, at most `batchSize`), so a query on the same embedder waits a few seconds at most (0 = off)
+     */
+    public int $embedderMaxBatchSeconds = self::DEFAULT_MAX_BATCH_SECONDS;
+
+    /** @var int Milliseconds of the meaning part of a content search (query vector); past it: words and name only */
+    public int $meaningDeadlineMilliseconds = self::DEFAULT_MEANING_DEADLINE_MILLISECONDS;
+
+    /** @var float A hit found only by the meaning of a file's facts point needs this similarity (else it is dropped) */
+    public float $factsMeaningScoreFloor = self::DEFAULT_FACTS_MEANING_SCORE_FLOOR;
+
+    public int $embedderBatchSize = self::DEFAULT_EMBEDDER_BATCH_SIZE;
+
+    /**
+     * @var int Passages a job embeds for one file at most; past it the progress is stored and the file's task queued
+     * again behind the other jobs (0 = the whole file in one job)
+     */
+    public int $maxPassagesPerTaskRun = self::DEFAULT_MAX_PASSAGES_PER_TASK_RUN;
 
     public float $denseScoreThreshold = 0.35;
 
@@ -134,9 +189,17 @@ class DriveContentIndexSettings extends ValueObject
         $settings->queryPrefix = (string)($embedderConfig['queryPrefix'] ?? '');
         $settings->documentPrefix = (string)($embedderConfig['documentPrefix'] ?? '');
         $settings->isEmbedderLeavingCluster = ($embedderConfig['leavesCluster'] ?? false) === true;
-        $settings->embedderTimeoutSeconds = max(1, (int)($embedderConfig['timeoutSeconds'] ?? 30));
-        $settings->queryEmbedderTimeoutSeconds = max(0.2, (float)($embedderConfig['queryTimeoutSeconds'] ?? 3));
-        $settings->embedderBatchSize = max(1, min(256, (int)($embedderConfig['batchSize'] ?? 16)));
+        $settings->queryEmbedderTimeoutSeconds = max(0.2, (float)($embedderConfig['queryTimeoutSeconds'] ?? self::DEFAULT_QUERY_EMBEDDER_TIMEOUT_SECONDS));
+        $settings->embedderMaxBatchSeconds = max(0, (int)($embedderConfig['maxBatchSeconds'] ?? self::DEFAULT_MAX_BATCH_SECONDS));
+        $settings->meaningDeadlineMilliseconds = max(100, (int)($contentIndexConfig['meaningDeadlineMilliseconds'] ?? self::DEFAULT_MEANING_DEADLINE_MILLISECONDS));
+        $settings->factsMeaningScoreFloor = (float)($contentIndexConfig['factsMeaningScoreFloor'] ?? self::DEFAULT_FACTS_MEANING_SCORE_FLOOR);
+        $settings->embedderBatchSize = max(1, min(256, (int)($embedderConfig['batchSize'] ?? self::DEFAULT_EMBEDDER_BATCH_SIZE)));
+        $configuredTimeoutSeconds = $embedderConfig['timeoutSeconds'] ?? null;
+        $settings->isEmbedderTimeoutSet = is_numeric($configuredTimeoutSeconds);
+        $settings->embedderTimeoutSeconds = $settings->isEmbedderTimeoutSet
+            ? max(1, (int)$configuredTimeoutSeconds)
+            : static::deriveEmbedderTimeoutSeconds($settings->embedderBatchSize);
+        $settings->maxPassagesPerTaskRun = max(0, (int)($contentIndexConfig['maxPassagesPerTaskRun'] ?? self::DEFAULT_MAX_PASSAGES_PER_TASK_RUN));
         $settings->denseScoreThreshold = (float)($contentIndexConfig['denseScoreThreshold'] ?? 0.35);
         $chunkConfig = is_array($contentIndexConfig['chunk'] ?? null) ? $contentIndexConfig['chunk'] : [];
         $settings->chunkCharacters = max(200, (int)($chunkConfig['characters'] ?? 1200));
@@ -159,6 +222,15 @@ class DriveContentIndexSettings extends ValueObject
         $settings->taskMaxAttempts = max(1, (int)($contentIndexConfig['taskMaxAttempts'] ?? 5));
         $settings->stalePendingTaskMinutes = max(1, (int)($contentIndexConfig['stalePendingTaskMinutes'] ?? 30));
         return $settings;
+    }
+
+    /**
+     * The timeout of one embedder call in a job when `embedder.timeoutSeconds` is not set: 8 s per passage of a batch,
+     * at least 30 s (a CPU-only embedder takes up to 2 s per passage; a batch of 8 gets 64 s).
+     */
+    public static function deriveEmbedderTimeoutSeconds(int $batchSize): int
+    {
+        return max(self::MIN_DERIVED_EMBEDDER_TIMEOUT_SECONDS, max(1, $batchSize) * self::DERIVED_EMBEDDER_TIMEOUT_SECONDS_PER_PASSAGE);
     }
 
     /** Whether the content index runs for this tenant: switched on and an engine configured */
@@ -219,6 +291,13 @@ class DriveContentIndexSettings extends ValueObject
     {
         $embedderUrl = trim((string)(Config::getEnv(self::EMBEDDER_URL_ENV_NAME) ?: ''));
         return $embedderUrl !== '' ? rtrim($embedderUrl, '/') : null;
+    }
+
+    /** The embedder of query vectors: {@see EMBEDDER_QUERY_URL_ENV_NAME} when set, else the index's embedder */
+    public static function findQueryEmbedderUrl(): ?string
+    {
+        $queryEmbedderUrl = trim((string)(Config::getEnv(self::EMBEDDER_QUERY_URL_ENV_NAME) ?: ''));
+        return $queryEmbedderUrl !== '' ? rtrim($queryEmbedderUrl, '/') : static::findEmbedderUrl();
     }
 
     public function uniqueKey(): string

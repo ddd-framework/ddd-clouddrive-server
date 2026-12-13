@@ -170,6 +170,7 @@ class DriveQdrantContentIndex implements DriveContentIndex
                 $driveIndexHit->score += 1.0 / (60 + $rank + 1);
                 if ($rankingName === 'dense') {
                     $driveIndexHit->isDenseMatch = true;
+                    $driveIndexHit->denseScore = (float)($engineHit['score'] ?? 0.0);
                     $driveIndexHit->pointId = (string)($engineHit['id'] ?? $driveIndexHit->pointId);
                     $driveIndexHit->payload = $payload;
                 } else {
