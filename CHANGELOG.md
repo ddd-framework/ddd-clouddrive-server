@@ -39,8 +39,17 @@
 - **CPU:** one pdftoppm run per PDF on the `drive_render` consumer, typically 0.1–2 s of one core for an office page,
   up to `pdfRenderTimeoutSeconds` for a heavy page; after the upgrade the backfill's rate bounds the load of existing
   PDFs (lower `backfill.ratePerMinute` to spread it).
-- **No schema step**, no new consumer. The image already ships `pdftoppm` (poppler-utils, as `pdftotext`); an own image
-  needs poppler-utils, else PDFs are NOT_APPLICABLE.
+- **No schema step**, no new consumer. The image already ships `pdftoppm` (poppler-utils, as `pdftotext`) and
+  bubblewrap (the sandbox of multi-tenant mode); an own image needs both, else PDFs are NOT_APPLICABLE
+  `RENDERER_UNAVAILABLE`.
+- **Rollout:** switch the `drive_render` consumers with the web pods. A PDF job taken by a 3.5.1 consumer ends FAILED
+  (`UNDECODABLE`, or `SOURCE_TOO_LARGE` over 64 MiB) and is never tried again; deleting that blob's
+  `DriveBlobDerivatives` rows lets the backfill request it again (`docs/operations.md` › Rollout / Upgrade › 3.6.0).
+- **Embedder:** nothing to do. The 3.5.1 per-tenant rate keys (`EMBEDDER_RATE_CACHE_KEY_PREFIX`) are no longer written
+  and expire on their own; the new key holds only a seconds-per-passage figure of the platform's embedder.
+- **No breaking change:** no public or protected signature changed since 3.5.1 (only additions). One behaviour of an
+  existing method: `DriveContentIndexService::findBatchSizeForTime()` without a measured rate (and with
+  `maxBatchSeconds` above 0) now answers at most `FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT` (4) instead of `batchSize`.
 
 ## 3.5.1
 

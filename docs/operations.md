@@ -78,6 +78,23 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.6.0** (no schema change, `app:drive:schema:apply` is a no-op; no breaking change, no public or protected
+signature changed): released PDFs get previews of their first page (› Previews), and a file's first embedder batch is
+sized from the embedder's last measured rate (› Content index). What an operator changes:
+1. **Image** 3.6.0 for every role. It already ships `pdftoppm` (poppler-utils, as `pdftotext`) and bubblewrap; an own
+   image needs both for PDF previews (without `pdftoppm`, or without a sandbox in multi-tenant mode, PDFs are
+   `NOT_APPLICABLE` `RENDERER_UNAVAILABLE`).
+2. **Settings** (› Previews): new defaults need no action (`derivatives.maxPdfSourceBytes` 512 MiB, never more than
+   `ingest.localScratchBytes`; `derivatives.pdfRenderTimeoutSeconds` 60).
+3. **Existing PDFs** get their previews from `app:drive:maintain`'s backfill (every 900 s, `derivatives.backfill.ratePerMinute`
+   × 15 per run, newest first): no command to run. **CPU:** one `pdftoppm` run per PDF on the `drive_render` consumer
+   (typically 0.1–2 s of one core, up to the timeout); lower `backfill.ratePerMinute` to spread the backfill.
+4. **`drive_render` consumers** switch with the web pods: a PDF job that a 3.5.1 consumer takes ends `FAILED`
+   `UNDECODABLE` (3.5.1 reads it as a picture; over 64 MiB `SOURCE_TOO_LARGE`) and is never tried again; deleting that blob's `DriveBlobDerivatives`
+   rows lets the backfill request it again.
+The embedder change needs nothing: the 3.5.1 per-tenant rate keys in the cache are no longer written and expire on
+their own. Back to 3.5.1: the image only; 3.5.1 shows no PDF previews, and a PDF job it still finds ends as in step 4.
+
 **3.5.1** (no schema change, `app:drive:schema:apply` is a no-op; no reindex: stored passages and vectors stay
 valid): the content index holds on a CPU-only embedder and a large file is indexed in slices, a search never waits
 behind the backfill (meaning deadline, `meaningSkipped`), and a folder page of previews has a lane of its own. What an
@@ -670,7 +687,7 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   the backfill's rate (`backfill.ratePerMinute`) bounds what existing PDFs cost after the upgrade. A PDF larger than
   `maxPdfSourceBytes` (512 MiB, at most `ingest.localScratchBytes`) is skipped: no rows, no job, no preview fields;
   raising the limit lets the backfill pick it up.
-- **Backfill:** `app:drive:maintain` (every 900 s) requests previews for released pictures without them, at most
+- **Backfill:** `app:drive:maintain` (every 900 s) requests previews for released pictures and PDFs without them, at most
   `derivatives.backfill.ratePerMinute` × 15 blobs per run (default 20/min = 300 per run, newest first; 0 = off), sends
   jobs again that waited longer than `pendingResendSeconds` (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`), and
   deletes the previews of blobs that are gone or no longer released. FAILED previews (file-caused: `SOURCE_TOO_LARGE`,
