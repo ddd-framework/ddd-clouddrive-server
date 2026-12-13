@@ -202,8 +202,10 @@ class DriveSystemBlobsController extends DriveServiceController
         $driveDeliveryToken->contentType = $requestDto->contentType ?? $driveBlob->contentType;
         $driveDeliveryToken->isOfficeRendition = $requestDto->isOfficeRendition;
         $driveDeliveryToken->purpose = DriveContentController::requirePurpose($requestDto->purpose);
+        // a connected drive's thumbnail: the preview lane's path, as for a drive file
+        $driveDeliveryToken->isPreviewLane = $driveDeliveryToken->purpose === DriveContentGrant::PURPOSE_THUMBNAIL;
         $responseDto = new DriveContentDeliveryResponseDto();
-        $responseDto->url = $driveContentTokensService->buildDeliveryUrl($driveContentTokensService->createDeliveryToken($driveDeliveryToken));
+        $responseDto->url = $driveContentTokensService->buildDeliveryUrl($driveContentTokensService->createDeliveryToken($driveDeliveryToken), $driveDeliveryToken->isPreviewLane);
         $responseDto->expiresAt = DateTime::fromTimestamp($driveDeliveryToken->expiresAt);
         return $responseDto;
     }

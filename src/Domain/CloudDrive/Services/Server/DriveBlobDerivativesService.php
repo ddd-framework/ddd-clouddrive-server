@@ -1423,6 +1423,8 @@ class DriveBlobDerivativesService extends EntitiesService
         $driveDeliveryToken->purpose = DriveContentGrant::PURPOSE_THUMBNAIL;
         $driveDeliveryToken->derivativeKind = static::requireKind($kind);
         $driveDeliveryToken->cacheUntil = $this->clampCacheUntil($cacheUntil);
+        // a picture of a folder page: the preview lane's URL, whatever the host forwards
+        $driveDeliveryToken->isPreviewLane = true;
         $driveContentGrant = new DriveContentGrant();
         $driveContentGrant->driveNodeId = $driveContentDelivery->driveNodeId;
         $driveContentGrant->driveFileVersionId = $driveContentDelivery->driveFileVersionId;
@@ -1430,7 +1432,7 @@ class DriveBlobDerivativesService extends EntitiesService
         $driveContentGrant->contentType = self::CONTENT_TYPE_WEBP;
         $driveContentGrant->expiresAt = DateTime::fromTimestamp($driveDeliveryToken->expiresAt);
         $driveContentTokensService = $this->getDriveContentTokensService();
-        $driveContentGrant->url = $driveContentTokensService->buildDeliveryUrl($driveContentTokensService->createDeliveryToken($driveDeliveryToken));
+        $driveContentGrant->url = $driveContentTokensService->buildDeliveryUrl($driveContentTokensService->createDeliveryToken($driveDeliveryToken), true);
         return $driveContentGrant;
     }
 

@@ -20,8 +20,9 @@ use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 /**
  * The preview lane of the web gateway (docs/operations.md › Web gateway › Preview lane) behind the emulated nginx
  * gateway ({@see GatewayEmulationTestRouter}) and several PHP workers: while every interactive slot of the main lane
- * is taken, 40 derivative reads sent at once with `X-Drive-Call-Class: preview` all answer 200 with their picture;
- * the same read without the header (an older client) is an interactive call and waits for a main slot like before;
+ * is taken, 40 derivative reads sent at once on the lane's path E3 issued (`/drive-content/deliveries/preview`, no
+ * header) all answer 200 with their picture; a URL issued before (`/drive-content/deliveries`) takes the lane with
+ * `X-Drive-Call-Class: preview` and is interactive without it; a download's token is refused on the lane's path;
  * the issue of a preview (E3, `POST /api/drive/deliveries` sent as `preview`) runs on the lane too and answers while
  * the main lane is full, without the header it is refused there; `preview` on any other route is interactive; the
  * token is checked on the lane as everywhere.
@@ -78,7 +79,11 @@ class PreviewLaneTest extends ServerApiTestCase
         }
         $this->assertSame(GatewayEmulationTestRouter::MAIN_SLOT_COUNT - 3, $interactiveAdmissionCount);
 
-        $previewAnswers = $this->sendReadsConcurrently($deliveryPaths, ['X-Drive-Call-Class: preview']);
+        // the issued URLs name the lane in their path: no header needed (a host whose nginx drops it)
+        foreach ($deliveryPaths as $deliveryPath) {
+            $this->assertStringStartsWith('/drive-content/deliveries/preview?token=', $deliveryPath);
+        }
+        $previewAnswers = $this->sendReadsConcurrently($deliveryPaths, []);
         foreach ($previewAnswers as $readIndex => $previewAnswer) {
             $this->assertSame(200, $previewAnswer['status'], 'read ' . $readIndex . ': ' . substr($previewAnswer['body'], 0, 300) . "\n" . $this->multiWorkerTestServer->readLogTail(1500));
             $this->assertSame(['RIFF', 'WEBP'], [substr($previewAnswer['body'], 0, 4), substr($previewAnswer['body'], 8, 4)]);
@@ -91,14 +96,22 @@ class PreviewLaneTest extends ServerApiTestCase
         $issueBody = ['driveNodeId' => $node['id'], 'derivative' => 'TILE', 'cacheUntil' => time() + 600];
         $previewIssueAnswer = $this->sendIssue($issueBody, $claims, ['X-Drive-Call-Class: preview']);
         $this->assertSame(200, $previewIssueAnswer['status'], $previewIssueAnswer['body'] . "\n" . $this->multiWorkerTestServer->readLogTail(1500));
-        $this->assertStringStartsWith('/drive-content/deliveries?', (string)(json_decode($previewIssueAnswer['body'], true)['url'] ?? ''));
+        $this->assertStringStartsWith('/drive-content/deliveries/preview?', (string)(json_decode($previewIssueAnswer['body'], true)['url'] ?? ''));
         $interactiveIssueAnswer = $this->sendIssue($issueBody, $claims, []);
         $this->assertSame(429, $interactiveIssueAnswer['status'], 'an issue without the header is interactive: the main lane is full');
 
-        // an older client (no header) is interactive: the main lane is full, it waits as before
-        $interactiveAnswer = $this->sendReadsConcurrently([$deliveryPaths[0]], [])[0];
+        // a URL issued before (no lane in the path): with the header on the lane, without it interactive and refused
+        $oldDeliveryPath = str_replace('/deliveries/preview?', '/deliveries?', $deliveryPaths[0]);
+        $this->assertSame(200, $this->sendReadsConcurrently([$oldDeliveryPath], ['X-Drive-Call-Class: preview'])[0]['status'], 'the header stays the fallback');
+        $interactiveAnswer = $this->sendReadsConcurrently([$oldDeliveryPath], [])[0];
         $this->assertSame(429, $interactiveAnswer['status'], $interactiveAnswer['body']);
         $this->assertStringContainsString('TOO_MANY_REQUESTS', $interactiveAnswer['body']);
+        // the lane's path serves only a token issued for it: a download's token is refused there
+        $downloadPath = (string)static::json($this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id']], $claims))['url'];
+        $this->assertStringStartsWith('/drive-content/deliveries?token=', $downloadPath);
+        $laneAbuseAnswer = $this->sendReadsConcurrently([str_replace('/deliveries?', '/deliveries/preview?', $downloadPath)], [])[0];
+        $this->assertSame(403, $laneAbuseAnswer['status'], $laneAbuseAnswer['body']);
+        $this->assertStringContainsString('TOKEN_INVALID', $laneAbuseAnswer['body']);
         // `preview` names the lane of a delivery read only: on another route it is an interactive call
         $listAnswer = $this->sendReadsConcurrently(['/api/drive/spaces/' . $space['id'] . '/nodes'], ['X-Drive-Call-Class: preview'])[0];
         $this->assertSame(429, $listAnswer['status'], $listAnswer['body']);

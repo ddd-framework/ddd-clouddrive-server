@@ -60,6 +60,19 @@ class DriveContentBytesController extends HttpController
         return $driveContentStreamsService->createDeliveryResponse((string)$request->query->get('token', ''), $request);
     }
 
+    /**
+     * E4 on the preview lane's path (docs/api.md 1.7): nginx admits it on the preview lane from the path alone; served
+     * only for a token issued for that lane (a derivative, a THUMBNAIL read, an issue sent as preview), else 403
+     * `TOKEN_INVALID`
+     */
+    #[Get('/deliveries/preview')]
+    #[DriveByteRoute]
+    #[Summary('DriveContent Stream Preview')]
+    public function streamDriveDeliveryOfPreviewLane(Request $request, DriveContentStreamsService $driveContentStreamsService): Response
+    {
+        return $driveContentStreamsService->createDeliveryResponse((string)$request->query->get('token', ''), $request, true);
+    }
+
     /** E7: the ZIP of a prepared archive, streamed from the store (403 `TOKEN_EXPIRED` after 60 s; no ranges) */
     #[Get('/archives')]
     #[DriveByteRoute]

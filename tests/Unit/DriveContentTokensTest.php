@@ -36,6 +36,16 @@ class DriveContentTokensTest extends TestCase
         $this->assertNotNull($expired, 'a genuine expired token is read (and refused by E4 with TOKEN_EXPIRED)');
         $this->assertTrue($expired->isExpired());
         $this->assertStringStartsWith('/drive-content/deliveries?token=', $this->driveContentTokensService->buildDeliveryUrl($token));
+        $this->assertFalse($read->isPreviewLane, 'a token without the lane claim (also one issued before it) is no preview token');
+    }
+
+    public function testAPreviewTokenCarriesItsLaneAndGetsTheLanePath(): void
+    {
+        $driveDeliveryToken = static::deliveryToken(time() + 60);
+        $driveDeliveryToken->isPreviewLane = true;
+        $token = $this->driveContentTokensService->createDeliveryToken($driveDeliveryToken);
+        $this->assertTrue($this->driveContentTokensService->readDeliveryToken($token)?->isPreviewLane);
+        $this->assertStringStartsWith('/drive-content/deliveries/preview?token=', $this->driveContentTokensService->buildDeliveryUrl($token, true));
     }
 
     public function testAlteredOrForeignTokensAreRefused(): void

@@ -31,6 +31,12 @@ use DDD\Infrastructure\Services\Service;
  */
 class DriveContentTokensService extends Service
 {
+    /** E4's path below the content prefix */
+    public const string DELIVERY_PATH = '/deliveries';
+
+    /** E4's path of the preview lane below the content prefix: nginx maps the lane from it (docs/api.md 1.7) */
+    public const string PREVIEW_DELIVERY_PATH = '/deliveries/preview';
+
     public const string SECRET_ENV_NAME = 'CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS';
 
     public const int MIN_SECRET_BYTES = 32;
@@ -82,6 +88,7 @@ class DriveContentTokensService extends Service
             'u' => $driveDeliveryToken->audience,
             'e' => $driveDeliveryToken->expiresAt,
             ...($driveDeliveryToken->derivativeKind !== null ? ['d' => $driveDeliveryToken->derivativeKind, 'm' => $driveDeliveryToken->cacheUntil] : []),
+            ...($driveDeliveryToken->isPreviewLane ? ['l' => true] : []),
         ]);
     }
 
@@ -116,6 +123,7 @@ class DriveContentTokensService extends Service
         $driveDeliveryToken->expiresAt = $payload['e'];
         $driveDeliveryToken->derivativeKind = !$isOfBlob && is_string($payload['d'] ?? null) ? $payload['d'] : null;
         $driveDeliveryToken->cacheUntil = is_int($payload['m'] ?? null) ? $payload['m'] : null;
+        $driveDeliveryToken->isPreviewLane = ($payload['l'] ?? false) === true;
         return $driveDeliveryToken;
     }
 
@@ -218,10 +226,15 @@ class DriveContentTokensService extends Service
         return $driveArchiveToken;
     }
 
-    /** The path of a delivery on the service (internal; the host proxies it by `X-Accel-Redirect` or streams it) */
-    public function buildDeliveryUrl(string $token): string
+    /**
+     * The path of a delivery on the service (internal; the host proxies it by `X-Accel-Redirect` or streams it). A token
+     * of the preview lane ({@see DriveDeliveryToken::$isPreviewLane}, `$isPreviewLane`) gets the lane's path
+     * {@see PREVIEW_DELIVERY_PATH} (`/drive-content/deliveries/preview?token=`): nginx takes the lane from the path, the
+     * host's `X-Accel-Redirect` keeps the path after `/drive-content`, so no header has to be forwarded.
+     */
+    public function buildDeliveryUrl(string $token, bool $isPreviewLane = false): string
     {
-        return $this->getContentPathPrefix() . '/deliveries?token=' . rawurlencode($token);
+        return $this->getContentPathPrefix() . ($isPreviewLane ? self::PREVIEW_DELIVERY_PATH : self::DELIVERY_PATH) . '?token=' . rawurlencode($token);
     }
 
     public function getContentPathPrefix(): string

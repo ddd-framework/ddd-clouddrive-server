@@ -56,6 +56,9 @@ class GatewayEmulationTestRouter
     {
         $requestPath = (string)parse_url((string)($serverParameters['REQUEST_URI'] ?? ''), PHP_URL_PATH);
         $callClassHeader = strtolower(trim((string)($serverParameters['HTTP_X_DRIVE_CALL_CLASS'] ?? '')));
+        if ($requestPath === '/drive-content/deliveries/preview') {
+            return DriveAdmissionSlotFile::LANE_PREVIEW;
+        }
         return in_array($requestPath, ['/drive-content/deliveries', '/api/drive/deliveries'], true) && $callClassHeader === DriveAdmissionSlotFile::CALL_CLASS_PREVIEW
             ? DriveAdmissionSlotFile::LANE_PREVIEW
             : DriveAdmissionSlotFile::LANE_MAIN;

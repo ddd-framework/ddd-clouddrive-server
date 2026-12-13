@@ -49,11 +49,15 @@ class DriveContentStreamsService extends Service
      * @throws BadRequestException
      * @throws InternalErrorException
      */
-    public function createDeliveryResponse(string $token, Request $request): Response
+    public function createDeliveryResponse(string $token, Request $request, bool $isPreviewLanePath = false): Response
     {
         $driveDeliveryToken = $this->getDriveContentTokensService()->readDeliveryToken($token);
         if ($driveDeliveryToken === null) {
             throw DriveServiceForbiddenException::withReason(DriveReasonCodes::TOKEN_INVALID, 'The content link is invalid.');
+        }
+        if ($isPreviewLanePath && !$driveDeliveryToken->isPreviewLane) {
+            // the preview lane's slots and budget are for the reads of a folder page only
+            throw DriveServiceForbiddenException::withReason(DriveReasonCodes::TOKEN_INVALID, 'This content link is not one of the preview lane; fetch it on the delivery path the issue (E3) answered.');
         }
         if ($driveDeliveryToken->isExpired()) {
             throw DriveServiceForbiddenException::withReason(DriveReasonCodes::TOKEN_EXPIRED, 'The delivery token has expired; ask for a fresh one (E3).');

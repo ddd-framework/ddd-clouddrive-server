@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\DDDBundle;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
+use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile;
+use Symfony\Component\DependencyInjection\ContainerInterface;
+use Symfony\Component\HttpFoundation\RequestStack;
+use Throwable;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentDelivery;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
@@ -122,7 +127,8 @@ class DriveContentGrantsService extends Service
      * E3: the same checks as E1 under the current context, then a delivery token of 60 s bound to the context's
      * principal and audience and to the calling host (only its credential may use it on the internal byte route).
      *
-     * The grant carries the facts and in `url` the `/drive-content/deliveries?token=…` path.
+     * The grant carries the facts and in `url` the `/drive-content/deliveries?token=…` path; a THUMBNAIL read or an
+     * issue sent as `X-Drive-Call-Class: preview` gets the preview lane's `/drive-content/deliveries/preview?token=…`.
      *
      * @throws NotFoundException
      * @throws ForbiddenException
@@ -136,11 +142,33 @@ class DriveContentGrantsService extends Service
         $driveDeliveryToken->driveNodeId = $driveContentDelivery->driveNodeId;
         $driveDeliveryToken->driveFileVersionId = $driveContentDelivery->driveFileVersionId;
         $driveDeliveryToken->purpose = $purpose;
+        $driveDeliveryToken->isPreviewLane = $purpose === DriveContentGrant::PURPOSE_THUMBNAIL || $this->isPreviewCallOfCurrentRequest();
         $driveContentGrant = $this->createContentGrantOfDelivery($driveContentDelivery);
         $driveContentGrant->expiresAt = DateTime::fromTimestamp($driveDeliveryToken->expiresAt);
         $driveContentTokensService = $this->getDriveContentTokensService();
-        $driveContentGrant->url = $driveContentTokensService->buildDeliveryUrl($driveContentTokensService->createDeliveryToken($driveDeliveryToken));
+        $driveContentGrant->url = $driveContentTokensService->buildDeliveryUrl($driveContentTokensService->createDeliveryToken($driveDeliveryToken), $driveDeliveryToken->isPreviewLane);
         return $driveContentGrant;
+    }
+
+    /**
+     * Whether the current request is a call of the preview lane: admitted on it (`DRIVE_SLOT_LANE` preview) or sent as
+     * `X-Drive-Call-Class: preview` (an E3 issue of a folder page's read). False outside a request.
+     */
+    public function isPreviewCallOfCurrentRequest(): bool
+    {
+        try {
+            $requestStack = DDDBundle::getContainer()->get('request_stack', ContainerInterface::NULL_ON_INVALID_REFERENCE);
+            $request = $requestStack instanceof RequestStack ? $requestStack->getMainRequest() : null;
+        } catch (Throwable) {
+            return false;
+        }
+        if ($request === null) {
+            return false;
+        }
+        if ($request->server->get(DriveAdmissionSlotFile::LANE_PARAMETER) === DriveAdmissionSlotFile::LANE_PREVIEW) {
+            return true;
+        }
+        return strtolower(trim((string)$request->headers->get(DriveAdmissionSlotFile::CALL_CLASS_HEADER, ''))) === DriveAdmissionSlotFile::CALL_CLASS_PREVIEW;
     }
 
     /** A delivery token for the current context, valid for `deliveryTokenLifetimeSeconds` (60) */

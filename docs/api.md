@@ -189,8 +189,12 @@ location /internal/drive/ {
     proxy_set_header Authorization "Bearer ${CLOUDDRIVE_SERVER_API_KEY}";
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     # the call class the host's PHP named in its X-Accel-Redirect answer (`preview` for a picture of a folder page,
-    # 4.6 › Preview lane); empty = not sent (interactive). Also keeps a browser from naming a class of its own
-    proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;
+    # 4.6 › Preview lane); empty = not sent (interactive). Also keeps a browser from naming a class of its own.
+    # Copied in the rewrite phase: inside proxy_set_header $upstream_http_* already names the NEW upstream (empty),
+    # so the one-line form `proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;` sends nothing.
+    # From 3.15.0 the lane also comes from the delivery path (/deliveries/preview), so this is only the fallback.
+    set $drive_call_class $upstream_http_x_drive_call_class;
+    proxy_set_header X-Drive-Call-Class $drive_call_class;
     # the browser's conditional and range headers pass unchanged (nginx forwards request headers by default);
     # cookies and the browser's own Authorization never reach the service
     proxy_set_header Cookie "";
@@ -208,7 +212,9 @@ location /internal/drive/ {
 }
 ```
 
-The `X-Accel-Redirect` value keeps the query (`?token=…`); nginx passes it to `proxy_pass`. The service is reached only
+The `X-Accel-Redirect` value keeps the query (`?token=…`) and the path after `/drive-content` (`/deliveries` or, for a
+read of the preview lane from 3.15.0, `/deliveries/preview`); nginx passes both to `proxy_pass`, so the service's
+nginx takes the lane from the path without any header. The service is reached only
 inside the cluster (no ingress rule for `/drive-content`), so the credential header is the only way in. Behaviour of
 this block in nginx 1.29: `Range` passes; the browser's `Authorization` is replaced and `Cookie` is empty at the
 service; a direct request to `/internal/drive/…` answers 404; `HEAD` stays `HEAD`, a `POST` to the content URL becomes
@@ -319,7 +325,7 @@ exist.
 | E1 | `GET /nodes/{driveNodeId}/content` | U/S, R | `DriveContentGetRequestDto` → `DriveContentGrantResponseDto` | – | 404 not released / no rendition (the message names the outcome of the version read, for a file never released of its newest version: blocked by the malware scan, refused by the type rules, a scan that could not run and runs again, content not available, or waiting for its scan; never the scanner's words); 404 a `versionId` in the trash on its own (also E2, E3); 400 purpose; `grant.url` empty (the client mints the host URL) |
 | E2 | `GET /nodes/{driveNodeId}/rendition` | U/S, R | `DriveRenditionGetRequestDto` → `DriveRenditionResponseDto` | – | 400 not an Office file; `grant.url` empty |
 | E3 | `POST /deliveries` | U/S, R | `DriveContentDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: same checks as E1 under the current context; answers the internal path `/drive-content/deliveries?token=…` (60 s, bound to the calling host), which the host streams or hands to its nginx (1.7); 403 / 404 as E1. With `derivative` (THUMBNAIL, TILE, PREVIEW) and `cacheUntil`: a preview of the file instead of its content (4.15), 404 while it is not READY or for a file in the trash, 400 another kind |
-| E4 | `GET`/`HEAD /drive-content/deliveries?token=` | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only). A preview (E3 with `derivative`): `image/webp`, `Cache-Control: private, max-age=<until cacheUntil>, immutable`, ETag, no access event; checked again on every fetch (404 once the file is trashed or purged) |
+| E4 | `GET`/`HEAD /drive-content/deliveries?token=`; `/drive-content/deliveries/preview?token=` for a token of the preview lane (from 3.15.0, 4.6 › Preview lane; another token there: 403 `TOKEN_INVALID`) | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only). A preview (E3 with `derivative`): `image/webp`, `Cache-Control: private, max-age=<until cacheUntil>, immutable`, ETag, no access event; checked again on every fetch (404 once the file is trashed or purged) |
 | E5 | `POST /spaces/{driveSpaceId}/archives` | U/S, R (READ_ONLY credential 403) | `DriveArchiveCreateRequestDto` → `DriveArchiveResponseDto` | – | ZIP of files and folders (4.9): `driveNodeIds` (≤ `archives.maxSelection`, 500), `fileName`, `includeSystem` (as C1); folders with their subtree, a node inside a selected folder once; files without released content left out (`skippedItems`); answers `driveArchiveId`, `fileName`, `fileCount`, `folderCount`, `totalBytes`, `expiresAt`, `skippedItems` (`path`, `reasonCode`, `reason`); 400 `ARCHIVE_LIMIT_EXCEEDED` (files, bytes or selection above `archives`), 400 `ARCHIVE_EMPTY` (nothing downloadable), 404 space |
 | E6 | `POST /archives/{driveArchiveId}/deliveries` | U/S (READ_ONLY credential 403) | `DriveArchiveRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: the internal path `/drive-content/archives?token=…` (60 s, bound to the calling host); only the principal and host that prepared the archive, before its `expiresAt` (404 otherwise) |
 | E7 | `GET`/`HEAD /drive-content/archives?token=` | credential + token | — → `application/zip` | – | the ZIP streamed from the store, entry by entry (no local copy): stored, exact `Content-Length`, Zip64, UTF-8 names, `Content-Disposition: attachment`; a file no longer released is moved to the list of what is left out; 401 without the credential; 403 `TOKEN_INVALID` / `TOKEN_EXPIRED`; 404 archive expired; no ranges |
@@ -647,9 +653,12 @@ wave of background calls never takes the last slots of a person's reads, and a s
 last slots of the tool runs. The client `mgamadeus/ddd-clouddrive` sends `background` from a worker or command and
 `interactive` from a web request; from 3.5.1 its delivery reads of previews say `preview` (Preview lane, below).
 
-**Preview lane (from 3.5.1).** `X-Drive-Call-Class: preview` on a delivery read (`GET /drive-content/deliveries`, E4:
-the THUMBNAIL, TILE and PREVIEW derivatives of a folder page and small content reads) puts the read on a lane of its
-own: its own slots (64 reads at once per pod) and its own FPM pool, independent of the interactive and background
+**Preview lane (from 3.5.1).** A delivery read of a folder page (E4: the THUMBNAIL, TILE and PREVIEW derivatives and
+small content reads) runs on a lane of its own. From 3.15.0 the lane is in the URL E3 answers: a derivative, a
+`THUMBNAIL` read and an issue sent with `X-Drive-Call-Class: preview` get `/drive-content/deliveries/preview?token=…`
+(the token carries the lane; the lane's path serves no other token: 403 `TOKEN_INVALID`), and nginx maps the lane from
+that path, so a host need not forward a header and its `X-Accel-Redirect` keeps the path. `X-Drive-Call-Class: preview`
+on `GET /drive-content/deliveries` (URLs issued before, older clients) still selects the lane as a fallback. The lane: its own slots (64 reads at once per pod) and its own FPM pool, independent of the interactive and background
 slots and their reserves, so a page of 30–60 lazy tiles is not refused while people's other calls hold the main
 slots. The read is checked as every delivery read (credential, token, tenant) and counts against the tenant's
 preview budget (`previewRequestsPerMinute`, like E3 sent with `X-Drive-Call-Class: preview`; 1.8), not its
@@ -659,7 +668,8 @@ with `X-Drive-Call-Class: preview`) runs on the same lane (its own location in t
 does not have its issues refused 429 on full main slots while its reads have a lane. On every other route `preview` is
 an `interactive` call, and a delivery read or issue without the header is `interactive` as before (an older client works unchanged, on the main slots).
 The client `mgamadeus/ddd-clouddrive` sends `preview` on previews and thumbnail reads; in `x-accel` mode the host's
-PHP names it in its answer and the host's nginx forwards it (1.7).
+PHP names it in its answer and the host's nginx forwards it (1.7: copied by `set` first; the one-line form sends
+nothing). From 3.15.0 the path of the URL carries the lane, so the header is only the fallback.
 
 ### 4.7 Asynchronous jobs (transfer, ingest, rendition)
 

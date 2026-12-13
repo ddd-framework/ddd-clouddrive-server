@@ -134,8 +134,8 @@ class DriveTenantRequestBudgetsTest extends TestCase
         ] as $expectedLine) {
             $this->assertStringContainsString($expectedLine, $issueBlock);
         }
-        // the lane comes from the header alone: `preview` → the preview lane, anything else → main
-        $this->assertStringContainsString('map $http_x_drive_call_class $drive_delivery_lane { ~*^\s*preview\s*$ preview; default main; }', $nginxConfiguration);
+        // the issue's lane comes from the header (the read's from its path first, DriveDeliveryPreviewLanePathTest)
+        $this->assertStringContainsString('map $http_x_drive_call_class $drive_delivery_header_lane { ~*^\s*preview\s*$ preview; default main; }', $nginxConfiguration);
         $this->assertSame(DriveAdmissionSlotFile::LANE_PREVIEW, GatewayEmulationTestRouter::findLaneOfRequest(['REQUEST_URI' => '/api/drive/deliveries', 'HTTP_X_DRIVE_CALL_CLASS' => 'preview']));
         $this->assertSame(DriveAdmissionSlotFile::LANE_MAIN, GatewayEmulationTestRouter::findLaneOfRequest(['REQUEST_URI' => '/api/drive/deliveries']));
         $this->assertSame(DriveAdmissionSlotFile::LANE_MAIN, GatewayEmulationTestRouter::findLaneOfRequest(['REQUEST_URI' => '/api/drive/system/blobs/1/deliveries', 'HTTP_X_DRIVE_CALL_CLASS' => 'preview']));

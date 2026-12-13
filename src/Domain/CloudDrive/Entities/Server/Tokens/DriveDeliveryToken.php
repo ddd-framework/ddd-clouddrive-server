@@ -35,6 +35,13 @@ class DriveDeliveryToken extends ValueObject
     /** @var int|null A derivative: until when the reader's browser may keep it (`Cache-Control: max-age`) */
     public ?int $cacheUntil = null;
 
+    /**
+     * @var bool A read of a folder page (a derivative, a THUMBNAIL read, an E3 issued as `X-Drive-Call-Class: preview`):
+     *     its URL is the preview lane's path (`/drive-content/deliveries/preview?token=`), from which nginx takes the
+     *     lane without any header; only such a token is served on that path
+     */
+    public bool $isPreviewLane = false;
+
     public string $principalKey = '';
 
     public ?string $onBehalfOfPrincipalKey = null;
