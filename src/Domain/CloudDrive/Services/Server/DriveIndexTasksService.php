@@ -211,32 +211,37 @@ class DriveIndexTasksService extends EntitiesService
     }
 
     /**
-     * The ids of the waiting tasks (PENDING, never failed: a failed one keeps its back-off) of `$driveNodeIds` and, with the priority column, of
-     * every task of at least `$minPriority`: the work `app:drive:index:reindex --now` runs itself, highest priority
-     * first
+     * The ids of the waiting tasks that are due (PENDING, never failed, not put back with a back-off: a failed one keeps
+     * its back-off) of `$driveNodeIds` and, with the priority column, of every task of at least `$minPriority`: the work
+     * `app:drive:index:reindex --now` runs itself, highest priority first. `$isBackOffOfNamedNodesIgnored`: the PENDING
+     * tasks of `$driveNodeIds` whatever their attempts and back-off (an operator named them to run now).
      *
      * @param int[] $driveNodeIds
      * @return int[]
      */
-    public function findPendingTaskIds(array $driveNodeIds, int $minPriority, int $limit = 1000): array
+    public function findPendingTaskIds(array $driveNodeIds, int $minPriority, int $limit = 1000, bool $isBackOffOfNamedNodesIgnored = false): array
     {
         $driveNodeIds = array_values(array_unique(array_filter(array_map('intval', $driveNodeIds), static fn(int $id): bool => $id > 0)));
         $isPriorityColumnPresent = $this->isPriorityColumnPresent();
+        // never failed and due: a task put back for a transient cause is due at its `updated` (deferTask()), with the
+        // second of slack of claimNextTask()
+        $dueCondition = '"attempts" = 0 AND "updated" <= clock_timestamp() + interval \'1 second\'';
         $conditions = [];
         $parameters = [DriveIndexTask::STATE_PENDING];
         if ($driveNodeIds !== []) {
-            $conditions[] = '"driveNodeId" IN (' . implode(', ', array_fill(0, count($driveNodeIds), '?')) . ')';
+            $nodeCondition = '"driveNodeId" IN (' . implode(', ', array_fill(0, count($driveNodeIds), '?')) . ')';
+            $conditions[] = $isBackOffOfNamedNodesIgnored ? $nodeCondition : '(' . $dueCondition . ' AND ' . $nodeCondition . ')';
             array_push($parameters, ...$driveNodeIds);
         }
         if ($isPriorityColumnPresent) {
-            $conditions[] = '"priority" >= ?';
+            $conditions[] = '(' . $dueCondition . ' AND "priority" >= ?)';
             $parameters[] = $minPriority;
         }
         if ($conditions === []) {
             return [];
         }
         return array_map('intval', $this->getConnection()->fetchFirstColumn(
-            'SELECT "id" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "state" = ? AND "attempts" = 0 AND (' . implode(' OR ', $conditions) . ') '
+            'SELECT "id" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "state" = ? AND (' . implode(' OR ', $conditions) . ') '
             . 'ORDER BY ' . ($isPriorityColumnPresent ? '"priority" DESC, ' : '') . '"updated", "id" LIMIT ' . max(1, $limit),
             $parameters
         ));

@@ -205,6 +205,38 @@ class ContentIndexPriorityTest extends ServerApiTestCase
         $this->assertSame(Command::FAILURE, (new CommandTester(new DriveIndexReindex()))->execute([]));
     }
 
+    /**
+     * `--now` runs a named node's PENDING task whatever its attempts and back-off (a failed attempt in the queue's retry,
+     * a task put back for a transient cause): it answered "0 tasks run … nothing left" for such tasks
+     */
+    public function testNowRunsANamedNodesTaskWhateverItsBackOff(): void
+    {
+        $space = $this->createSpace('reindex-backoff', ['reindex-backoff']);
+        $claims = static::writerClaims('account:1', ['reindex-backoff']);
+        $retriedNodeId = (int)$this->uploadFile((int)$space['id'], 'retried.md', static::buildPassagesText(3, 'retried', []), $claims, [], 'retried')['driveNode']['id'];
+        $deferredNodeId = (int)$this->uploadFile((int)$space['id'], 'deferred.md', static::buildPassagesText(3, 'deferred', []), $claims, [], 'deferred')['driveNode']['id'];
+        // the texts exist, nothing is indexed; the index tasks wait as a backlog
+        $this->runQueues();
+        $this->getContentIndexService()->reconcile([(int)$space['id']]);
+        $this->deleteQueuedJobs();
+        $this->assertSame(2, $this->countTasksOfPriority(DriveIndexTask::PRIORITY_BACKFILL));
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $tableName = DBDriveIndexTaskModel::getTableName();
+        // one in the queue's retry after a failed attempt, one put back for a transient cause until in an hour
+        $connection->executeStatement('UPDATE "' . $tableName . '" SET "attempts" = 2, "lastErrorCode" = ? WHERE "driveNodeId" = ?', ['ENGINE_UNAVAILABLE', $retriedNodeId]);
+        $connection->executeStatement('UPDATE "' . $tableName . '" SET "updated" = now() + interval \'1 hour\', "lastErrorCode" = ? WHERE "driveNodeId" = ?', ['EMBEDDER_UNAVAILABLE', $deferredNodeId]);
+        $this->assertSame([], $this->getIndexTasksService()->findPendingTaskIds([$retriedNodeId, $deferredNodeId], DriveIndexTask::PRIORITY_OPERATOR), 'neither is due');
+
+        $commandTester = new CommandTester(new DriveIndexReindex());
+        $this->assertSame(Command::SUCCESS, $commandTester->execute(['--nodes' => [$retriedNodeId . ',' . $deferredNodeId], '--now' => true]));
+        $this->assertStringContainsString('nothing left', $commandTester->getDisplay());
+        $this->assertStringNotContainsString('0 tasks run', $commandTester->getDisplay());
+        foreach ([$retriedNodeId, $deferredNodeId] as $driveNodeId) {
+            $this->assertCount(4, $this->scrollPointsOfNode($driveNodeId), 'indexed at once');
+        }
+        $this->assertSame(0, $this->countTasks());
+    }
+
     public function testTheQueueWorksWithoutThePriorityColumn(): void
     {
         $space = $this->createSpace('no-priority', ['no-priority']);

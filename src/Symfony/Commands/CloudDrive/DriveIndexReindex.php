@@ -21,8 +21,9 @@ use Throwable;
 /**
  * Indexes the named nodes again ahead of every waiting task: a task of {@see DriveIndexTask::PRIORITY_OPERATOR} per
  * node (a folder: its files below, at the same priority), taken by the next `drive_index` job (with
- * `contentIndex.freshFirst`). `--now` runs them in this process instead — the named nodes, the files below a named
- * folder and the passage vectors they owe — until done or `--maxSeconds`; the rest stays queued. To check a captioned
+ * `contentIndex.freshFirst`). `--now` runs them in this process instead — the named nodes (their PENDING task whatever
+ * its attempts and back-off), the files below a named folder and the passage vectors they owe — until done or
+ * `--maxSeconds`; the rest stays queued. To check a captioned
  * or OCR'd folder at once while a backfill waits. Multi-tenant: `--tenant=<id>`.
  */
 #[AsCommand(name: self::COMMAND_NAME, description: 'Indexes the named files or folders again ahead of the waiting tasks; --now runs them in this process')]
@@ -83,16 +84,24 @@ class DriveIndexReindex extends Command
         }
         $startedAt = microtime(true);
         $ranTaskCount = 0;
+        // the named nodes' tasks run once whatever their attempts and back-off; a task that ran here runs again only when
+        // it is due (the next slice of a large file), never after a failed attempt or a back-off of this run
+        $ranTaskIds = [];
+        $minPriority = DriveIndexTask::PRIORITY_OPERATOR - DriveIndexTask::CONTENT_PRIORITY_OFFSET;
         try {
             // the named nodes, the files below a named folder, the passage vectors they owe (CONTENT below PRIORITY_OPERATOR)
-            $minPriority = DriveIndexTask::PRIORITY_OPERATOR - DriveIndexTask::CONTENT_PRIORITY_OFFSET;
             while (microtime(true) - $startedAt < $maxSeconds) {
-                $pendingTaskIds = $driveIndexTasksService->findPendingTaskIds($queuedNodeIds, $minPriority, 50);
-                if ($pendingTaskIds === []) {
+                $dueTaskIds = array_flip($driveIndexTasksService->findPendingTaskIds($queuedNodeIds, $minPriority, 50));
+                $taskIdsToRun = array_values(array_filter(
+                    $driveIndexTasksService->findPendingTaskIds($queuedNodeIds, $minPriority, 50, true),
+                    static fn(int $driveIndexTaskId): bool => !isset($ranTaskIds[$driveIndexTaskId]) || isset($dueTaskIds[$driveIndexTaskId])
+                ));
+                if ($taskIdsToRun === []) {
                     break;
                 }
-                foreach ($pendingTaskIds as $driveIndexTaskId) {
+                foreach ($taskIdsToRun as $driveIndexTaskId) {
                     $driveContentIndexService->runTaskById($driveIndexTaskId, true);
+                    $ranTaskIds[$driveIndexTaskId] = true;
                     $ranTaskCount++;
                     if (microtime(true) - $startedAt >= $maxSeconds) {
                         break;
@@ -103,13 +112,13 @@ class DriveIndexReindex extends Command
             $symfonyStyle->error(sprintf('After %d tasks: %s', $ranTaskCount, $throwable->getMessage()));
             return Command::FAILURE;
         }
-        $leftTaskIds = $driveIndexTasksService->findPendingTaskIds($queuedNodeIds, $minPriority);
+        $leftTaskIds = $driveIndexTasksService->findPendingTaskIds($queuedNodeIds, $minPriority, 1000, true);
         $symfonyStyle->success(sprintf(
             '%d tasks run in %d s for %d nodes%s',
             $ranTaskCount,
             (int)round(microtime(true) - $startedAt),
             count($queuedNodeIds),
-            $leftTaskIds === [] ? '; nothing left.' : sprintf('; %d tasks left queued ahead of the others (--maxSeconds).', count($leftTaskIds))
+            $leftTaskIds === [] ? '; nothing left.' : sprintf('; %d tasks left queued ahead of the others (--maxSeconds, or a failed attempt waiting for its back-off).', count($leftTaskIds))
         ));
         return Command::SUCCESS;
     }
