@@ -1390,7 +1390,7 @@ parameter `DRIVE_SLOT_LANE preview`; the entrypoint writes it as the main one) a
 `preview` (127.0.0.1:9003, `pm = ondemand`, 24 children, `memory_limit` 256M, `request_terminate_timeout` 60 s). A slot
 of this lane is a read admitted, not a child: reads beyond the 24 children wait a moment in the pool's queue (a GET
 has no body to hold). The lane has no call class reserves and takes none of the main lane's slots; one tenant holds at
-most 75 % of it (`DriveAdmissionSlotFile::PREVIEW_LANE_TENANT_SHARE_PERCENT`); the credential, the delivery token and
+most 75 % of it, counted of its slots or the pool's children, whichever is fewer (`DriveAdmissionSlotFile::PREVIEW_LANE_TENANT_SHARE_PERCENT`, 18 of the shipped 24); the credential, the delivery token and
 the tenant are checked as on every route, and the read counts against the tenant's `requestsPerMinute`. Without the
 header (an older client) a delivery read is interactive on the main slots, as before; `preview` on any other path is
 interactive. Memory: the pool adds up to 24 children (about 40–80 MiB each for a derivative read); a pod tight on

@@ -38,7 +38,7 @@
   `X-Drive-Call-Class: preview` gets a lane of its own in the web gateway: its own slot file (64 reads at once per
   pod, `DriveAdmissionSlotFile::LANE_PREVIEW`, `CALL_CLASS_PREVIEW`) and its own FPM pool `preview` (24 children),
   independent of the interactive and background slots and their reserves. Credential, token and tenant checks and the
-  tenant's request rate are unchanged; one tenant holds at most 75 % of the lane. Before, 30–60 lazy tiles of one page
+  tenant's request rate are unchanged; one tenant holds at most 75 % of the lane (counted of its slots or the pool's 24 children, whichever is fewer: 18). Before, 30–60 lazy tiles of one page
   drew 10–17 × 503 and 3–4 × 429 per load. A delivery read without the header, and `preview` on any other route, is
   interactive as before: older clients work unchanged.
 

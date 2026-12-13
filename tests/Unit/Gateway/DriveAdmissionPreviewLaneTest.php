@@ -90,6 +90,22 @@ class DriveAdmissionPreviewLaneTest extends TestCase
         $this->assertNotNull($previewSlotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_PREVIEW, 'tenant-b', $driveAdmissionTenantShares), 'the rest is the other tenants\'');
     }
 
+    public function testOneTenantHoldsAtMostThreeQuartersOfThePoolChildren(): void
+    {
+        $previewSlotFile = $this->createPreviewSlotFile(64);
+        $previewSlotFile->initialize();
+        $driveAdmissionTenantShares = new DriveAdmissionTenantShares();
+        foreach (['tenant-a', 'tenant-b'] as $tenantId) {
+            $driveAdmissionTenantShares->setShareOfTenant($tenantId, new DriveTenantShare(DriveTenantShare::POOL_WEB, 0, 1));
+        }
+        $admittedCount = 0;
+        while ($previewSlotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_PREVIEW, 'tenant-a', $driveAdmissionTenantShares) !== null) {
+            $admittedCount++;
+        }
+        $this->assertSame(intdiv(DriveAdmissionSlotFile::PREVIEW_POOL_CHILDREN * 75, 100), $admittedCount, '75 % of the 24 children, not of the 64 slots');
+        $this->assertNotNull($previewSlotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_PREVIEW, 'tenant-b', $driveAdmissionTenantShares));
+    }
+
     protected function createPreviewSlotFile(int $slotCount): DriveAdmissionSlotFile
     {
         return new DriveAdmissionSlotFile($this->directory . '/preview-slots', $slotCount, null, 900, $this->directory . '/proc', 0, 0, DriveAdmissionSlotFile::LANE_PREVIEW);

@@ -175,7 +175,9 @@ class DriveAdmissionSlotFile
     /**
      * Whether one more slot for `$callClass` of `$tenantId` keeps the rules of this slot file: the main lane the tenant
      * shares ({@see isWithinTenantShare()}) and the call class reserves ({@see isWithinCallClassReserve()}); the
-     * preview lane at most {@see PREVIEW_LANE_TENANT_SHARE_PERCENT} % for one tenant (multi-tenant)
+     * preview lane at most {@see PREVIEW_LANE_TENANT_SHARE_PERCENT} % for one tenant (multi-tenant), counted of the
+     * lane's slots or the pool's children ({@see PREVIEW_POOL_CHILDREN}), whichever is fewer: a tenant never holds
+     * every child while other tenants' reads wait
      */
     public function isAdmissibleCall(DriveAdmissionSlotRecords $records, string $callClass, string $tenantId, ?DriveAdmissionTenantShares $driveAdmissionTenantShares): bool
     {
@@ -183,7 +185,7 @@ class DriveAdmissionSlotFile
             if ($driveAdmissionTenantShares === null) {
                 return true;
             }
-            return ($records->countHeldByTenant()[$tenantId] ?? 0) < max(1, intdiv($this->slotCount * self::PREVIEW_LANE_TENANT_SHARE_PERCENT, 100));
+            return ($records->countHeldByTenant()[$tenantId] ?? 0) < max(1, intdiv(min($this->slotCount, static::PREVIEW_POOL_CHILDREN) * self::PREVIEW_LANE_TENANT_SHARE_PERCENT, 100));
         }
         return static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares) && $this->isWithinCallClassReserve($records, $callClass);
     }

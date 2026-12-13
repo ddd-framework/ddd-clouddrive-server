@@ -650,7 +650,7 @@ the THUMBNAIL, TILE and PREVIEW derivatives of a folder page and small content r
 own: its own slots (64 reads at once per pod) and its own FPM pool, independent of the interactive and background
 slots and their reserves, so a page of 30–60 lazy tiles is not refused while people's other calls hold the main
 slots. The read is checked as every delivery read (credential, token, tenant) and counts against the tenant's
-`requestsPerMinute`; one tenant holds at most 75 % of the lane; the lane ends a read after 60 s (meant for small
+`requestsPerMinute`; one tenant holds at most 75 % of the lane (counted of its slots or the pool's 24 children, whichever is fewer: 18); the lane ends a read after 60 s (meant for small
 reads: a large download goes without the header). On every other route `preview` is an `interactive` call, and a
 delivery read without the header is `interactive` as before (an older client works unchanged, on the main slots).
 The client `mgamadeus/ddd-clouddrive` sends `preview` on previews and thumbnail reads; in `x-accel` mode the host's
