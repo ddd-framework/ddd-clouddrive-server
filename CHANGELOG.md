@@ -18,6 +18,9 @@
   (`DriveSearchService::buildListQuery()`; with a client from 2.14.0): `/search?families=PDF` answered "A search needs
   words or a filter". Hits of a search without words carry no `matchedBy` / `rankClass` (checked: nothing matched).
 
+- **chore(deps): `mgamadeus/ddd-clouddrive` `^2.14.0`**: the client declares `meaningSimilarity`,
+  `bestMeaningSimilarity`, `meaningSimilarityAtRank5` and `families` on every search route; an older client drops them.
+
 Host notes: to tune, read `meaningSimilarity` and `bestMeaningSimilarity` / `meaningSimilarityAtRank5` of known wrong
 and right meaning hits, then set `contentIndex.qualityCut.meaningFloor` and `meaningBesideWordsMinSimilarity` in the
 host's `CloudDrive/Server/settings.php` (per stage if needed). `meaningBesideNamePrefixMaxLetters` 0 restores the old
