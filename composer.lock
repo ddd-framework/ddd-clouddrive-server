@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "6bfe83ce5e84791b36eea8c75be673b1",
+    "content-hash": "6fae492e77c0caf3c915a42e3f3cdbb5",
     "packages": [
         {
             "name": "async-aws/core",
@@ -3008,16 +3008,16 @@
         },
         {
             "name": "mgamadeus/ddd-clouddrive",
-            "version": "2.8.0",
+            "version": "2.10.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "d276701f0c0f1c2fb36891f7701586414494f3c3"
+                "reference": "274d6bccba0eec239d52370da9d73cf0c6151e01"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/d276701f0c0f1c2fb36891f7701586414494f3c3",
-                "reference": "d276701f0c0f1c2fb36891f7701586414494f3c3",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/274d6bccba0eec239d52370da9d73cf0c6151e01",
+                "reference": "274d6bccba0eec239d52370da9d73cf0c6151e01",
                 "shasum": ""
             },
             "require": {
@@ -3037,7 +3037,7 @@
             "suggest": {
                 "mgamadeus/ddd-agent-browser": "^0.7.0 — with ddd-agents: files that leave the agent's browser land in the own drive (CloudDriveBrowserFileSinkService)",
                 "mgamadeus/ddd-agents": "^2.13.0 — mounts drive spaces into the agent workspace, an own drive per agent space, the drive tools and widgets, the agent reads documents of the drive (^0.3.14: the drive in the chat canvas; ^0.5.0: the drive takes part in app:agent:check-installation; ^0.11.0: external drives of agent connections; ^0.12.0: Google Drive roots and the Agent.Files base tools over every drive; ^0.13.0: provider item ids, rename and move on connected drives; ^0.15.0: drive item ownership, copy batches, agent finder paths; ^0.17.0: the package part of the composed-node schema; ^0.21.2: an eval case keeps the mounts it names in writableMounts writable; ^0.21.6: omission notes of own connections; ^0.22.0: a space the call names is mounted through the host hook; ^0.25.0: a connection whose grant the provider revoked (GRANT_REVOKED) is locked like an expired one and asks for the reconnect; ^0.27.2: the setting AI.drives.outwardWritesNeedConsent applies to shared spaces, consent lines as text keys; ^0.28.0: the gated drive writes of one turn into one space on one owner card; ^0.28.1: a newer step for the same file replaces the open one on that card; ^0.36.0: a connected drive mounts writable by the FILES level of its place, its writes go through runOutwardStep; ^0.38.0: the screen shows a place set to READ read only and refuses a person's writes there before any work, PLACE_READ_ONLY; ^0.40.0: a file the scan blocked or quarantined is named so to the agent, not pending scan; ^0.45.0: the drive states its storage places for describeStorage; ^0.46.0: the outcomes of the drive tools and the conversation files of the workspace view; ^2.7.0: files the agent's tools make, e.g. generated images, land in the own drive through CloudDriveAgentFileSinkService; ^2.12.0: a version above the scan limit is named to the agent; ^2.13.0, the floor: findFiles shows how a content search found a file, AgentDriveFile::$matchedPassage)",
-                "mgamadeus/ddd-ai": "^4.4 — reranks the hits of a content search (AIPassageRerankService; setting CloudDrive.settings.search.rerankContentHits)",
+                "mgamadeus/ddd-ai": "^4.5 — reranks the hits of a content search (^4.4: AIPassageRerankService; setting CloudDrive.settings.search.rerankContentHits); ^4.5.0: machine captions of pictures by the host's vision model (AIImageCaptionService, app:clouddrive:captions:generate)",
                 "mgamadeus/ddd-clouddrive-server": "The drive service this client calls (deployed on its own, reference kernel and image in that package)"
             },
             "type": "library",
@@ -3063,9 +3063,9 @@
             "homepage": "https://github.com/ddd-framework/ddd-clouddrive",
             "support": {
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
-                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.8.0"
+                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.10.0"
             },
-            "time": "2026-12-13T14:01:15+00:00"
+            "time": "2026-12-13T15:42:27+00:00"
         },
         {
             "name": "mockery/mockery",
