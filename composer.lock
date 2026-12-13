@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "a507be2bee58a796042d69c9bffeb631",
+    "content-hash": "6bfe83ce5e84791b36eea8c75be673b1",
     "packages": [
         {
             "name": "async-aws/core",
@@ -3008,27 +3008,27 @@
         },
         {
             "name": "mgamadeus/ddd-clouddrive",
-            "version": "2.5.1",
+            "version": "2.8.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "251bb8080c74aa467626457ebbbd3b178d892beb"
+                "reference": "d276701f0c0f1c2fb36891f7701586414494f3c3"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/251bb8080c74aa467626457ebbbd3b178d892beb",
-                "reference": "251bb8080c74aa467626457ebbbd3b178d892beb",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/d276701f0c0f1c2fb36891f7701586414494f3c3",
+                "reference": "d276701f0c0f1c2fb36891f7701586414494f3c3",
                 "shasum": ""
             },
             "require": {
                 "ext-sodium": "*",
-                "mgamadeus/ddd": "^4.4",
+                "mgamadeus/ddd": "^4.6",
                 "php": ">=8.3",
                 "symfony/http-client": "7.4.*"
             },
             "conflict": {
                 "mgamadeus/ddd-agent-browser": "<0.7.0",
-                "mgamadeus/ddd-agents": "<2.13.0"
+                "mgamadeus/ddd-agents": "<2.19.0"
             },
             "require-dev": {
                 "mgamadeus/ddd-agents": "^2.13",
@@ -3063,9 +3063,9 @@
             "homepage": "https://github.com/ddd-framework/ddd-clouddrive",
             "support": {
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
-                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.5.1"
+                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.8.0"
             },
-            "time": "2026-12-13T06:49:25+00:00"
+            "time": "2026-12-13T14:01:15+00:00"
         },
         {
             "name": "mockery/mockery",
