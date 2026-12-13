@@ -542,6 +542,7 @@ class DriveSearchService extends Service
         $recentPeriodWindows = DriveSearchDayWindow::createRecentPeriodWindows(static::findTimeZoneOfRequest($driveSearchRequest), time());
         $facetListQuery = clone $driveNodeListQuery;
         $facetListQuery->offset = 0;
+        $facetListQuery->timeZone = static::findTimeZoneOfRequest($driveSearchRequest)->getName();
         try {
             if ($driveContentSearchPage?->run !== null) {
                 $hasTypeOrTimeFilter = static::hasTypeOrTimeFilter($driveNodeListQuery);
@@ -849,6 +850,7 @@ class DriveSearchService extends Service
         $driveNodeListQuery->kinds = $driveSearchRequest->kinds;
         $driveNodeListQuery->modifiedFrom = $driveSearchRequest->changedSince;
         $driveNodeListQuery->modifiedTo = $driveSearchRequest->changedUntil;
+        $driveNodeListQuery->timeZone = static::findTimeZoneOfRequest($driveSearchRequest)->getName();
         $driveNodeListQuery->minSizeBytes = $driveSearchRequest->minSizeBytes;
         $driveNodeListQuery->maxSizeBytes = $driveSearchRequest->maxSizeBytes;
         if (property_exists($driveSearchRequest, 'unreadable')) {

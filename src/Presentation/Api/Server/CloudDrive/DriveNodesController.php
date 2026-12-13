@@ -155,6 +155,7 @@ class DriveNodesController extends DriveServiceController
         $driveNodeListQuery->includeSystem = $includeSystem;
         $driveNodeListQuery->modifiedFrom = $driveSearchRequest->changedSince ?? $driveNodeListQuery->modifiedFrom;
         $driveNodeListQuery->modifiedTo = $driveSearchRequest->changedUntil ?? $driveNodeListQuery->modifiedTo;
+        $driveNodeListQuery->timeZone = DriveSearchService::findTimeZoneOfRequest($driveSearchRequest)->getName();
         if ($driveSearchRequest->kinds !== []) {
             $driveNodeListQuery->kinds = $driveSearchRequest->kinds;
             $driveNodeListQuery->family = null;

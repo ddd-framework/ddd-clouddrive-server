@@ -55,10 +55,21 @@
   field it does not declare is dropped; 3.15.2 locked 2.14.0, so `meaningPendingFileCount`, `isMeaningPending` and a
   null `isReadByOcr` (past `search.passageHitsPerPage`) never reached an answer: a scan past the first 20 hits
   answered `isReadByOcr` false with no passage. A test now fails when the client lacks a field the service sets.
+- **fix(search): a wider scope no longer hides what a space shows** (`qualityCut.meaningUncertainKeepMinSimilarity`,
+  default 0.48): the weak-spread guard emptied the answer whenever the best meaning stood less than 10 % above the
+  fifth best; all places hold more near-equal files, so a question answered 44 hits in its space and none in all
+  places at 0.51. At or above the bar the meaning hits keep the normal cut and `isMeaningUncertain` is a signal only;
+  below it (a best of 0.40, or noise at 0.46) the answer stays empty. 0 restores the old behaviour.
+- **fix(search): day filters and periods in the caller's time zone** (`DriveNodeListQuery::$timeZone`,
+  `buildStoredStartOfDay()`, `buildStoredEndOfDay()`): `facets.recentPeriods` and a search's day filters compared the
+  day of `timeZone` with times stored in UTC, so a file changed at 00:10 in Berlin was not `TODAY` (and two
+  integration tests failed between 23:00 and 24:00 UTC). The bounds are now the caller's midnight converted to UTC; a
+  list without a search keeps UTC days.
 - **docs**: operations.md › Content index › Throughput under a backlog: `shares.drive_index` first (a tenant without
   an entry runs one index job at a time), then embedder pods and consumers; a troubleshooting row in the skill.
 
-Host notes: nothing to change; a host that set `translationUnderstoodMinSimilarity` keeps its value. Hosts take
+Host notes: nothing to change; a host that set `translationUnderstoodMinSimilarity` keeps its value. A host whose
+screen reads `isMeaningUncertain` as "no hits" shows the hits now when there are any above the cut. Hosts take
 mgamadeus/ddd-clouddrive 2.17.0 to see the new counts.
 
 ## 3.15.2 (2026-12-13)

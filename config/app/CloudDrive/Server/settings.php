@@ -297,6 +297,9 @@ return [
             // embedder's similarity scale differs: raise it for yours, above meaningMinScore)
             'meaningUncertainMinSpread' => 0.1,
             'meaningUncertainBestScoreFloor' => 0.0,
+            // a weak spread empties the answer only below this best similarity; at or above it the hits keep the
+            // normal cut and isMeaningUncertain is a signal only (3.15.3; 0 = the spread always empties)
+            'meaningUncertainKeepMinSimilarity' => 0.48,
             // beside a file found by its words (name, text, caption, translation, description), a meaning hit stays above
             // the cut only with at least this share of that file's similarity; when no word hit has a similarity, only
             // when the meaning hits stand apart (meaningUncertainMinSpread). 0 = off

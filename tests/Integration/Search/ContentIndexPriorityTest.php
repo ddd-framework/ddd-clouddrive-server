@@ -83,6 +83,9 @@ class ContentIndexPriorityTest extends ServerApiTestCase
         $claims = static::writerClaims('account:1', ['facts-first']);
         $file = $this->uploadFile((int)$space['id'], 'handbook.md', static::buildPassagesText(150, 'handbook', []), $claims, [], 'v1');
         $driveNodeId = (int)$file['driveNode']['id'];
+        // nothing indexed yet: the answer owes the file's index work and its words (3.15.3), found by name meanwhile
+        $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('handbook'), null, $claims));
+        $this->assertSame([1, 1], [$answer['contentIndexPendingFileCount'] ?? null, $answer['contentWordsPendingFileCount'] ?? null], json_encode($answer));
 
         // the first run asks for the text (facts only); after it the NODE task writes every point by its words, the
         // facts with their kept vector, no passage vector
@@ -100,6 +103,7 @@ class ContentIndexPriorityTest extends ServerApiTestCase
         // the answer says the file's meaning is still owed (3.15.2)
         $this->assertTrue(static::elements($answer['items'])[0]['isMeaningPending'] ?? null, 'the passages wait for their vectors');
         $this->assertSame(1, $answer['meaningPendingFileCount'] ?? null);
+        $this->assertSame([1, 0], [$answer['contentIndexPendingFileCount'] ?? null, $answer['contentWordsPendingFileCount'] ?? null], 'the words are indexed, the CONTENT task is owed');
 
         // the CONTENT task: the first 100 passages get their vectors in slices of 40, the rest is marked
         $this->runQueues();
@@ -112,6 +116,7 @@ class ContentIndexPriorityTest extends ServerApiTestCase
         $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('handbook marker137'), null, $claims));
         $this->assertFalse(static::elements($answer['items'])[0]['isMeaningPending'] ?? null, 'marked passages past the limit are not owed');
         $this->assertSame(0, $answer['meaningPendingFileCount'] ?? null);
+        $this->assertSame([0, 0], [$answer['contentIndexPendingFileCount'] ?? null, $answer['contentWordsPendingFileCount'] ?? null], 'nothing owed');
 
         // a reconcile embeds nothing
         $this->getContentIndexService()->reconcile([(int)$space['id']]);

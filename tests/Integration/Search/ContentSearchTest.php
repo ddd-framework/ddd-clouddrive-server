@@ -647,6 +647,10 @@ class ContentSearchTest extends ServerApiTestCase
         $this->uploadFile((int)$space['id'], 'cucumbers.md', 'Cucumbers need water every morning in July.', $claims, [], 'cucumbers');
         $this->uploadFile((int)$space['id'], 'irrigation.pdf', static::buildTwoPagePdf('The water pump of the garden', 'Water the beds before noon'), $claims, [], 'irrigation');
         $this->runIndexJobs();
+        // changed at 00:10 today in Berlin: the day before in UTC (the stored zone) at every hour of the run; the
+        // periods are whole days of the caller's zone (3.15.3; before, the file was not "today" from 23:00 UTC on)
+        $berlinMidnight = (new \DateTimeImmutable('today', new \DateTimeZone('Europe/Berlin')))->modify('+10 minutes')->setTimezone(new \DateTimeZone(date_default_timezone_get()))->format('Y-m-d H:i:s');
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "DriveNodes" SET "created" = ?, "updated" = ? WHERE "name" = ? AND "driveSpaceId" = ?', [$berlinMidnight, $berlinMidnight, 'tomatoes.md', (int)$space['id']]);
         $base = '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&recognizeFilters=true&timeZone=Europe%2FBerlin';
 
         // place counts and facets beside the folder's hits; the hit's folders
@@ -1009,6 +1013,8 @@ class ContentSearchTest extends ServerApiTestCase
         }
         $this->uploadFile((int)$space['id'], 'pump-manual.pdf', static::buildTwoPagePdf('The water pump manual', 'Check the pump every spring'), $claims, [], 'manual');
         $this->runIndexJobs();
+        $berlinMidnight = (new \DateTimeImmutable('today', new \DateTimeZone('Europe/Berlin')))->modify('+10 minutes')->setTimezone(new \DateTimeZone(date_default_timezone_get()))->format('Y-m-d H:i:s');
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "DriveNodes" SET "created" = ?, "updated" = ? WHERE "name" = ? AND "driveSpaceId" = ?', [$berlinMidnight, $berlinMidnight, 'pump-manual.pdf', (int)$space['id']]);
         $base = '/api/drive/search?inContent=true&facets=true&timeZone=Europe%2FBerlin&translatedTerms=' . rawurlencode('Wasserpumpe') . '&query=' . rawurlencode('water pump');
         $unfiltered = static::json($this->callApi('GET', $base, null, $claims));
         $filteredPath = $base . '&kinds=PDF';

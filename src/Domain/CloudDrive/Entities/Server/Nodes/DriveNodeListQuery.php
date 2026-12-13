@@ -6,6 +6,10 @@ namespace DDD\Domain\CloudDrive\Entities\Server\Nodes;
 
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode as ClientDriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListQuery as ClientDriveNodeListQuery;
+use DDD\Infrastructure\Base\DateTime\Date;
+use DateTimeImmutable;
+use DateTimeZone;
+use Throwable;
 
 /**
  * {@see ClientDriveNodeListQuery} with principal keys instead of account ids (docs/api.md 3.1: every `…AccountId` becomes
@@ -80,6 +84,37 @@ class DriveNodeListQuery extends ClientDriveNodeListQuery
      *     of the client: SCANNED_PDF, PICTURE_WITHOUT_DESCRIPTION); empty = every node. Folders drop out
      */
     public array $unreadableKinds = [];
+
+    /**
+     * @var string|null The caller's time zone (`timeZone` of a search): the day filters (`createdFrom` … `modifiedTo`)
+     *     and the facets' periods are whole days in it (3.15.3; before, the day was read in the zone the times are
+     *     stored in, UTC, so a file changed at 00:10 in Berlin was not "today"). Null or unknown: UTC
+     */
+    public ?string $timeZone = null;
+
+    /** The first moment of a day of the caller's zone ({@see $timeZone}), as a stored time (the PHP default zone, UTC on a server) */
+    public function buildStoredStartOfDay(Date $day): string
+    {
+        return (new DateTimeImmutable($day->format('Y-m-d') . ' 00:00:00', $this->findTimeZone()))
+            ->setTimezone(new DateTimeZone(date_default_timezone_get()))->format('Y-m-d H:i:s');
+    }
+
+    /** The last second of a day of the caller's zone ({@see $timeZone}), as a stored time (the PHP default zone, UTC on a server) */
+    public function buildStoredEndOfDay(Date $day): string
+    {
+        return (new DateTimeImmutable($day->format('Y-m-d') . ' 00:00:00', $this->findTimeZone()))->modify('+1 day')->modify('-1 second')
+            ->setTimezone(new DateTimeZone(date_default_timezone_get()))->format('Y-m-d H:i:s');
+    }
+
+    /** The caller's time zone ({@see $timeZone}), UTC when none or unknown */
+    public function findTimeZone(): DateTimeZone
+    {
+        try {
+            return new DateTimeZone($this->timeZone !== null && $this->timeZone !== '' ? $this->timeZone : 'UTC');
+        } catch (Throwable) {
+            return new DateTimeZone('UTC');
+        }
+    }
 
     /** @return string[] `families` and `family` together, upper case, without repeats */
     public function findFamilies(): array

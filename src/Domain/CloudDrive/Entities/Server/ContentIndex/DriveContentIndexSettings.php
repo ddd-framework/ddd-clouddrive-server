@@ -121,6 +121,15 @@ class DriveContentIndexSettings extends ValueObject
     public const float DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR = 0.0;
 
     /**
+     * `qualityCut.meaningUncertainKeepMinSimilarity` (3.15.3): a weak spread empties the answer only while the best
+     * similarity is below this; at or above it the meaning hits keep the normal cut and `isMeaningUncertain` is only
+     * a signal (0 = the spread always empties). A wider scope holds more near-equal files, so the spread alone hid in
+     * all places what one space showed: a question at 0.51 (the space: 44 hits), while a search whose best is 0.40
+     * stays empty, and so does the field's noise at 0.46 beside 32 candidates as close. Calibrated for Qwen3-Embedding-0.6B with its query instruction
+     */
+    public const float DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY = 0.48;
+
+    /**
      * `qualityCut.meaningBesideWordsMinShare`: beside a file found by words, a meaning hit stays above the cut only with
      * at least this share of that file's similarity (0 = off)
      */
@@ -277,6 +286,9 @@ class DriveContentIndexSettings extends ValueObject
 
     /** @var float `qualityCut.meaningUncertainBestScoreFloor` */
     public float $meaningUncertainBestScoreFloor = self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR;
+
+    /** @var float `qualityCut.meaningUncertainKeepMinSimilarity` ({@see DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY}) */
+    public float $meaningUncertainKeepMinSimilarity = self::DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY;
 
     /** @var float `qualityCut.meaningBesideWordsMinShare` */
     public float $meaningBesideWordsMinShare = self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE;
@@ -455,6 +467,7 @@ class DriveContentIndexSettings extends ValueObject
         $settings->meaningRelativeMargin = max(0.0, (float)($qualityCutConfig['meaningRelativeMargin'] ?? self::DEFAULT_MEANING_RELATIVE_MARGIN));
         $settings->meaningUncertainMinSpread = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainMinSpread'] ?? self::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD)));
         $settings->meaningUncertainBestScoreFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainBestScoreFloor'] ?? self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR)));
+        $settings->meaningUncertainKeepMinSimilarity = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainKeepMinSimilarity'] ?? self::DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY)));
         $settings->meaningBesideWordsMinShare = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinShare'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE)));
         $settings->meaningFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningFloor'] ?? self::DEFAULT_MEANING_FLOOR)));
         $settings->translationUnderstoodMinSimilarity = max(0.0, min(1.0, (float)($qualityCutConfig['translationUnderstoodMinSimilarity'] ?? self::DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY)));

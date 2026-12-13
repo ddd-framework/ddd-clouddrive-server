@@ -47,6 +47,40 @@ class DriveMeaningCutBySimilarityTest extends TestCase
         $this->assertSame([1 => true, 2 => false, 3 => true], static::findBelowCutOfMeaningHits($driveContentSearchCandidates), 'one stays above: the closest');
     }
 
+    public function testAWeakSpreadKeepsAMeaningfulBestAndStillEmptiesAWeakOne(): void
+    {
+        // the field's question in all places (one space showed 44 hits, all places none): best 0.5129, a weak spread
+        $question = [0.5129, 0.5055, 0.4983, 0.4933, 0.4913, 0.4911, 0.49, 0.4897, 0.4889, 0.4878, 0.4874, 0.4866, 0.4864, 0.4837, 0.4834, 0.4817, 0.4812, 0.4804, 0.4802, 0.4792];
+        $driveContentSearchRun = static::buildMeaningRun($question);
+        $driveContentSearchRun->isQuestion = true;
+        DriveContentSearchService::markQualityCutOfRun($driveContentSearchRun, DriveContentIndexSettings::fromArray([]));
+        $this->assertTrue($driveContentSearchRun->isMeaningUncertain, 'still said');
+        $this->assertFalse($driveContentSearchRun->candidates->getElements()[0]->hit->isBelowCut, 'the best stays above the cut');
+        $this->assertSame(20, $driveContentSearchRun->countHitsAboveCut(), 'the normal relative cut: all within 0.05 of the best');
+        // "geänderter Fahrplan am Dorfbahnhof": best 0.4023, below the bar: nothing certain, empty
+        $timetable = [0.4023, 0.3935, 0.3934, 0.3881, 0.3876, 0.3872, 0.3859, 0.3854, 0.3799, 0.3794, 0.3791, 0.3777];
+        $driveContentSearchRun = static::buildMeaningRun($timetable);
+        DriveContentSearchService::markQualityCutOfRun($driveContentSearchRun, DriveContentIndexSettings::fromArray([]));
+        $this->assertTrue($driveContentSearchRun->isMeaningUncertain);
+        $this->assertSame(0, $driveContentSearchRun->countHitsAboveCut());
+        // 0 restores the spread alone
+        $driveContentSearchRun = static::buildMeaningRun($question);
+        DriveContentSearchService::markQualityCutOfRun($driveContentSearchRun, DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningUncertainKeepMinSimilarity' => 0.0]]));
+        $this->assertSame(0, $driveContentSearchRun->countHitsAboveCut());
+    }
+
+    /** @param float[] $similarities */
+    protected static function buildMeaningRun(array $similarities): DriveContentSearchRun
+    {
+        $rows = [];
+        foreach ($similarities as $position => $similarity) {
+            $rows[] = [$position + 1, DriveContentSearchHit::RANK_CLASS_MEANING, $similarity, 1.0];
+        }
+        $driveContentSearchRun = new DriveContentSearchRun();
+        $driveContentSearchRun->candidates = static::buildCandidates($rows);
+        return $driveContentSearchRun;
+    }
+
     /** @param array<int, array{0: int, 1: string, 2: float, 3: float}> $rows node id, class, similarity, word coverage (method-local test rows) */
     protected static function buildCandidates(array $rows): DriveContentSearchCandidates
     {

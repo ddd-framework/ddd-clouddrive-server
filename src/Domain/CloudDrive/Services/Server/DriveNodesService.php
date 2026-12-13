@@ -928,10 +928,10 @@ class DriveNodesService extends EntitiesService
     public static function applyCreationFilters(DoctrineQueryBuilder $queryBuilder, string $alias, DriveNodeListQuery $driveNodeListQuery): void
     {
         if ($driveNodeListQuery->createdFrom !== null) {
-            $queryBuilder->andWhere("{$alias}.created >= :createdFrom")->setParameter('createdFrom', $driveNodeListQuery->createdFrom->format('Y-m-d') . ' 00:00:00');
+            $queryBuilder->andWhere("{$alias}.created >= :createdFrom")->setParameter('createdFrom', $driveNodeListQuery->buildStoredStartOfDay($driveNodeListQuery->createdFrom));
         }
         if ($driveNodeListQuery->createdTo !== null) {
-            $queryBuilder->andWhere("{$alias}.created <= :createdTo")->setParameter('createdTo', $driveNodeListQuery->createdTo->format('Y-m-d') . ' 23:59:59');
+            $queryBuilder->andWhere("{$alias}.created <= :createdTo")->setParameter('createdTo', $driveNodeListQuery->buildStoredEndOfDay($driveNodeListQuery->createdTo));
         }
         if ($driveNodeListQuery->createdByPrincipalKey !== null) {
             $queryBuilder->andWhere("{$alias}.createdByPrincipalKey = :createdByPrincipalKey")->setParameter('createdByPrincipalKey', $driveNodeListQuery->createdByPrincipalKey);
@@ -1224,11 +1224,11 @@ class DriveNodesService extends EntitiesService
         $timeConditions = [];
         if ($driveNodeListQuery->modifiedFrom !== null) {
             $timeConditions[] = "{$changedExpression} >= :facetModifiedFrom";
-            $queryBuilder->setParameter('facetModifiedFrom', $driveNodeListQuery->modifiedFrom->format('Y-m-d') . ' 00:00:00');
+            $queryBuilder->setParameter('facetModifiedFrom', $driveNodeListQuery->buildStoredStartOfDay($driveNodeListQuery->modifiedFrom));
         }
         if ($driveNodeListQuery->modifiedTo !== null) {
             $timeConditions[] = "{$changedExpression} <= :facetModifiedTo";
-            $queryBuilder->setParameter('facetModifiedTo', $driveNodeListQuery->modifiedTo->format('Y-m-d') . ' 23:59:59');
+            $queryBuilder->setParameter('facetModifiedTo', $driveNodeListQuery->buildStoredEndOfDay($driveNodeListQuery->modifiedTo));
         }
         $typeConditions = [];
         $kindsCondition = static::buildKindsCondition($queryBuilder, $alias, $driveNodeListQuery->kinds, 'facetKind');
@@ -1248,8 +1248,9 @@ class DriveNodesService extends EntitiesService
         }
         $periodWindows = array_values($recentPeriodWindows->getElements());
         foreach ($periodWindows as $periodIndex => $driveSearchDayWindow) {
-            $queryBuilder->setParameter('facetPeriodFrom' . $periodIndex, $driveSearchDayWindow->firstDay?->format('Y-m-d') . ' 00:00:00')
-                ->setParameter('facetPeriodTo' . $periodIndex, $driveSearchDayWindow->lastDay?->format('Y-m-d') . ' 23:59:59');
+            // whole days of the caller's zone (the windows end today there), compared as stored times
+            $queryBuilder->setParameter('facetPeriodFrom' . $periodIndex, $driveNodeListQuery->buildStoredStartOfDay($driveSearchDayWindow->firstDay))
+                ->setParameter('facetPeriodTo' . $periodIndex, $driveNodeListQuery->buildStoredEndOfDay($driveSearchDayWindow->lastDay));
             $periodConditions = ["{$changedExpression} >= :facetPeriodFrom{$periodIndex}", "{$changedExpression} <= :facetPeriodTo{$periodIndex}", ...$typeConditions];
             $selects[] = 'SUM(CASE WHEN ' . implode(' AND ', $periodConditions) . " THEN 1 ELSE 0 END) AS period{$periodIndex}";
         }
@@ -1429,10 +1430,10 @@ class DriveNodesService extends EntitiesService
     public static function applySearchFilters(DoctrineQueryBuilder $queryBuilder, string $alias, DriveNodeListQuery $driveNodeListQuery, array $belowFolderNodeIds = []): void
     {
         if ($driveNodeListQuery->modifiedFrom !== null) {
-            $queryBuilder->andWhere("COALESCE({$alias}.updated, {$alias}.created) >= :modifiedFrom")->setParameter('modifiedFrom', $driveNodeListQuery->modifiedFrom->format('Y-m-d') . ' 00:00:00');
+            $queryBuilder->andWhere("COALESCE({$alias}.updated, {$alias}.created) >= :modifiedFrom")->setParameter('modifiedFrom', $driveNodeListQuery->buildStoredStartOfDay($driveNodeListQuery->modifiedFrom));
         }
         if ($driveNodeListQuery->modifiedTo !== null) {
-            $queryBuilder->andWhere("COALESCE({$alias}.updated, {$alias}.created) <= :modifiedTo")->setParameter('modifiedTo', $driveNodeListQuery->modifiedTo->format('Y-m-d') . ' 23:59:59');
+            $queryBuilder->andWhere("COALESCE({$alias}.updated, {$alias}.created) <= :modifiedTo")->setParameter('modifiedTo', $driveNodeListQuery->buildStoredEndOfDay($driveNodeListQuery->modifiedTo));
         }
         if ($driveNodeListQuery->minSizeBytes !== null || $driveNodeListQuery->maxSizeBytes !== null) {
             if (($driveNodeListQuery->minSizeBytes ?? 0) < 0 || ($driveNodeListQuery->maxSizeBytes ?? 0) < 0) {

@@ -1000,6 +1000,10 @@ class DriveContentSearchService extends Service
      * For a question ({@see isQuestionQuery()}) the noise is read over the candidates found by meaning only: a file
      * holding one of its words ("Aktion": scanned word lists) is pulled towards the question by that word, five such
      * scans made the right answer look like noise. The best similarity is still read over all of them.
+     *
+     * From 3.15.3 a best similarity at or above `qualityCut.meaningUncertainKeepMinSimilarity` keeps the hits (true is
+     * then a signal only): a wider scope must not hide what a narrower one shows as meaningful (all places hid a
+     * question's answer at 0.51 that its space showed).
      */
     public static function markUncertainMeaningHitsBelowCut(DriveContentSearchCandidates $driveContentSearchCandidates, DriveContentIndexSettings $driveContentIndexSettings, bool $isQuestion = false): bool
     {
@@ -1028,6 +1032,9 @@ class DriveContentSearchService extends Service
         }
         if (!$hasHitAboveCut || $meaningScores === [] || !static::isMeaningSeparationWeak($meaningScores, $driveContentIndexSettings->meaningUncertainMinSpread, $driveContentIndexSettings->meaningUncertainBestScoreFloor)) {
             return false;
+        }
+        if ($driveContentIndexSettings->meaningUncertainKeepMinSimilarity > 0.0 && max($meaningScores) >= $driveContentIndexSettings->meaningUncertainKeepMinSimilarity) {
+            return true;
         }
         foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchCandidate->hit->isBelowCut = true;
