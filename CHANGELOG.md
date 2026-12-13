@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.15.2 (2026-12-13)
 
 ### Index queue compaction, lost jobs per task
 
