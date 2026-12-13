@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.13.0 (2026-12-13)
 
 ### Field retest of 3.12.0
 
