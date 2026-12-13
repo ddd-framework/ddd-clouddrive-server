@@ -4252,7 +4252,7 @@ components:
             type: integer
           description: With OPERATION_IN_PROGRESS
     Unavailable:
-      description: '503: database or scanner unreachable; multi-tenant TENANT_UNAVAILABLE (the tenant''s breaker is open or its secrets do not match its entry yet), with Retry-After (docs/api.md 1.8)'
+      description: '503: database or scanner unreachable; DATABASE_CONTENTION (a write lost a deadlock against writes at the same moment on every try; nothing saved, send it again), with Retry-After: 1; multi-tenant TENANT_UNAVAILABLE (the tenant''s breaker is open or its secrets do not match its entry yet), with Retry-After (docs/api.md 1.8)'
       content:
         application/json:
           schema:
@@ -4261,7 +4261,7 @@ components:
         Retry-After:
           schema:
             type: integer
-          description: With TENANT_UNAVAILABLE
+          description: With DATABASE_CONTENTION (1) and TENANT_UNAVAILABLE
   schemas:
     Error:
       type: object

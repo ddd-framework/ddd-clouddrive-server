@@ -13,7 +13,9 @@ use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOperationsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveTransactionsService;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Modules\CloudDriveServer\Exceptions\DriveDatabaseContentionException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceBadRequestException;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
@@ -51,7 +53,10 @@ use Throwable;
  *    transaction that also turns the record DONE with the ids of the answer; a key already DONE with the same request
  *    is answered from those ids (`X-Drive-Operation-Replayed: true`); in use → 409 `OPERATION_IN_PROGRESS` with
  *    `Retry-After: 1`; another request → 409 `OPERATION_KEY_MISMATCH`. A failed run rolls back and gives the key back.
- * A lost database answers 503 `DATABASE_UNAVAILABLE`.
+ *    A controller that loses a deadlock or a serialization conflict runs again inside that transaction, after a
+ *    savepoint per try ({@see DriveTransactionsService::runRetryingOnContention()}, at most 3 tries with a random wait).
+ * A lost database answers 503 `DATABASE_UNAVAILABLE`; a deadlock or serialization conflict that is not retried or
+ * lost every try answers 503 `DATABASE_CONTENTION` with `Retry-After: 1`, never a 500.
  */
 class DriveRequestSubscriber implements EventSubscriberInterface
 {
@@ -228,6 +233,22 @@ class DriveRequestSubscriber implements EventSubscriberInterface
         $driveRunningOperation = DriveRunningOperation::create($hostId, $operationKey, (string)$driveOperationClaim->leaseToken, $driveRoute->resultKind);
         $request->attributes->set(self::ATTRIBUTE_OPERATION, $driveRunningOperation);
         $driveOperationsService->startCurrentOperation($driveRunningOperation);
+        // the controller runs again when it loses a deadlock against writes at the same moment (one folder, one blob)
+        $event->setArguments([$event->getController(), $event->getArguments()]);
+        $event->setController($this->runControllerRetryingOnContention(...));
+    }
+
+    /**
+     * The controller of a route with an operation key, inside the request's transaction: run again after a lost
+     * deadlock or serialization conflict ({@see DriveTransactionsService::runRetryingOnContention()})
+     *
+     * @param mixed[] $controllerArguments
+     */
+    public function runControllerRetryingOnContention(callable $controller, array $controllerArguments): mixed
+    {
+        /** @var DriveTransactionsService $driveTransactionsService */
+        $driveTransactionsService = DDDService::instance()->getService(DriveTransactionsService::class);
+        return $driveTransactionsService->runRetryingOnContention($controller, ...$controllerArguments);
     }
 
     public function onResponse(ResponseEvent $event): void
@@ -327,6 +348,15 @@ class DriveRequestSubscriber implements EventSubscriberInterface
             $request->attributes->set(self::ATTRIBUTE_TENANT_UNAVAILABLE, true);
             $event->setThrowable($tenantUnavailableException);
             $throwable = $tenantUnavailableException;
+        }
+        // a deadlock or serialization conflict is no error of the service: 503 with `Retry-After`, the caller sends again
+        if (!$throwable instanceof DriveDatabaseContentionException && DriveTransactionsService::isContentionFailure($throwable)) {
+            $throwable = DriveDatabaseContentionException::forLostContention($throwable);
+            $event->setThrowable($throwable);
+        }
+        if ($throwable instanceof DriveDatabaseContentionException) {
+            $request->attributes->set(self::ATTRIBUTE_RETRY_AFTER, true);
+            return;
         }
         // an unknown route or a method the route does not take, on any path of the service (its API, its byte routes,
         // `/healthz`, `/metrics`, anything else): JSON in the error format of docs/api.md, never the HTML error page of

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Writes side by side into one folder no longer deadlock (500):** new files (F5), copies (F7) and new folders by
+  path into one folder at the same moment (an image set of up to four pictures, parallel agent copies) waited for each
+  other in a circle: each held the folder `FOR SHARE` (`requireWritableFolder()`) and then wanted to update its child
+  count, or waited for the other's new name in the unique index while holding the child count; PostgreSQL failed one
+  with `40P01` and the call answered 500. Every write that claims or frees a name in a folder (new file, new folder,
+  `findOrCreateFolderPath()`, move, trash, restore) now locks the folder's row first (`FOR NO KEY UPDATE`,
+  `DriveNodesService::lockFolderForNameClaim()` / `lockFoldersForNameClaim()` in id order), before the folder's check,
+  and looks the name up again under the lock: such writes run one after the other per folder and all succeed under
+  their own names. Writes of new versions of existing files take no folder lock.
+- **A deadlock or serialization conflict is never a 500:** every route with an operation key runs its controller
+  again when it loses one (`DriveTransactionsService::runRetryingOnContention()`: a savepoint per try inside the
+  request's transaction, at most 3 tries with a random wait of 20–60 ms, then 40–120 ms; SQLSTATE 40P01 / 40001, MariaDB 1213 / 1205).
+  A write that loses every try, and a contention on any other route, answers 503 `DATABASE_CONTENTION` with
+  `Retry-After: 1` (`DriveDatabaseContentionException`): nothing saved, the operation key free again; the client
+  (`ddd-clouddrive`) sends it again on its own.
+
 ### Changed
 
 - **Office text through Core (mgamadeus/ddd 4.5 on):** where the installed Core has `DocumentTextExtractionService`,
@@ -66,6 +84,9 @@
 
 ### Host / operator
 
+- **Side-by-side writes:** nothing to configure. A host may now write into one folder from several workers at once
+  (`ddd-clouddrive` `agentCopies.maxSideBySideCopies`, default 4 from the release that needs this server; against an
+  older server it falls back to one copy at a time after a deadlock 500).
 - **Malware scan of large files** (`docs/operations.md` › Malware scan › Large files): clamd.conf must take the
   largest accepted file (default 250 MB): `StreamMaxLength` and `MaxFileSize` a little above it, `MaxScanSize` about
   4×, `AlertExceedsMax yes`, `MaxScanTime` in ms. 100 MB: 110M / 110M / 400M, MaxScanTime 300000, MaxThreads 4, temp

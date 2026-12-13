@@ -22,6 +22,9 @@ class DriveReasonCodes
 
     /** Multi-tenant mode: the caller's tenant cannot be served now (breaker open, secrets not verified) */
     public const string TENANT_UNAVAILABLE = 'TENANT_UNAVAILABLE';
+
+    /** A write lost a deadlock or serialization conflict on every try (503 with `Retry-After: 1`): nothing was saved, send it again */
+    public const string DATABASE_CONTENTION = 'DATABASE_CONTENTION';
     public const string SYSTEM_ONLY = 'SYSTEM_ONLY';
     public const string OPERATION_KEY_REQUIRED = 'OPERATION_KEY_REQUIRED';
     public const string OPERATION_KEY_INVALID = 'OPERATION_KEY_INVALID';

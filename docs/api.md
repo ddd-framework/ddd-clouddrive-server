@@ -237,7 +237,11 @@ ingress; reached with the host's credential). Mode: U = USER, S = SYSTEM, U/S = 
 Rights: R / W / M = READ / WRITE / MANAGE on the space (USER only).
 
 Errors common to every JSON route: 401 (credential, context), 403 `READ_ONLY_CREDENTIAL` on a mutating route, 409
-`OPERATION_KEY_MISMATCH` / `OPERATION_IN_PROGRESS` (4.2), 503 when the database is unreachable. The error body is the
+`OPERATION_KEY_MISMATCH` / `OPERATION_IN_PROGRESS` (4.2), 503 when the database is unreachable, 503
+`DATABASE_CONTENTION` with `Retry-After: 1` when a write met writes at the same moment (a deadlock or serialization
+conflict; the service already tried it three times, nothing was saved, the operation key is free: send the same call
+again). Writes into one folder at the same moment (new files, copies, new folders by path) wait for each other and
+all succeed. The error body is the
 DDD exception body: `{"error": "<sentence>"}` plus the public fields of the exception (`reasonCode`, `missingSegment`,
 `deepestFolder`, `epoch`, …). A 404 with `reasonCode` `CONTENT_OBJECT_MISSING` or `CONTENT_TOO_LARGE` (D4, F7, K15) is
 not "unknown or not readable": the file is listed and readable, its content cannot be read or copied now. Every answer carries `X-App-Release` (the image's release, `dev` without one). An unknown route on any path of the service (`/api/drive/`, `/drive-content/`, the probes or anything else) answers

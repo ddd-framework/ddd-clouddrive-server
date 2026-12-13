@@ -116,8 +116,17 @@ class DriveVersionsService extends EntitiesService
         if ($lockedBlobState === null || $lockedBlobState === DriveBlob::STATE_PURGING) {
             throw DriveServiceConflictException::withReason(DriveReasonCodes::BLOB_PURGED, sprintf('Blob %d is being purged: upload the content again.', (int)$driveBlob->id));
         }
-        DriveNodesService::requireWritableFolder($folderNode);
         $existingNode = $this->getDriveNodesService()->findChildByName($folderNode, $name);
+        if ($existingNode === null) {
+            // a new name is claimed under the folder's lock, taken before the folder's check (a FOR SHARE lock first and
+            // the child count's update later is the upgrade two writes deadlock on), then looked up again: a write at
+            // the same moment may have taken it meanwhile. A new version of an existing file needs no folder lock.
+            $this->getDriveNodesService()->lockFolderForNameClaim($folderNode);
+            DriveNodesService::requireWritableFolder($folderNode);
+            $existingNode = $this->getDriveNodesService()->findChildByName($folderNode, $name);
+        } else {
+            DriveNodesService::requireWritableFolder($folderNode);
+        }
         if ($existingNode !== null && !$existingNode->isFile()) {
             return $this->buildConflict($existingNode, null, sprintf('"%s" is a folder', $name));
         }

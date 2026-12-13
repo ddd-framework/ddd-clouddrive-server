@@ -241,8 +241,12 @@ class DriveNodesService extends EntitiesService
         foreach (static::splitPath($path) as $pathSegment) {
             $childNode = $this->findChildByName($currentNode, $pathSegment);
             if ($childNode === null) {
-                $childNode = $this->createFolder($driveSpace, $currentNode, $pathSegment, $actorPrincipalKey, $workingCopyKey);
-            } elseif (!$childNode->isFolder()) {
+                // the folder's lock, then a second look: a write at the same moment may have created it meanwhile
+                $this->lockFolderForNameClaim($currentNode);
+                $childNode = $this->findChildByName($currentNode, $pathSegment)
+                    ?? $this->createFolder($driveSpace, $currentNode, $pathSegment, $actorPrincipalKey, $workingCopyKey);
+            }
+            if (!$childNode->isFolder()) {
                 throw new BadRequestException(sprintf('"%s" is a file, not a folder.', $this->buildPath($childNode)));
             }
             $currentNode = $childNode;
@@ -281,6 +285,9 @@ class DriveNodesService extends EntitiesService
         if ($invalidNameReason !== null) {
             throw new BadRequestException(sprintf('"%s": %s.', $name, $invalidNameReason));
         }
+        // the folder's lock before its check: the check's FOR SHARE lock taken first would have to be upgraded for the
+        // child count, and two writes upgrading at once deadlock
+        $this->lockFolderForNameClaim($parentNode);
         static::requireWritableFolder($parentNode);
         if ($this->findChildByName($parentNode, $name) !== null) {
             throw new BadRequestException(sprintf('"%s" exists already in "%s".', $name, $this->buildPath($parentNode)));
@@ -424,6 +431,9 @@ class DriveNodesService extends EntitiesService
         if ($driveNode->isFolder() && $this->isNodeOrAncestor($driveNode, $targetFolderNode)) {
             throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_INTO_ITSELF, 'A folder cannot be moved into itself.');
         }
+        // the folder it leaves and the one it enters, in the order of their ids, before the target's check (never a FOR
+        // SHARE lock upgraded later) and before the name is checked and claimed
+        $this->lockFoldersForNameClaim([(int)$driveNode->parentNodeId, (int)$targetFolderNode->id]);
         static::requireWritableFolder($targetFolderNode);
         $newName ??= (string)$driveNode->name;
         if ($newName !== $driveNode->name) {
@@ -548,6 +558,8 @@ class DriveNodesService extends EntitiesService
         }
         $path = $this->buildPath($driveNode);
         $trashedCounts = new DriveNodeCounts();
+        // the folder first, then the node rows: the order of every write that claims or frees a name in it
+        $this->lockFoldersForNameClaim([(int)$driveNode->parentNodeId]);
         $this->markTrashed($driveNode, null, $trashedCounts);
         $this->adjustChildCount((int)$driveNode->parentNodeId, -1);
         $this->getDriveSpacesService()->adjustCounters((int)$driveNode->driveSpaceId, -$trashedCounts->fileCount, -$trashedCounts->folderCount);
@@ -560,7 +572,8 @@ class DriveNodesService extends EntitiesService
      * and to the root when its folder is gone.
      *
      * Locks in the order of a move ({@see writeMovedNode()}), so a move and a restore over nodes sharing a blob never
-     * wait for each other in a circle: the node rows first ({@see writeRestoredNodeRows()}, with the unmark of a node
+     * wait for each other in a circle: the folder it comes back into ({@see lockFolderForNameClaim()}), the node rows
+     * ({@see writeRestoredNodeRows()}, with the unmark of a node
      * leaving its system folder), then the blobs to scan in the order of their ids
      * ({@see applyScanDecisionToRestoredNode()}), then the folder's child count, the space's counters and the change.
      *
@@ -592,6 +605,9 @@ class DriveNodesService extends EntitiesService
             $driveSpace = $this->getDriveSpacesService()->requireSpaceWithRight((int)$driveNode->driveSpaceId, DBDriveSpace::RIGHT_WRITE);
             $parentNode = $this->findRootNode($driveSpace);
             $driveNode->parentNodeId = (int)$parentNode?->id;
+        }
+        if ($parentNode instanceof DriveNode) {
+            $this->lockFolderForNameClaim($parentNode);
         }
         $restoredName = $this->findFreeName($parentNode, (string)$driveNode->name);
         $this->markRestored($driveNode, (int)$driveNode->id, $restoredName, $restoredCounts);
@@ -1764,6 +1780,41 @@ class DriveNodesService extends EntitiesService
         if ($driveNode->trashedWithNodeId !== null) {
             throw DriveServiceBadRequestException::withReason(DriveNodeBulkSkipWithCode::REASON_TRASHED_WITH_FOLDER, 'trashed with its folder: restore the folder');
         }
+    }
+
+    /**
+     * Takes the row lock of a folder before a name in it is claimed or given back (a new file or folder, a move in or
+     * out, a restore, a trash), held until the transaction ends: writes into one folder claim their names one after the
+     * other, and every write locks in one order: the folder first, then its children (by id where several), then the
+     * space's counters. Without it two writes into one folder met in a circle: both held the folder FOR SHARE
+     * ({@see requireWritableFolder()}) and then both wanted to update its child count, or one waited for the other's
+     * new name in the unique index while holding the child count: a deadlock. Taken BEFORE
+     * {@see requireWritableFolder()} (whose shared lock it then already covers).
+     *
+     * `FOR NO KEY UPDATE`: a write of a child elsewhere (its foreign key to the folder) never waits for it. Without an
+     * open transaction the lock ends with its statement (the work after it runs on its own anyway).
+     */
+    public function lockFolderForNameClaim(DriveNode $folderNode): void
+    {
+        $this->lockFoldersForNameClaim([(int)$folderNode->id]);
+    }
+
+    /**
+     * {@see lockFolderForNameClaim()} for several folders, in the order of their ids (a move locks the folder it leaves
+     * and the one it enters)
+     *
+     * @param int[] $folderNodeIds
+     */
+    public function lockFoldersForNameClaim(array $folderNodeIds): void
+    {
+        $folderNodeIds = array_values(array_unique(array_filter(array_map('intval', $folderNodeIds), static fn(int $folderNodeId): bool => $folderNodeId > 0)));
+        if ($folderNodeIds === []) {
+            return;
+        }
+        sort($folderNodeIds);
+        EntityManagerFactory::getInstance()->getConnection()->executeQuery(
+            'SELECT "id" FROM "' . DBDriveNodeModel::getTableName() . '" WHERE "id" IN (' . implode(',', $folderNodeIds) . ') ORDER BY "id" FOR NO KEY UPDATE'
+        )->free();
     }
 
     /** Moves the live child counter of a folder */
