@@ -12,6 +12,8 @@ set -euo pipefail
 # (docker/nginx.conf passes the same values)
 init_gateway_slots() {
     php /srv/clouddrive/app/gateway/admit.php --init /tmp/clouddrive-gateway/slots 14 /var/lib/clouddrive/spool
+    # the preview lane (64 reads admitted at once, served by the pool `preview`): a slot file of its own
+    php /srv/clouddrive/app/gateway/admit.php --init /tmp/clouddrive-gateway/preview-slots 64 /var/lib/clouddrive/spool
 }
 case "${1:-web}" in
     php-fpm)

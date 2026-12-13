@@ -188,6 +188,9 @@ location /internal/drive/ {
     proxy_set_header Host clouddrive-server;
     proxy_set_header Authorization "Bearer ${CLOUDDRIVE_SERVER_API_KEY}";
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # the call class the host's PHP named in its X-Accel-Redirect answer (`preview` for a picture of a folder page,
+    # 4.6 › Preview lane); empty = not sent (interactive). Also keeps a browser from naming a class of its own
+    proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;
     # the browser's conditional and range headers pass unchanged (nginx forwards request headers by default);
     # cookies and the browser's own Authorization never reach the service
     proxy_set_header Cookie "";
@@ -642,6 +645,17 @@ wave of background calls never takes the last slots of a person's reads, and a s
 last slots of the tool runs. The client `mgamadeus/ddd-clouddrive` sends `background` from a worker or command and
 `interactive` from a web request.
 
+**Preview lane (from 3.5.1).** `X-Drive-Call-Class: preview` on a delivery read (`GET /drive-content/deliveries`, E4:
+the THUMBNAIL, TILE and PREVIEW derivatives of a folder page and small content reads) puts the read on a lane of its
+own: its own slots (64 reads at once per pod) and its own FPM pool, independent of the interactive and background
+slots and their reserves, so a page of 30–60 lazy tiles is not refused while people's other calls hold the main
+slots. The read is checked as every delivery read (credential, token, tenant) and counts against the tenant's
+`requestsPerMinute`; one tenant holds at most 75 % of the lane; the lane ends a read after 60 s (meant for small
+reads: a large download goes without the header). On every other route `preview` is an `interactive` call, and a
+delivery read without the header is `interactive` as before (an older client works unchanged, on the main slots).
+The client `mgamadeus/ddd-clouddrive` sends `preview` on previews and thumbnail reads; in `x-accel` mode the host's
+PHP names it in its answer and the host's nginx forwards it (1.7).
+
 ### 4.7 Asynchronous jobs (transfer, ingest, rendition)
 
 The rights are checked when the job is enqueued, under the call's context. The job stores `principalKey`,
@@ -898,7 +912,7 @@ order of the items (as every C3 answer).
 | `matchedPart` | list item (from the client release that declares it) | `PASSAGE` (a passage of the text), `DESCRIPTION` (the facts: name, path, description, tags); null for a name hit. A file found only by the meaning of its facts needs `contentIndex.factsMeaningScoreFloor` (0.5) and comes after the other hits |
 | `isContentSearchAvailable` | C3, C4 answer | the content was searched; `inContent` is then in `supportedSearchFilters`, not in `unsupportedFilters` |
 | `isMeaningSearchAvailable` | C3, C4 answer | the meaning part answered; false = words and names only (no embedder, or it did not answer in time) |
-| `isMeaningSkipped`, `meaningSkippedReason` | C3, C4 answer (from the client release that declares them) | the meaning part was skipped, the answer is by words and name: `DEADLINE` (the query vector did not come within `contentIndex.meaningDeadlineMilliseconds`, 4000; also for the same query within 30 s after such a miss) or `EMBEDDER_UNAVAILABLE`; false / null when it answered or there is no embedder |
+| `meaningSkipped`, `meaningSkippedReason` | C3, C4 answer (from the client release that declares them) | the meaning part was skipped, the answer is by words and name: `DEADLINE` (the query vector did not come within `contentIndex.meaningDeadlineMilliseconds`, 4000; also for the same query within 30 s after such a miss) or `EMBEDDER_UNAVAILABLE`; false / null when it answered or there is no embedder |
 
 Without the content index, or when it does not answer, the search answers by name and names `inContent` in
 `unsupportedFilters` (never an error). Paging: `nextContinuation` (offset) over the fused list; deep pages cost more

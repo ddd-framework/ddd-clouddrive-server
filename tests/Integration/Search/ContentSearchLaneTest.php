@@ -109,7 +109,7 @@ class ContentSearchLaneTest extends ServerApiTestCase
         $elapsedSeconds = microtime(true) - $startedAt;
         $this->assertNotNull($driveContentSearchPage, 'the search never fails for the meaning part');
         $this->assertLessThan(2.5, $elapsedSeconds, 'one attempt, cut at the deadline');
-        $this->assertTrue($driveContentSearchPage->isMeaningSkipped);
+        $this->assertTrue($driveContentSearchPage->meaningSkipped);
         $this->assertSame(DriveQueryEmbedding::SKIPPED_REASON_DEADLINE, $driveContentSearchPage->meaningSkippedReason);
         $this->assertFalse($driveContentSearchPage->isMeaningSearchAvailable);
         $hit = $driveContentSearchPage->hits->findHitOfNode((int)$uploaded['driveNode']['id']);

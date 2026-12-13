@@ -181,23 +181,30 @@ for index in $(seq 1 14); do
     trickle PUT /drive-content/uploads/content application/octet-stream 5000000 40000 > /dev/null &
 done
 sleep 5
-check "fourteen occupied slots (bound, or admitted while the child boots)" 0 "$(countSlots F)"
+# the trickles are interactive calls: they take every slot but the background reserve (3, from 3.3.0)
+check "eleven occupied slots, the background reserve free (bound, or admitted while the child boots)" 3 "$(countSlots F)"
 check "the next call is refused before its body" 429 "$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -H 'Content-Type: application/json' --data-binary '{}' "$base/api/drive/spaces")"
 check "the probe answers with every slot taken" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$base/healthz")"
+# the preview lane: 40 delivery reads at once with X-Drive-Call-Class preview reach the pool `preview` while every main
+# slot is taken (a forged token: the application answers 403 TOKEN_INVALID, the gateway never 429); without the header 429
+previewStatuses=$(seq 1 40 | xargs -P 40 -I{} curl -s -o /dev/null -w '%{http_code}\n' --max-time 20 -H "$auth" -H 'X-Drive-Call-Class: preview' "$base/drive-content/deliveries?token=forged.token")
+check "40 preview reads at once, none refused by the gateway" 40 "$(echo "$previewStatuses" | grep -c '^403$' || true)"
+check "the same read without the header waits for a main slot" 429 "$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" "$base/drive-content/deliveries?token=forged.token")"
+check "the preview lane's slots are free again" 64 "$(docker exec "$container" php -r 'require "/srv/clouddrive/vendor/autoload.php"; echo (new DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveAdmissionSlotFile("/tmp/clouddrive-gateway/preview-slots", 64, null, 900, "/proc", 0, 0, "preview"))->readRecords()->countInState("F");')"
 # FPM spawns its children one by one: wait until every admission is bound and reading (no record still ADMITTED)
 for attempt in $(seq 1 20); do
     [[ "$(countSlots A)" == 0 ]] && break
     sleep 0.5
 done
 spoolBefore=$(docker exec "$container" sh -c 'ls /var/lib/clouddrive/spool | wc -l')
-check "each trickle above 16 KiB has its spool file" 14 "$(echo "$spoolBefore" | tr -d ' ')"
+check "each admitted trickle above 16 KiB has its spool file" 11 "$(echo "$spoolBefore" | tr -d ' ')"
 victimPid=$(slots | tr ' ' '\n' | grep -E '^(R|B):' | head -1 | cut -d: -f2)
 docker exec -u 0 "$container" kill -9 "$victimPid"
 sleep 1
 # the next admission reconciles: the killed child's spool file is deleted first, then its slot is free
 admitStatus=$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -H 'Content-Type: application/json' --data-binary '{}' "$base/api/drive/spaces")
 if [[ "$admitStatus" != 429 ]]; then echo "ok   the killed child's slot was freed ($admitStatus)"; else echo "FAIL the killed child's slot stayed taken"; failures=$((failures + 1)); fi
-check "the killed child's spool file is gone" 13 "$(docker exec "$container" sh -c 'ls /var/lib/clouddrive/spool | wc -l' | tr -d ' ')"
+check "the killed child's spool file is gone" 10 "$(docker exec "$container" sh -c 'ls /var/lib/clouddrive/spool | wc -l' | tr -d ' ')"
 docker exec "$container" sh -c 'printf "broken" | dd of=/tmp/clouddrive-gateway/slots bs=1 seek=200 conv=notrunc status=none'
 check "a broken record reads as occupied (never as free)" 1 "$(countSlots U)"
 wait || true

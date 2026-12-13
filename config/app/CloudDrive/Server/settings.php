@@ -247,7 +247,7 @@ return [
             'maxBatchSeconds' => 15,
         ],
         // milliseconds the meaning part of a content search may take (the query vector); past it the search answers
-        // by words and name and says so (isMeaningSkipped, meaningSkippedReason); never an error
+        // by words and name and says so (meaningSkipped, meaningSkippedReason); never an error
         'meaningDeadlineMilliseconds' => 4000,
         // a file found only by the meaning of its name, path, description or tags (no passage, no word) needs this
         // similarity, and is ranked after the hits found by passages, words or name

@@ -82,7 +82,7 @@ class DriveContentSearchService extends Service
         }
         $driveContentSearchPage = new DriveContentSearchPage();
         $driveContentSearchPage->isMeaningSearchAvailable = $driveIndexQuery->denseVector !== null;
-        $driveContentSearchPage->isMeaningSkipped = $driveQueryEmbedding->isSkipped();
+        $driveContentSearchPage->meaningSkipped = $driveQueryEmbedding->isSkipped();
         $driveContentSearchPage->meaningSkippedReason = $driveQueryEmbedding->skippedReason;
         $nameRankedNodeIds = $this->findNameRankedNodeIds($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, $candidateLimit);
         $indexHitsByNodeId = [];

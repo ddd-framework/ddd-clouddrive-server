@@ -47,6 +47,15 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  *   `DRIVE_SLOT_RESERVED_BACKGROUND`, default {@see DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS} each): a wave of tool runs
  *   never starves the person's reads, and a screen full of tiles never starves the tool runs
  *   ({@see isWithinCallClassReserve()}). A reserve is at most half of the slots but one.
+ * - **Preview lane.** A delivery read sent with `X-Drive-Call-Class: preview` ({@see CALL_CLASS_PREVIEW}: thumbnails,
+ *   tiles, previews and small content reads of a folder page) is routed by nginx to a lane of its own: its own slot
+ *   file ({@see DEFAULT_PREVIEW_PATH}, {@see DEFAULT_PREVIEW_SLOT_COUNT} slots, FastCGI parameter
+ *   `DRIVE_SLOT_LANE` = {@see LANE_PREVIEW}) and its own FPM pool `preview` ({@see PREVIEW_POOL_PROCESS_NAME},
+ *   {@see PREVIEW_POOL_CHILDREN} children: a slot here is a read admitted, not a child; the reads beyond the children
+ *   wait in the pool's queue, a GET has no body to hold), so a
+ *   page of tiles never takes the interactive or background slots, and the reserves of those classes do not apply
+ *   to it. Multi-tenant: one tenant holds at most {@see PREVIEW_LANE_TENANT_SHARE_PERCENT} % of the lane's slots.
+ *   Every other path ignores `preview` (interactive), so a client that does not send it is served as before.
  *
  * Plain PHP: no container, no settings (the admit pool runs no kernel). Path, slot count and spool directory come from
  * the FastCGI parameters of the shipped nginx configuration.
@@ -82,6 +91,33 @@ class DriveAdmissionSlotFile
     /** A worker, a command or an agent's tool run makes the call */
     public const string CALL_CLASS_BACKGROUND = 'background';
 
+    /** A read of a folder page (a derivative or a small content read): the preview lane, see the class comment */
+    public const string CALL_CLASS_PREVIEW = 'preview';
+
+    /** FastCGI parameter: the lane of the slot file ({@see LANE_MAIN} or {@see LANE_PREVIEW}) */
+    public const string LANE_PARAMETER = 'DRIVE_SLOT_LANE';
+
+    public const string LANE_MAIN = 'main';
+
+    public const string LANE_PREVIEW = 'preview';
+
+    /** The process name of a preview-pool child (`php-fpm: pool preview`) */
+    public const string PREVIEW_POOL_PROCESS_NAME = 'php-fpm: pool preview';
+
+    public const string DEFAULT_PREVIEW_PATH = '/tmp/clouddrive-gateway/preview-slots';
+
+    /**
+     * The preview reads admitted at once: two folder pages of tiles; the shipped pool `preview` serves them with 24
+     * children ({@see PREVIEW_POOL_CHILDREN}), the rest wait a moment in the pool's queue instead of being refused
+     */
+    public const int DEFAULT_PREVIEW_SLOT_COUNT = 64;
+
+    /** `pm.max_children` of the shipped pool `preview` */
+    public const int PREVIEW_POOL_CHILDREN = 24;
+
+    /** Multi-tenant: the share of the preview lane one tenant may hold */
+    public const int PREVIEW_LANE_TENANT_SHARE_PERCENT = 75;
+
     /** The slots each call class keeps for itself when the FastCGI parameters name none */
     public const int DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS = 3;
 
@@ -113,8 +149,43 @@ class DriveAdmissionSlotFile
         public readonly int $staleSeconds = 900,
         public readonly string $procRoot = '/proc',
         public readonly int $interactiveReservedSlots = 0,
-        public readonly int $backgroundReservedSlots = 0
+        public readonly int $backgroundReservedSlots = 0,
+        public readonly string $lane = self::LANE_MAIN
     ) {
+    }
+
+    /** Whether this is the slot file of the preview lane */
+    public function isPreviewLane(): bool
+    {
+        return $this->lane === self::LANE_PREVIEW;
+    }
+
+    /** The class of a call on this slot file: every call of the preview lane is {@see CALL_CLASS_PREVIEW}, else {@see normalizeCallClass()} */
+    public function findCallClassOfHeaderValue(?string $headerValue): string
+    {
+        return $this->isPreviewLane() ? self::CALL_CLASS_PREVIEW : static::normalizeCallClass($headerValue);
+    }
+
+    /** The process name of the FPM children this slot file counts */
+    public function getPoolProcessName(): string
+    {
+        return $this->isPreviewLane() ? self::PREVIEW_POOL_PROCESS_NAME : self::MAIN_POOL_PROCESS_NAME;
+    }
+
+    /**
+     * Whether one more slot for `$callClass` of `$tenantId` keeps the rules of this slot file: the main lane the tenant
+     * shares ({@see isWithinTenantShare()}) and the call class reserves ({@see isWithinCallClassReserve()}); the
+     * preview lane at most {@see PREVIEW_LANE_TENANT_SHARE_PERCENT} % for one tenant (multi-tenant)
+     */
+    public function isAdmissibleCall(DriveAdmissionSlotRecords $records, string $callClass, string $tenantId, ?DriveAdmissionTenantShares $driveAdmissionTenantShares): bool
+    {
+        if ($this->isPreviewLane()) {
+            if ($driveAdmissionTenantShares === null) {
+                return true;
+            }
+            return ($records->countHeldByTenant()[$tenantId] ?? 0) < max(1, intdiv($this->slotCount * self::PREVIEW_LANE_TENANT_SHARE_PERCENT, 100));
+        }
+        return static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares) && $this->isWithinCallClassReserve($records, $callClass);
     }
 
     /** The class of a call from its header value: background only when it says so, else interactive */
@@ -123,9 +194,15 @@ class DriveAdmissionSlotFile
         return strtolower(trim((string)$headerValue)) === self::CALL_CLASS_BACKGROUND ? self::CALL_CLASS_BACKGROUND : self::CALL_CLASS_INTERACTIVE;
     }
 
-    /** The class of the request whose server parameters these are (`HTTP_X_DRIVE_CALL_CLASS`) */
+    /**
+     * The class of the request whose server parameters these are (`HTTP_X_DRIVE_CALL_CLASS`; the lane of
+     * `DRIVE_SLOT_LANE`: every call of the preview lane is {@see CALL_CLASS_PREVIEW})
+     */
     public static function findCallClassOfServerParameters(array $serverParameters): string
     {
+        if (($serverParameters[self::LANE_PARAMETER] ?? null) === self::LANE_PREVIEW) {
+            return self::CALL_CLASS_PREVIEW;
+        }
         $headerValue = $serverParameters['HTTP_' . strtoupper(str_replace('-', '_', self::CALL_CLASS_HEADER))] ?? null;
         return static::normalizeCallClass(is_string($headerValue) ? $headerValue : null);
     }
@@ -175,17 +252,20 @@ class DriveAdmissionSlotFile
         $slotCount = (int)($serverParameters[self::SLOT_COUNT_PARAMETER] ?? 0);
         $staleSeconds = (int)($serverParameters[self::STALE_SECONDS_PARAMETER] ?? 0);
         $spoolDirectory = (string)ini_get('upload_tmp_dir');
-        $readReservedSlots = static fn(string $parameterName): int => isset($serverParameters[$parameterName]) && is_numeric($serverParameters[$parameterName])
+        $isPreviewLane = ($serverParameters[self::LANE_PARAMETER] ?? null) === self::LANE_PREVIEW;
+        // the preview lane has no call class reserves: it holds one class
+        $readReservedSlots = static fn(string $parameterName): int => $isPreviewLane ? 0 : (isset($serverParameters[$parameterName]) && is_numeric($serverParameters[$parameterName])
             ? max(0, (int)$serverParameters[$parameterName])
-            : self::DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS;
+            : self::DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS);
         return new static(
-            (string)($serverParameters[self::SLOT_FILE_PARAMETER] ?? '') !== '' ? (string)$serverParameters[self::SLOT_FILE_PARAMETER] : self::DEFAULT_PATH,
-            $slotCount > 0 && $slotCount <= 1024 ? $slotCount : self::DEFAULT_SLOT_COUNT,
+            (string)($serverParameters[self::SLOT_FILE_PARAMETER] ?? '') !== '' ? (string)$serverParameters[self::SLOT_FILE_PARAMETER] : ($isPreviewLane ? self::DEFAULT_PREVIEW_PATH : self::DEFAULT_PATH),
+            $slotCount > 0 && $slotCount <= 1024 ? $slotCount : ($isPreviewLane ? self::DEFAULT_PREVIEW_SLOT_COUNT : self::DEFAULT_SLOT_COUNT),
             $spoolDirectory !== '' ? $spoolDirectory : null,
             $staleSeconds > 0 ? $staleSeconds : 900,
             '/proc',
             $readReservedSlots(self::RESERVED_INTERACTIVE_PARAMETER),
-            $readReservedSlots(self::RESERVED_BACKGROUND_PARAMETER)
+            $readReservedSlots(self::RESERVED_BACKGROUND_PARAMETER),
+            $isPreviewLane ? self::LANE_PREVIEW : self::LANE_MAIN
         );
     }
 
@@ -263,11 +343,11 @@ class DriveAdmissionSlotFile
      */
     public function admitCallOfClass(string $callClass, string $tenantId = self::DEFAULT_TENANT_ID, ?DriveAdmissionTenantShares $driveAdmissionTenantShares = null): ?string
     {
-        $callClass = static::normalizeCallClass($callClass);
+        $callClass = $this->isPreviewLane() ? self::CALL_CLASS_PREVIEW : static::normalizeCallClass($callClass);
         return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($callClass, $tenantId, $driveAdmissionTenantShares): ?string {
             $this->reconcile($records);
             $freeRecord = $records->findFirstInState(self::STATE_FREE);
-            if ($freeRecord === null || !static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares) || !$this->isWithinCallClassReserve($records, $callClass)) {
+            if ($freeRecord === null || !$this->isAdmissibleCall($records, $callClass, $tenantId, $driveAdmissionTenantShares)) {
                 return null;
             }
             $admissionId = bin2hex(random_bytes(16));
@@ -326,7 +406,7 @@ class DriveAdmissionSlotFile
      */
     public function bindCallOfClass(string $callClass, string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID, int $declaredBodyLength = 0, ?DriveAdmissionTenantShares $driveAdmissionTenantShares = null): bool
     {
-        $callClass = static::normalizeCallClass($callClass);
+        $callClass = $this->isPreviewLane() ? self::CALL_CLASS_PREVIEW : static::normalizeCallClass($callClass);
         $checkpointBytes = $declaredBodyLength > 0 ? ($this->readProcessReadBytes($processId) ?? 0) : 0;
         $processStartTime = $this->readProcessStartTime($processId) ?? 0;
         return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($callClass, $admissionId, $processId, $tenantId, $declaredBodyLength, $checkpointBytes, $processStartTime, $driveAdmissionTenantShares): bool {
@@ -346,7 +426,7 @@ class DriveAdmissionSlotFile
                 if ($admittedRecord === null) {
                     // a fresh slot (the admission expired or is gone): only within the tenant's share, as an admission
                     $admittedRecord = $records->findFirstInState(self::STATE_FREE);
-                    if ($admittedRecord === null || !static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares) || !$this->isWithinCallClassReserve($records, $callClass)) {
+                    if ($admittedRecord === null || !$this->isAdmissibleCall($records, $callClass, $tenantId, $driveAdmissionTenantShares)) {
                         return false;
                     }
                 }
@@ -610,13 +690,13 @@ class DriveAdmissionSlotFile
         return $isClean;
     }
 
-    /** @return int[] the pids of this pod's main-pool FPM children */
+    /** @return int[] the pids of this pod's FPM children of the pool this slot file counts ({@see getPoolProcessName()}) */
     public function findMainPoolProcessIds(): array
     {
         $processIds = [];
         foreach (glob($this->procRoot . '/[0-9]*/cmdline', GLOB_NOSORT) ?: [] as $commandLinePath) {
             $commandLine = @file_get_contents($commandLinePath);
-            if (is_string($commandLine) && str_starts_with(rtrim($commandLine, "\0 "), self::MAIN_POOL_PROCESS_NAME)) {
+            if (is_string($commandLine) && str_starts_with(rtrim($commandLine, "\0 "), $this->getPoolProcessName())) {
                 $processIds[] = (int)basename(dirname($commandLinePath));
             }
         }
@@ -625,7 +705,7 @@ class DriveAdmissionSlotFile
 
     public static function packRecord(DriveAdmissionSlotRecord $record): string
     {
-        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId, pack('J', $record->declaredBodyLength), pack('J', $record->progressCheckpointAt), pack('J', $record->progressCheckpointBytes), pack('J', $record->processStartTime), $record->callClass === self::CALL_CLASS_BACKGROUND ? 'B' : 'I');
+        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId, pack('J', $record->declaredBodyLength), pack('J', $record->progressCheckpointAt), pack('J', $record->progressCheckpointBytes), pack('J', $record->processStartTime), match ($record->callClass) { self::CALL_CLASS_BACKGROUND => 'B', self::CALL_CLASS_PREVIEW => 'P', default => 'I' });
         return $body . pack('N', crc32($body));
     }
 
@@ -648,7 +728,7 @@ class DriveAdmissionSlotFile
         $record->progressCheckpointAt = (int)unpack('J', str_pad($fields['progressCheckpointAt'], 8, "\0"))[1];
         $record->progressCheckpointBytes = (int)unpack('J', str_pad($fields['progressCheckpointBytes'], 8, "\0"))[1];
         $record->processStartTime = (int)unpack('J', str_pad($fields['processStartTime'], 8, "\0"))[1];
-        $record->callClass = $fields['callClass'] === 'B' ? self::CALL_CLASS_BACKGROUND : self::CALL_CLASS_INTERACTIVE;
+        $record->callClass = match ($fields['callClass']) { 'B' => self::CALL_CLASS_BACKGROUND, 'P' => self::CALL_CLASS_PREVIEW, default => self::CALL_CLASS_INTERACTIVE };
         return $record;
     }
 

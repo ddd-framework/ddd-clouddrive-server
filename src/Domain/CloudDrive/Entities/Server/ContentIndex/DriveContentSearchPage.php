@@ -19,7 +19,7 @@ class DriveContentSearchPage extends ValueObject
     public bool $isMeaningSearchAvailable = false;
 
     /** @var bool The meaning part was skipped (the query vector did not come within the meaning deadline): words and name only */
-    public bool $isMeaningSkipped = false;
+    public bool $meaningSkipped = false;
 
     /** @var string|null Why ({@see DriveQueryEmbedding::SKIPPED_REASON_DEADLINE}, `EMBEDDER_UNAVAILABLE`) */
     public ?string $meaningSkippedReason = null;

@@ -1359,6 +1359,24 @@ writes a free slot (no request is in flight then). The volume
 is sized `pm.max_children` × 64 MiB + 10 % (1152 MiB for 16 children); a host that raises `pm.max_children` raises the
 volume, `DRIVE_SLOT_COUNT` (nginx) and the entrypoint's slot count with it.
 
+**Preview lane (from 3.5.1).** A folder page loads 30–60 lazy tiles at once; on the 14 main slots (3 kept for
+background calls) such a page drew 10–17 × 503 and 3–4 × 429 per load in the field. `GET /drive-content/deliveries` with
+`X-Drive-Call-Class: preview` (docs/api.md 4.6) now has a lane of its own: nginx's exact location for the delivery
+reads maps the header to `$drive_delivery_lane` and admits the read through `/internal/drive-admit-delivery` against
+the slot file `/tmp/clouddrive-gateway/preview-slots` (`$drive_delivery_slot_count` 64 reads at once, FastCGI
+parameter `DRIVE_SLOT_LANE preview`; the entrypoint writes it as the main one) and passes it to the FPM pool
+`preview` (127.0.0.1:9003, `pm = ondemand`, 24 children, `memory_limit` 256M, `request_terminate_timeout` 60 s). A slot
+of this lane is a read admitted, not a child: reads beyond the 24 children wait a moment in the pool's queue (a GET
+has no body to hold). The lane has no call class reserves and takes none of the main lane's slots; one tenant holds at
+most 75 % of it (`DriveAdmissionSlotFile::PREVIEW_LANE_TENANT_SHARE_PERCENT`); the credential, the delivery token and
+the tenant are checked as on every route, and the read counts against the tenant's `requestsPerMinute`. Without the
+header (an older client) a delivery read is interactive on the main slots, as before; `preview` on any other path is
+interactive. Memory: the pool adds up to 24 children (about 40–80 MiB each for a derivative read); a pod tight on
+memory lowers `pm.max_children` of `preview` (the slots may stay at 64). Alternative considered: serving the immutable
+derivatives straight from the gateway (nginx reading the store) would move the token, rights and tenant checks into
+nginx; the lane keeps them in PHP and was chosen as the safer one. In `x-accel` mode the host's nginx forwards the
+class its PHP named: `proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;` (docs/api.md 1.7).
+
 Outside the shipped nginx (tests, a kernel of your own) the FastCGI parameter `DRIVE_GATEWAY` is missing and nothing of
 this applies.
 
@@ -1930,7 +1948,7 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
 - **Query vectors on a lane of their own:** a search embeds its query once per request (whatever the number of spaces),
   with one attempt and never a retry, within `embedder.queryTimeoutSeconds` (6 s) and the meaning deadline
   `meaningDeadlineMilliseconds` (4000; the smaller of the two bounds the call). Past the deadline the search answers by
-  words and names with `isMeaningSkipped` and `meaningSkippedReason` `DEADLINE`, never an error; the same query then
+  words and names with `meaningSkipped` and `meaningSkippedReason` `DEADLINE`, never an error; the same query then
   skips the meaning for 30 s (no pile of query requests at a busy embedder). A query vector is cached 600 s per tenant
   and query.
 - **Keep queries responsive during a backfill:** Ollama with `OLLAMA_NUM_PARALLEL=2` (a query runs beside a batch;
@@ -1959,7 +1977,7 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
 | `embedder.maxBatchSeconds` | 15 | seconds one index batch may take: the next batch is cut to the measured seconds per passage (at least 1); 0 = by count only |
 | `embedder.queryTimeoutSeconds` | 6 | one attempt of a query vector (3 up to 3.5.0); bounded by `meaningDeadlineMilliseconds` |
 | `maxPassagesPerTaskRun` | 64 | passages one `drive_index` job embeds for one file; the rest in later jobs, queued behind the others; 0 = whole file |
-| `meaningDeadlineMilliseconds` | 4000 | the meaning part of a search; past it: words and names, `isMeaningSkipped` |
+| `meaningDeadlineMilliseconds` | 4000 | the meaning part of a search; past it: words and names, `meaningSkipped` |
 | `factsMeaningScoreFloor` | 0.5 | a file found only by the meaning of its facts (name, path, description, tags) needs this similarity and comes after the other hits |
 | `denseScoreThreshold` | 0.35 | cosine below which a meaning hit is dropped |
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |

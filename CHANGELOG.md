@@ -21,7 +21,7 @@
   minutes.
 - **A search never waits behind the backfill:** a query vector gets one attempt (never a retry) within
   `embedder.queryTimeoutSeconds` (6 s, 3 before) and the meaning deadline `contentIndex.meaningDeadlineMilliseconds`
-  (4000); past it the search answers by words and names and says so (`isMeaningSkipped`, `meaningSkippedReason`
+  (4000); past it the search answers by words and names and says so (`meaningSkipped`, `meaningSkippedReason`
   `DEADLINE` / `EMBEDDER_UNAVAILABLE`; `DriveContentIndexService::embedQueryWithinDeadline()`, `DriveQueryEmbedding`),
   and the same query skips the meaning for 30 s. One query vector per request whatever the number of spaces, cached
   600 s per tenant and query. Query vectors may go to an embedder of their own (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`,
@@ -34,14 +34,21 @@
   (`passage`) is their description, else their tags, and the new list item field `matchedPart` says `DESCRIPTION`
   (`PASSAGE` for a passage; `DriveContentSearchService::isFactsMeaningOnlyHit()`, `findMatchedPart()`,
   `DriveSearchService::buildDescriptionMatchLine()`).
+- **A folder page of previews is no longer refused:** a delivery read (`GET /drive-content/deliveries`) sent with
+  `X-Drive-Call-Class: preview` gets a lane of its own in the web gateway: its own slot file (64 reads at once per
+  pod, `DriveAdmissionSlotFile::LANE_PREVIEW`, `CALL_CLASS_PREVIEW`) and its own FPM pool `preview` (24 children),
+  independent of the interactive and background slots and their reserves. Credential, token and tenant checks and the
+  tenant's request rate are unchanged; one tenant holds at most 75 % of the lane. Before, 30–60 lazy tiles of one page
+  drew 10–17 × 503 and 3–4 × 429 per load. A delivery read without the header, and `preview` on any other route, is
+  interactive as before: older clients work unchanged.
 
 ### Changed
 
 - **Code:** `DriveContentIndexService::runTask()` and `indexFile()` answer `bool` (false: slices of the file are still
   owed, the task is queued again); a subclass that overrides them declares the return type.
-- **Fields from a client release:** `isMeaningSkipped`, `meaningSkippedReason` (C3, C4 answers) and `matchedPart`
-  (list items) are set when the installed `mgamadeus/ddd-clouddrive` declares them, like the other content search
-  fields; with 2.4 they are left out and the answer is the one 2.4 documents.
+- **Fields from a client release:** `meaningSkipped`, `meaningSkippedReason` (C3, C4 answers) and `matchedPart`
+  (list items) are set when the installed `mgamadeus/ddd-clouddrive` declares them under these names, like the other
+  content search fields; with 2.4 they are left out and the answer is the one 2.4 documents.
 
 ### Host / operator
 
@@ -58,6 +65,14 @@
   second, query-only embedder with the same model and settings and point the web pods at it with
   `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (same model and settings = same vector space; `docs/operations.md` ›
   Content index).
+- **Preview lane (web pods), shipped in the image:** `docker/nginx.conf` (an exact location for
+  `/drive-content/deliveries`, `/internal/drive-admit-delivery`, the maps `$drive_delivery_*`), `docker/php-fpm.conf`
+  (pool `[preview]` on 127.0.0.1:9003, `pm = ondemand`, 24 children, 256M, 60 s) and `docker/entrypoint.sh` (the slot
+  file `/tmp/clouddrive-gateway/preview-slots`, 64). A host with its own nginx or FPM configuration adds the same; the
+  web pod may use up to 24 more small children (about 40–80 MiB each): check its memory limit, or lower
+  `pm.max_children` of `preview`. **Host in `x-accel` mode:** add `proxy_set_header X-Drive-Call-Class
+  $upstream_http_x_drive_call_class;` to the internal location (`docs/api.md` 1.7), so the class the host's PHP names
+  reaches the service (without it previews stay interactive, as before).
 
 ## 3.5.0
 

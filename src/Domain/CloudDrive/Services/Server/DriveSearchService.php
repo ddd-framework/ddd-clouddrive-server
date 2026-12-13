@@ -129,7 +129,7 @@ class DriveSearchService extends Service
         $driveSearchResult->unsupportedFilters = array_values(array_diff($driveSearchResult->unsupportedFilters, [DriveSearchRequest::FILTER_IN_CONTENT]));
         static::setPropertyWhenKnown($driveSearchResult, 'isContentSearchAvailable', true);
         static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSearchAvailable', $driveContentSearchPage->isMeaningSearchAvailable);
-        static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSkipped', $driveContentSearchPage->isMeaningSkipped);
+        static::setPropertyWhenKnown($driveSearchResult, 'meaningSkipped', $driveContentSearchPage->meaningSkipped);
         static::setPropertyWhenKnown($driveSearchResult, 'meaningSkippedReason', $driveContentSearchPage->meaningSkippedReason);
         $hitNodeIds = [];
         foreach ($driveContentSearchPage->hits->getElements() as $driveContentSearchHit) {
