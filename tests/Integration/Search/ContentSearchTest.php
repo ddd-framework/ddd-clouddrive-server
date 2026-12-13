@@ -671,6 +671,39 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertSame(3, array_column(static::elements($across['placeCounts']), 'count', 'kind')['ALL_SPACES'] ?? null, json_encode($across['placeCounts'] ?? null));
     }
 
+    public function testASpaceCountCutFromTheRunOfEverySpaceEqualsTheSpacesOwnAndOnlyTheFirstHitsGetPassages(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'placeCounts')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.queryPrefix', '');
+        $space = $this->createSpace('countsa', ['countsa']);
+        $otherSpace = $this->createSpace('countsb', ['countsb']);
+        $claims = static::writerClaims('account:1', ['countsa', 'countsb']);
+        $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Beds'], $claims, 'folder-beds'));
+        $folderId = (int)$folder['driveNode']['id'];
+        $this->uploadFile((int)$space['id'], 'roses.md', 'Roses need water at dawn.', $claims, ['folderNodeId' => $folderId], 'roses');
+        $this->uploadFile((int)$space['id'], 'tulips.md', 'Tulips need water in spring.', $claims, [], 'tulips');
+        $this->uploadFile((int)$space['id'], 'ferns.md', 'Ferns need water and shade.', $claims, [], 'ferns');
+        $this->uploadFile((int)$otherSpace['id'], 'cacti.md', 'Cacti need little water.', $claims, [], 'cacti');
+        $this->runIndexJobs();
+        $base = '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=water';
+
+        // the folder search counts its space from the run of every space (no run of its own): as the space search counts it
+        $inFolder = static::json($this->callApi('GET', $base . '&placeCounts=true&inFolderId=' . $folderId, null, $claims));
+        $countsByKind = array_column(static::elements($inFolder['placeCounts']), 'count', 'kind');
+        $inSpace = static::json($this->callApi('GET', $base . '&placeCounts=true', null, $claims));
+        $this->assertSame(['FOLDER' => 1, 'SPACE' => 3, 'ALL_SPACES' => 4], $countsByKind, json_encode($inFolder['placeCounts']));
+        $this->assertSame($countsByKind['SPACE'], array_column(static::elements($inSpace['placeCounts']), 'count', 'kind')['SPACE'] ?? null);
+        $this->assertSame(['FOLDER', 'SPACE', 'ALL_SPACES'], array_column(static::elements($inFolder['placeCounts']), 'kind'), 'the places in their order');
+
+        // the passages of the first hits only (`search.passageHitsPerPage`)
+        Config::overrideSettingForTest('CloudDrive.Server.settings.search.passageHitsPerPage', 1);
+        $items = static::elements(static::json($this->callApi('GET', $base, null, $claims))['items']);
+        $this->assertCount(3, $items);
+        $this->assertSame([true, false, false], array_map(static fn (array $item): bool => ($item['passage'] ?? null) !== null, $items), json_encode($items));
+    }
+
     public function testTranslatedTermsDescriptionWordsAndUnreadablePictures(): void
     {
         if (!property_exists(DriveSearchRequest::class, 'translatedTerms')) {

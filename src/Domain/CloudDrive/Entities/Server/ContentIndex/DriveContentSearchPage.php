@@ -45,6 +45,9 @@ class DriveContentSearchPage extends ValueObject
     /** @var string[] The query's content words (folded): the words a hit's name and passage are highlighted by */
     public array $queryTokens = [];
 
+    /** @var int The milliseconds the page spent on its passages, further matches and matched sentences (not its ranking) */
+    public int $enrichmentMilliseconds = 0;
+
     /** @var string The milliseconds of the search's phases, for the log (`embed=… index=… names=… …`) */
     public string $phaseTimings = '';
 

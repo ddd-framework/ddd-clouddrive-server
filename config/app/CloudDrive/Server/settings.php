@@ -391,9 +391,12 @@ return [
         'meaningMatchDeadlineMilliseconds' => 300,
         // further passages of a content hit in the same file (`furtherMatches`; one index query per page); 0 = off
         'furtherMatchesPerHit' => 3,
+        // the hits of a page that get their passage (each reads its stored text whole); the others come without
+        // `passage`, `page`, `line`; 0 = every hit
+        'passageHitsPerPage' => 20,
         // a search whose own ranking took this many milliseconds skips what only adds to its page: further matches,
         // the matched sentence, the places' counts and the facets (null in the answer: the screen hides them); 0 = no
-        // budget
+        // budget. The passages of the page do not count against it
         'enrichmentBudgetMilliseconds' => 1500,
     ],
     'systemFolders' => [

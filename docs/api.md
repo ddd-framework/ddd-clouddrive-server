@@ -928,9 +928,9 @@ order of the items (as every C3 answer).
 
 | Field | Where | Meaning |
 |---|---|---|
-| `passage` | list item | the text around the hit (up to about 600 characters): foreign text, shown as text, never interpreted; for a file found by its facts (`matchedPart` `DESCRIPTION`) its description, else its tags (the match line "matched by its description"); null for a name hit |
+| `passage` | list item | the text around the hit (up to about 600 characters): foreign text, shown as text, never interpreted; for a file found by its facts (`matchedPart` `DESCRIPTION`) its description, else its tags (the match line "matched by its description"); null for a name hit; only the first `search.passageHitsPerPage` (20; 0 = all) hits of a page carry it (with `page`, `line`, `isReadByOcr`, `furtherMatches`, `meaningMatchText`; from 3.15.0) |
 | `page` | list item | the 1-based page of the passage in a document with pages (PDF); null otherwise |
-| `matchedBy` | list item | `WORDS` (a content word of the query in the text or the facts; function words such as `die`, `und`, `the`, `of` never count), `MEANING` (found only by the vectors: no shared content word), `NAME` |
+| `matchedBy` | list item | `WORDS` (a content word of the query in the text or the facts; function words such as `die`, `und`, `the`, `of` never count), `MEANING` (found by the vectors: no shared content word, or too few of the query's words for a words class: every `rankClass` `MEANING` hit, from 3.15.0), `NAME` |
 | `matchedPart` | list item (from the client release that declares it) | `PASSAGE` (a passage of the text), `DESCRIPTION` (the facts: name, path, description, tags); null for a name hit. An extra floor for a file found only by the meaning of its facts: `contentIndex.factsMeaningScoreFloor` (0 from 3.8.0: the quality cut decides) |
 | `rankClass` | list item (from 3.8.0 and a client that declares it) | `EXACT_NAME` (the name, with or without extension, is the query), `NAME_PREFIX`, `PHRASE` (the query of two words or more as one phrase in the name, description or tags), `ALL_WORDS` (every content word of the query in the name or the file), `TRANSLATED_WORDS` (a translation the host sent in `translatedTerms`, 4.16.1), `DESCRIPTION_WORDS` (the words only in the description or tags, 4.16.1), `MEANING` (found by the meaning, not by all words), `SOME_WORDS`; the answer is ordered by class in this order, except (from 3.14.0) that a literal hit found only in passages of code or markup files (html, md, css, js, json, …) ranks right after the `TRANSLATED_WORDS` hits found in a name, caption, description or tags ("zahn": the picture captioned "tooth" before source.html; `DriveContentSearchService::findRankClassOrder()`); literal hits in other documents keep ranking above translations; inside a class (from 3.13.0) a file found by its facts (name, caption, description, tags) comes first, then one found in a passage, a passage of a code or markup file (family `CODE`) last (`DriveContentSearchService::findMatchedPartOrder()`), then by `searchScore` |
 | `searchScore` | list item (3.8.0) | the fused score (reciprocal rank of names, words and meaning); comparable within one answer |
@@ -976,11 +976,16 @@ recursive query per page), `furtherMatches` (`{elements: [{passage, page, pageKi
 with `meaningMatchRange` `{start, length}` (the sentence of the passage closest to the query by meaning: the page's
 sentences embedded in one call, at most 32, within `search.meaningMatchDeadlineMilliseconds` (300) or left out; paused
 for 300 s after a call past it); past `search.enrichmentBudgetMilliseconds` (1500) of ranking the page comes without
-`furtherMatches`, `meaningMatchText`, `placeCounts` and `facets`. Every search answers the header `Server-Timing` with
+`furtherMatches`, `meaningMatchText`, `placeCounts` and `facets` (the page's passages, further matches and sentences
+do not count against it, from 3.15.0). Every search answers the header `Server-Timing` with
 its stages (`docs/operations.md` › Content index › Search latency);
 `isMeaningUncertain` (C3, C4): every hit above the cut was a `MEANING` hit (or a `SOME_WORDS` hit beside them) and their similarities do not stand apart
 from the other meaning candidates (the best less than `qualityCut.meaningUncertainMinSpread` (0.1, a share of the
-best) above the fifth best, or below `qualityCut.meaningUncertainBestScoreFloor`, 0 = off): all of them go below the
+best) above the fifth best, or below `qualityCut.meaningUncertainBestScoreFloor`, 0 = off; for a question of at least
+`DriveContentSearchService::QUESTION_MIN_WORDS` (5) words, more of them function words than content words,
+`DriveContentSearchService::isQuestionQuery()`, the fifth
+best among the candidates found by meaning only: a scan holding one of its words is no noise reading; its `MEANING`
+hits are ordered by `meaningSimilarity`; from 3.15.0): all of them go below the
 cut, `belowCutCount` names them ("nothing certain found, N weak hits"). Beside a file found by its words (name, text,
 caption, translation, description) a `MEANING` hit stays above the cut only with at least
 `qualityCut.meaningBesideWordsMinShare` (0.9) of the best similarity of those files; when none of them has a

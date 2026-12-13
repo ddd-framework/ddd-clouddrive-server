@@ -18,13 +18,33 @@
   (`DriveSearchService::buildListQuery()`; with a client from 2.14.0): `/search?families=PDF` answered "A search needs
   words or a filter". Hits of a search without words carry no `matchedBy` / `rankClass` (checked: nothing matched).
 
+- **fix(search): a question is not keywords** ("Was gibt es bei der Aktion im Frühling zu gewinnen?" over all
+  spaces answered nothing and uncertain; run 5 had the campaign notes first). Scans holding one of its words
+  ("Aktion": OCR word lists) were found by words and meaning, ranked before the notes inside `MEANING` and made the
+  meaning look like noise. A query of at least five words, more function words than content words
+  (`DriveContentSearchService::isQuestionQuery()`,
+  `DriveContentSearchService::QUESTION_MIN_WORDS`, `DriveContentSearchRun::$isQuestion`) orders its `MEANING` hits by
+  `meaningSimilarity` and reads the noise of the uncertainty guard over the candidates found by meaning only.
+  Keywords ("e-bike leasing", "Präsentation zur Herbstaktion", "Brot backen in der Nacht") are unchanged. "Brot
+  backen in der Nacht" (eight pictures of the body by meaning, not uncertain) is a test case of `qualityCut.meaningFloor`:
+  its similarities stand apart enough for the spread guard, the floor answers it once set from the field values.
+- **fix(search): a markdown file found by meaning ranks like any document**: the 3.14.0 demotion of markup passages
+  ("zahn") applies to literal hits only; found by meaning, notes in markdown are prose (code stays last).
+- **fix(search): a `MEANING` hit says `matchedBy` `MEANING`**: the words part found some of the query's words too, too
+  few for a words class (the pair `MEANING` / `WORDS` of the scans).
+- **perf(search): passages of the first 20 hits of a page** (`search.passageHitsPerPage`, 0 = all): each passage reads
+  its document's stored text whole; the reads, not the cutting, made "eye" and "hand" spend 800 to 1130 ms.
+- **fix(search): the place counts and facets are kept**: the page's passages, further matches and sentences no longer
+  count against `search.enrichmentBudgetMilliseconds` (14 of 40 field answers skipped `PLACE_COUNTS`, `FACETS`); a
+  folder search counts its space from the run of every space (one counting run less).
 - **chore(deps): `mgamadeus/ddd-clouddrive` `^2.14.0`**: the client declares `meaningSimilarity`,
   `bestMeaningSimilarity`, `meaningSimilarityAtRank5` and `families` on every search route; an older client drops them.
 
 Host notes: to tune, read `meaningSimilarity` and `bestMeaningSimilarity` / `meaningSimilarityAtRank5` of known wrong
 and right meaning hits, then set `contentIndex.qualityCut.meaningFloor` and `meaningBesideWordsMinSimilarity` in the
 host's `CloudDrive/Server/settings.php` (per stage if needed). `meaningBesideNamePrefixMaxLetters` 0 restores the old
-behaviour for short queries.
+behaviour for short queries. Hits past the 20th of a page come without `passage`, `page`, `line`: a screen showing
+50 hits shows the match line of the first 20 (`search.passageHitsPerPage` 0 restores every passage, at its cost).
 
 ## 3.14.0 (2026-12-13)
 

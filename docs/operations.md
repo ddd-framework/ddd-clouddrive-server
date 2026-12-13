@@ -2381,9 +2381,13 @@ vectors are owed).
 `recognizeFilters` reads; `spelling.enabled` (true; per tenant), `spelling.minWordSimilarity` (0.5),
 `spelling.minWordLength` (4) — `didYouMean` / `autoCorrect` from pg_trgm on the names (no schema step: pg_trgm is
 already required); `meaningMatchDeadlineMilliseconds` (300; 0 = off) — the matched sentence of a meaning hit;
-`furtherMatchesPerHit` (3; 0 = off); `enrichmentBudgetMilliseconds` (1500; 0 = no budget) — a search whose ranking
-took that long answers without further matches, matched sentences, `placeCounts` and `facets` (null: the screen hides
-them). An own `DriveContentIndex` adds `findFurtherPassagesOfNodes()` (an empty set is a
+`furtherMatchesPerHit` (3; 0 = off); `passageHitsPerPage` (20, `DriveContentSearchService::DEFAULT_PASSAGE_HITS_PER_PAGE`,
+`DriveContentSearchService::findPassageHitsPerPage()`; 0 = every hit) — the hits of a page that get their passage: each
+reads its stored text whole from the object storage (50 passages of "hand" took 800 to 1130 ms; the cutting itself is
+under 1 ms per document up to 500 KB, about 3 ms at 2 MB, so the reads are the cost);
+`enrichmentBudgetMilliseconds` (1500; 0 = no budget) — a search whose ranking took that long answers without further
+matches, matched sentences, `placeCounts` and `facets` (null: the screen hides them); the page's passages, further
+matches and sentences do not count against it (`DriveContentSearchPage::$enrichmentMilliseconds`). An own `DriveContentIndex` adds `findFurtherPassagesOfNodes()` (an empty set is a
 valid answer). The parameters reach a screen through mgamadeus/ddd-clouddrive 2.10.0 or later; query translation
 (`translatedTerms`) runs in the host.
 
@@ -2401,7 +2405,10 @@ warning (`[CloudDrive] search took … ms`; the header is set from the request a
 per space) with ONE query vector per request (cached per tenant, profile and query for 600 s); the words and the
 meaning ranking are sent at once. With `placeCounts` or `facets` the page run ranks 400 candidates once and the counts
 and facets reuse it (before: one more run of 400 for each; `DriveContentSearchRun::$candidateLimit`,
-`DriveSearchService::isRunComplete()`). Past `search.enrichmentBudgetMilliseconds`
+`DriveSearchService::isRunComplete()`). The places are counted widest first: a folder search cuts its space's count
+from the run of every space when that run saw every candidate (`DriveContentSearchService::findRunOfSpaces()`,
+`DriveContentSearchService::markQualityCutOfRun()`, `DriveSearchService::isSameIdSet()`; a question's run keeps `DriveContentSearchRun::$isQuestion` for that cut), one run less (a folder
+search spent up to 970 ms on two counting runs); a space search still runs one for every space. Past `search.enrichmentBudgetMilliseconds`
 (`DriveContentSearchService::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS`, `DriveContentSearchService::isEnrichmentBudgetSpent()`)
 the enrichments are left out; the ranking and the quality cut always run. The answer names what it left out
 (`skippedStages`: `DriveSearchService::SKIPPED_STAGE_MEANING`, `DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES`,

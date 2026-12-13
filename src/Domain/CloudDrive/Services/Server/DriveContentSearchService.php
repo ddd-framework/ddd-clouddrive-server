@@ -74,6 +74,13 @@ class DriveContentSearchService extends Service
     /** The weak-separation guard compares the best meaning score with this rank's */
     public const int MEANING_SPREAD_RANK = 5;
 
+    /**
+     * A query of at least this many words, more of them function words than content words, is a question, not keywords
+     * ("Was gibt es bei der Aktion im Frühling zu gewinnen?"): its meaning hits are ordered by their similarity, not
+     * lifted by one of its words ({@see isQuestionQuery()})
+     */
+    public const int QUESTION_MIN_WORDS = 5;
+
     /** Sentences of a page's meaning passages embedded at most (one embedder call) */
     public const int MAX_MEANING_SENTENCES = 32;
 
@@ -138,12 +145,18 @@ class DriveContentSearchService extends Service
         $driveContentSearchPage->hasMore = count($shownCandidates) > $offset + $limit;
         $pageCandidates = DriveContentSearchCandidates::fromCandidates(array_slice($shownCandidates, $offset, $limit));
         $phaseStartedAt = hrtime(true);
-        $driveBlobDocumentTexts = $this->addPassagesOfPage($pageCandidates, $driveContentSearchRun->currentBlobsByNodeId);
+        // the stored texts of the first hits only: each is the whole document, read to cut one passage
+        $passageHitsPerPage = static::findPassageHitsPerPage();
+        $passageCandidates = $passageHitsPerPage > 0 && $pageCandidates->count() > $passageHitsPerPage
+            ? DriveContentSearchCandidates::fromCandidates(array_slice($pageCandidates->getElements(), 0, $passageHitsPerPage))
+            : $pageCandidates;
+        $driveBlobDocumentTexts = $this->addPassagesOfPage($passageCandidates, $driveContentSearchRun->currentBlobsByNodeId);
         $this->addCaptionMatchesOfPage($pageCandidates, $query);
         $passagesMilliseconds = static::findElapsedMilliseconds($phaseStartedAt);
-        // past the enrichment budget the page comes without further matches and matched sentences (the ranking and the
-        // cut above ran in full)
-        $isWithinBudget = !static::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt));
+        $rankingMilliseconds = static::findElapsedMilliseconds($startedAt) - $passagesMilliseconds;
+        // past the enrichment budget of the ranking the page comes without further matches and matched sentences (the
+        // ranking, the cut and the passages above ran in full)
+        $isWithinBudget = !static::isEnrichmentBudgetSpent($rankingMilliseconds);
         if (!$isWithinBudget) {
             $driveContentSearchPage->skippedStages = [DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES, DriveSearchService::SKIPPED_STAGE_MEANING_SENTENCES];
         }
@@ -162,6 +175,7 @@ class DriveContentSearchService extends Service
             $driveContentSearchPage->hits->add($driveContentSearchHit);
         }
         $totalMilliseconds = static::findElapsedMilliseconds($startedAt);
+        $driveContentSearchPage->enrichmentMilliseconds = $passagesMilliseconds + $furtherMilliseconds + $meaningSentenceMilliseconds;
         $driveContentSearchPage->phaseTimings = $driveContentSearchRun->phaseTimings . ' passages=' . $passagesMilliseconds . ' further=' . $furtherMilliseconds
             . ' sentences=' . $meaningSentenceMilliseconds . ' total=' . $totalMilliseconds;
         $this->logPhaseTimings($driveContentSearchPage, $totalMilliseconds, $driveContentSearchRun->candidates->count());
@@ -315,7 +329,8 @@ class DriveContentSearchService extends Service
         $nameRankedNodeIdSet = array_flip($nameRankedNodeIds);
         $foldedQuery = DriveNode::foldName($query);
         // classify, cut and sort the accepted candidates into a run (twice with an unfiltered run: the same set)
-        $rankAcceptedCandidates = function (DriveContentSearchRun $driveContentSearchRun, array $acceptedNodesById) use ($fusedScores, $indexHitsByNodeId, $nameRankedNodeIdSet, $translatedNodeIdSet, $translatedIndexHitsByNodeId, $translatedNameRankedNodeIds, $indexTranslatedTermsByNodeId, $translatedTerms, $termCountsByNodeId, $queryTokens, $foldedQuery, $driveContentIndexSettings): void {
+        $isQuestion = static::isQuestionQuery($query);
+        $rankAcceptedCandidates = function (DriveContentSearchRun $driveContentSearchRun, array $acceptedNodesById) use ($isQuestion, $fusedScores, $indexHitsByNodeId, $nameRankedNodeIdSet, $translatedNodeIdSet, $translatedIndexHitsByNodeId, $translatedNameRankedNodeIds, $indexTranslatedTermsByNodeId, $translatedTerms, $termCountsByNodeId, $queryTokens, $foldedQuery, $driveContentIndexSettings): void {
             $driveContentSearchCandidates = $driveContentSearchRun->candidates;
             $descriptionBlobIdsByNodeId = [];
             foreach ($fusedScores as $driveNodeId => $fusedScore) {
@@ -384,6 +399,8 @@ class DriveContentSearchService extends Service
                 $driveContentSearchHit->matchedBy = match (true) {
                     $translatedTerm !== null || $rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS => DriveContentSearchHit::MATCHED_BY_TRANSLATION,
                     $isNameHit && in_array($rankClass, [DriveContentSearchHit::RANK_CLASS_EXACT_NAME, DriveContentSearchHit::RANK_CLASS_NAME_PREFIX], true) => DriveContentSearchHit::MATCHED_BY_NAME,
+                    // the meaning found it; the query's words it holds are too few for a words class
+                    $rankClass === DriveContentSearchHit::RANK_CLASS_MEANING => DriveContentSearchHit::MATCHED_BY_MEANING,
                     default => static::findMatchedBy($driveIndexHit),
                 };
                 $driveContentSearchHit->translatedTerm = $rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS ? ($translatedTerm ?? ($translatedTerms[0] ?? null)) : null;
@@ -393,21 +410,17 @@ class DriveContentSearchService extends Service
                 $driveContentSearchRun->acceptedNodes->add($driveNode);
             }
             $this->restoreCaptionWordHits($driveContentSearchCandidates, $descriptionBlobIdsByNodeId, $queryTokens, $fusedScores);
-            if ($driveContentIndexSettings->isQualityCutEnabled) {
-                static::markHitsBelowQualityCut($driveContentSearchCandidates, $driveContentIndexSettings);
-                static::markMeaningHitsBesideWordHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
-                static::markTranslatedHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
-                static::markSurplusSomeWordsHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
-                $driveContentSearchRun->isQualityCutApplied = true;
-                $isMeaningBelowFloor = static::markMeaningHitsBelowSimilarityFloorsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings, $queryTokens);
-                $driveContentSearchRun->isMeaningUncertain = static::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings) || $isMeaningBelowFloor;
-            }
+            $driveContentSearchRun->isQuestion = $isQuestion;
+            static::markQualityCutOfRun($driveContentSearchRun, $driveContentIndexSettings);
             // above the cut first, then by class, then by fused score (the fused order is kept inside a class)
             $fusedPositions = array_flip(array_keys($fusedScores));
             // inside DESCRIPTION_WORDS by the length-normalised score, elsewhere by the fused order
-            $orderInClass = static fn (DriveContentSearchHit $driveContentSearchHit): float => $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_DESCRIPTION_WORDS
-                ? -$driveContentSearchHit->score
-                : (float)$fusedPositions[$driveContentSearchHit->driveNodeId];
+            // inside MEANING of a question by the similarity (a scan holding one of its words is no better answer)
+            $orderInClass = static fn (DriveContentSearchHit $driveContentSearchHit): float => match (true) {
+                $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_DESCRIPTION_WORDS => -$driveContentSearchHit->score,
+                $isQuestion && $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING => -(float)($driveContentSearchHit->meaningSimilarity ?? 0.0),
+                default => (float)$fusedPositions[$driveContentSearchHit->driveNodeId],
+            };
             // inside a class a file found by its name, caption or description comes before one found in a passage, and a
             // passage of a code or markup file comes last ("fuß": the picture of a foot before a style sheet holding it)
             // a file holding all the words only in a passage of code or markup ranks after the translation hits ("zahn": the
@@ -698,6 +711,59 @@ class DriveContentSearchService extends Service
     }
 
     /**
+     * The quality cut of a run's candidates (when `qualityCut` is enabled), every rule in order; sets the run's
+     * `isQualityCutApplied` and `isMeaningUncertain`
+     */
+    public static function markQualityCutOfRun(DriveContentSearchRun $driveContentSearchRun, DriveContentIndexSettings $driveContentIndexSettings): void
+    {
+        if (!$driveContentIndexSettings->isQualityCutEnabled) {
+            return;
+        }
+        $driveContentSearchCandidates = $driveContentSearchRun->candidates;
+        static::markHitsBelowQualityCut($driveContentSearchCandidates, $driveContentIndexSettings);
+        static::markMeaningHitsBesideWordHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
+        static::markTranslatedHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
+        static::markSurplusSomeWordsHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
+        $driveContentSearchRun->isQualityCutApplied = true;
+        $isMeaningBelowFloor = static::markMeaningHitsBelowSimilarityFloorsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings, $driveContentSearchRun->queryTokens);
+        $driveContentSearchRun->isMeaningUncertain = static::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings, $driveContentSearchRun->isQuestion) || $isMeaningBelowFloor;
+    }
+
+    /**
+     * The run of some of a run's spaces without a second search: its candidates in those spaces, cut again as a search
+     * of them alone would cut them (the cut reads the best of the candidates it sees). Exact only when the run did not
+     * stop at its candidate limit (a narrower search would have found candidates beyond it); the caller checks.
+     *
+     * @param int[] $driveSpaceIds
+     */
+    public static function findRunOfSpaces(DriveContentSearchRun $driveContentSearchRun, array $driveSpaceIds, DriveContentIndexSettings $driveContentIndexSettings): DriveContentSearchRun
+    {
+        $spaceIdSet = array_flip(array_map('intval', $driveSpaceIds));
+        $spaceRun = clone $driveContentSearchRun;
+        $spaceRun->candidates = new DriveContentSearchCandidates();
+        $spaceRun->acceptedNodes = new DriveNodes();
+        $spaceRun->unfilteredRun = null;
+        $spaceRun->isMeaningUncertain = false;
+        $nodesById = [];
+        foreach ($driveContentSearchRun->acceptedNodes->getElements() as $driveNode) {
+            $nodesById[(int)$driveNode->id] = $driveNode;
+        }
+        foreach ($driveContentSearchRun->candidates->getElements() as $driveContentSearchCandidate) {
+            $driveNode = $nodesById[$driveContentSearchCandidate->hit->driveNodeId] ?? null;
+            if ($driveNode === null || !isset($spaceIdSet[(int)$driveNode->driveSpaceId])) {
+                continue;
+            }
+            $driveContentSearchHit = clone $driveContentSearchCandidate->hit;
+            $driveContentSearchHit->isBelowCut = false;
+            $spaceCandidate = DriveContentSearchCandidate::create($driveContentSearchHit, $driveContentSearchCandidate->indexHit, $driveContentSearchCandidate->wordCoverage);
+            $spaceRun->candidates->add($spaceCandidate);
+            $spaceRun->acceptedNodes->add($driveNode);
+        }
+        static::markQualityCutOfRun($spaceRun, $driveContentIndexSettings);
+        return $spaceRun;
+    }
+
+    /**
      * The cut of translation hits (TRANSLATED_WORDS): beside a file found by its name (EXACT_NAME, NAME_PREFIX) every
      * one goes below the cut ("lernk" or "english-body-emotion-cards" are names, not words to translate), unless
      * `translationsBesideNameHits`; when no file matched by name or all its words, only the best
@@ -780,9 +846,14 @@ class DriveContentSearchService extends Service
      * "preise", none of them certain. A search for
      * a word the index holds only in another language then answers "nothing certain" with the weak hits counted,
      * instead of a list of noise. True when it applied.
+     *
+     * For a question ({@see isQuestionQuery()}) the noise is read over the candidates found by meaning only: a file
+     * holding one of its words ("Aktion": scanned word lists) is pulled towards the question by that word, five such
+     * scans made the right answer look like noise. The best similarity is still read over all of them.
      */
-    public static function markUncertainMeaningHitsBelowCut(DriveContentSearchCandidates $driveContentSearchCandidates, DriveContentIndexSettings $driveContentIndexSettings): bool
+    public static function markUncertainMeaningHitsBelowCut(DriveContentSearchCandidates $driveContentSearchCandidates, DriveContentIndexSettings $driveContentIndexSettings, bool $isQuestion = false): bool
     {
+        $meaningOnlyScores = [];
         // the scores of every meaning candidate, those below the cut too: noise is uniform over all of them, a match
         // stands apart from the rest
         $meaningScores = [];
@@ -795,7 +866,15 @@ class DriveContentSearchService extends Service
             $hasHitAboveCut = $hasHitAboveCut || (!$driveContentSearchHit->isBelowCut && $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING);
             if ($driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING && $driveContentSearchCandidate->indexHit?->denseScore !== null) {
                 $meaningScores[] = (float)$driveContentSearchCandidate->indexHit->denseScore;
+                if (!$driveContentSearchCandidate->indexHit->isSparseMatch) {
+                    $meaningOnlyScores[] = (float)$driveContentSearchCandidate->indexHit->denseScore;
+                }
             }
+        }
+        if ($isQuestion && $meaningOnlyScores !== [] && $meaningScores !== []) {
+            // the best of all, then the meaning-only ones (the best is not counted twice)
+            $bestScore = max($meaningScores);
+            $meaningScores = max($meaningOnlyScores) < $bestScore ? [$bestScore, ...$meaningOnlyScores] : $meaningOnlyScores;
         }
         if (!$hasHitAboveCut || $meaningScores === [] || !static::isMeaningSeparationWeak($meaningScores, $driveContentIndexSettings->meaningUncertainMinSpread, $driveContentIndexSettings->meaningUncertainBestScoreFloor)) {
             return false;
@@ -1029,6 +1108,18 @@ class DriveContentSearchService extends Service
         }
     }
 
+    /** `settings.search.passageHitsPerPage` when not set */
+    public const int DEFAULT_PASSAGE_HITS_PER_PAGE = 20;
+
+    /**
+     * How many hits of a page get their passage (the stored text of each is read whole to cut it):
+     * `settings.search.passageHitsPerPage` (0 = every hit of the page). Field: 50 passages of "hand" took 800 to 1130 ms.
+     */
+    public static function findPassageHitsPerPage(): int
+    {
+        return max(0, (int)(static::readSearchSetting('passageHitsPerPage') ?? self::DEFAULT_PASSAGE_HITS_PER_PAGE));
+    }
+
     /** `settings.search.enrichmentBudgetMilliseconds` when not set */
     public const int DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS = 1500;
 
@@ -1239,15 +1330,34 @@ class DriveContentSearchService extends Service
 
     /**
      * The order of a candidate inside its rank class by where it matched: 0 its facts (name, caption, description,
-     * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}); a candidate
-     * without an index hit (found by its name only) counts as facts
+     * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}; a MEANING hit
+     * only for code); a candidate without an index hit (found by its name only) counts as facts
      */
     public static function findMatchedPartOrder(DriveContentSearchCandidate $driveContentSearchCandidate): int
     {
         if ($driveContentSearchCandidate->hit->matchedPart !== DriveContentSearchHit::MATCHED_PART_PASSAGE) {
             return 0;
         }
+        // found by meaning, a markup text (notes in markdown) is prose like any document; code stays last
+        if ($driveContentSearchCandidate->hit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
+            return $driveContentSearchCandidate->indexHit?->payload->family === DriveFileFamily::FAMILY_CODE ? 2 : 1;
+        }
         return static::isCodeOrMarkupPassageHit($driveContentSearchCandidate) ? 2 : 1;
+    }
+
+    /**
+     * Whether a query is a question, not keywords: at least {@see QUESTION_MIN_WORDS} words, more function words than
+     * content words ("Was gibt es bei der Aktion im Frühling zu gewinnen?": ten words, three content words; "Brot backen
+     * in der Nacht" and "Bild von einem wütenden Kind" are keywords with their articles)
+     */
+    public static function isQuestionQuery(string $query): bool
+    {
+        $wordCount = count(preg_split('/[^\p{L}\p{N}]+/u', $query, -1, PREG_SPLIT_NO_EMPTY) ?: []);
+        if ($wordCount < self::QUESTION_MIN_WORDS) {
+            return false;
+        }
+        $contentWordCount = count(DriveSparseTextEncoder::findQueryContentTokens($query));
+        return $wordCount - $contentWordCount > $contentWordCount;
     }
 
     public static function findMatchedPart(?DriveIndexHit $driveIndexHit): ?string

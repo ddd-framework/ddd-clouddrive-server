@@ -171,8 +171,9 @@ class DriveSearchService extends Service
         $stageMilliseconds['folders'] = static::findElapsedMilliseconds($stageStartedAt);
         $driveNodeListQuery = $this->buildListQuery($searchedRequest);
         $contentSearchPage = $driveSearchOutcome->contentSearchPage;
-        // past the enrichment budget the answer comes without place counts and facets (null: the screen hides them)
-        $isWithinBudget = !DriveContentSearchService::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt));
+        // past the enrichment budget the answer comes without place counts and facets (null: the screen hides them); the
+        // page's passages, further matches and sentences do not count against it (only adds, never the counts' cost)
+        $isWithinBudget = !DriveContentSearchService::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt) - ($contentSearchPage?->enrichmentMilliseconds ?? 0));
         if ((bool)($searchedRequest->placeCounts ?? false) && $isWithinBudget) {
             $stageStartedAt = hrtime(true);
             static::setPropertyWhenKnown($driveSearchResult, 'placeCounts', $this->countSearchPlaces($searchedRequest, $driveNodeListQuery, $scopeSpace, $scopeSpace !== null ? $driveNodeListQuery->belowFolderNodeId : null, $includeSystem, $onlySpaceIds, $contentSearchPage?->run, $searchedSpaces, $includeSystemOfSpaceIds));
@@ -441,7 +442,12 @@ class DriveSearchService extends Service
         $places[] = ['kind' => DriveSearchScope::KIND_ALL_SPACES, 'spaces' => $everySearchedSpace, 'folderNodeId' => null, 'driveSpaceId' => null];
         $isContentSearch = $driveSearchRequest->inContent === true && trim($driveSearchRequest->query) !== '' && DriveContentIndexSettings::fromConfig()->isActive();
         $driveSearchPlaceCounts = new DriveSearchPlaceCounts();
-        foreach ($places as $placeIndex => $place) {
+        $placeCountsByIndex = [];
+        // the widest place first: a narrower one is cut from its run when that run is complete (no second search)
+        $widerRun = null;
+        $widerIncludeSystemOfSpaceIds = [];
+        $driveContentIndexSettings = $isContentSearch ? DriveContentIndexSettings::fromConfig() : null;
+        foreach (array_reverse($places, true) as $placeIndex => $place) {
             $placeListQuery = clone $driveNodeListQuery;
             $placeListQuery->belowFolderNodeId = $place['folderNodeId'];
             $placeListQuery->offset = 0;
@@ -457,9 +463,19 @@ class DriveSearchService extends Service
                 } elseif ($isContentSearch) {
                     // the page's run serves the narrowest place (the scope) when it was complete or ranked as many
                     // candidates as a counting run
-                    $driveContentSearchRun = $placeIndex === 0 && $scopeRun !== null && static::isRunComplete($scopeRun)
-                        ? $scopeRun
-                        : $this->getDriveContentSearchService()->countContentHits(trim($driveSearchRequest->query), $placeListQuery, $placeSpaceIds, $placeIncludeSystemOfSpaceIds, static::findTranslatedTermsOfRequest($driveSearchRequest), $scopeRun?->queryEmbedding);
+                    $driveContentSearchRun = match (true) {
+                        $placeIndex === 0 && $scopeRun !== null && static::isRunComplete($scopeRun) => $scopeRun,
+                        // a space's hits among those of every space (the same filters and system nodes), when that run
+                        // saw every candidate
+                        $place['kind'] === DriveSearchScope::KIND_SPACE && $widerRun !== null && !$widerRun->isCandidateLimitReached
+                            && static::isSameIdSet($placeIncludeSystemOfSpaceIds, array_intersect($widerIncludeSystemOfSpaceIds, $placeSpaceIds))
+                            => DriveContentSearchService::findRunOfSpaces($widerRun, $placeSpaceIds, $driveContentIndexSettings),
+                        default => $this->getDriveContentSearchService()->countContentHits(trim($driveSearchRequest->query), $placeListQuery, $placeSpaceIds, $placeIncludeSystemOfSpaceIds, static::findTranslatedTermsOfRequest($driveSearchRequest), $scopeRun?->queryEmbedding),
+                    };
+                    if ($place['kind'] === DriveSearchScope::KIND_ALL_SPACES) {
+                        $widerRun = $driveContentSearchRun;
+                        $widerIncludeSystemOfSpaceIds = $placeIncludeSystemOfSpaceIds;
+                    }
                     if ($driveContentSearchRun !== null) {
                         $count = $driveContentSearchRun->countHitsAboveCut();
                         $isAtLeast = $driveContentSearchRun->isCandidateLimitReached;
@@ -474,10 +490,28 @@ class DriveSearchService extends Service
                 DDDService::instance()->getLogger()->warning('[CloudDrive] place count failed: ' . substr($throwable->getMessage(), 0, 300));
                 $count = null;
             }
-            $driveSearchPlaceCount = DriveSearchPlaceCount::create($place['kind'], $place['driveSpaceId'], $place['folderNodeId'], $count, $isAtLeast);
+            $placeCountsByIndex[$placeIndex] = DriveSearchPlaceCount::create($place['kind'], $place['driveSpaceId'], $place['folderNodeId'], $count, $isAtLeast);
+        }
+        ksort($placeCountsByIndex);
+        foreach ($placeCountsByIndex as $driveSearchPlaceCount) {
             $driveSearchPlaceCounts->add($driveSearchPlaceCount);
         }
         return $driveSearchPlaceCounts;
+    }
+
+    /**
+     * Whether two id lists hold the same ids (order and repeats aside)
+     *
+     * @param int[] $firstIds
+     * @param int[] $secondIds
+     */
+    public static function isSameIdSet(array $firstIds, array $secondIds): bool
+    {
+        $firstIds = array_values(array_unique(array_map('intval', $firstIds)));
+        $secondIds = array_values(array_unique(array_map('intval', $secondIds)));
+        sort($firstIds);
+        sort($secondIds);
+        return $firstIds === $secondIds;
     }
 
     /**

@@ -39,6 +39,9 @@ class DriveContentSearchRun extends ValueObject
      */
     public bool $isMeaningUncertain = false;
 
+    /** @var bool The query is a question, not keywords (`DriveContentSearchService::isQuestionQuery()`): its cut reads meaning so */
+    public bool $isQuestion = false;
+
     /** @var string[] The folded words of the host's translations of the query (highlighted beside the query's own) */
     public array $translatedTokens = [];
 
