@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 3.5.0
+
+### Changed
+
+- **Floors:** `mgamadeus/ddd` ^4.5 (the hardened document text reader) and `mgamadeus/ddd-clouddrive` ^2.4 (content
+  search answers); `config.platform.php` 8.3 pins the lock to the image's PHP.
 
 ### Fixed
 
