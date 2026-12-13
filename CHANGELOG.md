@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.15.0 (2026-12-13)
 
 ### Meaning similarities and thresholds, the type filter across spaces
 
