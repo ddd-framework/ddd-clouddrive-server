@@ -2321,6 +2321,7 @@ vectors are owed).
 | `qualityCut.enabled` | true | weak hits are left out and counted (`belowCutCount`); `includeBelowCut=true` answers them marked |
 | `qualityCut.meaningMinScore` / `meaningRelativeMargin` | 0.32 / 0.05 | a meaning-only hit needs this similarity and at most this much below the search's best meaning similarity |
 | `qualityCut.minWordCoverage` / `maxWordCoverageGap` | 0.5 / 0.25 | a hit holding some of the query's content words needs this share and at most this much below the best share |
+| `qualityCut.meaningUncertainMinSpread` / `meaningUncertainBestScoreFloor` | 0.1 / 0 (3.10.0) | a search with only meaning hits keeps them above the cut only when the best stands this share above the fifth best meaning candidate and reaches the floor; else all go below the cut and the answer says `isMeaningUncertain` (`docs/api.md` 4.16.1); 0 = that check off; raise the floor for your embedder, above `meaningMinScore` |
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
 | `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
 | `maxExtractedTextBytes`, `maxExtractedPages` | 16 MB, 1000 | a PDF's text is read from `pdftotext` up to these (the process is stopped at the byte cap, its error output discarded); the text read so far is kept |
@@ -2331,6 +2332,15 @@ vectors are owed).
 | `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
 | `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
 | `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts; a lost job is dispatched again by `app:drive:maintain` |
+
+**Search settings** (`CloudDrive.Server.settings.search`, 3.10.0, search release 2; `docs/api.md` 4.16.1): `queryLanguages`
+(de, en; English is always read; per tenant `search.queryLanguages`) — the languages whose type and time words
+`recognizeFilters` reads; `spelling.enabled` (true; per tenant), `spelling.minWordSimilarity` (0.5),
+`spelling.minWordLength` (4) — `didYouMean` / `autoCorrect` from pg_trgm on the names (no schema step: pg_trgm is
+already required); `meaningMatchDeadlineMilliseconds` (300; 0 = off) — the matched sentence of a meaning hit;
+`furtherMatchesPerHit` (3; 0 = off). An own `DriveContentIndex` adds `findFurtherPassagesOfNodes()` (an empty set is a
+valid answer). The parameters reach a screen through mgamadeus/ddd-clouddrive 2.10.0 or later; query translation
+(`translatedTerms`) runs in the host.
 
 **Platform values and secrets:** `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a tenant's
 own `contentIndexToken` file in its secret directory), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`,

@@ -26,7 +26,8 @@
   the best similarity is less than `qualityCut.meaningUncertainMinSpread` (0.1, a share of the best) above the fifth
   best meaning candidate, or below `qualityCut.meaningUncertainBestScoreFloor` (0 = off), all go below the cut and
   the answer says `isMeaningUncertain`.
-- **fix: a search without words** (filters only) lists folders first, then the newest change.
+- **fix: a search without words** (filters only, e.g. `*.pdf`) lists by type (files, folders, links), within each the
+  newest change first (before: by name).
 - **Cost:** 91 ms plain, 116 ms with `placeCounts` and `facets`, 133 ms with every parameter (reference server, 40
   files, fake embedder, median of 7).
 

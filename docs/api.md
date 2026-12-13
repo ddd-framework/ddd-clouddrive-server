@@ -984,6 +984,9 @@ translated classes, by its score divided by `1 + ln(1 + description length / 200
 search has name or text hits, and always when the words stand there only inside compounds (`hand` in `hand-drawn`:
 the index splits words at hyphens and underscores, the check reads the description itself).
 
+A search without words (filters only, e.g. a recognised `*.pdf`) lists by type (files, folders, links), within each the
+newest change first, then by name (before 3.10.0: by name).
+
 Cost (reference server, 40 files, fake embedder, median of 7): 91 ms plain, 116 ms with `placeCounts` and `facets`,
 133 ms with every release 2 parameter. A screen that wants the list first asks without `placeCounts` / `facets` and
 asks them in a second call with `limit=1`; the list itself never waits for them.
