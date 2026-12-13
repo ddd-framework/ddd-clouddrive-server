@@ -110,5 +110,6 @@ and Core's `RasterImageDecoder::probe()`.
     `job` field holds ids only. Acceptable at warning level for an operator log; a host that forwards warnings to a
     shared registry gets that text too. The tail spans the child's life, so an older line can colour the cause.
   - Tests of this pass: `vendor/bin/phpunit --testsuite unit` 410 tests OK (6 skipped), `--testsuite kernel` 31 OK
-    (1 skipped); integration suite (PostgreSQL) not run. `ddd-knowledge-check release` OK, `ddd-server-messages build
-    --check` 0 problems.
+    (1 skipped); integration suite (PostgreSQL) not run. `ddd-knowledge-check release`: 26 of 26 new symbols named, 0
+    consistency findings, only the version name open (3.7.0 until the release bump); `ddd-server-messages build
+    --check` 77 server messages, 0 problems.
