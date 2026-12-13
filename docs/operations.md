@@ -79,6 +79,23 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.14.0** (no schema change, `app:drive:schema:apply` is a no-op; no new env; floors mgamadeus/ddd 4.7.1 and
+mgamadeus/ddd-clouddrive 2.13.1): scanned PDFs read again after the sandbox failure of mgamadeus/ddd 4.7.0, the
+content index heals itself in `app:drive:maintain`, filter-only searches, the preview lane's tenant share counted of
+its 64 slots. What an operator changes:
+1. **Image:** the image of this version for every role (the schema step changes nothing).
+2. **Per tenant, once:** `app:drive:index:text-backfill --reason=EXTRACTION_FAILED --dryRun --tenant=<id>` (or
+   `--all-tenants`) lists the PDFs stored `FAILED` while 4.7.0 ran; then without `--dryRun` (› Content index › OCR of
+   scanned PDFs). The maintenance's sweep would reach them too, but slowly.
+3. **Settings (optional):** `CloudDrive.Server.settings.heal` — `vectorsRatePerMinute` 20, `sweepRatePerMinute` 20,
+   `textRequestsPerRun` 10, `retryPauseHours` 6, `maxRetries` 3 (0 = never retried); the defaults need no action
+   (› Content index › Self-healing).
+4. **Expect once after the update:** index tasks, texts and previews that FAILED during an earlier outage (FAILED longer
+   than `heal.retryPauseHours` ago: at once) are retried by the first maintenance runs; to keep them as they are, set
+   `heal.maxRetries` 0. An alert on FAILED counts may meet the new reason code `RETRIES_EXHAUSTED`.
+5. **An nginx configuration of your own** adds `refusal=$sent_http_x_drive_refusal` to its `log_format` to tell a
+   429 for slots from one for the request budget (the shipped `docker/nginx.conf` has it).
+
 **3.8.0** (schema: the index `DriveWorkingCopyEntries (driveSpaceId, driveNodeId)` only; the code runs before it
 exists, a file list's staged-changes mark is only slower; no breaking change, no re-embedding): ranked content search
 with a quality cut, Office first-page pictures, text excerpts, the preview lane for the issue of a delivery. What an
@@ -2236,7 +2253,8 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   `contentPointsWithoutVector`) and writes an index task for every file that has one (`queuedFiles`), so its points
   get their vectors: after an embedder was added to a tenant that indexed words only, or after an embedder outage.
   Needs Qdrant 1.13 or later (`has_vector`); without a document embedder it counts only. Multi-tenant: `--tenant=<id>`
-  or `--all-tenants`.
+  or `--all-tenants`. From 3.14.0 `app:drive:maintain` queues such files itself, a few per run (› Self-healing); the
+  command does all at once.
 - **Embedder and one-word queries across languages:** Qwen3-Embedding-0.6B is multilingual, but a single German word
   against an English description stays weak (measured: "auge" to pictures described as "eye" 0.30–0.36, to an unrelated
   note 0.32; "eye" to them 0.54–0.56). The quality cut keeps such hits near the best meaning but cannot tell them from

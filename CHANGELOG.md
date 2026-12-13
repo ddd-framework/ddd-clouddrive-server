@@ -70,9 +70,11 @@ previews; no operator command is needed (docs/operations.md â€º Content index â€
 
 Host / operator: no schema change, no new env. New settings `CloudDrive.Server.settings.heal` (defaults need no
 action): `heal.vectorsRatePerMinute` 20, `heal.sweepRatePerMinute` 20, `heal.textRequestsPerRun` 10,
-`heal.retryPauseHours` 6, `heal.maxRetries` 3 (0 = never retried). Tasks and previews that FAILED during an earlier
-outage are retried by the first maintenance runs after the update (FAILED longer than six hours ago: at once); to keep
-them as they are, set `heal.maxRetries` 0. New reason code `RETRIES_EXHAUSTED` for previews and index tasks: an alert
+`heal.retryPauseHours` 6, `heal.maxRetries` 3 (0 = never retried). Per tenant, once after deploying:
+`app:drive:index:text-backfill --reason=EXTRACTION_FAILED --dryRun`, then without `--dryRun` (the PDFs stored FAILED
+under mgamadeus/ddd 4.7.0). Once after the update, the index tasks, texts and previews that FAILED during an earlier
+outage are retried by the first maintenance runs (FAILED longer than six hours ago: at once; then with the pause, up to
+`heal.maxRetries`); to keep them as they are, set `heal.maxRetries` 0. New reason code `RETRIES_EXHAUSTED` for previews and index tasks: an alert
 on FAILED counts may name it. Subclasses: no signature changed.
 
 ### Web gateway

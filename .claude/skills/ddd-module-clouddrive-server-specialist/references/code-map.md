@@ -428,6 +428,18 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
   right: `DriveSearchService::findSpellingOfTranslatedTerms()`; filter words leave the translations in
   `DriveSearchService::applyQueryUnderstanding()`. `DriveSearchService::countSearchPlaces()` takes the searched spaces
   and their system-node spaces (`$searchedSpaces`, `$searchedIncludeSystemOfSpaceIds`) for `ALL_SPACES`.
+- **Filter-only search, correction over translations, code passages, facets (3.14.0):** a search without words: C3 in
+  `DriveNodesController` sets the list query's order to `DriveNodeListQuery::ORDER_BY_UPDATED` descending (unless the
+  caller gave `orderBy`), C4 in `DriveSearchService::runSearch()` (a query without words never takes the content path); both answer `orderedBy`
+  `DriveSearchService::ORDERED_BY_MODIFIED` through `setPropertyWhenKnown()` (the client declares it from 2.13.1).
+  A typo found only by translations: `DriveSearchOutcome::isCorrectionAllowed()` with the query, over
+  `DriveContentSearchRun::hasOwnWordHits()` and `DriveSearchOutcome::isLongEnoughToCorrectOverTranslations()`
+  (`DriveSearchOutcome::MIN_LETTERS_TO_CORRECT_OVER_TRANSLATIONS` 7); the corrected run keeps the translations.
+  Code and markup passages: `DriveContentSearchService::findRankClassOrder()` over
+  `DriveContentSearchService::isCodeOrMarkupPassageHit()` (`DriveContentSearchService::MARKUP_TEXT_EXTENSIONS`,
+  `DriveContentSearchService::MARKUP_TEXT_CONTENT_TYPES`). Facets of a filtered search:
+  `DriveSearchService::hasTypeOrTimeFilter()`, `DriveSearchService::buildListQueryWithoutTypeAndTime()` handed to
+  `searchContentPage()`, which ranks the candidates once without the filters into `DriveContentSearchRun::$unfilteredRun`.
 - **Matched sentence:** `DriveContentSearchService::splitIntoSentences()` (sentences of at least
   `DriveContentSearchService::MIN_MEANING_SENTENCE_CHARACTERS`, at most `DriveContentSearchService::MAX_MEANING_SENTENCES`
   embedded), `DriveContentSearchService::findCosineSimilarity()`, `DriveContentSearchService::setMeaningMatchInPassage()`
@@ -464,7 +476,7 @@ Content index: `DriveIndexProvision` (`app:drive:index:provision`), `DriveIndexR
 [--spaceId]`), `DriveIndexStatus` (`app:drive:index:status [--format=json]`), `DriveIndexDrop`
 (`app:drive:index:drop --confirm`); the first three also with `--all-tenants`; `DriveIndexFillMissingVectors`
 (`app:drive:index:fill-missing-vectors [--dryRun] [--limit]`, also with `--all-tenants`); `DriveIndexTextBackfill`
-(`app:drive:index:text-backfill --reason=NO_TEXT_LAYER [--family=PDF] [--limit] [--dryRun]`,
+(`app:drive:index:text-backfill --reason=NO_TEXT_LAYER|EXTRACTION_FAILED [--family=PDF] [--limit] [--dryRun]`, reasons `DriveDocumentTextService::BACKFILL_REASONS`, the selection `DriveDocumentTextService::isBackfillCandidate()`,
 `DriveIndexTextBackfill::COMMAND_NAME`, also with `--all-tenants`); `DriveIndexReindex`
 (`app:drive:index:reindex --nodes [--now] [--maxSeconds]`, `DriveIndexReindex::COMMAND_NAME`, `DriveIndexReindex::DEFAULT_MAX_SECONDS`, `DriveIndexReindex::MAX_NODES`).
 
