@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.11.0 (2026-12-13)
 
 ### Search field retest: whole-word translations, cuts of weak hits, the breaker message
 
