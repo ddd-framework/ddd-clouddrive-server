@@ -1,184 +1,120 @@
-# Knowledge check 3.8.0
+# Knowledge check 3.9.0
 
-Version: 3.8.0
-Since: v3.7.2
+Version: 3.9.0
+Since: v3.8.0
 
 ## Changelog entries
 
-- **Office documents get the pictures of their first page.** Where Office renditions are on for the tenant (`officeRenditions.enabled`), a released docx, xlsx, pptx, odt, ods or odp gets THUMBNAIL, TILE and PREVIEW from page 1 of its PDF rendition. The `drive_render` job makes the rendition at upload (`<blob key>.rendition.pdf`, the object a reader's rendition uses: an existing one is reused, a document is never converted twice) within the rendition's caps (`maxSourceBytes`, `maxPages`, `timeoutSeconds`, the converter sandbox), then draws page 1 like a PDF. Its rows have less priority (`DriveBlobDerivativesService::OFFICE_PRIORITY_OFFSET`) and its job waits `derivatives.office.queueDelaySeconds` (60) in the queue: pictures and PDFs of the same upload go first. A document the converter refused is FAILED `OFFICE_UNCONVERTIBLE` and never converted again; renditions off while a job waits is NOT_APPLICABLE `OFFICE_RENDITIONS_OFF` (the backfill asks again once they are on). Without renditions nothing changes: no rows, no preview fields. doc, xls and ppt have no rendition and get no picture. — `docs/operations.md` › Previews › Office documents (3.8.0); `docs/api.md` 4.15; `ddd-module-clouddrive-server-specialist` Previews row and troubleshooting row "an Office document shows no picture"; references/code-map.md Previews row
-- **Text files get an excerpt.** A released text, code, CSV, Markdown, JSON or YAML file (passive `text/*` or served as text; never HTML, XML, JavaScript) gets the kind EXCERPT (variant `text`): its first lines as plain text, read from the first 16 KiB, at most `derivatives.excerpt.maxLines` (8) lines and `maxCharacters` (600), controls, text-direction and invisible characters written as `<U+XXXX>` (Core's `UnsafeNameCharacters` set). Kept in the row's `placeholder` (no object, no schema step); list items and file cards carry it as `previewExcerpt` (`previewState` its state, `previewKinds` empty). It does not depend on the content index (whose stored text exists only where the index is on). — `docs/operations.md` › Previews › Text excerpts (3.8.0); `docs/api.md` 4.15; `docs/openapi.yaml` (`previewExcerpt` on list item and card); `ddd-module-clouddrive-server-specialist` troubleshooting row "a text file shows no excerpt"; code-map Previews row
-- **`app:drive:derivatives:backfill`** `[--family=PICTURE,PDF,TEXT,OFFICE] [--limit=1000] [--dryRun]`: previews of released files without them requested now (low priority, newest first, Office last and only where renditions are on); `--dryRun` counts per family and lists blob ids. `--tenant=<id>` or `--all-tenants`. The maintenance's backfill takes text files and Office documents too. — `docs/operations.md` › Previews › Backfill command and the Commands table; README › Previews; `ddd-module-clouddrive-server-specialist` troubleshooting rows; code-map
-- Settings `derivatives.office.enabled` (true; tenant overlay can only switch it off, allowlisted) and `derivatives.office.queueDelaySeconds` (60), `derivatives.excerpt.maxLines` (8) / `maxCharacters` (600). — `docs/operations.md` › Previews (settings line) and › Tenants › Settings (switch-off only); `config/app/CloudDrive/Server/settings.php` comments
-- **perf: the staged-changes mark of a file list reads an index.** Every children, search and trash list asks which of its nodes have staged working copy changes (`DriveWorkingCopiesService::findNodeIdsWithStagedChanges()`, by space and node ids); `DriveWorkingCopyEntries` had no index on the node. New index `(driveSpaceId, driveNodeId)` on the entity (`app:drive:schema:apply` adds it; nothing to do by hand). Measured on the children list of 60 pictures with READY previews: 13 statements, the same as for 2 items (no read per item); the new `ChildrenListingQueryCountTest` holds that. — `docs/operations.md` › Rollout / Upgrade › 3.8.0 step 1 (written in this pass: the release's only schema change, code runs before it); test `tests/Integration/ChildrenListingQueryCountTest.php`
-- **The issue of a preview runs on the preview lane.** A folder page of tiles sends two requests per tile: the issue E3 `POST /api/drive/deliveries` and the read `GET /drive-content/deliveries`, both with `X-Drive-Call-Class: preview`. Only the read had the preview lane (3.5.1); the issues took the 14 main slots (11 without the background reserve) beside the screen's other calls and were refused 429 `slots`, which the host's content route answered its browser as 503 (about one tile in ten of a 20-picture folder). The shipped nginx now admits the issue sent as `preview` on the lane like its read (`location = /api/drive/deliveries`: the lane's admission, slot file and FPM pool `preview`); without the header it stays on the main lane. Its budget was already the preview one (3.7.0). Tests: the location in `docker/nginx.conf`, the gateway emulation's lane, and an issue answering 200 on the lane while the main lane is full (`PreviewLaneTest`). — `docker/nginx.conf` (header and the location); `docs/operations.md` › Web gateway (preview lane); `docs/api.md` 4.6; `ddd-module-clouddrive-server-specialist` Web gateway row and the 429 troubleshooting row
-- **An nginx configuration of your own** adds the location `= /api/drive/deliveries` as the delivery read's (`auth_request /internal/drive-admit-delivery`, `fastcgi_pass $drive_delivery_upstream`, the lane's `DRIVE_SLOT_*` parameters); without it the issues stay on the main slots as before. `mgamadeus/ddd-clouddrive` 2.8.0 also sends a gateway refusal of an issue again instead of failing the tile. — `docs/operations.md` › Rollout / Upgrade › 3.8.0 step 2 (this pass); `ddd-module-clouddrive-server-specialist` troubleshooting row "a folder page of tiles draws 429"
-- **Switch:** Office pictures need `officeRenditions.enabled` on (platform or tenant file; off by default). Only then do Office documents get pictures; a tenant switches the conversion at upload off with `derivatives.office.enabled: false` (renditions stay on demand). Text excerpts need nothing. — `docs/operations.md` › Previews › Office documents; › Rollout / Upgrade › 3.8.0 step 5
-- **Image:** the image already carries LibreOffice and the converter sandbox (Converter isolation); an own image needs both for Office pictures, nothing new for excerpts. Previews need no schema step; the release's only schema change is the index of the staged-changes mark (Fixed above: `app:drive:schema:apply` before the image, as always; the code runs before it exists). All steps in order: `docs/operations.md` › Rollout / Upgrade › 3.8.0. — `docs/operations.md` › Rollout / Upgrade › 3.8.0 step 1 (this pass corrected the entry: it said `app:drive:schema:apply` is a no-op, but the release adds the `DriveWorkingCopyEntries` index)
-- **Backfill per tenant:** after switching renditions on, `app:drive:derivatives:backfill --tenant=<id> --family=OFFICE --dryRun` counts the documents, then the same without `--dryRun`, in steps with `--limit`; `--family=TEXT` for the excerpts of existing text files (cheap). Otherwise `app:drive:maintain` backfills `backfill.ratePerMinute` × 15 blobs per run. — `docs/operations.md` › Previews › Backfill command; › Rollout / Upgrade › 3.8.0 step 5
-- **CPU:** one LibreOffice conversion per Office document, typically 2–10 s of one core, up to `officeRenditions.timeoutSeconds` (120) for a large deck or sheet, in the `drive_render` consumer; plan the backfill of a tenant with many Office files (requests of at least 500m for `drive_render`, Resources). — `docs/operations.md` › Previews › Office documents (CPU); › Rollout / Upgrade › 3.8.0 step 5
-- **Clients:** `previewExcerpt` is new on list items and cards (mgamadeus/ddd-clouddrive passes it through); a client shows it as text, never as markup. Office pictures reach clients through the existing `previewKinds` / `tileUrl`. — `docs/api.md` 4.15; `docs/openapi.yaml`; mgamadeus/ddd-clouddrive 2.8.0 README › Previews
-- **feat: every content search ranks by class and cuts weak hits.** Hits come as `EXACT_NAME` > `NAME_PREFIX` > `PHRASE` > `ALL_WORDS` > `MEANING` > `SOME_WORDS` (`rankClass`, `searchScore`), each with name and passage highlights in UTF-16 ranges, `pageKind` (`PAGE`, `SLIDE`, `SHEET`) and `line`. A meaning-only hit needs `contentIndex.qualityCut.meaningMinScore` (0.32) and at most `meaningRelativeMargin` (0.05) below the best meaning; a hit holding some of the words needs `minWordCoverage` (0.5) and at most `maxWordCoverageGap` (0.25) below the best; the rest is counted (`isQualityCutApplied`, `belowCutCount`) and answered marked only with `includeBelowCut=true`. The answer names its `scope` (`FOLDER` with subfolders, `SPACE`, `ALL_SPACES`, `CONNECTED_DRIVE`). Reserved fields (null): `facets`, `recognizedFilters`, `didYouMean`, `unreadableFileCount`, `meaningMatchText`, `furtherMatches`. docs/api.md 4.16, docs/openapi.yaml. — `docs/api.md` 4.16 (field table, request paragraph); `docs/openapi.yaml` (`includeBelowCut`, `DriveTextRanges`, `DriveSearchScope`, answer fields); `docs/operations.md` › Content index settings table (`qualityCut.*`); `ddd-module-clouddrive-server-specialist` Content search row; code-map › Ranking and quality cut (3.8.0)
-- **fix: `inFolderId` narrows the index query.** The content search of a folder asked the index for the best points of the whole space and filtered afterwards, so a folder's files were lost among the others; the query now carries the folder (`ancestorNodeIds`). — `docs/api.md` 4.16 request paragraph; code-map (`DriveIndexQuery::$belowFolderNodeId`, the points' `ancestorNodeIds`)
-- **fix: one-word queries across languages.** A picture known only by its description ("an eye") is found for "auge": `factsMeaningScoreFloor` 0.5 → 0, `denseScoreThreshold` 0.35 → 0.25, the default `queryPrefix` asks for any language; the quality cut keeps only hits near the best meaning. Query vectors are cached per query prefix. — `docs/operations.md` › Content index (Embedder and one-word queries across languages; settings table with the old values); `ddd-module-clouddrive-server-specialist` troubleshooting row "a one-word query in another language"; › Rollout / Upgrade › 3.8.0 step 3
-- **perf: about 1 s per search.** Names never wait for the index; `meaningDeadlineMilliseconds` 4000 → 1500; the passages of a page are read in one parallel round; function words (`gibt`, `finde`, `show`, …) never count; a search over 1 s logs its phases (`[CloudDrive] content search took …`). — `docs/api.md` 4.16 request paragraph (the slow-search log line); `docs/operations.md` › Content index settings (`meaningDeadlineMilliseconds` 1500); code-map (`DriveContentSearchService::SLOW_SEARCH_MILLISECONDS`)
-- **feat: `app:drive:index:fill-missing-vectors [--dryRun] [--limit=10000] [--format=json]`** counts the points without a meaning vector (FACTS and CONTENT) and queues an index task per file holding one. — `docs/operations.md` › Content index › Points without meaning vectors; › Rollout / Upgrade › 3.8.0 step 4; `ddd-module-clouddrive-server-specialist` troubleshooting row; code-map (commands paragraph). The interface docblock named a command `missing-vectors` that does not exist: fixed in this pass
-- **Host / operator (search) 1–5** (no re-embedding, new and changed `contentIndex` settings, remove an explicit `factsMeaningScoreFloor: 0.5`, `fill-missing-vectors --dryRun` per tenant, the embedder choice, the client version). — `docs/operations.md` › Rollout / Upgrade › 3.8.0 steps 3, 4, 6 (this pass) and › Content index; the client version named as 2.8.0 in this pass (was "the next release after 2.7.0")
+- **Machine captions are ON by default.** From this version every picture without a description is offered to the host for captioning (K19) wherever the content index and previews run; a host with `mgamadeus/ddd-clouddrive` and a vision model in `mgamadeus/ddd-ai` then sends the picture's TILE (960 px) to its configured vision provider. To keep a tenant's pictures away from any model, set `contentIndex.captions.enabled: false` in that tenant's file (no release, no restart of the consumers): K19 lists nothing, K20 answers 409 `CAPTIONS_OFF`, and files indexed again leave existing captions out. The host has its own switch too (`CloudDrive.settings.captions.enabled`). — docs/operations.md › Machine captions; docs/api.md 4.17; skill `ddd-module-clouddrive-server-specialist` › row "OCR and captions (3.9.0)" (this pass); `config/app/CloudDrive/Server/settings.php` (`captions`)
+- **Captions run from the host:** ddd-clouddrive 2.9.0+ with ddd-ai 4.5.0+ (a vision model set in the host's config; the packages fix none). The host runs `app:clouddrive:captions:generate --dryRun` first, then registers it as a cron every few minutes (per tenant on multi-tenant hosts); nothing is captioned without that cron. — CHANGELOG (this pass); ddd-clouddrive `references/external-drives-and-search.md` › Machine captions (the host side)
+- **Image (OCR):** the image now carries `tesseract-ocr` with `tesseract-ocr-deu` and `tesseract-ocr-eng`; the build checks both languages. An own image installs them (another language: its `tesseract-ocr-<lang>` package and `contentIndex.ocr.languages`). L1 `ocrProblem` names what is missing. — Dockerfile (comment), docs/operations.md › OCR (image line of the upgrade steps); skill `ddd-module-clouddrive-server-specialist` (troubleshooting row, this pass)
+- **CPU (OCR):** about 2 to 6 s of one core per scanned A4 page at 200 dpi in `drive_derive`; with the defaults at most 20 pages and 300 s per document. Plan `drive_derive`'s CPU for the scans a tenant brings; lower `contentIndex.ocr.maxPages` or switch OCR off per tenant (`contentIndex.ocr.enabled: false`). — docs/operations.md › OCR (CPU); `config/app/CloudDrive/Server/settings.php` (`ocr` comment); skill `ddd-module-clouddrive-server-specialist` row "OCR and captions" (this pass)
+- **Backfill (OCR) per tenant:** `app:drive:index:text-backfill --tenant=<id> --reason=NO_TEXT_LAYER --dryRun` counts the scans stored before, then the same without `--dryRun`, in steps with `--limit`. — docs/operations.md › "Scans stored before OCR"; `references/code-map.md` (`DriveIndexTextBackfill`)
+- No schema step: captions and the unreadable marks are rows of `DriveBlobDerivatives` (kinds CAPTION and TEXT_STATE); without that table both are off and `unreadableFileCount` is null. — docs/api.md 4.16 / 4.17; `references/code-map.md`
+- **OCR of scanned PDFs.** A PDF page whose text layer has fewer than `contentIndex.ocr.minTextLayerCharacters` (20) characters is rendered by `pdftoppm` and read by `tesseract` in the `drive_derive` job (never on web; each step an isolated process, in the converter sandbox in multi-tenant mode), at most `ocr.maxPages` (20) pages and `ocr.maxDocumentSeconds` (300) per document, languages `ocr.languages` (`deu`, `eng`). The text feeds CONTENT points with their page numbers; a search hit on such a page answers `isReadByOcr`. The stored text records `ocrPageNumbers`, `ocrState` and `ocrLanguages` (`DriveOcrService`, `DriveOcrSettings`). L1 answers `ocrEnabled` and `ocrProblem` (tools, sandbox, language data missing), `/metrics` `drive_ocr_problem`. — docs/operations.md › OCR; docs/api.md 4.16; `references/code-map.md` (`DriveOcrService`, `DriveOcrSettings`)
+- **`app:drive:index:text-backfill`** `--reason=NO_TEXT_LAYER [--family=PDF] [--limit=1000] [--dryRun]`: PDFs stored before OCR (or while it was off or unavailable) are read again on `drive_derive`, newest first; `--dryRun` counts and lists the blobs. `--tenant=<id>` or `--all-tenants`. — docs/operations.md › "Scans stored before OCR"; `references/code-map.md`
+- **Machine captions of pictures (K19, K20).** The host lists pictures without description whose TILE is READY (K19 `GET /api/drive/system/captions/candidates`), captions them with its own vision model and writes the caption back (K20 `PUT /api/drive/system/nodes/{driveNodeId}/caption`). The service keeps it per blob, apart from the description people write (`DriveBlobCaption`: text, English keywords, visible text, language, model, input kind, date; foreign text, cleaned and capped), as a derivative row CAPTION (no object, no schema step), and indexes it with the file's facts; a second K20 replaces it (another model, another input kind). The service itself never calls a model. — docs/api.md 4.17 and the route table (K19, K20); docs/openapi.yaml; `references/code-map.md` (`DriveCaptionsController`, `DriveBlobCaptionsService`)
+- **Search answers.** A picture found by its caption answers `meaningMatchText` (the matched sentence, visible text or keyword) and its caption as match line when it has no description or tags; the C3 / C4 answer carries `unreadableFileCount` (pictures without description, tags or caption and PDFs without text that OCR did not read, in the searched scope). The fields reach a host from ddd-clouddrive 2.9.0 (the client release that declares them). — docs/api.md 4.16; docs/openapi.yaml
+- Settings `contentIndex.ocr` (`enabled` true, `languages`, `maxPages`, `resolutionDpi` 200, `pageTimeoutSeconds` 60, `maxDocumentSeconds`, `minTextLayerCharacters`; tenant overlay: `enabled`, `languages`, `maxPages` lower only) and `contentIndex.captions` (`enabled` true, `maxCandidatesPerPage` 200; tenant overlay: `enabled`). — docs/operations.md (settings table); `config/app/CloudDrive/Server/settings.php`
 
 ## New symbols
 
 | Symbol | Declared in | Knowledge |
 |---|---|---|
-| `DriveBlobDerivative::FAILURE_NO_TEXT` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::FAILURE_OFFICE_RENDITIONS_OFF` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::FAILURE_OFFICE_UNCONVERTIBLE` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::JOB_KINDS` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::JOB_VARIANTS` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::KIND_EXCERPT` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveBlobDerivative::VARIANT_TEXT` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::findVariantOfKind()` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivative::isExcerptReady()` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesBackfill` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivativesBackfill.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::DEFAULT_EXCERPT_MAX_CHARACTERS` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::DEFAULT_EXCERPT_MAX_LINES` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::DEFAULT_OFFICE_QUEUE_DELAY_SECONDS` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::EXCERPT_CONTENT_TYPE` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::EXCERPT_SOURCE_BYTES` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::EXCERPT_TAB_SPACES` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::MAX_EXCERPT_CHARACTERS` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::MAX_EXCERPT_LINES` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::OFFICE_PRIORITY_OFFSET` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::OFFICE_SOURCE_CONTENT_TYPES` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::SOURCE_FAMILIES` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::SOURCE_FAMILY_OFFICE` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::SOURCE_FAMILY_PDF` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::SOURCE_FAMILY_PICTURE` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::SOURCE_FAMILY_TEXT` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::backfillDerivatives()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::buildExcerptOfText()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveBlobDerivativesService::findKindsOfSourceFamily()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::findSourceFamilyOfBlob()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::getDriveOfficeRenditionsService()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::getExcerptMaxCharacters()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::getExcerptMaxLines()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::getMaxOfficeSourceBytes()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::getOfficeQueueDelaySeconds()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::isExcerptSourceContentType()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::isOfficePreviewEnabled()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveBlobDerivativesService::isOfficePreviewSwitchedOn()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveBlobDerivativesService::isOfficeSourceContentType()` | src/Domain/CloudDrive/Services/Server/DriveBlobDerivativesService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndex::countPointsWithoutDenseVector()` | src/Domain/CloudDrive/Services/Server/ContentIndex/DriveContentIndex.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndex::findSpaceIdsOfNodesWithoutDenseVector()` | src/Domain/CloudDrive/Services/Server/ContentIndex/DriveContentIndex.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndex::findTermCountsOfNodes()` | src/Domain/CloudDrive/Services/Server/ContentIndex/DriveContentIndex.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::$isQualityCutEnabled` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::$maxWordCoverageGap` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::$meaningMinScore` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::$meaningRelativeMargin` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::$minWordCoverage` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::DEFAULT_DENSE_SCORE_THRESHOLD` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::DEFAULT_MAX_WORD_COVERAGE_GAP` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::DEFAULT_MEANING_MIN_SCORE` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::DEFAULT_MEANING_RELATIVE_MARGIN` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::DEFAULT_MIN_WORD_COVERAGE` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentIndexSettings::DEFAULT_QUERY_PREFIX` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::$isBelowCut` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::$line` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::$pageKind` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::$rankClass` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::PAGE_KIND_PAGE` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::PAGE_KIND_SHEET` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::PAGE_KIND_SLIDE` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::RANK_CLASSES` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::RANK_CLASS_ALL_WORDS` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::RANK_CLASS_EXACT_NAME` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::RANK_CLASS_MEANING` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::RANK_CLASS_NAME_PREFIX` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::RANK_CLASS_PHRASE` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchHit::RANK_CLASS_SOME_WORDS` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchPage::$belowCutCount` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchPage::$isQualityCutApplied` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchPage::$phaseTimings` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchPage::$queryTokens` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchService::SLOW_SEARCH_MILLISECONDS` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchService::findElapsedMilliseconds()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchService::findPageKind()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchService::findRankClass()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchService::findWordCoverage()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveContentSearchService::markHitsBelowQualityCut()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDerivativesBackfill` | src/Symfony/Commands/CloudDrive/DriveDerivativesBackfill.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveDocumentText::PASSAGE_WORD_REACH_CHARACTERS` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentText::findLineOfOffset()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveDocumentTextService::findTextsOfBlobs()` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveFakeTextEmbedder::CONCEPT_WORDS` | src/Domain/CloudDrive/Services/Server/ContentIndex/DriveFakeTextEmbedder.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexFillMissingVectors` | src/Symfony/Commands/CloudDrive/DriveIndexFillMissingVectors.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveIndexQuery::$belowFolderNodeId` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveIndexQuery.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveNodeListItem::$previewExcerpt` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveNodeListItem.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveOfficeRenditionsService::findExtensionOfContentType()` | src/Domain/CloudDrive/Services/Server/DriveOfficeRenditionsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveOfficeRenditionsService::findFailureReasonCodeOfBlob()` | src/Domain/CloudDrive/Services/Server/DriveOfficeRenditionsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveOfficeRenditionsService::isTransientFailure()` | src/Domain/CloudDrive/Services/Server/DriveOfficeRenditionsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveSearchService::buildSearchScope()` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveServerFileCard::$previewExcerpt` | src/Domain/CloudDrive/Entities/Server/Content/DriveServerFileCard.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
-| `DriveSparseTextEncoder::findQueryContentTokens()` | src/Domain/CloudDrive/Services/Server/ContentIndex/DriveSparseTextEncoder.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobCaption` | src/Domain/CloudDrive/Entities/Server/Captions/DriveBlobCaption.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobCaptions` | src/Domain/CloudDrive/Entities/Server/Captions/DriveBlobCaptions.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobCaptionsService` | src/Domain/CloudDrive/Services/Server/DriveBlobCaptionsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveBlobDerivative::KIND_CAPTION` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivative::KIND_TEXT_STATE` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivative::VARIANT_CAPTION` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveBlobDerivative::VARIANT_TEXT_STATE` | src/Domain/CloudDrive/Entities/Server/Derivatives/DriveBlobDerivative.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveCaptionCandidate` | src/Domain/CloudDrive/Entities/Server/Captions/DriveCaptionCandidate.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveCaptionCandidates` | src/Domain/CloudDrive/Entities/Server/Captions/DriveCaptionCandidates.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveCaptionCandidatesGetRequestDto` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveCaptionCandidatesGetRequestDto.php | docs/api.md |
+| `DriveCaptionCandidatesGetResponseDto` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveCaptionCandidatesGetResponseDto.php | docs/api.md |
+| `DriveCaptionPutRequestDto` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveCaptionPutRequestDto.php | docs/api.md |
+| `DriveCaptionResponseDto` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveCaptionResponseDto.php | docs/api.md |
+| `DriveCaptionSettings` | src/Domain/CloudDrive/Entities/Server/Captions/DriveCaptionSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveCaptionsController` | src/Presentation/Api/Server/CloudDrive/DriveCaptionsController.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentIndexSettings::$ocr` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentSearchHit::$captionText` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentSearchHit::$isReadByOcr` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentSearchHit::$meaningMatchText` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchHit.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentSearchService::addCaptionMatch()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveContentSearchService::countUnreadableFiles()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::$ocrLanguages` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::$ocrPageNumbers` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::$ocrState` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::OCR_STATES_WORTH_RETRYING` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::OCR_STATE_EMPTY` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::OCR_STATE_FAILED` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::OCR_STATE_OFF` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::OCR_STATE_READ` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::OCR_STATE_UNAVAILABLE` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::isPageReadByOcr()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::isReadByOcr()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentText::isWaitingForOcr()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentText.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextBackfill` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveDocumentTextBackfill.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::BACKFILL_FAMILIES` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::BACKFILL_MAX_EXAMINED_BLOBS` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::BACKFILL_PAGE_SIZE` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::addOcrTextOfPagesWithoutTextLayer()` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::backfillTexts()` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::findPagesWithoutTextLayer()` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveDocumentTextService::recordTextStateOfBlob()` | src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveIndexTextBackfill` | src/Symfony/Commands/CloudDrive/DriveIndexTextBackfill.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveOcrResult` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveOcrResult.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveOcrService` | src/Domain/CloudDrive/Services/Server/DriveOcrService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveOcrSettings` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveOcrSettings.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveReasonCodes::CAPTIONS_OFF` | src/Modules/CloudDriveServer/Exceptions/DriveReasonCodes.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveReasonCodes::CAPTION_BLOB_CHANGED` | src/Modules/CloudDriveServer/Exceptions/DriveReasonCodes.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveServiceStatusController::addOcrStatus()` | src/Presentation/Api/Server/CloudDrive/DriveServiceStatusController.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveServiceStatusResponseDto::$ocrEnabled` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveServiceStatusResponseDto.php | left out: *ResponseDto |
+| `DriveServiceStatusResponseDto::$ocrProblem` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveServiceStatusResponseDto.php | left out: *ResponseDto |
 
 ## Knowledge pass (a fresh session, not the one that built the change)
 
-Checked by a session that did not build the change, over `git diff v3.7.2..HEAD` (54c3e89), `## Unreleased`, the
-developer skill and its code map, README, `docs/api.md`, `docs/operations.md`, `docs/openapi.yaml`, `docker/nginx.conf`
-and the settings file, against `DriveContentSearchService`, `DriveSearchService`, `DriveQdrantContentIndex`,
-`DriveContentIndexSettings`, `DriveBlobDerivativesService` (Office, excerpt, backfill), `DriveDocumentText`, the two new
-commands, `DriveTenantCommandSubscriber` and `DriveTenantSettingsAllowlist`.
+Checked by a session that did not build the change, over `git diff v3.8.0..HEAD` (11475f0), `## Unreleased`, the
+module skill and `references/code-map.md`, README, AGENTS.md, Dockerfile, `docs/api.md` (route table, 4.16, 4.17),
+`docs/openapi.yaml` (K19, K20, L1, C3 / C4 fields), `docs/operations.md`, against `DriveOcrService`,
+`DriveDocumentTextService`, `DriveBlobCaptionsService`, `DriveBlobCaption`, `DriveCaptionsController`,
+`DriveIndexTextBackfill`, `DriveContentSearchService` and the settings file.
 
-- **Version:** 3.8.0, a minor: new features (ranked search, Office pictures, excerpts, two commands), new settings and
-  changed defaults, one index. No breaking change: new public members only, the `DriveContentIndex` interface gains
-  three methods (a host implementation of its own must add them; both shipped implementations do).
-- Skills new or updated, their `description` triggers: no new skill. `ddd-module-clouddrive-server-specialist`
-  (with the change: Content search, Previews and Web gateway rows, troubleshooting rows for one-word queries across
-  languages, missing vectors, Office without a picture, text without an excerpt, tiles drawing 429). This pass: the
-  description named only "picture and PDF previews, content search"; it now names "previews (picture, PDF, Office,
-  text)", "ranked content search" and the trigger "weak search hits" (1022 characters, strict YAML parse OK).
-- References and READMEs updated: code-map (with the change: Ranking and quality cut, Previews row, commands).
-  This pass: `docs/operations.md` › Rollout / Upgrade › **3.8.0** (new: schema then image, the nginx location, remove
-  explicit old content-index values, `fill-missing-vectors --dryRun` per tenant, the backfill with `--dryRun` and
-  `--limit`, the client version); "Unreleased" → "3.8.0" in `docs/api.md` (4.15 twice, backfill line),
-  `docs/operations.md` (Previews twice) and README; "from the next release after 3.7.2" → "from 3.8.0" (Web gateway).
-- Stale knowledge removed: the changelog's Office host note said "No schema step (`app:drive:schema:apply` is a
-  no-op)" and "An image step only" while the release adds the `DriveWorkingCopyEntries (driveSpaceId, driveNodeId)`
-  index: corrected. "the next release after 2.7.0" / "its next release" of mgamadeus/ddd-clouddrive → 2.8.0. The
-  `DriveContentIndex::countPointsWithoutDenseVector()` docblock named a command `app:drive:index:missing-vectors` that
-  does not exist: → `app:drive:index:fill-missing-vectors`. Grep of docs, skill, README and settings for the old
-  defaults (`0.35`, `4000`, `factsMeaningScoreFloor` 0.5, "pictures and PDFs"): every remaining mention is marked as
-  the value up to 3.7.x. The client package (ddd-clouddrive) carries the answer fields and `previewExcerpt` in 2.8.0
-  (its own knowledge pass).
-- Standards (`ddd-standards`, `ddd-untrusted-input-specialist`): no own token, HMAC or secret; every new value is a
-  setting in `config/app/CloudDrive/Server/settings.php` (tenant overlay allowlisted, switch-off only for
-  `derivatives.office.enabled`), no env variable. The excerpt writes control, text-direction and invisible characters
-  as `<U+XXXX>` with Core's `UnsafeNameCharacters` pattern and is documented as text, never markup; Office documents go
-  through the existing rendition path (converter sandbox) and page 1 through `pdftoppm` as before. Conventions: every
-  new file has `strict_types`, no `private` / `final`.
-- Trigger questions (1–2 per feature, a fresh session picks the right skill):
-  - "Searching the drive for 'auge' doesn't find the pictures described as 'eye'" → `ddd-module-clouddrive-server-specialist`
-    (troubleshooting row; `docs/operations.md` › Content index, Rollout 3.8.0 step 3).
-  - "The content search returns a lot of weak hits / what is belowCutCount?" → same skill (Content search row;
-    `docs/api.md` 4.16).
-  - "Some files were indexed while the embedder was down, how do I give them vectors?" → same skill (troubleshooting
-    row `app:drive:index:fill-missing-vectors`).
-  - "Word documents in the drive show no thumbnail" → same skill (troubleshooting row; Previews › Office documents).
-  - "Old text files have no excerpt tile, how do I backfill?" → same skill (`app:drive:derivatives:backfill --family=TEXT --dryRun`).
-  - "A folder of pictures still gets 429 on tiles with our own nginx" → same skill (429 troubleshooting row; Rollout
-    3.8.0 step 2).
-  - "The children list got slow with working copies" → same skill (Rollout 3.8.0 step 1: the index).
-- Review findings (reported, not changed here):
-  - **Convention:** `DriveContentSearchService::markHitsBelowQualityCut()` (public static) takes a struct-shaped
-    `array{hit, indexHit, wordCoverage}` list, and `DriveDocumentTextService::findTextsOfBlobs()` (public) answers
-    `array<int, DriveDocumentText>`: the AGENTS.md rule asks for a VO / ObjectSet on public surface. Candidate for a
-    follow-up; no wire shape is affected.
-  - **Fragile SQL:** the derivative statements write `"variant" IN (?, ?)` with `...DriveBlobDerivative::JOB_VARIANTS`
-    spread into it; a third job variant would misalign the parameters silently. Placeholders built from the constant's
-    count would hold.
-  - **Lock:** `composer.lock` still holds mgamadeus/ddd-clouddrive 2.5.1 and is out of date with `composer.json`
-    (pre-existing). Locally the kernel suite's `ProcessStateInventoryTest` reports
-    `DriveServiceClient::$loggedNotConfiguredMessages` of that old client as unclassified (2.5.1 ships no
-    `config/process-state-classification.php` entry; the client's current version does); CI is green because the class
-    is not loaded there. Raising the floor to `^2.8` with a lock update removes it.
-- Gates: `vendor/bin/ddd-knowledge-check release` OK (90 new symbols, all named; consistency 0 findings);
-  `ddd-server-messages build --check` 0 problems; unit suite green, kernel suite green but the local-only finding
-  above; integration suites not run here (no database; CI runs them on every push).
+- **Owner decisions stated:** captions ON by default (`contentIndex.captions.enabled` true); the service fixes no model
+  and never calls one (the host's vision model, ddd-ai config); the host reads the TILE (960 px) by default; off per
+  tenant here and per host in ddd-clouddrive; the provider note heads the changelog's Host / operator part.
+- **Host / operator steps:** image (tesseract with deu / eng, build check), CPU (2–6 s per page, caps), backfill with
+  `--dryRun` first, no schema step (with the change); this pass: the caption cron on the host with the client and
+  ddd-ai versions, the client version that reads the new fields.
+- **ddd-standards:** settings in config (`contentIndex.ocr`, `contentIndex.captions`, tenant overlay allowlisted), no
+  env variable, no token or secret; K19 / K20 are SYSTEM routes behind the existing credentials.
+- **ddd-untrusted-input-specialist:** `pdftoppm` and `tesseract` run as `IsolatedProcess` with time limits in a working
+  directory of their own, `createSandboxed()` (bubblewrap) in multi-tenant mode, OCR off there without a sandbox
+  (`ocrProblem`); never ImageMagick / Ghostscript. OCR text is foreign text: valid UTF-8, form feeds and NUL removed,
+  capped. The caption is model output: `DriveBlobCaption::sanitize()` keeps valid UTF-8, replaces control,
+  text-direction and invisible characters, caps every field; readers show it as text.
+- **Code rules:** no `private` / `final`, `declare(strict_types=1)` in every new file; collections are ObjectSets
+  (`DriveBlobCaptions`, `DriveCaptionCandidates`); `string[]` / `int[]` only.
+- **Code finding:** none blocking.
+- Skills new or updated, their `description` triggers: `ddd-module-clouddrive-server-specialist` — with the change only
+  `references/code-map.md`; this pass: a topic row "OCR and captions (3.9.0)", troubleshooting rows "scanned PDFs are
+  not found by their text" and "pictures without description are not found by what they show", the description names
+  "OCR of scans (tesseract)", "captions (K19/K20)", `CAPTIONS_OFF` and the trigger "scans not found by text" (1,017
+  characters; older entries tightened: it stood at 1,022).
+- References and READMEs updated: `references/code-map.md`, README (103 routes), AGENTS.md, Dockerfile,
+  `docs/api.md`, `docs/openapi.yaml`, `docs/operations.md` with the change; CHANGELOG (host cron, client version) in
+  this pass.
+- Stale knowledge removed: "the client release that declares them" → ddd-clouddrive 2.9.0; route counts 101 → 103 in
+  README and AGENTS.md (with the change). The response DTO fields `ocrEnabled` / `ocrProblem` are left out by the
+  `*ResponseDto` exception and documented in `docs/api.md` (L1) and the OpenAPI.
+- Tests: unit 438 and kernel 31 green (6 / 1 skipped); `ddd-server-messages build --check` 0 problems; CI of 11475f0
+  green (incl. integration on both databases and the image test).
+
+## Trigger questions
+
+| Question | Skill picked |
+|---|---|
+| "Scanned PDFs in the drive are never found by their text: what does the drive service need, and how do we read the scans stored before?" | `ddd-module-clouddrive-server-specialist` ("OCR of scans", "scans not found by text" → row "OCR and captions", `app:drive:index:text-backfill --reason=NO_TEXT_LAYER --dryRun`) |
+| "How much CPU does OCR cost in drive_derive, and how do we limit it per tenant?" | `ddd-module-clouddrive-server-specialist` (row "OCR and captions": 2–6 s per page, `contentIndex.ocr.maxPages`, `contentIndex.ocr.enabled`; docs/operations.md › OCR) |
+| "K20 answers 409 CAPTIONS_OFF: why, and how does a tenant keep its pictures away from any model?" | `ddd-module-clouddrive-server-specialist` (`CAPTIONS_OFF` → `contentIndex.captions.enabled`; docs/api.md 4.17) |

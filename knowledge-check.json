@@ -27,6 +27,10 @@
             "reason": "a console command of the client package mgamadeus/ddd-clouddrive, run on the host"
         },
         {
+            "pattern": "app:clouddrive:captions:generate",
+            "reason": "a console command of the client package mgamadeus/ddd-clouddrive, run on the host"
+        },
+        {
             "pattern": "MaxThreads",
             "reason": "a directive of clamd.conf (the shared scanner), not code of this package"
         },

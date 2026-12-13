@@ -10,6 +10,9 @@
   a tenant's pictures away from any model, set `contentIndex.captions.enabled: false` in that tenant's file (no
   release, no restart of the consumers): K19 lists nothing, K20 answers 409 `CAPTIONS_OFF`, and files indexed again
   leave existing captions out. The host has its own switch too (`CloudDrive.settings.captions.enabled`).
+- **Captions run from the host:** ddd-clouddrive 2.9.0+ with ddd-ai 4.5.0+ (a vision model set in the host's config;
+  the packages fix none). The host runs `app:clouddrive:captions:generate --dryRun` first, then registers it as a cron
+  every few minutes (per tenant on multi-tenant hosts); nothing is captioned without that cron.
 - **Image (OCR):** the image now carries `tesseract-ocr` with `tesseract-ocr-deu` and `tesseract-ocr-eng`; the build
   checks both languages. An own image installs them (another language: its `tesseract-ocr-<lang>` package and
   `contentIndex.ocr.languages`). L1 `ocrProblem` names what is missing.
@@ -42,7 +45,7 @@
 - **Search answers.** A picture found by its caption answers `meaningMatchText` (the matched sentence, visible text or
   keyword) and its caption as match line when it has no description or tags; the C3 / C4 answer carries
   `unreadableFileCount` (pictures without description, tags or caption and PDFs without text that OCR did not read, in
-  the searched scope). The fields reach a host from the client release that declares them.
+  the searched scope). The fields reach a host from ddd-clouddrive 2.9.0 (the client release that declares them).
 - Settings `contentIndex.ocr` (`enabled` true, `languages`, `maxPages`, `resolutionDpi` 200, `pageTimeoutSeconds` 60,
   `maxDocumentSeconds`, `minTextLayerCharacters`; tenant overlay: `enabled`, `languages`, `maxPages` lower only) and
   `contentIndex.captions` (`enabled` true, `maxCandidatesPerPage` 200; tenant overlay: `enabled`).
