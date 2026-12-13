@@ -53,6 +53,10 @@ class BlobDerivativesTest extends ServerApiTestCase
         $this->assertSame(['THUMBNAIL', 'TILE', 'PREVIEW'], $item['previewKinds'] ?? null);
         $this->assertSame((int)$node['currentVersionId'], $item['previewVersionId'] ?? null);
         $this->assertSame([1200, 800], [$item['previewWidth'] ?? null, $item['previewHeight'] ?? null]);
+        $card = static::elements(static::json($this->callApi('POST', '/api/drive/cards', ['references' => ['drive/' . $node['id']]], $claims))['cards'])[0] ?? [];
+        $this->assertSame('READY', $card['previewState'] ?? null, 'a file card carries the previews like a list item');
+        $this->assertSame(['THUMBNAIL', 'TILE', 'PREVIEW'], $card['previewKinds'] ?? null);
+        $this->assertSame((int)$node['currentVersionId'], $card['previewVersionId'] ?? null);
 
         $cacheUntil = time() + 1800;
         $delivery = static::json($this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'versionId' => $node['currentVersionId'], 'derivative' => 'THUMBNAIL', 'cacheUntil' => $cacheUntil], $claims));

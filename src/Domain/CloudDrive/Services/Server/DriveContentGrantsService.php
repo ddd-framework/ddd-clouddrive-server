@@ -9,6 +9,8 @@ use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentDelivery;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Server\Content\DriveServerFileCard;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivatives;
 use DDD\Domain\CloudDrive\Entities\Content\DriveFileCards;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
@@ -476,6 +478,9 @@ class DriveContentGrantsService extends Service
     public function findFileCards(array $references): DriveFileCards
     {
         $driveFileCards = new DriveFileCards();
+        // method-local: the readable picture cards and the current version their previews belong to
+        $pictureCards = [];
+        $pictureVersions = [];
         foreach (array_slice(array_values(array_unique($references)), 0, 100) as $reference) {
             if (preg_match('#^drive/(\d+)$#', (string)$reference, $referenceMatches) !== 1) {
                 continue;
@@ -511,6 +516,11 @@ class DriveContentGrantsService extends Service
                     // the inline grant of an SVG is its sanitised copy, or an attachment when none could be made
                     $driveFileCard->hasSanitizedImage = $inlineGrant->isInline
                         && UntrustedContentHeaders::normalizeContentType($inlineGrant->contentType) === self::SVG_CONTENT_TYPE;
+                    $pictureVersion = $this->findReleasedPictureVersionOfFile($driveFileCard, $driveNode);
+                    if ($pictureVersion !== null) {
+                        $pictureCards[] = $driveFileCard;
+                        $pictureVersions[] = $pictureVersion;
+                    }
                 } catch (ForbiddenException|NotFoundException) {
                     // the state comes from the blob a reader would get (the current version's, else the newest one's)
                     $driveFileCard->state = static::findFileCardStateOfUnreadableBlob($this->findBlobOfReadOrNewestVersion($driveNode));
@@ -518,7 +528,55 @@ class DriveContentGrantsService extends Service
             }
             $driveFileCards->add($driveFileCard);
         }
+        if ($pictureCards !== []) {
+            /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+            $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+            // the previews of the cards' pictures: one query (nothing without the derivatives table)
+            $driveBlobDerivatives = $driveBlobDerivativesService->findDerivativesOfBlobIds(array_map(static fn(DriveFileVersion $driveFileVersion): int => (int)$driveFileVersion->driveBlobId, $pictureVersions));
+            if ($driveBlobDerivativesService->isAvailable()) {
+                foreach ($pictureCards as $pictureIndex => $pictureCard) {
+                    static::applyPreviewToFileCard($pictureCard, $driveBlobDerivatives, (int)$pictureVersions[$pictureIndex]->driveBlobId, (int)$pictureVersions[$pictureIndex]->id);
+                }
+            }
+        }
         return $driveFileCards;
+    }
+
+    /** The current version of a readable picture card whose blob is released (its previews belong to it); null otherwise */
+    protected function findReleasedPictureVersionOfFile(DriveServerFileCard $driveServerFileCard, DriveNode $driveNode): ?DriveFileVersion
+    {
+        if ($driveNode->currentVersionId === null || !DriveBlobDerivativesService::isPictureSourceContentType($driveServerFileCard->contentType)) {
+            return null;
+        }
+        $currentVersion = $this->getDriveVersionsService()->find((int)$driveNode->currentVersionId, false);
+        if (!$currentVersion instanceof DriveFileVersion) {
+            return null;
+        }
+        $driveBlob = $this->getDriveBlobsService()->find((int)$currentVersion->driveBlobId, false);
+        if (!$driveBlob instanceof DriveBlob || $driveBlob->state !== DriveBlob::STATE_RELEASED || !DriveBlobDerivativesService::isPictureSourceContentType($driveBlob->contentType)) {
+            return null;
+        }
+        return $currentVersion;
+    }
+
+    /** The preview facts of a card's picture, as {@see DriveNodesService::applyPreviewToListItem()} gives a list item */
+    public static function applyPreviewToFileCard(DriveServerFileCard $driveServerFileCard, DriveBlobDerivatives $driveBlobDerivatives, int $driveBlobId, int $driveFileVersionId): void
+    {
+        $thumbnailDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, DriveBlobDerivative::KIND_THUMBNAIL);
+        $driveServerFileCard->previewState = $thumbnailDerivative?->state ?? DriveBlobDerivative::STATE_PENDING;
+        $driveServerFileCard->previewVersionId = $driveFileVersionId;
+        $driveServerFileCard->previewPlaceholder = $thumbnailDerivative?->placeholder;
+        $previewKinds = [];
+        foreach (DriveBlobDerivative::PICTURE_KINDS as $kind) {
+            $driveBlobDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, $kind);
+            if ($driveBlobDerivative === null || !$driveBlobDerivative->isReady()) {
+                continue;
+            }
+            $previewKinds[] = $kind;
+            $driveServerFileCard->previewWidth = $driveBlobDerivative->width;
+            $driveServerFileCard->previewHeight = $driveBlobDerivative->height;
+        }
+        $driveServerFileCard->previewKinds = $previewKinds;
     }
 
     /** The blob of the file's current version, else of its newest version (a file never released); null when none */

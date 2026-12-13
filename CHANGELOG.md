@@ -26,7 +26,7 @@
   a failure of the environment stays PENDING. The purge deletes the previews' objects and rows; `app:drive:maintain`
   deletes those of unreleased blobs, sends lost jobs again (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`) and
   backfills released pictures without previews. A database without the table works as before (nothing requested,
-  listed or served).
+  listed or served). File cards (C16 `POST /cards`) carry the same preview fields as list items.
 - **Content search (S1):** `inContent=true` on C3 and C4 searches the files' text where the tenant's content index is
   on (`CloudDrive.Server.settings.contentIndex`, off by default): names, words (sparse vectors, `DriveSparseTextEncoder`)
   and meaning (dense vectors of an embedder inside the cluster, `DriveOpenAiCompatibleTextEmbedder`) in Qdrant

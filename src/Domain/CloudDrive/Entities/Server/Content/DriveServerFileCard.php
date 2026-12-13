@@ -18,4 +18,25 @@ class DriveServerFileCard extends DriveFileCard
 
     /** @var string|null The AI mark of a picture (`AIImageKind`: GENERATED or EDITED), null when the file carries none */
     public ?string $aiImageKind = null;
+
+    /**
+     * @var string|null The previews of a released picture (`DriveBlobDerivative::STATE_*` of its THUMBNAIL), as on a list
+     *     item; null for every other file and where the service has no previews
+     */
+    public ?string $previewState = null;
+
+    /** @var string[] The READY preview kinds (THUMBNAIL, TILE, PREVIEW): the host mints their URLs */
+    public array $previewKinds = [];
+
+    /** @var int|null The version the previews belong to (the current one) */
+    public ?int $previewVersionId = null;
+
+    /** @var string|null A tiny `data:image/webp;base64,…` picture to show while the thumbnail loads */
+    public ?string $previewPlaceholder = null;
+
+    /** @var int|null Width of the largest READY preview */
+    public ?int $previewWidth = null;
+
+    /** @var int|null Height of the largest READY preview */
+    public ?int $previewHeight = null;
 }

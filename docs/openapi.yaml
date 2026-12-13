@@ -5497,6 +5497,21 @@ components:
           - NOT_AI
           - null
           description: The AI mark of a picture (as on DriveNode); null = none found or not read
+        previewState:
+          type: [string, 'null']
+          enum: [PENDING, RUNNING, READY, FAILED, NOT_APPLICABLE, null]
+          description: The previews of a released picture, as on DriveNodeListItem (api.md 4.15)
+        previewKinds:
+          type: array
+          items: {type: string, enum: [THUMBNAIL, TILE, PREVIEW]}
+        previewVersionId:
+          type: [integer, 'null']
+        previewPlaceholder:
+          type: [string, 'null']
+        previewWidth:
+          type: [integer, 'null']
+        previewHeight:
+          type: [integer, 'null']
     DriveUploadReservation:
       type: object
       description: An upload with uploadUrl / partUploadUrlPrefix, which carry the upload token
