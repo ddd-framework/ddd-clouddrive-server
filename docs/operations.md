@@ -78,6 +78,28 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.5.1** (no schema change, `app:drive:schema:apply` is a no-op; no reindex: stored passages and vectors stay
+valid): the content index holds on a CPU-only embedder and a large file is indexed in slices, a search never waits
+behind the backfill (meaning deadline, `meaningSkipped`), and a folder page of previews has a lane of its own. What an
+operator changes:
+1. **Image** 3.5.1 for every role. It ships the preview lane (`docker/nginx.conf`, the pool `[preview]` of
+   `docker/php-fpm.conf`, the slot file of `docker/entrypoint.sh`; › Web gateway › Preview lane). **An nginx or FPM
+   configuration of your own** adds the same; the web pod may run up to 24 more small FPM children (about 40–80 MiB
+   each): check its memory limit, or lower `pm.max_children` of `preview`.
+2. **Host in `x-accel` mode:** `proxy_set_header X-Drive-Call-Class $upstream_http_x_drive_call_class;` in the
+   internal location (docs/api.md 1.7); without it previews stay interactive, as before.
+3. **Settings** (› Content index › Settings): new defaults need no action (`embedder.batchSize` 8,
+   `embedder.timeoutSeconds` derived, `embedder.maxBatchSeconds` 15, `embedder.queryTimeoutSeconds` 6,
+   `maxPassagesPerTaskRun` 64, `meaningDeadlineMilliseconds` 4000, `factsMeaningScoreFloor` 0.5); a value you set
+   yourself always wins (remove an explicit `timeoutSeconds` to get the derived one).
+4. **Optional:** `OLLAMA_NUM_PARALLEL=2` on the embedder, or a query-only embedder with the same model and settings for
+   the web pods (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`; › Content index).
+5. **Subclasses:** one that overrides `DriveContentIndexService::runTask()` or `indexFile()` overrides
+   `runTaskSlice()` / `indexFileSlice()` instead; the job no longer calls the former.
+The answer fields `meaningSkipped`, `meaningSkippedReason` and `matchedPart` reach clients with
+`mgamadeus/ddd-clouddrive` 2.5.1 or later. During the rollout a 3.5.0 pod reads a file's incomplete embeddings object as
+missing and embeds the whole file (correct, only slower). Back to 3.5.0: the image only.
+
 **3.5.0** (schema: the tables `DriveBlobDerivatives` and `DriveIndexTasks` and a trigram index on `DriveNodes`, all
 additive; the image runs on a 3.4.0 schema without errors: no previews, no content search, scans as before): picture
 previews (› Previews), the content search (› Content index), scans of large files (› Malware scan › Large files),

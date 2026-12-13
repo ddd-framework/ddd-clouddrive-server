@@ -643,7 +643,7 @@ waits: tiles, previews, lists; also every call without the header) or `backgroun
 tool run). Each class keeps a reserve of the pod's slots that the other class cannot take (3 each by default), so a
 wave of background calls never takes the last slots of a person's reads, and a screen full of tiles never takes the
 last slots of the tool runs. The client `mgamadeus/ddd-clouddrive` sends `background` from a worker or command and
-`interactive` from a web request.
+`interactive` from a web request; from 3.5.1 its delivery reads of previews say `preview` (Preview lane, below).
 
 **Preview lane (from 3.5.1).** `X-Drive-Call-Class: preview` on a delivery read (`GET /drive-content/deliveries`, E4:
 the THUMBNAIL, TILE and PREVIEW derivatives of a folder page and small content reads) puts the read on a lane of its

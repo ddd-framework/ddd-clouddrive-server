@@ -55,6 +55,10 @@
   (list items) are set when the installed `mgamadeus/ddd-clouddrive` declares them (2.5.1: the answer DTOs and
   `DriveNodeListItem`; the result's `DriveSearchResult::$isMeaningSkipped` is answered as `meaningSkipped`), like the
   other content search fields; with an older client they are left out and the answer is the one it documents.
+- **Server messages of the package:** `i18n/server-messages.json` lists the 76 texts an endpoint can answer, each with
+  a hint of what the operator or client should do (`vendor/bin/ddd-server-messages build --check` passes); a host's
+  export of the server messages of its packages (mgamadeus/ddd README › "Server messages of packages") now includes
+  them.
 
 ### Host / operator
 
@@ -79,6 +83,14 @@
   `pm.max_children` of `preview`. **Host in `x-accel` mode:** add `proxy_set_header X-Drive-Call-Class
   $upstream_http_x_drive_call_class;` to the internal location (`docs/api.md` 1.7), so the class the host's PHP names
   reaches the service (without it previews stay interactive, as before).
+- **New answer fields need the client release:** `meaningSkipped`, `meaningSkippedReason` and `matchedPart` reach
+  clients when the service runs `mgamadeus/ddd-clouddrive` 2.5.1 or later (and a client reads them from 2.5.1); with an
+  older one they are left out and nothing breaks.
+- **A subclass of `DriveContentIndexService`** that overrides `runTask()` or `indexFile()` no longer affects the
+  `drive_index` job: override `runTaskSlice()` / `indexFileSlice()` (and `addContentPointsOfSlice()`,
+  `findOrMakeChunkVectorsOfSlice()` instead of their whole-file twins) to keep affecting it.
+- **No reindex, no schema step:** stored passages and vectors stay valid (the stop words apply to queries only, the
+  embeddings object of a blob keeps its format); the image and the settings are the whole step.
 
 ## 3.5.0
 
