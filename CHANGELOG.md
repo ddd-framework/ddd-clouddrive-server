@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **Office text through Core (mgamadeus/ddd 4.5 on):** where the installed Core has `DocumentTextExtractionService`,
+  Word, Excel, PowerPoint and OpenDocument files get their text for the content index, with the drive's
+  `contentIndex.maxSourceBytes` as Core's document cap (Core's own default is 25 MB) and nothing kept in Core's cache
+  (the drive stores the text itself). An older Core keeps them without text, as before; the floor is not raised yet.
 - **Name search on the index (S0):** the name search (C3, C4, the `query` of C1) runs `LIKE '%word%'` on
   `DRIVE_FOLDED_NAME(nameFolded)` (`ddd_fold(nameFolded) COLLATE "C"`, `DriveFoldedName`,
   `DriveNodesService::applyFoldedNameContains()`), the expression of a new trigram index on `DriveNodes.nameFolded`

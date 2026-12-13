@@ -26,7 +26,7 @@ class DriveDocumentTextService extends Service
 {
     public const string TEXT_OBJECT_SUFFIX = '.index-text.json';
 
-    /** Core's document text extraction (mgamadeus/ddd from 4.4): Word, Excel, PowerPoint, OpenDocument */
+    /** Core's document text extraction (mgamadeus/ddd from 4.5): Word, Excel, PowerPoint, OpenDocument */
     public const string CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE = 'DDD\\Infrastructure\\Services\\DocumentTextExtractionService';
 
     public const string PDF_CONTENT_TYPE = 'application/pdf';
@@ -196,13 +196,36 @@ class DriveDocumentTextService extends Service
     /** Word, Excel, PowerPoint and OpenDocument through Core's extraction (pure PHP, archive and XML guarded) */
     protected function extractOfficeText(DriveBlob $driveBlob, string $fileName): DriveDocumentText
     {
-        $documentTextExtractionService = DDDService::instance()->getService(self::CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE);
+        $documentTextExtractionService = $this->getCoreDocumentTextExtractionService();
         $bytes = (string)$this->getDriveBlobsService()->getObjectStorage()->getObjectContent((string)$driveBlob->storageKey);
-        $documentText = $documentTextExtractionService->extractDocumentText($bytes, $fileName, $driveBlob->contentType);
+        $documentText = $documentTextExtractionService->extractDocumentText(
+            $bytes,
+            $fileName,
+            $driveBlob->contentType,
+            $this->buildCoreDocumentTextExtractionSettings($documentTextExtractionService)
+        );
         if (($documentText->failureReason ?? null) !== null) {
             return DriveDocumentText::withoutText(DriveDocumentText::STATE_NOT_APPLICABLE, DriveDocumentText::REASON_EXTRACTION_FAILED);
         }
         return DriveDocumentText::forPages(is_array($documentText->pageTexts ?? null) ? $documentText->pageTexts : []);
+    }
+
+    /** Core's `DocumentTextExtractionService` (asked only after `class_exists()` of {@see CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE}) */
+    protected function getCoreDocumentTextExtractionService(): object
+    {
+        return DDDService::instance()->getService(self::CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE);
+    }
+
+    /**
+     * Core's settings with the drive's own limits: a source up to `contentIndex.maxSourceBytes` (Core's default is
+     * lower) and no cache in Core (the drive stores the text itself).
+     */
+    protected function buildCoreDocumentTextExtractionSettings(object $documentTextExtractionService): object
+    {
+        $documentTextExtractionSettings = $documentTextExtractionService->getSettings();
+        $documentTextExtractionSettings->maxDocumentBytes = DriveContentIndexSettings::fromConfig()->maxSourceBytes;
+        $documentTextExtractionSettings->cacheTtlSeconds = 0;
+        return $documentTextExtractionSettings;
     }
 
     protected function getDriveBlobsService(): DriveBlobsService
