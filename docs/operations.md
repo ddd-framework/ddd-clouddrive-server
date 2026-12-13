@@ -705,11 +705,34 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   `derivatives.backfill.ratePerMinute` × 15 blobs per run (default 20/min = 300 per run, newest first; 0 = off), sends
   jobs again that waited longer than `pendingResendSeconds` (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`), and
   deletes the previews of blobs that are gone or no longer released. FAILED previews (file-caused: `SOURCE_TOO_LARGE`,
-  `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`, `PDF_UNRENDERABLE`) are never tried again.
+  `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`, `PDF_UNRENDERABLE`, `RENDER_PROCESS_DIED`) are never tried again.
 - **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds`, `maxSourceBytes` (64 MiB,
   pictures), `maxPdfSourceBytes` (512 MiB, PDFs; never more than `ingest.localScratchBytes`),
   `pdfRenderTimeoutSeconds` (60), `maxSourcePixels` (50 M), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
-  `pendingResendSeconds`, `maxAttempts`.
+  `pendingResendSeconds`, `maxAttempts`, `maxProcessDeaths` (2, 3.7.1; at most `queue.maxDeathsPerJob` − 1).
+- **Decode (3.7.1):** the picture's size is read from its header first (`RasterImageDecoder::probe()`, nothing
+  decoded) and refused above `maxSourcePixels` (FAILED `TOO_MANY_PIXELS`: a pixel bomb never reaches the decoder). A
+  JPEG at least twice the PREVIEW edge (4096 px) is decoded shrunk on load (`jpeg:size` of its own aspect at the
+  PREVIEW edge: libjpeg decodes at 1/2, 1/4 or 1/8); a smaller one is decoded whole. The decoded picture is scaled
+  once to the PREVIEW edge and every kind is cut from that. Before 3.7.1 the hint was a 4096 px square: ImageMagick 6
+  (the image's) turned it into a scale of 0 for every JPEG with an edge below 4096 and libjpeg answered with a 2×
+  **upscale** (a 12-megapixel phone photo decoded as 48 megapixels), and decoded 24–48 megapixel photos whole.
+- **CPU and the decoder's time limit:** Core's `RasterImageDecoder` gives ImageMagick a `time` limit of 30 s, counted
+  on the wall clock from the decode. ImageMagick 6 does not throw at the limit: it ends the **whole process**
+  (`php: time limit exceeded 'Operation canceled' @ fatal/cache.c/GetImagePixelCache`, exit code 1), so the consumer
+  dies with the job in hand. The job now starts the clock again before the decode, after it and before each kind
+  (the uploads between kinds never use it up) and runs ImageMagick with one thread. A consumer starved of CPU (a 20m
+  request on a node whose other pods use their limits) can still pass 30 s on one step: request at least **500m** for
+  `drive_render` (Resources). Such a death is logged with the cause `DECODER_TIME_LIMIT` (Job queue › Death log).
+- **Poison pictures:** a picture whose job took its consumer down `maxProcessDeaths` times (2) is FAILED
+  `RENDER_PROCESS_DIED` and never tried again. The redelivery of a job whose consumer died takes over the rows its dead
+  predecessor left RUNNING (one attempt more) and tries again; at the second death it marks them FAILED instead. A
+  RUNNING row older than 30 minutes (a job that never came back) goes back to PENDING after one attempt and is FAILED
+  `RENDER_PROCESS_DIED` after `maxProcessDeaths`. The maintenance sends PENDING rows with fewer attempts first.
+- **Find and clear poison items:** `app:db:read "SELECT \"driveBlobId\", kind, attempts, \"failureDetail\" FROM
+  \"DriveBlobDerivatives\" WHERE \"failureReasonCode\" = 'RENDER_PROCESS_DIED'"`; the death log lines name the blob
+  (`job DriveDeriveBlobMessage driveBlobId=<id>`). After a fix (more CPU, a newer image) a picture is tried again by
+  deleting its rows: the next maintenance backfills it (`DELETE FROM "DriveBlobDerivatives" WHERE "driveBlobId" = <id>`).
 - **READ_ONLY credential:** never requests or makes previews; existing ones are served.
 - **Find the state:** `app:db:read "SELECT state, \"failureReasonCode\", count(*) FROM \"DriveBlobDerivatives\" GROUP BY 1, 2"`.
 
@@ -1337,6 +1360,20 @@ for 30 s is killed and started again (the events stay in the file). The scratch 
 a container restart (the pod's `emptyDir`); a pod that disappears with an unapplied ACK kill counts it once as a death
 (the reaper cannot read the pod's file, and nothing is left to correct it). The render scratch directory stays 0700; a conversion gives the converter group search access
 (never read) to the ancestors of its job directory (`DriveConverterIsolationService::grantConverterGroupTraversalOfAncestors()`).
+
+**Death log** (3.7.1). The child's standard error passes through the supervisor (unchanged in the pod log) and its last
+4 KiB are kept. A child that ends with an exit code other than 0 or by a signal is logged by the supervisor at WARNING:
+`[CloudDrive] drive queue consumer died: consumer <id>, queue <queue>, cause <cause>, exit code <n|->, signal <n|->,
+phase <phase>, lease <id|->, job <message class> <ids|->`, with `stderrTail` (the last 1,500 printable characters) in
+its context. The job is what the child announced after its HANDLE phase (a `JOB` line of the phase pipe: the short
+message class and its `drive…Id` fields, e.g. `DriveDeriveBlobMessage driveBlobId=42`; never names or contents).
+Causes (`DriveQueueSupervise::classifyChildDeath()`): `DECODER_TIME_LIMIT` (ImageMagick's time limit ended the
+process, Previews › CPU), `KILLED` (SIGKILL: the kernel's OOM killer, the sandbox's or the container's memory limit),
+`SIGNAL` (another signal, e.g. SIGSEGV), `PHP_FATAL` (a fatal PHP error such as the memory limit), `CONSUMER_ENDED`
+(exit 70: the consumer ended itself before an ack), `EXIT` (any other code). A kill at a passed deadline is logged
+the same way before the kill, its cause the deadline that fired: `DEADLINE_FETCH`, `DEADLINE_HANDLE`, `DEADLINE_ACK`,
+`DEADLINE_IDLE`. Heartbeats are the supervisor's, not the child's: a child busy decoding never misses one, and a stale
+heartbeat alone is no death (the maintenance's reaper needs the lease past its deadline as well).
 `queue.handleDeadlineSeconds` stays below the transport's `redeliver_timeout` (3600 s): a row still in hand past it is
 fetched again and refused as `REPLAYED`.
 
@@ -1780,11 +1817,18 @@ file's number. When heartbeats stop, burst work stops before reserved work.
   that admitted it (the store's admission transaction, where its deadline starts, counts as the platform's time);
   an expiry the platform's time mostly caused counts for nobody, however often it repeats.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
-  10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened); only
+  10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened). From
+  3.7.1 only the **first** death of a job (`originUuid`) counts: a job that dies again is one poison item, bounded by
+  `queue.maxDeathsPerJob` and its handler's own limit (previews: `derivatives.maxProcessDeaths`), and never pauses the
+  tenant's lane; three different jobs dying still do. Only
   deaths after a pause ended count towards the next (those that caused it, and jobs that were still running and died
   while it ran, do not). Other tenants are not affected. An operator who fixed the
   cause lifts it at once: `app:drive:tenants:queue-unpause <tenantId> <queue>` (platform command; the deaths that
   caused it still never count again).
+- **After a pause:** a row delivered before (its consumer died) goes behind the rows never delivered
+  (`DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS`, 3600 s past its `redeliver_timeout`, after which it goes
+  first again so a backlog never starves it), so a lane coming back from a quarantine does not start with the job
+  that caused it.
 - **Work hints:** a sender raises its tenant's hint after its commit; the prober raises the hints of every waiting or
   redelivered job, so a lost hint costs at most one prober round.
 
@@ -2381,7 +2425,7 @@ does not mount keeps the package default.
 |---|---|---|
 | web (nginx + 16 fpm children + 4 `admit` and 2 `probe` children) | 250m | 512Mi / 1Gi; spool volume 1152Mi |
 | drive_ingest, drive_ingest_bulk | 100m | 256Mi / 768Mi |
-| drive_render | 500m | 768Mi / 1536Mi, 2Gi ephemeral |
+| drive_render | 500m (never far below: a picture's decode step must finish within ImageMagick's 30 s on the wall clock, Previews › CPU) | 768Mi / 1536Mi, 2Gi ephemeral |
 | drive_transfer | 100m | 256Mi / 768Mi |
 | drive_derive, drive_index | 20m | 160Mi / 768Mi |
 | search service (Qdrant, beside) | 100m, limit 2 | 512Mi / 2Gi; ~1.2 KB RAM per passage of 1024 dimensions with int8 quantisation |

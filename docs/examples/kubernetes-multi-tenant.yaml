@@ -392,7 +392,10 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           readinessProbe: {exec: {command: [php, app/bin/console, app:drive:queue:check-control-store, --no-debug]}, periodSeconds: 30, timeoutSeconds: 15, failureThreshold: 2}
           # memory: PHP + addressSpaceBytes in use + the largest tmpfs (renditionScratchBytes) + headroom
-          resources: {requests: {cpu: 20m, memory: 160Mi}, limits: {memory: 2560Mi}}
+          # cpu: at least 500m requested. A picture's decode runs under ImageMagick's wall-clock time limit (30 s per
+          # step, an expiry ends the consumer); on a busy node a 20m request starves it into that limit
+          # (docs/operations.md › Previews › CPU and the decoder's time limit)
+          resources: {requests: {cpu: 500m, memory: 768Mi}, limits: {memory: 2560Mi}}
       # volumes: as the web pod's
 ---
 # Maintenance loop of every tenant (one subprocess per tenant, its share of the 900 s round) and the prober.

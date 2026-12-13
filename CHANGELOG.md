@@ -1,5 +1,59 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Ordinary photos no longer kill the `drive_render` consumer.** The preview job set ImageMagick's `jpeg:size` to a
+  4096 px square. On ImageMagick 6 (the image's), a JPEG with an edge below 4096 px got a scale of 0 and libjpeg
+  answered with a 2× **upscale**: a 12-megapixel phone photo (often under 1 MB) was decoded as 48 megapixels. A
+  24–48 megapixel photo was decoded whole, and every kind was cut from that full picture. Core's `RasterImageDecoder`
+  gives ImageMagick a 30 s `time` limit on the wall clock. ImageMagick 6 does not throw at that limit: it ends the
+  whole process (`php: time limit exceeded … GetImagePixelCache`, exit code 1), and it counted the decode, every kind
+  and the uploads between them. On a CPU-starved pod (20m requested on a busy node) 1–2 % of ordinary JPEGs passed
+  30 s and took the consumer with them, 20–80 s after pickup. Those deaths were counted towards the tenant's queue
+  quarantine. Now the job reads the picture's size from its header first (`RasterImageDecoder::probe()`; nothing is
+  decoded above `derivatives.maxSourcePixels`, so a pixel bomb is FAILED `TOO_MANY_PIXELS`). A JPEG of at least
+  4096 px is shrunk on load to the PREVIEW edge in its own aspect (`buildJpegDecodeSizeHint()`); a smaller one is
+  decoded whole, never enlarged. The picture is scaled once to 2048 px, and every kind is cut from that. ImageMagick's
+  clock starts again before the decode, after it and before each kind, and ImageMagick runs with one thread. On the
+  image, under a 5 % CPU quota: a 12 MP JPEG used to die at 30 s and now finishes, with peak memory down from 580 MB
+  to 280 MB.
+- **A poison picture ends FAILED, not in a loop of deaths.** When a job's consumer died, its redelivery found the rows
+  RUNNING and did nothing. The rows waited 30 minutes for the maintenance, which sent a new job that died again (up to
+  `maxAttempts`). Now the redelivery takes over the rows its dead predecessor left RUNNING and tries once more. At
+  `derivatives.maxProcessDeaths` deaths it marks them FAILED `RENDER_PROCESS_DIED` and releases them. The maintenance
+  also marks a stale RUNNING row FAILED `RENDER_PROCESS_DIED` once it has had `maxProcessDeaths` attempts, and it
+  resends rows with fewer attempts first.
+- **A job that dies again never quarantines its tenant's lane.** Only the first death of a job (`originUuid`) counts
+  towards the tenant's queue quarantine (3 deaths in the window). Repeats are bounded by `queue.maxDeathsPerJob` and
+  by the handler's own limit. Three different jobs that die still pause the tenant.
+- **After a quarantine, the lane does not start with the job that caused it.** A queue row delivered before (its
+  consumer died) now goes behind the rows never delivered. After 3600 s past its `redeliver_timeout` it goes first
+  again, so a backlog never starves it (`DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS`).
+
+### Host / operator
+
+- **Death log line:** the supervisor (`app:drive:queue:supervise`) logs every child that ends with a code other than 0
+  or by a signal at WARNING: `[CloudDrive] drive queue consumer died: consumer …, queue …, cause …, exit code …,
+  signal …, phase …, lease …, job DriveDeriveBlobMessage driveBlobId=<id>`, with the tail of the child's standard
+  error in its context (`stderrTail`). The causes are `DECODER_TIME_LIMIT`, `KILLED` (SIGKILL: OOM killer, sandbox or
+  container memory), `SIGNAL`, `PHP_FATAL`, `CONSUMER_ENDED` and `EXIT`. A kill at a deadline is logged too, with
+  `DEADLINE_FETCH`, `DEADLINE_HANDLE`, `DEADLINE_ACK` or `DEADLINE_IDLE`. The child's standard error still reaches the
+  pod log unchanged. Heartbeats are written by the supervisor, not the child, so a busy decode never makes one stale.
+- **New setting** `CloudDrive.Server.settings.derivatives.maxProcessDeaths` (default 2; at most
+  `queue.maxDeathsPerJob` − 1): the deaths after which a picture's previews are FAILED `RENDER_PROCESS_DIED`.
+- **CPU for `drive_render`:** request at least 500m (`docs/operations.md` › Resources, the Kubernetes example now does).
+  A picture's decode step must finish within ImageMagick's 30 s on the wall clock.
+- **Find poison items:** `app:db:read "SELECT \"driveBlobId\", kind, attempts, \"failureDetail\" FROM
+  \"DriveBlobDerivatives\" WHERE \"failureReasonCode\" = 'RENDER_PROCESS_DIED'"`. **Clear one** after a fix (more CPU,
+  this release): delete its rows, `DELETE FROM "DriveBlobDerivatives" WHERE "driveBlobId" = <id>`, and the next
+  `app:drive:maintain` backfills it. Pictures that died before this release are still RUNNING or PENDING and need
+  nothing: the next job takes them over. A tenant paused now can be lifted with
+  `app:drive:tenants:queue-unpause <tenantId> drive_render`.
+- **No schema step**, no new table or column. The death count of a job travels from the transport's check to the
+  handler in memory.
+
 ## 3.7.0
 
 ### Fixed
