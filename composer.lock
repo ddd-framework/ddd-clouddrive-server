@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "440a81d2bbb80941d0712c8e47b313df",
+    "content-hash": "5b9cac46a9e16a2e47ff223d9d05b05b",
     "packages": [
         {
             "name": "async-aws/core",
@@ -3008,16 +3008,16 @@
         },
         {
             "name": "mgamadeus/ddd-clouddrive",
-            "version": "2.4.0",
+            "version": "2.5.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "05b77a3f4112ce3e174ff2f7d5a52539edbf1636"
+                "reference": "251bb8080c74aa467626457ebbbd3b178d892beb"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/05b77a3f4112ce3e174ff2f7d5a52539edbf1636",
-                "reference": "05b77a3f4112ce3e174ff2f7d5a52539edbf1636",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/251bb8080c74aa467626457ebbbd3b178d892beb",
+                "reference": "251bb8080c74aa467626457ebbbd3b178d892beb",
                 "shasum": ""
             },
             "require": {
@@ -3063,9 +3063,9 @@
             "homepage": "https://github.com/ddd-framework/ddd-clouddrive",
             "support": {
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
-                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.4.0"
+                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.5.1"
             },
-            "time": "2026-12-13T04:31:44+00:00"
+            "time": "2026-12-13T06:49:25+00:00"
         },
         {
             "name": "mockery/mockery",
