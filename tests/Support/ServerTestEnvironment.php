@@ -128,7 +128,14 @@ class ServerTestEnvironment
     /** {@see POSTGRES_DIRECT_PORT_VARIABLE} */
     public static function getPostgresDirectPort(): string
     {
-        return (string)(getenv(self::POSTGRES_DIRECT_PORT_VARIABLE) ?: self::DEFAULT_POSTGRES_PORT);
+        $directPort = getenv(self::POSTGRES_DIRECT_PORT_VARIABLE);
+        if ($directPort !== false && $directPort !== '') {
+            return (string)$directPort;
+        }
+        // without a pooler in between the suite's port is the server's own; through the pooler the default server
+        // (a run through the pooler on other ports names its server with the direct port variable)
+        $postgresPort = static::getPostgresPort();
+        return $postgresPort === static::getPoolerPort() ? self::DEFAULT_POSTGRES_PORT : $postgresPort;
     }
 
     /** {@see POOLER_PORT_VARIABLE} */
