@@ -297,6 +297,14 @@ return [
             // the cut only with at least this share of that file's similarity; when no word hit has a similarity, only
             // when the meaning hits stand apart (meaningUncertainMinSpread). 0 = off
             'meaningBesideWordsMinShare' => 0.9,
+            // the meaning thresholds by cosine similarity (DriveNodeListItem::$meaningSimilarity, the answer's
+            // bestMeaningSimilarity / meaningSimilarityAtRank5): a MEANING hit below meaningFloor lies below the cut
+            // (none left above it: isMeaningUncertain); beside a file found by the query's own words a MEANING hit
+            // needs meaningBesideWordsMinSimilarity; 0 = off until the field values are known
+            'meaningFloor' => 0.0,
+            'meaningBesideWordsMinSimilarity' => 0.0,
+            // a one-word query of at most this many letters that names files ("lernk"): no MEANING hit above the cut
+            'meaningBesideNamePrefixMaxLetters' => 5,
             // translation hits (TRANSLATED_WORDS): beside a file found by its name (EXACT_NAME, NAME_PREFIX) all go
             // below the cut (translationsBesideNameHits true keeps them); when no file matched by name or all its words,
             // at most translatedOnlyMaxHitsAboveCut stay above it, the best first (0 = no cap)

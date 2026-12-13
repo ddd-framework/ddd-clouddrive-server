@@ -30,6 +30,12 @@ class DriveContentSearchPage extends ValueObject
     /** Only meaning hits, too close together or too weak: none above the cut (`isMeaningUncertain` of the answer) */
     public bool $isMeaningUncertain = false;
 
+    /** The best cosine similarity of the meaning search among the run's candidates (null: no meaning hit) */
+    public ?float $bestMeaningSimilarity = null;
+
+    /** The fifth best such similarity (the last one when fewer) */
+    public ?float $meaningSimilarityAtRank5 = null;
+
     /** @var int Hits below the quality cut (left out unless asked for) */
     public int $belowCutCount = 0;
 

@@ -117,6 +117,24 @@ class DriveContentIndexSettings extends ValueObject
     public const float DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE = 0.9;
 
     /**
+     * `qualityCut.meaningFloor`: a MEANING hit whose cosine similarity is below this lies below the cut; when no hit
+     * stays above it, the answer says `isMeaningUncertain` (0 = off until the field values are known)
+     */
+    public const float DEFAULT_MEANING_FLOOR = 0.0;
+
+    /**
+     * `qualityCut.meaningBesideWordsMinSimilarity`: beside a file found by the query's own words (a literal class), a
+     * MEANING hit needs at least this cosine similarity (0 = off until the field values are known)
+     */
+    public const float DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY = 0.0;
+
+    /**
+     * `qualityCut.meaningBesideNamePrefixMaxLetters`: a one-word query of at most this many letters that names files
+     * by their name (EXACT_NAME, NAME_PREFIX: "lernk") keeps no MEANING hit above the cut (0 = off)
+     */
+    public const int DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS = 5;
+
+    /**
      * `qualityCut.translatedOnlyMaxHitsAboveCut`: when no file matched by its name or all its words, at most this many
      * translation hits (TRANSLATED_WORDS) stay above the cut, the best first (0 = no cap)
      */
@@ -198,6 +216,15 @@ class DriveContentIndexSettings extends ValueObject
 
     /** @var float `qualityCut.meaningBesideWordsMinShare` */
     public float $meaningBesideWordsMinShare = self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE;
+
+    /** @var float `qualityCut.meaningFloor` ({@see DEFAULT_MEANING_FLOOR}) */
+    public float $meaningFloor = self::DEFAULT_MEANING_FLOOR;
+
+    /** @var float `qualityCut.meaningBesideWordsMinSimilarity` ({@see DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY}) */
+    public float $meaningBesideWordsMinSimilarity = self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY;
+
+    /** `qualityCut.meaningBesideNamePrefixMaxLetters` ({@see DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS}) */
+    public int $meaningBesideNamePrefixMaxLetters = self::DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS;
 
     /** `qualityCut.translatedOnlyMaxHitsAboveCut` ({@see DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT}) */
     public int $translatedOnlyMaxHitsAboveCut = self::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT;
@@ -345,6 +372,9 @@ class DriveContentIndexSettings extends ValueObject
         $settings->meaningUncertainMinSpread = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainMinSpread'] ?? self::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD)));
         $settings->meaningUncertainBestScoreFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainBestScoreFloor'] ?? self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR)));
         $settings->meaningBesideWordsMinShare = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinShare'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE)));
+        $settings->meaningFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningFloor'] ?? self::DEFAULT_MEANING_FLOOR)));
+        $settings->meaningBesideWordsMinSimilarity = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinSimilarity'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY)));
+        $settings->meaningBesideNamePrefixMaxLetters = max(0, (int)($qualityCutConfig['meaningBesideNamePrefixMaxLetters'] ?? self::DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS));
         $settings->translatedOnlyMaxHitsAboveCut = max(0, (int)($qualityCutConfig['translatedOnlyMaxHitsAboveCut'] ?? self::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT));
         $settings->someWordsMaxHitsAboveCut = max(0, (int)($qualityCutConfig['someWordsMaxHitsAboveCut'] ?? self::DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT));
         $settings->isTranslationsBesideNameHitsKept = ($qualityCutConfig['translationsBesideNameHits'] ?? false) === true;

@@ -119,6 +119,24 @@ class DriveContentSearchRun extends ValueObject
         return false;
     }
 
+    /**
+     * The cosine similarities of the meaning search among the candidates (above and below the cut), best first, at most
+     * `$count`
+     *
+     * @return float[]
+     */
+    public function findTopMeaningSimilarities(int $count = 5): array
+    {
+        $meaningSimilarities = [];
+        foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
+            if ($driveContentSearchCandidate->hit->meaningSimilarity !== null) {
+                $meaningSimilarities[] = $driveContentSearchCandidate->hit->meaningSimilarity;
+            }
+        }
+        rsort($meaningSimilarities);
+        return array_slice($meaningSimilarities, 0, max(0, $count));
+    }
+
     /** The candidates above the quality cut */
     public function countHitsAboveCut(): int
     {

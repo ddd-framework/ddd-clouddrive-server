@@ -91,6 +91,14 @@ class ContentSearchLaneTest extends ServerApiTestCase
         $this->assertSame('aktion.md', $items[0]['name'] ?? null, json_encode($answer));
         $this->assertSame(DriveContentSearchHit::MATCHED_BY_MEANING, $items[0]['matchedBy']);
         $this->assertStringContainsString('Hauptpreis', (string)$items[0]['passage']);
+        if (property_exists(DriveNodeListItem::class, 'meaningSimilarity')) {
+            // the raw cosine similarity, not the fused rank score: per hit and over the candidates on the answer
+            $this->assertIsFloat($items[0]['meaningSimilarity'] ?? null, json_encode($items[0]));
+            $this->assertGreaterThan(0.0, $items[0]['meaningSimilarity']);
+            $this->assertLessThanOrEqual(1.0, $items[0]['meaningSimilarity']);
+            $this->assertSame($items[0]['meaningSimilarity'], $answer['bestMeaningSimilarity'] ?? null);
+            $this->assertSame($answer['bestMeaningSimilarity'], $answer['meaningSimilarityAtRank5'] ?? null, 'one candidate: the fifth best is the last one');
+        }
 
         $wordsAnswer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('der Hauptpreis'), null, $claims));
         $this->assertSame(DriveContentSearchHit::MATCHED_BY_WORDS, static::elements($wordsAnswer['items'])[0]['matchedBy'] ?? null, 'a shared content word is a word match');

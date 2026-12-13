@@ -605,6 +605,8 @@ class DriveSearchService extends Service
         static::setPropertyWhenKnown($driveSearchResult, 'isQualityCutApplied', $driveContentSearchPage->isQualityCutApplied);
         static::setPropertyWhenKnown($driveSearchResult, 'belowCutCount', $driveContentSearchPage->belowCutCount);
         static::setPropertyWhenKnown($driveSearchResult, 'isMeaningUncertain', $driveContentSearchPage->isMeaningUncertain);
+        static::setPropertyWhenKnown($driveSearchResult, 'bestMeaningSimilarity', $driveContentSearchPage->bestMeaningSimilarity);
+        static::setPropertyWhenKnown($driveSearchResult, 'meaningSimilarityAtRank5', $driveContentSearchPage->meaningSimilarityAtRank5);
         if (property_exists($driveSearchResult, 'unreadableFileCount')) {
             $driveUnreadableFileCounts = $this->getDriveContentSearchService()->countUnreadableFilesByKind(static::findSpaceIds($searchedSpaces), $driveNodeListQuery, $includeSystemOfSpaceIds);
             $driveSearchResult->unreadableFileCount = $driveUnreadableFileCounts?->getTotalCount();
@@ -650,6 +652,7 @@ class DriveSearchService extends Service
             static::setPropertyWhenKnown($driveNodeListItem, 'matchedPart', $driveContentSearchHit->matchedPart);
             static::setPropertyWhenKnown($driveNodeListItem, 'rankClass', $driveContentSearchHit->rankClass);
             static::setPropertyWhenKnown($driveNodeListItem, 'searchScore', round($driveContentSearchHit->score, 6));
+            static::setPropertyWhenKnown($driveNodeListItem, 'meaningSimilarity', $driveContentSearchHit->meaningSimilarity);
             static::setPropertyWhenKnown($driveNodeListItem, 'isBelowCut', $driveContentSearchHit->isBelowCut);
             if (property_exists($driveNodeListItem, 'nameHighlights') && class_exists(DriveTextRanges::class)) {
                 $driveNodeListItem->nameHighlights = DriveTextRanges::findWordRanges((string)$driveNodeListItem->name, $driveContentSearchPage->queryTokens, true);

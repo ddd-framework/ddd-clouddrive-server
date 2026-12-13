@@ -123,6 +123,9 @@ class DriveContentSearchHit extends ValueObject
     /** The index point of the shown passage (left out of the further passages) */
     public ?string $passagePointId = null;
 
+    /** The cosine similarity of the query's meaning to the hit (its best point), when the meaning search found it */
+    public ?float $meaningSimilarity = null;
+
     public function uniqueKey(): string
     {
         return self::uniqueKeyStatic((string)$this->driveNodeId);

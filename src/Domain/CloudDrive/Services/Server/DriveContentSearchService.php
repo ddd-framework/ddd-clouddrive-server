@@ -121,6 +121,9 @@ class DriveContentSearchService extends Service
         $driveContentSearchPage->isQualityCutApplied = $driveContentSearchRun->isQualityCutApplied;
         $driveContentSearchPage->queryTokens = array_values(array_unique([...$driveContentSearchRun->queryTokens, ...$driveContentSearchRun->translatedTokens]));
         $driveContentSearchPage->isMeaningUncertain = $driveContentSearchRun->isMeaningUncertain;
+        $topMeaningSimilarities = $driveContentSearchRun->findTopMeaningSimilarities(self::MEANING_SPREAD_RANK);
+        $driveContentSearchPage->bestMeaningSimilarity = $topMeaningSimilarities[0] ?? null;
+        $driveContentSearchPage->meaningSimilarityAtRank5 = $topMeaningSimilarities !== [] ? $topMeaningSimilarities[count($topMeaningSimilarities) - 1] : null;
         $driveContentSearchPage->run = $driveContentSearchRun;
         $shownCandidates = [];
         foreach ($driveContentSearchRun->candidates->getElements() as $driveContentSearchCandidate) {
@@ -325,6 +328,7 @@ class DriveContentSearchService extends Service
                 if ($driveIndexHit !== null && ($driveContentSearchRun->currentBlobsByNodeId[$driveNodeId] ?? null)?->id !== $driveIndexHit->payload->driveBlobId) {
                     $driveIndexHit = null;
                 }
+                $meaningSimilarity = $driveIndexHit !== null && $driveIndexHit->isDenseMatch ? round($driveIndexHit->denseScore, 4) : null;
                 $isNameHit = isset($nameRankedNodeIdSet[$driveNodeId]);
                 $isTranslatedHit = isset($translatedNodeIdSet[$driveNodeId]);
                 if ($driveIndexHit === null && !$isNameHit && !$isTranslatedHit) {
@@ -376,6 +380,7 @@ class DriveContentSearchService extends Service
                 $driveContentSearchHit->score = $fusedScore;
                 $driveContentSearchHit->rankClass = $rankClass;
                 $driveContentSearchHit->isPartialWordMatch = $isPartialWordMatch;
+                $driveContentSearchHit->meaningSimilarity = $meaningSimilarity;
                 $driveContentSearchHit->matchedBy = match (true) {
                     $translatedTerm !== null || $rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS => DriveContentSearchHit::MATCHED_BY_TRANSLATION,
                     $isNameHit && in_array($rankClass, [DriveContentSearchHit::RANK_CLASS_EXACT_NAME, DriveContentSearchHit::RANK_CLASS_NAME_PREFIX], true) => DriveContentSearchHit::MATCHED_BY_NAME,
@@ -394,7 +399,8 @@ class DriveContentSearchService extends Service
                 static::markTranslatedHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
                 static::markSurplusSomeWordsHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
                 $driveContentSearchRun->isQualityCutApplied = true;
-                $driveContentSearchRun->isMeaningUncertain = static::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
+                $isMeaningBelowFloor = static::markMeaningHitsBelowSimilarityFloorsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings, $queryTokens);
+                $driveContentSearchRun->isMeaningUncertain = static::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings) || $isMeaningBelowFloor;
             }
             // above the cut first, then by class, then by fused score (the fused order is kept inside a class)
             $fusedPositions = array_flip(array_keys($fusedScores));
@@ -796,6 +802,55 @@ class DriveContentSearchService extends Service
         }
         foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchCandidate->hit->isBelowCut = true;
+        }
+        return true;
+    }
+
+    /**
+     * The meaning thresholds by cosine similarity (each 0 = off): a MEANING hit below `qualityCut.meaningFloor` lies
+     * below the cut; beside a file found by the query's own words (a literal class, not by a part of a word) one below
+     * `qualityCut.meaningBesideWordsMinSimilarity`; a one-word query of at most `qualityCut.meaningBesideNamePrefixMaxLetters`
+     * letters that names files (EXACT_NAME, NAME_PREFIX: "lernk") keeps none. True when the floor took the last hit
+     * above the cut (the answer: `isMeaningUncertain`).
+     *
+     * @param string[] $queryTokens the query's folded content words
+     */
+    public static function markMeaningHitsBelowSimilarityFloorsBelowCut(DriveContentSearchCandidates $driveContentSearchCandidates, DriveContentIndexSettings $driveContentIndexSettings, array $queryTokens): bool
+    {
+        $hasLiteralWordHit = false;
+        $hasNameHit = false;
+        foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            if ($driveContentSearchHit->isPartialWordMatch || !in_array($driveContentSearchHit->rankClass, DriveContentSearchHit::LITERAL_RANK_CLASSES, true)
+                || $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS) {
+                continue;
+            }
+            $hasLiteralWordHit = true;
+            $hasNameHit = $hasNameHit || in_array($driveContentSearchHit->rankClass, [DriveContentSearchHit::RANK_CLASS_EXACT_NAME, DriveContentSearchHit::RANK_CLASS_NAME_PREFIX], true);
+        }
+        $maxPrefixLetters = $driveContentIndexSettings->meaningBesideNamePrefixMaxLetters;
+        $isShortNameQuery = $hasNameHit && $maxPrefixLetters > 0 && count($queryTokens) === 1 && mb_strlen((string)$queryTokens[0]) <= $maxPrefixLetters;
+        $isFloorDropped = false;
+        foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            if ($driveContentSearchHit->rankClass !== DriveContentSearchHit::RANK_CLASS_MEANING || $driveContentSearchHit->isBelowCut) {
+                continue;
+            }
+            $meaningSimilarity = $driveContentSearchHit->meaningSimilarity ?? 0.0;
+            if ($meaningSimilarity < $driveContentIndexSettings->meaningFloor) {
+                $driveContentSearchHit->isBelowCut = true;
+                $isFloorDropped = true;
+            } elseif ($isShortNameQuery || ($hasLiteralWordHit && $meaningSimilarity < $driveContentIndexSettings->meaningBesideWordsMinSimilarity)) {
+                $driveContentSearchHit->isBelowCut = true;
+            }
+        }
+        if (!$isFloorDropped) {
+            return false;
+        }
+        foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
+            if (!$driveContentSearchCandidate->hit->isBelowCut) {
+                return false;
+            }
         }
         return true;
     }
