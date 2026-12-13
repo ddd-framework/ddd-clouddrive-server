@@ -2367,7 +2367,16 @@ meaning ranking are sent at once. With `placeCounts` or `facets` the page run ra
 and facets reuse it (before: one more run of 400 for each; `DriveContentSearchRun::$candidateLimit`,
 `DriveSearchService::isRunComplete()`). Past `search.enrichmentBudgetMilliseconds`
 (`DriveContentSearchService::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS`, `DriveContentSearchService::isEnrichmentBudgetSpent()`)
-the enrichments are left out. The query embedder:
+the enrichments are left out; the ranking and the quality cut always run. The answer names what it left out
+(`skippedStages`: `DriveSearchService::SKIPPED_STAGE_MEANING`, `DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES`,
+`DriveSearchService::SKIPPED_STAGE_MEANING_SENTENCES`, `DriveSearchService::SKIPPED_STAGE_PLACE_COUNTS`,
+`DriveSearchService::SKIPPED_STAGE_FACETS`; the page's own in `DriveContentSearchPage::$skippedStages`) and carries the
+`Server-Timing` value as `searchTimings` (for a host route that does not pass the header on). The spelling-correction
+run, the place counts and the facets reuse the page run's query embedding (`DriveContentSearchRun::$queryEmbedding`):
+one embedder call per request. Inside a rank class a file found by its facts comes before one found in a passage, a
+code or markup file's passage last (`DriveContentSearchService::findMatchedPartOrder()`). A host translation that is
+the query spelt right ("lernkarten" for "lernkartne") is searched as the correction
+(`DriveSearchService::findSpellingOfTranslatedTerms()`). The query embedder:
 - one attempt, never a retry, within `meaningDeadlineMilliseconds` (1500); past it the search answers by words and
   names (`meaningSkippedReason` `DEADLINE`) and the same query skips the embedder for 30 s;
 - a refusal or failure (4xx, 5xx, no connection) answers by words at once (`EMBEDDER_UNAVAILABLE`) and pauses the

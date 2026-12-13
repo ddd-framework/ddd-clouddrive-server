@@ -48,6 +48,9 @@ class DriveContentSearchRun extends ValueObject
     /** The candidate limit the run ranked with: a run at {@see \DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService::MAX_CANDIDATES} serves the counts and facets too */
     public int $candidateLimit = 0;
 
+    /** The query's embedding the run used (a vector or the reason it was skipped): a further run of the same request reuses it */
+    public ?DriveQueryEmbedding $queryEmbedding = null;
+
     /** @var string `phase=milliseconds` pairs of the run */
     public string $phaseTimings = '';
 

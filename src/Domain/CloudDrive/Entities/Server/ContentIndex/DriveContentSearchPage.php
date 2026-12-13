@@ -33,6 +33,9 @@ class DriveContentSearchPage extends ValueObject
     /** @var int Hits below the quality cut (left out unless asked for) */
     public int $belowCutCount = 0;
 
+    /** @var string[] What the page left out past the enrichment budget (`DriveSearchService::SKIPPED_STAGE_*`) */
+    public array $skippedStages = [];
+
     /** @var string[] The query's content words (folded): the words a hit's name and passage are highlighted by */
     public array $queryTokens = [];
 

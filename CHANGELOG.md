@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Field retest of 3.12.0
+
+- **fix: a "translation" that is the query spelt right is the correction.** The host's model gave "lernkarten" for
+  "lernkartne"; it was searched as a translation and the typo stayed uncorrected. A translated term within two edits
+  of the query (one from five letters, none below; `DriveSearchService::findSpellingOfTranslatedTerms()`) leaves the
+  translations and is searched as `correctedQuery` with every name class; the other translations are searched beside it.
+- **fix: a word recognised as a filter leaves the translations too** ("Auge Bild" with "eye image": "image" is no
+  longer searched; `applyQueryUnderstanding()`).
+- **feat: the answer says what it left out and how long it took**: `skippedStages` (`DriveSearchService::SKIPPED_STAGE_MEANING`,
+  `SKIPPED_STAGE_FURTHER_MATCHES`, `SKIPPED_STAGE_MEANING_SENTENCES`, `SKIPPED_STAGE_PLACE_COUNTS`, `SKIPPED_STAGE_FACETS`;
+  `DriveContentSearchPage::$skippedStages`) and `searchTimings` (the `Server-Timing` value). The ranking and the quality
+  cut run on every path; a skipped meaning part (query vector past `meaningDeadlineMilliseconds`) leaves no meaning hits
+  to cut, which explains `belowCutCount` 0 on the slow field searches.
+- **fix: inside a rank class a file found by its facts (name, caption, description, tags) comes before one found in a
+  passage, and a passage of a code or markup file last** (`DriveContentSearchService::findMatchedPartOrder()`); the
+  family of an index hit is read from the index again (`DriveIndexPointPayload::fromEnginePayload()` dropped it).
+- **perf: one query embedding per request.** The spelling-correction run, the place counts and the facets reuse the
+  page run's embedding (`DriveContentSearchRun::$queryEmbedding`, new optional last parameter of `searchContentPage()`,
+  `countContentHits()`, `runCandidateSearch()`); the field's second content search embedded again (1.5 s).
+- **perf: place counts over all spaces reuse the searched spaces and their system-node rights** (new optional
+  parameters of `countSearchPlaces()`).
+- **perf: passages**: `DriveDocumentText::getJoinedText()` joins the pages once per text (was once per passage and
+  line lookup), `findLineOfOffset()` counts lines on the bytes.
+
+Host notes: nothing to change. A client release that declares `skippedStages` / `searchTimings` passes them on.
+
 ## 3.12.0 (2026-12-13)
 
 ### Spelling correction regression, SOME_WORDS cap

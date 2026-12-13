@@ -104,6 +104,10 @@ class DriveIndexPointPayload extends ValueObject
         $payload->page = isset($enginePayload['page']) ? (int)$enginePayload['page'] : null;
         $payload->textStart = isset($enginePayload['textStart']) ? (int)$enginePayload['textStart'] : null;
         $payload->textLength = isset($enginePayload['textLength']) ? (int)$enginePayload['textLength'] : null;
+        // the file's type facts: a hit's order inside its rank class reads the family (a code file's passage last)
+        $payload->family = isset($enginePayload['family']) ? (string)$enginePayload['family'] : null;
+        $payload->contentType = isset($enginePayload['contentType']) ? (string)$enginePayload['contentType'] : null;
+        $payload->extension = isset($enginePayload['extension']) ? (string)$enginePayload['extension'] : null;
         $payload->textSha256 = isset($enginePayload['textSha256']) ? (string)$enginePayload['textSha256'] : null;
         $payload->factsHash = (string)($enginePayload['factsHash'] ?? '');
         $payload->denseInputSha256 = isset($enginePayload['denseInputSha256']) ? (string)$enginePayload['denseInputSha256'] : null;

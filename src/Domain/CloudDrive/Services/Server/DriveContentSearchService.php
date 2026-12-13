@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaption;
 use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaptions;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
@@ -18,6 +19,7 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQuery;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchRun;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveQueryEmbedding;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentTexts;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPassage;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPassages;
@@ -98,13 +100,14 @@ class DriveContentSearchService extends Service
      * @param int[] $includeSystemOfSpaceIds the spaces whose system nodes are shown
      * @param bool $includeBelowCut answer the hits below the quality cut too (after the others, `isBelowCut`)
      * @param string[] $translatedTerms the host's translations of the query ({@see runCandidateSearch()})
+     * @param DriveQueryEmbedding|null $sharedQueryEmbedding an embedding of this request to reuse (no embedder call)
      */
-    public function searchContentPage(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $offset, int $limit, bool $includeBelowCut = false, array $translatedTerms = [], ?int $minCandidateLimit = null): ?DriveContentSearchPage
+    public function searchContentPage(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $offset, int $limit, bool $includeBelowCut = false, array $translatedTerms = [], ?int $minCandidateLimit = null, ?DriveQueryEmbedding $sharedQueryEmbedding = null): ?DriveContentSearchPage
     {
         $startedAt = hrtime(true);
         $candidateLimit = max(self::MIN_CANDIDATES, $minCandidateLimit ?? 0, min(self::MAX_CANDIDATES, ($offset + $limit) * 2));
         $candidateLimit = min(self::MAX_CANDIDATES, $candidateLimit);
-        $driveContentSearchRun = $this->runCandidateSearch($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, $candidateLimit, $translatedTerms);
+        $driveContentSearchRun = $this->runCandidateSearch($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, $candidateLimit, $translatedTerms, $sharedQueryEmbedding);
         if ($driveContentSearchRun === null) {
             return null;
         }
@@ -132,8 +135,12 @@ class DriveContentSearchService extends Service
         $driveBlobDocumentTexts = $this->addPassagesOfPage($pageCandidates, $driveContentSearchRun->currentBlobsByNodeId);
         $this->addCaptionMatchesOfPage($pageCandidates, $query);
         $passagesMilliseconds = static::findElapsedMilliseconds($phaseStartedAt);
-        // past the enrichment budget the page comes without further matches and matched sentences
+        // past the enrichment budget the page comes without further matches and matched sentences (the ranking and the
+        // cut above ran in full)
         $isWithinBudget = !static::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt));
+        if (!$isWithinBudget) {
+            $driveContentSearchPage->skippedStages = [DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES, DriveSearchService::SKIPPED_STAGE_MEANING_SENTENCES];
+        }
         $phaseStartedAt = hrtime(true);
         if ($isWithinBudget) {
             $this->addFurtherMatchesOfPage($pageCandidates, $driveContentSearchRun, $driveBlobDocumentTexts);
@@ -164,9 +171,9 @@ class DriveContentSearchService extends Service
      * @param int[] $includeSystemOfSpaceIds
      * @param string[] $translatedTerms
      */
-    public function countContentHits(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, array $translatedTerms = []): ?DriveContentSearchRun
+    public function countContentHits(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, array $translatedTerms = [], ?DriveQueryEmbedding $sharedQueryEmbedding = null): ?DriveContentSearchRun
     {
-        return $this->runCandidateSearch($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, self::MAX_CANDIDATES, $translatedTerms);
+        return $this->runCandidateSearch($query, $driveNodeListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, self::MAX_CANDIDATES, $translatedTerms, $sharedQueryEmbedding);
     }
 
     /**
@@ -183,7 +190,7 @@ class DriveContentSearchService extends Service
      * @param int[] $includeSystemOfSpaceIds
      * @param string[] $translatedTerms
      */
-    protected function runCandidateSearch(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $candidateLimit, array $translatedTerms = []): ?DriveContentSearchRun
+    protected function runCandidateSearch(string $query, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, int $candidateLimit, array $translatedTerms = [], ?DriveQueryEmbedding $sharedQueryEmbedding = null): ?DriveContentSearchRun
     {
         $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
         if (!$driveContentIndexSettings->isActive() || trim($query) === '' || $driveSpaceIds === []) {
@@ -205,7 +212,8 @@ class DriveContentSearchService extends Service
             $driveIndexQuery->sparseVector = DriveSparseTextEncoder::encodeQuery($query);
             // one query vector per request, whatever the number of spaces (and cached across calls)
             $phaseStartedAt = hrtime(true);
-            $driveQueryEmbedding = $driveContentIndexService->embedQueryWithinDeadline($query, $driveContentIndexSettings, $driveContentIndexSettings->meaningDeadlineMilliseconds / 1000);
+            // a further run of the same request (counts, facets, a spelling correction) reuses the first run's embedding
+            $driveQueryEmbedding = $sharedQueryEmbedding ?? $driveContentIndexService->embedQueryWithinDeadline($query, $driveContentIndexSettings, $driveContentIndexSettings->meaningDeadlineMilliseconds / 1000);
             $phaseMilliseconds['embed'] = static::findElapsedMilliseconds($phaseStartedAt);
             $driveIndexQuery->denseVector = $driveQueryEmbedding->vector;
             $driveIndexQuery->denseScoreThreshold = $driveContentIndexSettings->denseScoreThreshold;
@@ -265,6 +273,7 @@ class DriveContentSearchService extends Service
         $driveContentSearchRun->isMeaningSearchAvailable = $driveIndexQuery->denseVector !== null;
         $driveContentSearchRun->meaningSkipped = $driveQueryEmbedding->isSkipped();
         $driveContentSearchRun->meaningSkippedReason = $driveQueryEmbedding->skippedReason;
+        $driveContentSearchRun->queryEmbedding = $driveQueryEmbedding;
         $driveContentSearchRun->queryTokens = $queryTokens;
         $driveContentSearchRun->isCandidateLimitReached = $driveIndexHits->count() >= $candidateLimit || count($nameRankedNodeIds) >= min($candidateLimit, DriveNodesService::MAX_LIST_LIMIT);
         $indexHitsByNodeId = [];
@@ -376,8 +385,10 @@ class DriveContentSearchService extends Service
         $orderInClass = static fn (DriveContentSearchHit $driveContentSearchHit): float => $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_DESCRIPTION_WORDS
             ? -$driveContentSearchHit->score
             : (float)$fusedPositions[$driveContentSearchHit->driveNodeId];
-        $driveContentSearchCandidates->sort(static fn (DriveContentSearchCandidate $first, DriveContentSearchCandidate $second): int => [$first->hit->isBelowCut, $rankClassOrder[$first->hit->rankClass], $orderInClass($first->hit)]
-            <=> [$second->hit->isBelowCut, $rankClassOrder[$second->hit->rankClass], $orderInClass($second->hit)]);
+        // inside a class a file found by its name, caption or description comes before one found in a passage, and a
+        // passage of a code or markup file comes last ("fuß": the picture of a foot before a style sheet holding it)
+        $driveContentSearchCandidates->sort(static fn (DriveContentSearchCandidate $first, DriveContentSearchCandidate $second): int => [$first->hit->isBelowCut, $rankClassOrder[$first->hit->rankClass], static::findMatchedPartOrder($first), $orderInClass($first->hit)]
+            <=> [$second->hit->isBelowCut, $rankClassOrder[$second->hit->rankClass], static::findMatchedPartOrder($second), $orderInClass($second->hit)]);
         $phaseMilliseconds['rank'] = static::findElapsedMilliseconds($phaseStartedAt);
         $driveContentSearchRun->candidateLimit = $candidateLimit;
         $driveContentSearchRun->phaseTimings = implode(' ', array_map(static fn (string $phase, int $milliseconds): string => $phase . '=' . $milliseconds, array_keys($phaseMilliseconds), $phaseMilliseconds));
@@ -1112,6 +1123,19 @@ class DriveContentSearchService extends Service
     }
 
     /** PASSAGE (a passage of the text) or DESCRIPTION (the facts: name, path, description, tags); null for a name hit */
+    /**
+     * The order of a candidate inside its rank class by where it matched: 0 its facts (name, caption, description,
+     * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}); a candidate
+     * without an index hit (found by its name only) counts as facts
+     */
+    public static function findMatchedPartOrder(DriveContentSearchCandidate $driveContentSearchCandidate): int
+    {
+        if ($driveContentSearchCandidate->hit->matchedPart !== DriveContentSearchHit::MATCHED_PART_PASSAGE) {
+            return 0;
+        }
+        return $driveContentSearchCandidate->indexHit?->payload->family === DriveFileFamily::FAMILY_CODE ? 2 : 1;
+    }
+
     public static function findMatchedPart(?DriveIndexHit $driveIndexHit): ?string
     {
         if ($driveIndexHit === null) {

@@ -27,6 +27,7 @@ use DDD\Infrastructure\Libs\Config;
 use DDD\Tests\CloudDriveServer\Support\DrivePdfFixtures;
 use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
+use DDD\Domain\CloudDrive\Services\Server\DriveSearchService;
 use Symfony\Component\Process\ExecutableFinder;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Symfony\Commands\CloudDrive\DriveIndexFillMissingVectors;
@@ -799,7 +800,49 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertContains('gewinnspiel.md', array_column(static::elements($someWords['items']), 'name'));
     }
 
-        public function testAllSpacesSearchAnswersItsStagesAndRunsOnce(): void
+    public function testATranslationThatIsTheQuerySpeltRightIsSearchedAsTheCorrection(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'autoCorrect')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        $space = $this->createSpace('lernkarten', ['lernkarten']);
+        $claims = static::writerClaims('account:1', ['lernkarten']);
+        $this->uploadFile((int)$space['id'], 'Lernkarten-Biologie.md', 'Zellen, Gewebe und Organe.', $claims, [], 'karten');
+        $this->uploadFile((int)$space['id'], 'vocabulary.md', 'Flashcards for the English lesson.', $claims, [], 'flash');
+        $this->runIndexJobs();
+        $base = '/api/drive/search?inContent=true&autoCorrect=true';
+
+        // field case: the model "translated" the typo into its own spelling: that is the correction, searched by name
+        $typo = static::json($this->callApi('GET', $base . '&query=lernkartne&translatedTerms=' . rawurlencode('lernkarten|flashcards'), null, $claims));
+        $this->assertSame('lernkarten', $typo['correctedQuery'] ?? null, json_encode($typo));
+        $names = array_column(static::elements($typo['items']), 'name');
+        $this->assertSame('Lernkarten-Biologie.md', $names[0] ?? null, 'found by its name, first');
+        $this->assertSame(1, $typo['belowCutCount'] ?? null, 'the real translation still searched (below the name hit, as beside every word hit)');
+
+        // a real translation is no correction
+        $real = static::json($this->callApi('GET', $base . '&query=lernkarten&translatedTerms=flashcards', null, $claims));
+        $this->assertNull($real['correctedQuery'] ?? null);
+    }
+
+    public function testAWordRecognisedAsAFilterLeavesTheTranslationsToo(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'recognizeFilters')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        // field case "Auge Bild": "Bild" is the type PICTURE, the host's translation "eye image" must not search "image"
+        $driveSearchRequest = new DriveSearchRequest();
+        $driveSearchRequest->query = 'Auge Bild';
+        $driveSearchRequest->recognizeFilters = true;
+        $driveSearchRequest->translatedTerms = ['eye image', 'Bild'];
+        /** @var DriveSearchService $driveSearchService */
+        $driveSearchService = DDDService::instance()->getService(DriveSearchService::class);
+        $recognizedFilters = $driveSearchService->applyQueryUnderstanding($driveSearchRequest);
+        $this->assertNotNull($recognizedFilters);
+        $this->assertSame('Auge', trim($driveSearchRequest->query));
+        $this->assertSame(['eye'], $driveSearchRequest->translatedTerms, 'the type word leaves the translations; a term of only that word goes');
+    }
+
+    public function testAllSpacesSearchAnswersItsStagesAndRunsOnce(): void
     {
         if (!property_exists(DriveSearchRequest::class, 'placeCounts')) {
             $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
@@ -841,6 +884,10 @@ class ContentSearchTest extends ServerApiTestCase
             }
         }
         $this->assertSame(240, $allSpacesCount, 'the page\'s run of 400 candidates counts every searched space');
+        if (property_exists(DriveSearchResult::class, 'skippedStages')) {
+            $this->assertSame([], $answer['skippedStages'] ?? null, 'a complete answer skips nothing');
+            $this->assertStringContainsString('content-rank;dur=', (string)($answer['searchTimings'] ?? ''), 'the stages on the answer too');
+        }
         // the page's run counts and gives the facets: no second or third run
         preg_match('/placeCounts;dur=(\d+)/', $serverTiming, $placeCountsMatch);
         preg_match('/(?<![a-z-])run;dur=(\d+)/', $serverTiming, $runMatch);

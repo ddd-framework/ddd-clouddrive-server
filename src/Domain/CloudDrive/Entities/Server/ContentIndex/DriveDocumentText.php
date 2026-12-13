@@ -122,9 +122,20 @@ class DriveDocumentText extends ValueObject
             && ($this->ocrState === null || in_array($this->ocrState, self::OCR_STATES_WORTH_RETRYING, true));
     }
 
+    /** The joined text of {@see $joinedTextPageTexts} (a search cuts many passages from one text: joined once) */
+    protected ?string $joinedText = null;
+
+    /** @var string[]|null The page texts {@see $joinedText} was joined from (the same array: still valid) */
+    protected ?array $joinedTextPageTexts = null;
+
     public function getJoinedText(): string
     {
-        return implode(self::PAGE_SEPARATOR, $this->pageTexts);
+        // identical arrays compare by their table first: cheap while the pages are unchanged
+        if ($this->joinedText === null || $this->joinedTextPageTexts !== $this->pageTexts) {
+            $this->joinedText = implode(self::PAGE_SEPARATOR, $this->pageTexts);
+            $this->joinedTextPageTexts = $this->pageTexts;
+        }
+        return $this->joinedText;
     }
 
     /** Characters a passage may reach beyond its place to end on a whole word */
@@ -165,15 +176,16 @@ class DriveDocumentText extends ValueObject
     public function findLineOfOffset(int $textOffset): ?int
     {
         $joinedText = $this->getJoinedText();
-        if ($textOffset < 0 || $textOffset > mb_strlen($joinedText)) {
+        if ($textOffset < 0) {
             return null;
         }
         $textBefore = mb_substr($joinedText, 0, $textOffset);
-        $pageSeparatorPosition = mb_strrpos($textBefore, self::PAGE_SEPARATOR);
-        if ($pageSeparatorPosition !== false) {
-            $textBefore = mb_substr($textBefore, $pageSeparatorPosition + 1);
+        if (mb_strlen($textBefore) < $textOffset) {
+            return null;
         }
-        return substr_count($textBefore, "\n") + 1;
+        // the separator and the line break are single bytes: counted on the bytes (no second pass over the characters)
+        $pageSeparatorPosition = strrpos($textBefore, self::PAGE_SEPARATOR);
+        return substr_count($textBefore, "\n", $pageSeparatorPosition !== false ? $pageSeparatorPosition + 1 : 0) + 1;
     }
 
     public function toStoredJson(): string
