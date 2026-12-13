@@ -81,17 +81,15 @@ of 0.5.1.
 
 **3.15.1** (no schema change, no new env, no new setting): the maintenance sends again only lost index jobs, most urgent
 first (› Content index › Throughput under a backlog › Lost jobs), reconcile and provision leave a task a live worker
-processes, a stopped self-healing shows, and the meaning floor is on (`qualityCut.meaningFloor` 0.48). What an operator
+processes, a stopped self-healing shows, and the meaning floor is on (`qualityCut.meaningFloor` 0.48; off again from
+3.15.2). What an operator
 changes:
 1. **Image:** the image of this version for the maintenance loop (`drive-maintain`) at least; the other roles as usual.
 2. **Network:** the maintenance loop reaches the search service (3.14.0 step 5; `search-egress` in
    `docs/examples/kubernetes-multi-tenant.yaml`). Watch `healStoppedRuns` in `app:drive:index:status` and alert on
    `drive_index_heal_stopped_runs` > 2 (› Monitoring).
-3. **Meaning floor:** `contentIndex.qualityCut.meaningFloor` is 0.48 by default
-   (`DriveContentIndexSettings::DEFAULT_MEANING_FLOOR`), the value of the shipped embedder `qwen3-embedding:0.6b`: wrong
-   meaning-only hits go below the cut, translation and word hits never. A host with another embedder model sets its own
-   between the `bestMeaningSimilarity` of known wrong and right answers, or 0 for the behaviour of 3.15.0 (› Content
-   index › Settings).
+3. **Meaning floor:** `contentIndex.qualityCut.meaningFloor` is 0.48 in 3.15.1 (0 again from 3.15.2: right and wrong
+   meaning answers overlap, › Content index › Settings).
 
 **3.15.0** (no schema change, no new env; floor mgamadeus/ddd-clouddrive 2.14.0): meaning similarities on the search
 answer and meaning thresholds by similarity, `families` on the search over all spaces, faster pages (passages of the
@@ -100,8 +98,8 @@ short back-off instead of failed tasks, and the preview lane taken from the deli
 1. **Image:** the image of this version for every role. Hosts take `mgamadeus/ddd-clouddrive` 2.14.0 to see
    `meaningSimilarity`, `bestMeaningSimilarity`, `meaningSimilarityAtRank5` and to send `families` on every search route
    (an older client drops them).
-2. **Settings (optional):** `contentIndex.qualityCut.meaningFloor` is 0.48 from 3.15.1 (the shipped embedder
-   `qwen3-embedding:0.6b`; a host with another embedder sets its own, › Content index › Settings),
+2. **Settings (optional):** `contentIndex.qualityCut.meaningFloor` (0.48 in 3.15.1, 0 from 3.15.2; › Content index ›
+   Settings),
    `meaningBesideWordsMinSimilarity` 0 (off) until set from the field values; `meaningBesideNamePrefixMaxLetters` 5 is on (0 = as
    before); `search.passageHitsPerPage` 20 (0 = a passage for every hit, at its cost): a screen showing more than 20
    hits shows the match line of the first 20.
@@ -2291,7 +2289,15 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   `meaningDeadlineMilliseconds` (1500 from 3.8.0, 4000 before; the smaller of the two bounds the call). Past the deadline the search answers by
   words and names with `meaningSkipped` and `meaningSkippedReason` `DEADLINE`, never an error; the same query then
   skips the meaning for 30 s (no pile of query requests at a busy embedder). A query vector is cached 600 s per tenant,
-  query and query prefix.
+  query and query prefix. From 3.15.2 the first query after `meaningColdAfterIdleSeconds` (300, Ollama's `keep_alive`;
+  0 = off) without an answered query vector, or after the cache lost the time (a restart), waits up to
+  `meaningColdDeadlineMilliseconds` (6000) once: the model loads instead of answering `DEADLINE`
+  (`DriveContentIndexService::isQueryEmbedderCold()`, `DriveContentIndexService::QUERY_EMBEDDER_LAST_ANSWER_KEY_PREFIX`,
+  `DriveContentIndexSettings::$meaningColdAfterIdleSeconds`, `DriveContentIndexSettings::$meaningColdDeadlineMilliseconds`,
+  defaults `DriveContentIndexSettings::DEFAULT_MEANING_COLD_AFTER_IDLE_SECONDS`,
+  `DriveContentIndexSettings::DEFAULT_MEANING_COLD_DEADLINE_MILLISECONDS`).
+  No background warm-up: a pod start or a probe would not see an embedder restart, a timed embed every few minutes
+  would keep a model loaded that nobody uses.
 - **Keep queries responsive during a backfill:** Ollama with `OLLAMA_NUM_PARALLEL=2` (a query runs beside a batch;
   `docs/examples/kubernetes-content-index.yaml`), or a second, query-only embedder for the web pods:
   `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (the query vectors go there, the index jobs keep
@@ -2445,7 +2451,7 @@ vectors are owed).
 | `collectionPrefix` | `drive` | collection of a tenant: `<prefix>_<tenant id>_a` (`default` in single-tenant mode) |
 | `embedder.adapter` | `none` | `openAiCompatible` (or `fake` in tests); `none` = words only |
 | `embedder.model`, `dimensions` | `qwen3-embedding:0.6b`, 1024 | what the embedder serves; a change is a new embedding profile (reindex) |
-| `embedder.queryPrefix` / `documentPrefix` | a query instruction for any language / empty | the model's prompt format; a changed `queryPrefix` needs no re-embedding (the query side only; the query vectors are cached per prefix) |
+| `embedder.queryPrefix` / `documentPrefix` | Qwen3's web search instruction (3.15.2) / empty | the model's prompt format; a changed `queryPrefix` needs no re-embedding (the query side only, outside `DriveContentIndexSettings::getEmbeddingProfileKey()`; the query vectors are cached per prefix). Measured on the 40 labelled pairs and 12 word-like queries (names, numbers, file names; `tests/Evaluation/MeaningSearchEvaluationTest.php`, 0.6B): "Given a web search query, retrieve relevant passages that answer the query" 19/20 right files at rank 1 and 9/12 words, the earlier "a search query in any language, retrieve files whose name, description or text match it" 17/20 and 5/12, no instruction 4–7/20 |
 | `embedder.leavesCluster` | false | an embedder outside the cluster makes no document vectors (a file's text never leaves the cluster) |
 | `embedder.batchSize` | 8 | passages per call of an index job (16 up to 3.5.0) |
 | `embedder.timeoutSeconds` | not set: derived, 8 s per passage of a batch, at least 30 s (64 s for 8) | one call of an index job; a number set here always wins; a batch that times out is sent once more in two halves (30 up to 3.5.0) |
@@ -2465,7 +2471,8 @@ vectors are owed).
 | `qualityCut.meaningMinScore` / `meaningRelativeMargin` | 0.32 / 0.05 | a meaning-only hit needs this similarity and at most this much below the search's best meaning similarity |
 | `qualityCut.minWordCoverage` / `maxWordCoverageGap` | 0.5 / 0.25 | a hit holding some of the query's content words needs this share and at most this much below the best share |
 | `qualityCut.meaningUncertainMinSpread` / `meaningUncertainBestScoreFloor` | 0.1 / 0 (3.10.0) | a search with only meaning hits keeps them above the cut only when the best stands this share above the fifth best meaning candidate and reaches the floor; else all go below the cut and the answer says `isMeaningUncertain` (`docs/api.md` 4.16.1); 0 = that check off; raise the floor for your embedder, above `meaningMinScore` |
-| `qualityCut.meaningFloor` / `meaningBesideWordsMinSimilarity` / `meaningBesideNamePrefixMaxLetters` | 0.48 (3.15.1; 0 in 3.15.0) / 0 / 5 (3.15.0) | the meaning thresholds by cosine similarity (`DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut()`): a `MEANING` hit below `meaningFloor` lies below the cut, and when none is left above it the answer says `isMeaningUncertain`; beside a file found by the query's own words (a literal class) a `MEANING` hit needs `meaningBesideWordsMinSimilarity`; a one-word query of at most `meaningBesideNamePrefixMaxLetters` letters that names files (`EXACT_NAME`, `NAME_PREFIX`: "lernk") keeps no `MEANING` hit. `meaningFloor` 0.48 fits the shipped embedder (`qwen3-embedding:0.6b`; field: wrong meaning answers 0.3135 to 0.4449, right ones 0.5208 and 0.6481); it never touches `TRANSLATED_WORDS` or word hits. It is model-specific: with another embedder, or to tune, read `meaningSimilarity` per hit and `bestMeaningSimilarity` / `meaningSimilarityAtRank5` on the answers of known wrong and right meaning hits, then set each between them (`DriveContentIndexSettings::$meaningFloor`, `DriveContentIndexSettings::$meaningBesideWordsMinSimilarity`, `DriveContentIndexSettings::$meaningBesideNamePrefixMaxLetters`; defaults `DriveContentIndexSettings::DEFAULT_MEANING_FLOOR`, `DriveContentIndexSettings::DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY`, `DriveContentIndexSettings::DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS`); 0 = off |
+| `qualityCut.translationUnderstoodMinSimilarity` | 0.5 (3.15.2) | a translation hit above the cut with at least this similarity makes the query a word understood: no `didYouMean` ("zahn" with "tooth" pictures at 0.60 is no typo of "zahl"; `DriveContentSearchRun::hasStrongTranslationHitsAboveCut()`, `DriveContentIndexSettings::$translationUnderstoodMinSimilarity`, `DriveContentIndexSettings::DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY`) |
+| `qualityCut.meaningFloor` / `meaningBesideWordsMinSimilarity` / `meaningBesideNamePrefixMaxLetters` | 0 (0.48 in 3.15.1) / 0 / 5 (3.15.0) | the meaning thresholds by cosine similarity (`DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut()`): a `MEANING` hit below `meaningFloor` lies below the cut, and when none is left above it the answer says `isMeaningUncertain`; beside a file found by the query's own words (a literal class) a `MEANING` hit needs `meaningBesideWordsMinSimilarity`; a one-word query of at most `meaningBesideNamePrefixMaxLetters` letters that names files (`EXACT_NAME`, `NAME_PREFIX`: "lernk") keeps no `MEANING` hit. `meaningFloor` is off by default from 3.15.2: with the shipped embedder (`qwen3-embedding:0.6b`) right and wrong meaning answers overlap (40 labelled field pairs: right 0.33–0.65, the best wrong 0.25–0.52; the best single floor, 0.39, keeps 88% right; `tests/Evaluation/MeaningSearchEvaluationTest.php`), so the answer's order (`MEANING` by similarity) decides, not a cut; it never touches `TRANSLATED_WORDS` or word hits. How the floor applies is `qualityCut.meaningFloorMode` (3.15.2): `FIXED` (default, `meaningFloor` for every hit), `RELATIVE` (a hit needs `meaningFloorMin`, 0.4, and at most `meaningFloorMargin`, 0.06, below the answer's best `MEANING` hit), `TEXT_LENGTH` (the floor rises with the file's text from `meaningFloorShortText`, 0.4, to `meaningFloor` at `meaningFloorFullTextCharacters`, 2000: short paraphrases of short files score low, a fog horn's one-paragraph file at 0.4256; the length is stored with each passage from 3.15.2, `DriveIndexPointPayload::$textCharacters`, and for older points known only when the text ended in its first passage, `DriveIndexPointPayload::findTextCharacters()`; unknown: `meaningFloor`); `DriveContentIndexSettings::findMeaningFloorOfHit()`, `DriveContentIndexSettings::MEANING_FLOOR_MODES`, `DriveContentIndexSettings::$meaningFloorMode`, `DriveContentIndexSettings::$meaningFloorMin`, `DriveContentIndexSettings::$meaningFloorMargin`, `DriveContentIndexSettings::$meaningFloorShortText`, `DriveContentIndexSettings::$meaningFloorFullTextCharacters`; modes `DriveContentIndexSettings::MEANING_FLOOR_MODE_FIXED`, `DriveContentIndexSettings::MEANING_FLOOR_MODE_RELATIVE`, `DriveContentIndexSettings::MEANING_FLOOR_MODE_TEXT_LENGTH`, defaults `DriveContentIndexSettings::DEFAULT_MEANING_FLOOR_MIN`, `DriveContentIndexSettings::DEFAULT_MEANING_FLOOR_MARGIN`, `DriveContentIndexSettings::DEFAULT_MEANING_FLOOR_SHORT_TEXT`, `DriveContentIndexSettings::DEFAULT_MEANING_FLOOR_FULL_TEXT_CHARACTERS`; `meaningFloor` 0 switches `FIXED` and `TEXT_LENGTH` off (`RELATIVE` has its own minimum). It is model-specific: with another embedder, or to tune, read `meaningSimilarity` per hit and `bestMeaningSimilarity` / `meaningSimilarityAtRank5` on the answers of known wrong and right meaning hits, then set each between them (`DriveContentIndexSettings::$meaningFloor`, `DriveContentIndexSettings::$meaningBesideWordsMinSimilarity`, `DriveContentIndexSettings::$meaningBesideNamePrefixMaxLetters`; defaults `DriveContentIndexSettings::DEFAULT_MEANING_FLOOR`, `DriveContentIndexSettings::DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY`, `DriveContentIndexSettings::DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS`); 0 = off |
 | `qualityCut.meaningBesideWordsMinShare` | 0.9 (3.11.0) | beside a file found by its words (name, text, caption, translation, description) a `MEANING` hit stays above the cut only with this share of the best similarity of those files; when none of them has a similarity, only when the meaning hits stand apart (`meaningUncertainMinSpread`); 0 = off |
 | `qualityCut.translationsBesideNameHits` / `translatedOnlyMaxHitsAboveCut` | false / 10 (3.11.0) | translation hits (`TRANSLATED_WORDS`, terms matched as whole words, a term of several words needs all of them) go below the cut beside a file found by its name (`EXACT_NAME`, `NAME_PREFIX`; true keeps them); without a name or all-words hit at most this many stay above it, the best first (0 = no cap) |
 | `qualityCut.someWordsMaxHitsAboveCut` | 5 | hits holding only some of the query's words (`SOME_WORDS`) beside a hit of any other class above the cut (meaning included): the best this many stay above it (`DriveContentSearchService::markSurplusSomeWordsHitsBelowCut()`, `DriveContentIndexSettings::DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT`, `DriveContentIndexSettings::$someWordsMaxHitsAboveCut`; 0 = no cap) |
@@ -2485,7 +2492,12 @@ vectors are owed).
 `recognizeFilters` reads; `spelling.enabled` (true; per tenant), `spelling.minWordSimilarity` (0.5),
 `spelling.minWordLength` (4) — `didYouMean` / `autoCorrect` from pg_trgm on the names (no schema step: pg_trgm is
 already required); `meaningMatchDeadlineMilliseconds` (300; 0 = off) — the matched sentence of a meaning hit;
-`furtherMatchesPerHit` (3; 0 = off); `passageHitsPerPage` (20, `DriveContentSearchService::DEFAULT_PASSAGE_HITS_PER_PAGE`,
+`furtherMatchesPerHit` (3; 0 = off; from 3.15.2 cut from the text the passage was read from, no index query: one per
+page took up to 1.1 s in the field, the cut takes about 2 ms per hit at 500 KB of text; a hit found by meaning only gets
+none; the searched words as one accent-folded pattern, `DriveContentSearchService::buildFoldedTokensPattern()`,
+`DriveContentSearchService::findPatternWordRanges()`, at most `DriveContentSearchService::MAX_FURTHER_MATCH_PLACES`
+places read, other pages first and never across a page border, `DriveDocumentText::findPageOfOffset()`,
+`DriveDocumentText::findPageStartOffset()`, `DriveDocumentText::findPageEndOffset()`); `passageHitsPerPage` (20, `DriveContentSearchService::DEFAULT_PASSAGE_HITS_PER_PAGE`,
 `DriveContentSearchService::findPassageHitsPerPage()`; 0 = every hit) — the hits of a page that get their passage: each
 reads its stored text whole from the object storage (50 passages of "hand" took 800 to 1130 ms; the cutting itself is
 under 1 ms per document up to 500 KB, about 3 ms at 2 MB, so the reads are the cost);

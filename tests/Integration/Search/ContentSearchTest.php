@@ -8,6 +8,7 @@ use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItem;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveQueryEmbedding;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPoint;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
@@ -402,6 +403,25 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertSame('ALL_SPACES', $acrossSpaces['scope']['kind'] ?? null);
     }
 
+    public function testAnAnswerWithoutTheContentIndexSaysWhy(): void
+    {
+        $space = $this->createSpace('index-down', ['index-down']);
+        $claims = static::writerClaims('account:1', ['index-down']);
+        $this->uploadFile((int)$space['id'], 'harbour-notes.md', 'Notes about the harbour.', $claims, [], 'notes');
+        $this->runIndexJobs();
+        // the index stops answering: the names answer, and the answer says why there is no content (3.15.2)
+        static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, 'http://127.0.0.1:9');
+        try {
+            $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=harbour', null, $claims));
+        } finally {
+            static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, (string)getenv(self::QDRANT_URL_TEST_ENV_NAME));
+        }
+        $this->assertContains('harbour-notes.md', array_column(static::elements($answer['items']), 'name'), json_encode($answer));
+        $this->assertTrue($answer['meaningSkipped'] ?? null, json_encode($answer));
+        $this->assertSame(DriveQueryEmbedding::SKIPPED_REASON_INDEX_UNAVAILABLE, $answer['meaningSkippedReason'] ?? null);
+        $this->assertContains(DriveSearchService::SKIPPED_STAGE_CONTENT, $answer['skippedStages'] ?? []);
+    }
+
     public function testPointsWithoutMeaningVectorsAreCountedAndTheirFilesQueued(): void
     {
         // indexed while the tenant had no embedder: words only
@@ -702,6 +722,16 @@ class ContentSearchTest extends ServerApiTestCase
         $items = static::elements(static::json($this->callApi('GET', $base, null, $claims))['items']);
         $this->assertCount(3, $items);
         $this->assertSame([true, false, false], array_map(static fn (array $item): bool => ($item['passage'] ?? null) !== null, $items), json_encode($items));
+        // past the limit nothing is known of the text: no passage, page or line, and OCR not known (null, not false)
+        foreach (array_slice($items, 1) as $item) {
+            $this->assertSame([null, null, null], [$item['passage'] ?? null, $item['page'] ?? null, $item['line'] ?? null]);
+            if (DriveSearchService::isPropertyNullable(new DriveNodeListItem(), 'isReadByOcr')) {
+                $this->assertNull($item['isReadByOcr'] ?? null, json_encode($item));
+            }
+        }
+        if (DriveSearchService::isPropertyNullable(new DriveNodeListItem(), 'isReadByOcr')) {
+            $this->assertFalse($items[0]['isReadByOcr'], 'its text was read: no OCR');
+        }
     }
 
     public function testTranslatedTermsDescriptionWordsAndUnreadablePictures(): void
@@ -857,10 +887,21 @@ class ContentSearchTest extends ServerApiTestCase
         $base = '/api/drive/search?inContent=true&autoCorrect=true';
 
         // field case: "zahn" has no word hit of its own, its translation "tooth" hits: no correction to "zahl"
+        // (the fake embedder's similarities are low: the threshold of a word understood is set to 0 here)
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.qualityCut.translationUnderstoodMinSimilarity', 0.0);
         $translated = static::json($this->callApi('GET', $base . '&query=zahn&translatedTerms=tooth', null, $claims));
         $this->assertNull($translated['correctedQuery'] ?? null, json_encode($translated));
-        $this->assertSame('zahl', $translated['didYouMean'] ?? null, 'offered, not applied');
         $this->assertContains('eye-tooth.md', array_column(static::elements($translated['items']), 'name'));
+        // a translation hit as close by meaning as `translationUnderstoodMinSimilarity` asks: a word, not a typo; nothing offered (3.15.2)
+        $toothSimilarity = array_column(static::elements($translated['items']), 'meaningSimilarity', 'name')['eye-tooth.md'] ?? null;
+        $this->assertIsFloat($toothSimilarity, json_encode($translated['items']));
+        $this->assertNull($translated['didYouMean'] ?? null, 'the translation hit is strong');
+        // a translation hit weaker than the threshold: the correction is offered, not applied
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.qualityCut.translationUnderstoodMinSimilarity', min(1.0, $toothSimilarity + 0.01));
+        $weaklyTranslated = static::json($this->callApi('GET', $base . '&query=zahn&translatedTerms=tooth', null, $claims));
+        $this->assertNull($weaklyTranslated['correctedQuery'] ?? null);
+        $this->assertSame('zahl', $weaklyTranslated['didYouMean'] ?? null, 'offered, not applied');
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.qualityCut.translationUnderstoodMinSimilarity', 0.0);
 
         // without translations (none, or none that hit), the correction is searched
         $untranslated = static::json($this->callApi('GET', $base . '&query=zahn', null, $claims));

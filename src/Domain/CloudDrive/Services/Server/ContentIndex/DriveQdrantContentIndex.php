@@ -24,7 +24,7 @@ use Throwable;
  * another tenant is dropped. The URL is a platform value, the key a secret of the platform or the tenant.
  */
 #[Exclude]
-class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReader
+class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReader, DriveMeaningBacklogReader
 {
     public const string DENSE_VECTOR_NAME = 'dense';
 
@@ -266,6 +266,43 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
         // a passage past chunk.maxDensePerFile has no meaning vector on purpose
         $filter['must_not'] = [['has_vector' => self::DENSE_VECTOR_NAME], ['key' => 'isDenseSkipped', 'match' => ['value' => true]]];
         return $filter;
+    }
+
+    /** Points one read of {@see findNodeIdsWithOwedMeaningVectors()} answers */
+    public const int OWED_MEANING_SCROLL_LIMIT = 256;
+
+    public function findNodeIdsWithOwedMeaningVectors(array $driveNodeIds): array
+    {
+        $driveNodeIds = array_values(array_unique(array_filter(array_map('intval', $driveNodeIds), static fn (int $driveNodeId): bool => $driveNodeId > 0)));
+        if ($driveNodeIds === []) {
+            return [];
+        }
+        $owingNodeIds = [];
+        // a page of owed passages may all be one file's: the next read leaves the files found out (at most one read
+        // per file, mostly one)
+        for ($round = 0; $round < count($driveNodeIds); $round++) {
+            $openNodeIds = array_values(array_diff($driveNodeIds, array_keys($owingNodeIds)));
+            if ($openNodeIds === []) {
+                break;
+            }
+            $filter = $this->buildWithoutDenseVectorFilter(DriveIndexPointPayload::KIND_CONTENT);
+            $filter['must'][] = ['key' => 'driveNodeId', 'match' => ['any' => $openNodeIds]];
+            $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/scroll', [
+                'filter' => $filter, 'limit' => self::OWED_MEANING_SCROLL_LIMIT, 'with_payload' => ['tenantId', 'driveNodeId'], 'with_vector' => false,
+            ]);
+            $points = is_array($answer['result']['points'] ?? null) ? $answer['result']['points'] : [];
+            $foundCount = count($owingNodeIds);
+            foreach ($points as $point) {
+                $payload = is_array($point['payload'] ?? null) ? $point['payload'] : [];
+                if (($payload['tenantId'] ?? null) === $this->tenantId && in_array((int)($payload['driveNodeId'] ?? 0), $openNodeIds, true)) {
+                    $owingNodeIds[(int)$payload['driveNodeId']] = true;
+                }
+            }
+            if (count($points) < self::OWED_MEANING_SCROLL_LIMIT || count($owingNodeIds) === $foundCount) {
+                break;
+            }
+        }
+        return array_keys($owingNodeIds);
     }
 
     public function getTenantId(): string

@@ -107,6 +107,8 @@ class ServerTestEnvironment
         Config::overrideSettingForTest('CloudDrive.Server.settings.malwareScanner', LimitReportingTestDriveMalwareScanner::SCANNER_NAME);
         // the meaning floor is the shipped embedder's scale; the suite's fake embedder has its own (a test sets it)
         Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.qualityCut.meaningFloor', 0.0);
+        // no longer first deadline for a cold model unless a test asks for it (the deadline tests time one attempt)
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.meaningColdAfterIdleSeconds', 0);
         if (!is_readable(DriveOfficeRenditionSettings::DEFAULT_SANDBOX_SECCOMP_PROGRAM_PATH)) {
             Config::overrideSettingForTest('CloudDrive.Server.settings.officeRenditions.sandboxSeccompProgramPath', self::PLACEHOLDER_SECCOMP_PROGRAM_PATH);
         }

@@ -19,10 +19,11 @@ use PHPUnit\Framework\TestCase;
  */
 class DriveMeaningSimilarityThresholdsTest extends TestCase
 {
-    public function testTheDefaultsSetTheFloorOfTheShippedEmbedderAndCutMeaningBesideShortNameQueries(): void
+    public function testTheFloorIsOffByDefaultAndMeaningIsCutBesideShortNameQueries(): void
     {
         $settings = DriveContentIndexSettings::fromArray([]);
-        $this->assertSame(0.48, $settings->meaningFloor);
+        $this->assertSame(0.0, $settings->meaningFloor, 'off from 3.15.2: no value separates labelled paraphrase pairs');
+        $this->assertSame(0.5, $settings->translationUnderstoodMinSimilarity);
         $this->assertSame(0.0, $settings->meaningBesideWordsMinSimilarity);
         $this->assertSame(5, $settings->meaningBesideNamePrefixMaxLetters);
         // "e-bike leasing": only weak meaning hits; with the floor switched off (3.15.0) they stay

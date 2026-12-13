@@ -228,10 +228,10 @@ return [
             // the name the embedder serves: Ollama / llama.cpp want it exactly (qwen3-embedding:0.6b), TEI ignores it
             'model' => 'qwen3-embedding:0.6b',
             'dimensions' => 1024,
-            // put before a query / a passage (Qwen3-Embedding wants the instruction on the query only; worded for a query
-            // in any language, so "auge" reaches a picture described as "eye"). A change needs no re-embedding: only the
-            // query side carries it, and the query vectors are cached per prefix
-            'queryPrefix' => "Instruct: Given a search query in any language, retrieve files whose name, description or text match it\nQuery: ",
+            // put before a query / a passage (Qwen3-Embedding wants the instruction on the query only; the model's web
+            // search instruction measured best on described files and on word-like queries, docs/operations.md). A change
+            // needs no re-embedding: only the query side carries it, and the query vectors are cached per prefix
+            'queryPrefix' => "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
             'documentPrefix' => '',
             // whether the texts leave the cluster (a provider): then no passage gets a dense vector (only queries)
             'leavesCluster' => false,
@@ -252,6 +252,10 @@ return [
         // by words and name and says so (meaningSkipped, meaningSkippedReason); never an error. A repeated query is
         // answered from the cache (10 minutes); the names never wait for it
         'meaningDeadlineMilliseconds' => 1500,
+        // after this many seconds without an answered query vector (or none known: a restart) the model may be
+        // unloaded: the next query waits up to meaningColdDeadlineMilliseconds once (0 = off; 300 is Ollama's keep_alive)
+        'meaningColdAfterIdleSeconds' => 300,
+        'meaningColdDeadlineMilliseconds' => 6000,
         // an extra floor for a file found only by the meaning of its name, path, description or tags (0 = none: the
         // quality cut decides relative to the best meaning hit). 0.5 up to 3.7.x dropped every one-word cross-language
         // hit (a one-word query reaches about 0.3 to 0.45 on Qwen3-Embedding-0.6B)
@@ -300,10 +304,21 @@ return [
             // the meaning thresholds by cosine similarity (DriveNodeListItem::$meaningSimilarity, the answer's
             // bestMeaningSimilarity / meaningSimilarityAtRank5): a MEANING hit below meaningFloor lies below the cut
             // (none left above it: isMeaningUncertain); beside a file found by the query's own words a MEANING hit
-            // needs meaningBesideWordsMinSimilarity; 0 = off. meaningFloor 0.48 is the shipped embedder's
-            // (qwen3-embedding:0.6b; wrong meaning answers 0.31 to 0.445, right ones from 0.52): another model has another
-            // scale, set it between the bestMeaningSimilarity of known wrong and right answers
-            'meaningFloor' => 0.48,
+            // needs meaningBesideWordsMinSimilarity; 0 = off. meaningFloor is off (3.15.2; 0.48 in 3.15.1): labelled
+            // paraphrase pairs with qwen3-embedding:0.6b overlap (right files 0.28 to 0.42, wrong top hits 0.29 to 0.54);
+            // set it between the bestMeaningSimilarity of known wrong and right answers once a value separates them
+            'meaningFloor' => 0.0,
+            // a translation hit above the cut this close by meaning makes the query a word, no typo: no spelling offer
+            'translationUnderstoodMinSimilarity' => 0.5,
+            // how the floor applies (3.15.2): FIXED (meaningFloor for every hit); RELATIVE (a hit needs meaningFloorMin
+            // and at most meaningFloorMargin below the answer's best MEANING hit); TEXT_LENGTH (the floor rises with the
+            // file's text from meaningFloorShortText, an empty text, to meaningFloor at meaningFloorFullTextCharacters:
+            // short paraphrases of short files score low). meaningFloor 0 switches every mode off
+            'meaningFloorMode' => 'FIXED',
+            'meaningFloorMin' => 0.4,
+            'meaningFloorMargin' => 0.06,
+            'meaningFloorShortText' => 0.4,
+            'meaningFloorFullTextCharacters' => 2000,
             'meaningBesideWordsMinSimilarity' => 0.0,
             // a one-word query of at most this many letters that names files ("lernk"): no MEANING hit above the cut
             'meaningBesideNamePrefixMaxLetters' => 5,

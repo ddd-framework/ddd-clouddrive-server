@@ -93,8 +93,14 @@ class DriveContentSearchHit extends ValueObject
     /** @var int|null The 1-based line of the passage's start in its page (text files); null when unknown */
     public ?int $line = null;
 
-    /** @var bool The passage's page was read by OCR (a scanned page without text layer): its words may hold reading errors */
-    public bool $isReadByOcr = false;
+    /**
+     * The passage's page was read by OCR; false when the stored text was read and the page was no OCR; null when its
+     * text was not read (past `search.passageHitsPerPage`, a name hit): not known
+     */
+    public ?bool $isReadByOcr = null;
+
+    /** Some passages of the file still wait for their meaning vectors (a backlog); null when not known */
+    public ?bool $isMeaningPending = null;
 
     /**
      * @var string|null The part of a picture's machine caption the query matched (a sentence of the caption, its visible

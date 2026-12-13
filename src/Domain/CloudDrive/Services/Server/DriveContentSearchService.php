@@ -23,6 +23,7 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveQueryEmbedding;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentTexts;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPassage;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPassages;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveTextRange;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveTextRanges;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveUnreadableFileCounts;
@@ -32,6 +33,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
+use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveMeaningBacklogReader;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndexUnavailableException;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveSparseTextEncoder;
 use DDD\Infrastructure\Cache\Cache;
@@ -170,6 +172,9 @@ class DriveContentSearchService extends Service
             $this->addMeaningSentencesOfPage($pageCandidates, $driveContentSearchRun);
         }
         $meaningSentenceMilliseconds = static::findElapsedMilliseconds($phaseStartedAt);
+        if ($driveContentSearchRun->isMeaningSearchAvailable) {
+            $this->markHitsWithOwedMeaning($pageCandidates, $driveContentSearchPage);
+        }
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
             $driveContentSearchPage->hits->add($driveContentSearchHit);
@@ -180,6 +185,37 @@ class DriveContentSearchService extends Service
             . ' sentences=' . $meaningSentenceMilliseconds . ' total=' . $totalMilliseconds;
         $this->logPhaseTimings($driveContentSearchPage, $totalMilliseconds, $driveContentSearchRun->candidates->count());
         return $driveContentSearchPage;
+    }
+
+    /**
+     * Which hits of the page still wait for meaning vectors of their passages (one index read for the page): a file
+     * whose text passages are owed by a backlog is found by meaning through its name and facts only and ranks lower
+     * than it will. Sets {@see DriveContentSearchHit::$isMeaningPending} and the page's count; leaves both null when
+     * the engine cannot tell or fails (never an error).
+     */
+    protected function markHitsWithOwedMeaning(DriveContentSearchCandidates $pageCandidates, DriveContentSearchPage $driveContentSearchPage): void
+    {
+        $driveNodeIds = [];
+        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveNodeIds[] = $driveContentSearchCandidate->hit->driveNodeId;
+        }
+        if ($driveNodeIds === []) {
+            $driveContentSearchPage->meaningPendingFileCount = 0;
+            return;
+        }
+        try {
+            $driveContentIndex = $this->getDriveContentIndexService()->createContentIndex(DriveContentIndexSettings::fromConfig(), DriveContentIndexService::SEARCH_ENGINE_TIMEOUT_SECONDS);
+            if (!$driveContentIndex instanceof DriveMeaningBacklogReader) {
+                return;
+            }
+            $owingNodeIds = array_flip($driveContentIndex->findNodeIdsWithOwedMeaningVectors($driveNodeIds));
+        } catch (Throwable) {
+            return;
+        }
+        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchCandidate->hit->isMeaningPending = isset($owingNodeIds[$driveContentSearchCandidate->hit->driveNodeId]);
+        }
+        $driveContentSearchPage->meaningPendingFileCount = count($owingNodeIds);
     }
 
     /**
@@ -285,7 +321,9 @@ class DriveContentSearchService extends Service
                 $translatedNameRankedNodeIds = array_values(array_unique($translatedNameRankedNodeIds));
                 $phaseMilliseconds['translated'] = static::findElapsedMilliseconds($phaseStartedAt);
             }
-        } catch (DriveContentIndexUnavailableException) {
+        } catch (DriveContentIndexUnavailableException $exception) {
+            // the answer falls back to names and says so (INDEX_UNAVAILABLE); the cause is logged for the operator
+            DDDService::instance()->getLogger()->warning('[CloudDrive] content search did not answer, names only: ' . substr($exception->getMessage(), 0, 300));
             return null;
         } catch (Throwable $throwable) {
             DDDService::instance()->getLogger()->warning('[CloudDrive] content search failed: ' . substr($throwable->getMessage(), 0, 300));
@@ -412,21 +450,7 @@ class DriveContentSearchService extends Service
             $this->restoreCaptionWordHits($driveContentSearchCandidates, $descriptionBlobIdsByNodeId, $queryTokens, $fusedScores);
             $driveContentSearchRun->isQuestion = $isQuestion;
             static::markQualityCutOfRun($driveContentSearchRun, $driveContentIndexSettings);
-            // above the cut first, then by class, then by fused score (the fused order is kept inside a class)
-            $fusedPositions = array_flip(array_keys($fusedScores));
-            // inside DESCRIPTION_WORDS by the length-normalised score, elsewhere by the fused order
-            // inside MEANING of a question by the similarity (a scan holding one of its words is no better answer)
-            $orderInClass = static fn (DriveContentSearchHit $driveContentSearchHit): float => match (true) {
-                $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_DESCRIPTION_WORDS => -$driveContentSearchHit->score,
-                $isQuestion && $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING => -(float)($driveContentSearchHit->meaningSimilarity ?? 0.0),
-                default => (float)$fusedPositions[$driveContentSearchHit->driveNodeId],
-            };
-            // inside a class a file found by its name, caption or description comes before one found in a passage, and a
-            // passage of a code or markup file comes last ("fuß": the picture of a foot before a style sheet holding it)
-            // a file holding all the words only in a passage of code or markup ranks after the translation hits ("zahn": the
-            // picture whose caption says "tooth" before a style sheet or a page source holding "zahn")
-            $driveContentSearchCandidates->sort(static fn (DriveContentSearchCandidate $first, DriveContentSearchCandidate $second): int => [$first->hit->isBelowCut, static::findRankClassOrder($first), static::findMatchedPartOrder($first), $orderInClass($first->hit)]
-                <=> [$second->hit->isBelowCut, static::findRankClassOrder($second), static::findMatchedPartOrder($second), $orderInClass($second->hit)]);
+            static::sortRankedCandidates($driveContentSearchCandidates, array_flip(array_keys($fusedScores)));
         };
         $rankAcceptedCandidates($driveContentSearchRun, $acceptedNodesById);
         if ($unfilteredRun !== null) {
@@ -440,66 +464,165 @@ class DriveContentSearchService extends Service
     }
 
     /**
-     * Further passages of the page's content hits in the same file (`search.furtherMatchesPerHit`, 0 = off): one index
-     * query for the whole page, the shown passage left out, each passage cut from the stored text the page loaded
-     * already (a passage whose text changed since it was indexed is skipped). Never an error: without them the hits
-     * keep their one passage.
+     * Further passages of the page's word hits in the same file (`search.furtherMatchesPerHit`, 0 = off): the other
+     * places of the query's words (a translation hit: its term's) in the stored text the page loaded for the passage,
+     * other pages first, the shown passage left out. No index query (one per page took up to 1.1 s in the field); a hit
+     * found by meaning only gets none (its matched sentence says why it is there). Never an error.
      */
     protected function addFurtherMatchesOfPage(DriveContentSearchCandidates $pageCandidates, DriveContentSearchRun $driveContentSearchRun, ?DriveBlobDocumentTexts $driveBlobDocumentTexts): void
     {
         $furtherMatchesPerHit = (int)(static::readSearchSetting('furtherMatchesPerHit') ?? 3);
-        if ($furtherMatchesPerHit < 1 || $driveBlobDocumentTexts === null || $driveContentSearchRun->indexQuery === null || !class_exists(DriveSearchPassages::class)) {
-            return;
-        }
-        $driveNodeIds = [];
-        $shownPointIds = [];
-        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
-            if ($driveContentSearchCandidate->hit->passagePointId !== null) {
-                $driveNodeIds[] = $driveContentSearchCandidate->hit->driveNodeId;
-                $shownPointIds[] = $driveContentSearchCandidate->hit->passagePointId;
-            }
-        }
-        if ($driveNodeIds === []) {
-            return;
-        }
-        try {
-            $driveContentIndex = $this->getDriveContentIndexService()->createContentIndex(DriveContentIndexSettings::fromConfig(), DriveContentIndexService::SEARCH_ENGINE_TIMEOUT_SECONDS);
-            $furtherIndexHits = $driveContentIndex->findFurtherPassagesOfNodes($driveContentSearchRun->indexQuery, $driveNodeIds, $furtherMatchesPerHit, $shownPointIds);
-        } catch (Throwable $throwable) {
-            DDDService::instance()->getLogger()->warning('[CloudDrive] further matches failed: ' . substr($throwable->getMessage(), 0, 300));
+        if ($furtherMatchesPerHit < 1 || $driveBlobDocumentTexts === null || !class_exists(DriveSearchPassages::class)) {
             return;
         }
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            $driveIndexHit = $driveContentSearchCandidate->indexHit;
             $driveBlob = $driveContentSearchRun->currentBlobsByNodeId[$driveContentSearchHit->driveNodeId] ?? null;
             $driveDocumentText = $driveBlob !== null ? $driveBlobDocumentTexts->findTextOfBlob((int)$driveBlob->id) : null;
-            if ($driveContentSearchHit->passagePointId === null || !$driveDocumentText instanceof DriveDocumentText || !$driveDocumentText->isReady()) {
+            if ($driveContentSearchHit->passagePointId === null || $driveIndexHit === null || !$driveIndexHit->isSparseMatch
+                || !$driveDocumentText instanceof DriveDocumentText || !$driveDocumentText->isReady()) {
                 continue;
             }
-            $furtherMatches = new DriveSearchPassages();
-            $hasPages = count($driveDocumentText->pageTexts) > 1;
-            foreach ($furtherIndexHits->getElements() as $furtherIndexHit) {
-                $payload = $furtherIndexHit->payload;
-                if ($payload->driveNodeId !== $driveContentSearchHit->driveNodeId || $payload->driveBlobId !== (int)$driveBlob->id || $payload->textSha256 !== $driveDocumentText->textSha256) {
+            $searchTokens = $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS && $driveContentSearchHit->translatedTerm !== null
+                ? DriveSparseTextEncoder::findQueryContentTokens($driveContentSearchHit->translatedTerm)
+                : $driveContentSearchRun->queryTokens;
+            $shownStart = (int)$driveIndexHit->payload->textStart;
+            $shownEnd = $shownStart + (int)$driveIndexHit->payload->textLength;
+            $furtherMatches = static::findFurtherMatchesInText($driveDocumentText, $searchTokens, $shownStart, $shownEnd, $furtherMatchesPerHit, (string)$driveContentSearchHit->passage, $driveIndexHit->payload->family);
+            $driveContentSearchHit->furtherMatches = $furtherMatches->count() > 0 ? $furtherMatches : null;
+        }
+    }
+
+    /** Places of the query's words a text may offer as further matches, at most this many read before choosing */
+    public const int MAX_FURTHER_MATCH_PLACES = 40;
+
+    /**
+     * The further passages of a document: the places of the words (a word starting with a token, folded: case and
+     * accents aside) outside the shown passage (`$shownStart` to `$shownEnd`, characters of the joined text), one per
+     * passage window, other pages before the shown passage's page, then in text order; at most `$maxMatches`
+     *
+     * @param string[] $foldedTokens
+     */
+    public static function findFurtherMatchesInText(DriveDocumentText $driveDocumentText, array $foldedTokens, int $shownStart, int $shownEnd, int $maxMatches, string $shownPassage = '', ?string $family = null): DriveSearchPassages
+    {
+        $furtherMatches = new DriveSearchPassages();
+        $pattern = static::buildFoldedTokensPattern($foldedTokens);
+        $joinedText = $driveDocumentText->getJoinedText();
+        if ($pattern === null || $maxMatches < 1 || $joinedText === '' || preg_match_all($pattern, $joinedText, $matches, PREG_OFFSET_CAPTURE) === false) {
+            return $furtherMatches;
+        }
+        $hasPages = count($driveDocumentText->pageTexts) > 1;
+        $shownPage = $hasPages ? $driveDocumentText->findPageOfOffset($shownStart) : null;
+        $places = [];
+        $previousByteOffset = 0;
+        $previousCharacterOffset = 0;
+        foreach (array_slice($matches[0], 0, self::MAX_FURTHER_MATCH_PLACES * 4) as [, $byteOffset]) {
+            // characters of the joined text, counted from the previous place (one pass over the text)
+            $characterOffset = $previousCharacterOffset + mb_strlen(substr($joinedText, $previousByteOffset, $byteOffset - $previousByteOffset));
+            $previousByteOffset = $byteOffset;
+            $previousCharacterOffset = $characterOffset;
+            if ($characterOffset >= $shownStart && $characterOffset < $shownEnd) {
+                continue;
+            }
+            $places[] = $characterOffset;
+            if (count($places) >= self::MAX_FURTHER_MATCH_PLACES) {
+                break;
+            }
+        }
+        $pagesOfPlaces = [];
+        foreach ($places as $characterOffset) {
+            $pagesOfPlaces[$characterOffset] = $hasPages ? $driveDocumentText->findPageOfOffset($characterOffset) : null;
+        }
+        // other pages first (a page's first place), then the rest in text order
+        usort($places, static fn (int $first, int $second): int => [$pagesOfPlaces[$first] === $shownPage, $first] <=> [$pagesOfPlaces[$second] === $shownPage, $second]);
+        $usedPages = [];
+        $takenWindows = [[$shownStart, $shownEnd]];
+        $halfWindow = intdiv(self::PASSAGE_CHARACTERS, 2);
+        foreach ([true, false] as $isFirstOfPageOnly) {
+            foreach ($places as $characterOffset) {
+                if ($furtherMatches->count() >= $maxMatches) {
+                    break 2;
+                }
+                $page = $pagesOfPlaces[$characterOffset];
+                if ($isFirstOfPageOnly && $page !== null && isset($usedPages[$page])) {
                     continue;
                 }
-                $passageText = $driveDocumentText->findPassage((int)$payload->textStart, (int)$payload->textLength, self::PASSAGE_CHARACTERS);
-                if ($passageText === '' || $passageText === $driveContentSearchHit->passage) {
+                // inside the place's page: a passage never runs into the next page
+                $pageStart = $page !== null ? (int)$driveDocumentText->findPageStartOffset($page) : 0;
+                $pageEnd = $page !== null ? (int)$driveDocumentText->findPageEndOffset($page) : PHP_INT_MAX;
+                $windowStart = max($pageStart, $characterOffset - $halfWindow);
+                $windowEnd = min($pageEnd, $windowStart + self::PASSAGE_CHARACTERS);
+                foreach ($takenWindows as [$takenStart, $takenEnd]) {
+                    if ($characterOffset >= $takenStart && $characterOffset < $takenEnd) {
+                        continue 2;
+                    }
+                }
+                $passageText = $driveDocumentText->findPassage($windowStart, $windowEnd - $windowStart, self::PASSAGE_CHARACTERS);
+                if ($passageText === '' || $passageText === $shownPassage) {
                     continue;
+                }
+                $takenWindows[] = [$windowStart, $windowEnd];
+                if ($page !== null) {
+                    $usedPages[$page] = true;
                 }
                 $driveSearchPassage = new DriveSearchPassage();
                 $driveSearchPassage->passage = $passageText;
-                $driveSearchPassage->page = $hasPages ? $payload->page : null;
-                $driveSearchPassage->pageKind = $driveSearchPassage->page !== null ? static::findPageKind($payload->family) : null;
-                $driveSearchPassage->line = !$hasPages ? $driveDocumentText->findLineOfOffset((int)$payload->textStart) : null;
-                $driveSearchPassage->highlights = DriveTextRanges::findWordRanges($passageText, $driveContentSearchRun->queryTokens);
+                $driveSearchPassage->page = $page;
+                $driveSearchPassage->pageKind = $page !== null ? static::findPageKind($family) : null;
+                $driveSearchPassage->line = !$hasPages ? $driveDocumentText->findLineOfOffset($characterOffset) : null;
+                $driveSearchPassage->highlights = static::findPatternWordRanges($passageText, $pattern);
                 $furtherMatches->add($driveSearchPassage);
-                if ($furtherMatches->count() >= $furtherMatchesPerHit) {
-                    break;
-                }
             }
-            $driveContentSearchHit->furtherMatches = $furtherMatches->count() > 0 ? $furtherMatches : null;
         }
+        return $furtherMatches;
+    }
+
+    /**
+     * A case-insensitive pattern of words starting with one of the folded tokens, accents allowed where the token has
+     * the bare letter (`fruhling` finds "Frühling", `strasse` "Straße"); null without a token
+     *
+     * @param string[] $foldedTokens
+     */
+    public static function buildFoldedTokensPattern(array $foldedTokens): ?string
+    {
+        $accentedLetters = ['a' => 'aàáâãäåā', 'c' => 'cçč', 'e' => 'eèéêëē', 'i' => 'iìíîïī', 'n' => 'nñ', 'o' => 'oòóôõöøō', 's' => 'sšś', 'u' => 'uùúûüū', 'y' => 'yýÿ', 'z' => 'zžź'];
+        $alternatives = [];
+        foreach ($foldedTokens as $foldedToken) {
+            $foldedToken = (string)preg_replace('/[^a-z0-9]+/', '', strtolower((string)$foldedToken));
+            if ($foldedToken === '') {
+                continue;
+            }
+            $tokenPattern = '';
+            $letters = str_split($foldedToken);
+            for ($index = 0; $index < count($letters); $index++) {
+                if ($letters[$index] === 's' && ($letters[$index + 1] ?? null) === 's') {
+                    $tokenPattern .= '(?:ss|ß)';
+                    $index++;
+                    continue;
+                }
+                $tokenPattern .= isset($accentedLetters[$letters[$index]]) ? '[' . $accentedLetters[$letters[$index]] . ']' : preg_quote($letters[$index], '/');
+            }
+            $alternatives[] = $tokenPattern;
+        }
+        return $alternatives !== [] ? '/(?<![\p{L}\p{N}])(?:' . implode('|', array_unique($alternatives)) . ')[\p{L}\p{N}]*/iu' : null;
+    }
+
+    /**
+     * The words of a text the pattern of {@see buildFoldedTokensPattern()} matches, as ranges in UTF-16 code units (as
+     * {@see DriveTextRanges::findWordRanges()}, which folds every word and costs about 5 ms per passage)
+     */
+    public static function findPatternWordRanges(string $text, string $pattern): DriveTextRanges
+    {
+        $driveTextRanges = new DriveTextRanges();
+        if ($text === '' || preg_match_all($pattern, $text, $matches, PREG_OFFSET_CAPTURE) === false) {
+            return $driveTextRanges;
+        }
+        foreach ($matches[0] as [$word, $byteOffset]) {
+            $driveTextRange = DriveTextRange::create(DriveTextRanges::countUtf16CodeUnits(substr($text, 0, $byteOffset)), DriveTextRanges::countUtf16CodeUnits($word));
+            $driveTextRanges->add($driveTextRange);
+        }
+        return $driveTextRanges;
     }
 
     /**
@@ -886,8 +1009,9 @@ class DriveContentSearchService extends Service
     }
 
     /**
-     * The meaning thresholds by cosine similarity (each 0 = off): a MEANING hit below `qualityCut.meaningFloor` lies
-     * below the cut; beside a file found by the query's own words (a literal class, not by a part of a word) one below
+     * The meaning thresholds by cosine similarity (each 0 = off): a MEANING hit below its meaning floor lies below the
+     * cut (`qualityCut.meaningFloorMode`: {@see DriveContentIndexSettings::findMeaningFloorOfHit()}, the text length from
+     * {@see DriveIndexPointPayload::findTextCharacters()}); beside a file found by the query's own words (a literal class, not by a part of a word) one below
      * `qualityCut.meaningBesideWordsMinSimilarity`; a one-word query of at most `qualityCut.meaningBesideNamePrefixMaxLetters`
      * letters that names files (EXACT_NAME, NAME_PREFIX: "lernk") keeps none. True when the floor took the last hit
      * above the cut (the answer: `isMeaningUncertain`).
@@ -909,6 +1033,12 @@ class DriveContentSearchService extends Service
         }
         $maxPrefixLetters = $driveContentIndexSettings->meaningBesideNamePrefixMaxLetters;
         $isShortNameQuery = $hasNameHit && $maxPrefixLetters > 0 && count($queryTokens) === 1 && mb_strlen((string)$queryTokens[0]) <= $maxPrefixLetters;
+        $bestMeaningSimilarity = 0.0;
+        foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
+            if ($driveContentSearchCandidate->hit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
+                $bestMeaningSimilarity = max($bestMeaningSimilarity, (float)$driveContentSearchCandidate->hit->meaningSimilarity);
+            }
+        }
         $isFloorDropped = false;
         foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
@@ -916,7 +1046,9 @@ class DriveContentSearchService extends Service
                 continue;
             }
             $meaningSimilarity = $driveContentSearchHit->meaningSimilarity ?? 0.0;
-            if ($meaningSimilarity < $driveContentIndexSettings->meaningFloor) {
+            $textCharacters = $driveContentSearchCandidate->indexHit?->payload->findTextCharacters($driveContentIndexSettings->chunkCharacters);
+            $meaningFloor = $driveContentIndexSettings->findMeaningFloorOfHit($textCharacters, $bestMeaningSimilarity);
+            if ($meaningSimilarity < $meaningFloor) {
                 $driveContentSearchHit->isBelowCut = true;
                 $isFloorDropped = true;
             } elseif ($isShortNameQuery || ($hasLiteralWordHit && $meaningSimilarity < $driveContentIndexSettings->meaningBesideWordsMinSimilarity)) {
@@ -1328,18 +1460,42 @@ class DriveContentSearchService extends Service
     }
 
     /**
+     * The order of a run's candidates: above the cut first, then by rank class, then by where it matched
+     * ({@see findMatchedPartOrder()}), then inside the class: DESCRIPTION_WORDS by the length-normalised score, MEANING
+     * by `meaningSimilarity` (the similarity the answer shows; 3.15.2, before only for a question: the fused order put a
+     * file at 0.43 at rank 37 behind files at 0.34), every other class by the fused order (`$fusedPositions`: node id
+     * => position). Inside a class a file found by its name, caption or description comes before one found in a passage
+     * and a passage of a code or markup file comes last ("fuß": the picture of a foot before a style sheet holding it);
+     * a file holding all the words only in a passage of code or markup ranks after the translation hits.
+     *
+     * @param array<int, int> $fusedPositions
+     */
+    public static function sortRankedCandidates(DriveContentSearchCandidates $driveContentSearchCandidates, array $fusedPositions): void
+    {
+        $orderInClass = static fn (DriveContentSearchHit $driveContentSearchHit): float => match ($driveContentSearchHit->rankClass) {
+            DriveContentSearchHit::RANK_CLASS_DESCRIPTION_WORDS => -$driveContentSearchHit->score,
+            DriveContentSearchHit::RANK_CLASS_MEANING => -(float)($driveContentSearchHit->meaningSimilarity ?? 0.0),
+            default => (float)($fusedPositions[$driveContentSearchHit->driveNodeId] ?? PHP_INT_MAX),
+        };
+        $driveContentSearchCandidates->sort(static fn (DriveContentSearchCandidate $first, DriveContentSearchCandidate $second): int => [$first->hit->isBelowCut, static::findRankClassOrder($first), static::findMatchedPartOrder($first), $orderInClass($first->hit)]
+            <=> [$second->hit->isBelowCut, static::findRankClassOrder($second), static::findMatchedPartOrder($second), $orderInClass($second->hit)]);
+    }
+
+    /**
      * The order of a candidate inside its rank class by where it matched: 0 its facts (name, caption, description,
-     * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}; a MEANING hit
-     * only for code: found by meaning, markup is prose); a candidate without an index hit (found by its name only) counts as facts
+     * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}); a MEANING hit 1
+     * wherever it matched, 2 for a passage of code; a candidate without an index hit (found by its name only) counts as facts
      */
     public static function findMatchedPartOrder(DriveContentSearchCandidate $driveContentSearchCandidate): int
     {
+        // found by meaning, the similarity orders (3.15.2): a picture's caption is no better than a passage, a markup
+        // text (notes in markdown) is prose like any document; code stays last
+        if ($driveContentSearchCandidate->hit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
+            return $driveContentSearchCandidate->hit->matchedPart === DriveContentSearchHit::MATCHED_PART_PASSAGE
+                && $driveContentSearchCandidate->indexHit?->payload->family === DriveFileFamily::FAMILY_CODE ? 2 : 1;
+        }
         if ($driveContentSearchCandidate->hit->matchedPart !== DriveContentSearchHit::MATCHED_PART_PASSAGE) {
             return 0;
-        }
-        // found by meaning, a markup text (notes in markdown) is prose like any document; code stays last
-        if ($driveContentSearchCandidate->hit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
-            return $driveContentSearchCandidate->indexHit?->payload->family === DriveFileFamily::FAMILY_CODE ? 2 : 1;
         }
         return static::isCodeOrMarkupPassageHit($driveContentSearchCandidate) ? 2 : 1;
     }

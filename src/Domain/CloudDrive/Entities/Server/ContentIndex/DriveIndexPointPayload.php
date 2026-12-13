@@ -75,6 +75,13 @@ class DriveIndexPointPayload extends ValueObject
     public bool $isDenseSkipped = false;
 
     /**
+     * @var int|null The characters of the whole text the passage was cut from (CONTENT points, 3.15.2): the meaning floor
+     *     of a short file ({@see DriveContentIndexSettings::MEANING_FLOOR_MODE_TEXT_LENGTH}); null on older points
+     *     ({@see findTextCharacters()} estimates it) and on FACTS points
+     */
+    public ?int $textCharacters = null;
+
+    /**
      * @return array<string, mixed> the payload as the engine stores it (wire shape of the engine, method-local)
      */
     public function toEnginePayload(): array
@@ -87,6 +94,7 @@ class DriveIndexPointPayload extends ValueObject
             'createdByPrincipalKey' => $this->createdByPrincipalKey, 'origin' => $this->origin, 'modifiedAt' => $this->modifiedAt,
             'isSystem' => $this->isSystem, 'textSha256' => $this->textSha256, 'factsHash' => $this->factsHash,
             'denseInputSha256' => $this->denseInputSha256, 'isDenseSkipped' => $this->isDenseSkipped,
+            'textCharacters' => $this->textCharacters,
         ];
     }
 
@@ -112,7 +120,27 @@ class DriveIndexPointPayload extends ValueObject
         $payload->factsHash = (string)($enginePayload['factsHash'] ?? '');
         $payload->denseInputSha256 = isset($enginePayload['denseInputSha256']) ? (string)$enginePayload['denseInputSha256'] : null;
         $payload->isDenseSkipped = ($enginePayload['isDenseSkipped'] ?? false) === true;
+        $payload->textCharacters = isset($enginePayload['textCharacters']) ? (int)$enginePayload['textCharacters'] : null;
         return $payload;
+    }
+
+    /**
+     * The characters of the text of a CONTENT point: {@see $textCharacters}, else (a point written before 3.15.2) the
+     * passage's own length when it is the first and the text ended inside it (shorter than the chunker's break window
+     * of `$chunkCharacters`: it ends at 80 % or more unless the page ends); null when not known
+     */
+    public function findTextCharacters(int $chunkCharacters): ?int
+    {
+        if ($this->kind !== self::KIND_CONTENT) {
+            return null;
+        }
+        if ($this->textCharacters !== null) {
+            return $this->textCharacters;
+        }
+        if ($this->chunkNumber === 0 && ($this->page ?? 1) === 1 && $this->textLength !== null && $this->textLength < (int)floor($chunkCharacters * 0.8)) {
+            return (int)$this->textStart + $this->textLength;
+        }
+        return null;
     }
 
     public function uniqueKey(): string

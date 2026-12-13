@@ -1,0 +1,532 @@
+{
+ "about": "Meaning search evaluation: 10 files, 20 right and 20 wrong queries (paraphrases without a shared content word), and distractors like a team space holds (pictures with machine captions in English, small notes, code). Every text is made up for the test. Word-like queries (kind word: a rare word, a number, a name of the file) check that an instruction does not hurt exact lookups.",
+ "folder": "Team",
+ "files": [
+  {
+   "name": "short-1.md",
+   "text": "Im November bekommen die Völker am Waldrand Futterteig auf die Rähmchen gelegt. Die Fluglöcher werden mit einem Gitter gegen Mäuse verengt, die Beuten bleiben bis zum Frühjahr geschlossen."
+  },
+  {
+   "name": "short-2.md",
+   "text": "Der Stimmer kommt am Donnerstag um zehn. Der Flügel im Saal steht seit dem Umzug zu tief, vor allem im Diskant; zwei Hämmer im Bass klemmen und müssen nachgefeilt werden."
+  },
+  {
+   "name": "short-3.md",
+   "text": "Die Pegelstangen am oberen Firnfeld zeigen dieses Jahr einen Verlust von 1,4 Metern Eisdicke. Die Zunge hat sich um 38 Meter zurückgezogen, der Messpunkt drei liegt jetzt auf blankem Fels."
+  },
+  {
+   "name": "short-4.md",
+   "text": "Schrühbrand bei 950 Grad, danach zwei Tage abkühlen lassen. Die Glasur erst auftragen, wenn die Schalen staubfrei sind; der zweite Brand geht auf 1240 Grad, Ofentür erst unter 100 Grad öffnen."
+  },
+  {
+   "name": "short-5.md",
+   "text": "Ab dem 15. hält die Regionalbahn in Oberweiler nur noch stündlich. Der letzte Zug Richtung Kreisstadt fährt um 21.47 Uhr, sonntags entfällt die Verbindung um 6.12 Uhr ganz."
+  },
+  {
+   "name": "long-1.md",
+   "text": "Das Ruderboot aus Lärche lag drei Winter kieloben hinter dem Schuppen. Bevor es wieder ins Wasser kann, müssen die Planken geprüft werden: Jede Stelle, an der ein Schraubenzieher ohne Kraft eindringt, ist faul und wird ausgestemmt. Kleine Schäden füllt man mit einem eingeleimten Holzkeil, größere Abschnitte werden als ganze Planke ersetzt. Die neue Planke wird über Dampf gebogen, etwa eine Stunde pro Zoll Dicke, und noch heiß mit Zwingen an die Spanten gezogen. Die Nähte zwischen den Planken werden mit Baumwollfaden ausgelegt und mit einem Kalfateisen eingetrieben, darüber kommt Leinölkitt. Danach folgt der Anstrich: zuerst verdünntes Leinöl, das zwei Tage einzieht, dann drei Schichten Bootslack innen und ein Unterwasseranstrich außen. Die Dollen und der Beschlag am Bug werden abgeschraubt, entrostet und mit neuen Bronzeschrauben wieder gesetzt. Vor der ersten Fahrt bleibt das Boot zwei Tage am Steg im flachen Wasser liegen, damit das Holz quillt und die Nähte dicht werden; in dieser Zeit steht Wasser im Rumpf, das ist normal und wird täglich ausgeschöpft. Die Riemen bekommen neue Ledermanschetten, die mit Talg eingerieben werden. Wer das Boot im Herbst wieder an Land holt, lagert es luftig, nie unter einer dichten Plane, sonst beginnt die Fäule von vorn."
+  },
+  {
+   "name": "long-2.md",
+   "text": "Die Stadtbücherei zieht im März aus dem alten Amtsgericht in die frühere Tuchfabrik an der Mühlgasse. Der Umzug betrifft rund 62.000 Medien und dauert drei Wochen, in denen beide Häuser geschlossen sind. Ausgeliehene Bücher verlängern sich in dieser Zeit von selbst, Mahngebühren fallen nicht an. Die Rückgabe ist über die Klappe am Seiteneingang des alten Hauses bis zum letzten Umzugstag möglich. Im neuen Haus liegt die Kinderabteilung im Erdgeschoss neben dem Lesecafé, die Sachbücher stehen im ersten Stock, Romane und Hörbücher im zweiten. Neu sind vier Arbeitskabinen, die man für jeweils zwei Stunden buchen kann, und ein Raum mit Nähmaschinen und einem 3D-Drucker. Die Ausleihe läuft künftig über Selbstverbucher; wer Hilfe braucht, findet an der Theke im Erdgeschoss weiterhin Personal. Die Öffnungszeiten werden ausgeweitet: dienstags bis freitags von 10 bis 19 Uhr, samstags von 10 bis 14 Uhr, montags bleibt geschlossen. Für den Transport der Bestände suchen wir Freiwillige, die an den beiden Samstagen Bücherkisten beschriften und Regale einräumen. Die Zeitungen aus dem Archiv vor 1950 ziehen nicht mit um, sie gehen als Dauerleihgabe an das Kreisarchiv und sind dort nach Anmeldung einsehbar. Die Eröffnung feiern wir mit einer Lesenacht, bei der Kinder ab acht Jahren zwischen den Regalen übernachten dürfen."
+  },
+  {
+   "name": "long-3.md",
+   "text": "Die Tropfbewässerung im Folienhaus besteht aus dem Vorratsfass, der Pumpe mit Druckminderer, dem Filter und vier Strängen mit Tropfern im Abstand von dreißig Zentimetern. Vor der Saison wird jeder Strang am Ende geöffnet und zwei Minuten gespült, bis kein Sand mehr kommt. Der Filter wird wöchentlich ausgeschraubt und unter klarem Wasser abgebürstet; ein zugesetzter Filter zeigt sich daran, dass die hinteren Tropfer kaum noch Wasser geben. Die Zeitschaltuhr steht im Sommer auf zweimal täglich zwölf Minuten, morgens um sechs und abends um acht; an Tagen über dreißig Grad kommt mittags ein dritter Lauf von acht Minuten dazu. Tomaten und Gurken hängen an getrennten Strängen, weil Gurken etwa ein Drittel mehr Wasser brauchen. Dünger wird nur über den Beimischer gegeben, nie direkt ins Fass, sonst bilden sich Algen. Nach jeder Düngung läuft die Anlage fünf Minuten mit klarem Wasser nach. Verstopfte Tropfer legt man über Nacht in Essigwasser; hilft das nicht, werden sie ersetzt, sie sind nur gesteckt. Der Druck am Manometer soll zwischen 0,8 und 1,2 bar liegen. Fällt er darunter, ist meist der Filter schuld, steigt er darüber, klemmt der Druckminderer. Vor dem ersten Frost wird das Fass geleert, die Pumpe ins Haus geholt und alle Stränge werden mit Druckluft ausgeblasen, damit kein Wasser in den Leitungen gefriert."
+  },
+  {
+   "name": "long-4.md",
+   "text": "Am Schulturnier im königlichen Spiel nahmen in diesem Jahr 46 Kinder aus den Klassen fünf bis zehn teil, so viele wie noch nie. Gespielt wurden sieben Runden nach Schweizer System mit fünfzehn Minuten Bedenkzeit pro Partie. In der Unterstufe gewann Mira aus der 6b alle sieben Partien; ihr Sieg in der letzten Runde gelang mit einem Springeropfer auf f7, das der Gegner annahm. In der Mittelstufe mussten drei Punktgleiche ein Stechen im Blitzmodus austragen, das Jonas aus der 9a für sich entschied. Zum ersten Mal gab es eine Wertung für Mannschaften: Die Klasse 7c stellte mit sechs Kindern das größte Team und gewann den Wanderpokal. Zwei Partien wurden vom Schiedsrichter abgebrochen, weil eine Uhr defekt war; sie wurden am Folgetag nachgeholt. Der Förderverein hat zwölf neue Bretter mit Figuren und vier digitale Uhren gespendet, die ab sofort in der Mittagspause in Raum 114 ausgeliehen werden können. Die Arbeitsgemeinschaft trifft sich weiterhin donnerstags in der siebten Stunde, Anfänger sind willkommen. Die sechs Besten fahren im Mai zur Kreismeisterschaft. Die Fahrt wird von zwei Lehrkräften begleitet, die Anmeldung braucht die Unterschrift der Eltern bis zum Monatsende. Einige Eltern regten an, im nächsten Jahr auch ein Turnier für Familien anzubieten, bei dem ein Kind und ein Erwachsener abwechselnd ziehen."
+  },
+  {
+   "name": "long-5.md",
+   "text": "Niederschrift der Jahresversammlung der Parzellenpächter am Bahndamm. Anwesend waren 41 von 68 Mitgliedern, die Versammlung war beschlussfähig. Der Vorstand berichtete, dass die Wasseruhr an der Hauptleitung im Juli getauscht wurde; die Kosten von 480 Euro wurden aus der Rücklage bezahlt. Der Wasserpreis steigt im kommenden Jahr auf 2,90 Euro je Kubikmeter. Die Kassenprüfer fanden keine Beanstandungen, der Vorstand wurde einstimmig entlastet. Neu in den Vorstand gewählt wurde Frau Albers als Schriftführerin, Herr Demir bleibt Kassenwart. Beschlossen wurde mit 33 Stimmen, dass Hecken zum Hauptweg nicht höher als 1,25 Meter sein dürfen; wer bis Ende März nicht schneidet, bekommt eine Frist von vier Wochen, danach schneidet ein Betrieb auf Kosten des Pächters. Der Antrag, Hühner auf den Parzellen zu erlauben, wurde mit 22 zu 17 Stimmen abgelehnt. Das Verbot, Gartenabfälle zu verbrennen, bleibt bestehen; der Häcksler steht an jedem ersten Samstag im Monat am Vereinsheim bereit. Jedes Mitglied leistet weiterhin sechs Stunden Gemeinschaftsarbeit im Jahr, nicht geleistete Stunden kosten 15 Euro. Termine sind der zweite Samstag im April und der letzte im Oktober. Drei Parzellen sind zurzeit frei, auf der Warteliste stehen 19 Namen. Das Sommerfest findet am zweiten Wochenende im August statt, für den Kuchenstand werden noch Helfer gesucht."
+  }
+ ],
+ "distractors": [
+  {
+   "name": "emotion angry.png",
+   "caption": "A young child with a furious expression, eyebrows drawn together and mouth open as if shouting, on a plain background.\nangry child face emotion",
+   "text": null
+  },
+  {
+   "name": "emotion excitement.png",
+   "caption": "A smiling girl jumping with both arms raised, eyes wide with excitement.\nexcited child jumping joy",
+   "text": null
+  },
+  {
+   "name": "emotion disappointment.png",
+   "caption": "A boy looking down with slumped shoulders and a sad, disappointed face.\ndisappointed boy sad",
+   "text": null
+  },
+  {
+   "name": "emotion boredom.png",
+   "caption": "A teenager resting his chin on his hand, looking bored at a desk.\nbored teenager desk",
+   "text": null
+  },
+  {
+   "name": "emotion pride.png",
+   "caption": "A child holding up a drawing and smiling proudly.\nproud child drawing",
+   "text": null
+  },
+  {
+   "name": "emotion fear.png",
+   "caption": "A small child hiding behind a blanket with a frightened look.\nscared child blanket fear",
+   "text": null
+  },
+  {
+   "name": "emotion fearful.png",
+   "caption": "A woman with wide eyes and hands over her mouth, looking fearful.\nfearful woman",
+   "text": null
+  },
+  {
+   "name": "body back.png",
+   "caption": "An illustration of the human back with the spine highlighted.\nback spine body part",
+   "text": null
+  },
+  {
+   "name": "body leg.png",
+   "caption": "A simple drawing of a human leg with knee and foot labelled.\nleg knee foot body",
+   "text": null
+  },
+  {
+   "name": "body shoulder.png",
+   "caption": "A drawing of a shoulder joint, front view.\nshoulder joint body",
+   "text": null
+  },
+  {
+   "name": "body neck.png",
+   "caption": "An illustration of a person's neck and throat.\nneck throat body",
+   "text": null
+  },
+  {
+   "name": "body-tooth.png",
+   "caption": "A close-up illustration of a single white tooth with its roots.\ntooth teeth dental",
+   "text": null
+  },
+  {
+   "name": "body-tooth (2).png",
+   "caption": "A cartoon tooth with a smiling face and a toothbrush.\ntooth toothbrush dental care",
+   "text": null
+  },
+  {
+   "name": "lip.png",
+   "caption": "A drawing of red lips, slightly open.\nlips mouth",
+   "text": null
+  },
+  {
+   "name": "eye.png",
+   "caption": "A close-up of a human eye with a blue iris.\neye iris",
+   "text": null
+  },
+  {
+   "name": "ear.png",
+   "caption": "A side view of a human ear.\near hearing",
+   "text": null
+  },
+  {
+   "name": "sponsor-logo-6292.png",
+   "caption": "A round logo with a stylised bicycle wheel and the word FIT in bold letters.\nlogo bicycle sponsor",
+   "text": null
+  },
+  {
+   "name": "sponsor-logo-bike-challenge.png",
+   "caption": "A logo showing a cyclist in motion with orange stripes.\nlogo cyclist challenge",
+   "text": null
+  },
+  {
+   "name": "partner-logo-region.png",
+   "caption": "A coat of arms with a red lion on a white shield.\ncoat of arms lion logo",
+   "text": null
+  },
+  {
+   "name": "logo-small-120x74.png",
+   "caption": "A small blue and white company logo with letters on a white background.\ncompany logo",
+   "text": null
+  },
+  {
+   "name": "photo-desk.jpg",
+   "caption": "A wooden desk with a laptop, a cup of coffee and a notebook.\ndesk laptop coffee office",
+   "text": null
+  },
+  {
+   "name": "photo-team.jpg",
+   "caption": "A group of people standing in front of an office building, smiling at the camera.\nteam group photo office",
+   "text": null
+  },
+  {
+   "name": "photo-bike.jpg",
+   "caption": "A city bike leaning against a brick wall.\nbicycle city wall",
+   "text": null
+  },
+  {
+   "name": "photo-flowers.jpg",
+   "caption": "A field of yellow flowers under a blue sky.\nflowers field summer",
+   "text": null
+  },
+  {
+   "name": "notiz.md",
+   "caption": null,
+   "text": "Kurz notiert: Rückruf bei der Druckerei wegen der Flyer, Freigabe bis Freitag."
+  },
+  {
+   "name": "bericht.docx",
+   "caption": null,
+   "text": "Quartalsbericht: Die Zahl der aktiven Teilnehmenden stieg gegenüber dem Vorquartal um zwölf Prozent. Die meisten Anmeldungen kamen über die Webseite."
+  },
+  {
+   "name": "NOTES.md",
+   "caption": null,
+   "text": "Release notes: the export now writes UTF-8 with a byte order mark; the import accepts both."
+  },
+  {
+   "name": "style.py",
+   "caption": null,
+   "text": "def apply_style(element, theme):\n    \"\"\"Apply the colours of a theme to an element.\"\"\"\n    element.color = theme.primary\n    return element"
+  },
+  {
+   "name": "check-3a.txt",
+   "caption": null,
+   "text": "Prüfung 3a bestanden. Nächster Termin für die Wiederholung: zweite Woche im Juni."
+  },
+  {
+   "name": "klein.txt",
+   "caption": null,
+   "text": "klein"
+  },
+  {
+   "name": "OFL.txt",
+   "caption": null,
+   "text": "This Font Software is licensed under the SIL Open Font License, Version 1.1. Permission is hereby granted, free of charge, to any person obtaining a copy of the Font Software, to use, study, copy, merge, embed, modify, redistribute, and sell modified and unmodified copies."
+  },
+  {
+   "name": "vorschau.pdf",
+   "caption": null,
+   "text": "Vorschau der neuen Broschüre: Titelseite, Inhaltsverzeichnis und zwei Musterseiten mit Bildern."
+  },
+  {
+   "name": "lernkarten.typ",
+   "caption": null,
+   "text": "#set page(width: 85mm, height: 55mm)\n= Lernkarten\nVorderseite: Begriff, Rückseite: Erklärung."
+  },
+  {
+   "name": "performance-2026-vs-2025.pdf",
+   "caption": null,
+   "text": "Vergleich der gefahrenen Kilometer 2026 gegenüber 2025 je Monat, mit Summen und Veränderung in Prozent."
+  }
+ ],
+ "queries": [
+  {
+   "query": "Bienen für die kalte Jahreszeit versorgen",
+   "file": "short-1.md",
+   "kind": "right",
+   "queryEnglish": "caring for bees during the cold season"
+  },
+  {
+   "query": "Schutz der Bienenstöcke vor Nagetieren",
+   "file": "short-1.md",
+   "kind": "right",
+   "queryEnglish": "protecting beehives from rodents"
+  },
+  {
+   "query": "Termin für das Klavier stimmen",
+   "file": "short-2.md",
+   "kind": "right",
+   "queryEnglish": "appointment for tuning the piano"
+  },
+  {
+   "query": "Instrument klingt verstimmt nach dem Transport",
+   "file": "short-2.md",
+   "kind": "right",
+   "queryEnglish": "instrument sounds out of tune after transport"
+  },
+  {
+   "query": "wie stark ist der Gletscher geschmolzen",
+   "file": "short-3.md",
+   "kind": "right",
+   "queryEnglish": "how much has the glacier melted"
+  },
+  {
+   "query": "Rückgang des Eises in den Bergen dieses Jahr",
+   "file": "short-3.md",
+   "kind": "right",
+   "queryEnglish": "decline of the ice in the mountains this year"
+  },
+  {
+   "query": "Temperaturen beim Töpfern im Brennofen",
+   "file": "short-4.md",
+   "kind": "right",
+   "queryEnglish": "temperatures when firing pottery in the kiln"
+  },
+  {
+   "query": "wann darf man den Keramikofen aufmachen",
+   "file": "short-4.md",
+   "kind": "right",
+   "queryEnglish": "when can you open the ceramic kiln"
+  },
+  {
+   "query": "geänderter Fahrplan am Dorfbahnhof",
+   "file": "short-5.md",
+   "kind": "right",
+   "queryEnglish": "changed timetable at the village station"
+  },
+  {
+   "query": "späteste Bahn am Abend in die Stadt",
+   "file": "short-5.md",
+   "kind": "right",
+   "queryEnglish": "latest train in the evening into town"
+  },
+  {
+   "query": "altes Holzboot wieder seetüchtig machen",
+   "file": "long-1.md",
+   "kind": "right",
+   "queryEnglish": "making an old wooden boat seaworthy again"
+  },
+  {
+   "query": "undichte Fugen am Kahn abdichten",
+   "file": "long-1.md",
+   "kind": "right",
+   "queryEnglish": "sealing leaky seams on the boat"
+  },
+  {
+   "query": "wohin zieht die Bibliothek um",
+   "file": "long-2.md",
+   "kind": "right",
+   "queryEnglish": "where is the library moving to"
+  },
+  {
+   "query": "ab wann kann man wieder Bücher ausleihen und zu welchen Zeiten",
+   "file": "long-2.md",
+   "kind": "right",
+   "queryEnglish": "from when can you borrow books again and at what times"
+  },
+  {
+   "query": "Gewächshaus automatisch gießen einstellen",
+   "file": "long-3.md",
+   "kind": "right",
+   "queryEnglish": "setting up automatic watering in the greenhouse"
+  },
+  {
+   "query": "Schläuche vor dem Winter entleeren",
+   "file": "long-3.md",
+   "kind": "right",
+   "queryEnglish": "draining the hoses before winter"
+  },
+  {
+   "query": "wer hat den Schachwettbewerb der Schule gewonnen",
+   "file": "long-4.md",
+   "kind": "right",
+   "queryEnglish": "who won the school chess competition"
+  },
+  {
+   "query": "Spende von Spielmaterial durch den Elternverein",
+   "file": "long-4.md",
+   "kind": "right",
+   "queryEnglish": "donation of game equipment by the parents association"
+  },
+  {
+   "query": "Protokoll der Versammlung des Kleingartenvereins",
+   "file": "long-5.md",
+   "kind": "right",
+   "queryEnglish": "minutes of the allotment garden association meeting"
+  },
+  {
+   "query": "dürfen Schrebergärtner Geflügel halten",
+   "file": "long-5.md",
+   "kind": "right",
+   "queryEnglish": "are allotment gardeners allowed to keep poultry"
+  },
+  {
+   "query": "Honig schleudern und in Gläser abfüllen",
+   "file": "short-1.md",
+   "kind": "related",
+   "queryEnglish": "extracting honey and filling it into jars"
+  },
+  {
+   "query": "Geige neu besaiten",
+   "file": "short-2.md",
+   "kind": "related",
+   "queryEnglish": "restringing a violin"
+  },
+  {
+   "query": "Lawinengefahr beim Skitourengehen",
+   "file": "short-3.md",
+   "kind": "related",
+   "queryEnglish": "avalanche danger when ski touring"
+  },
+  {
+   "query": "Ton auf der Drehscheibe zentrieren",
+   "file": "short-4.md",
+   "kind": "related",
+   "queryEnglish": "centering clay on the potter's wheel"
+  },
+  {
+   "query": "Preis einer Monatskarte für den Bus",
+   "file": "short-5.md",
+   "kind": "related",
+   "queryEnglish": "price of a monthly bus pass"
+  },
+  {
+   "query": "Segel für eine Jolle nähen",
+   "file": "long-1.md",
+   "kind": "related",
+   "queryEnglish": "sewing a sail for a dinghy"
+  },
+  {
+   "query": "Buchempfehlungen für den Sommerurlaub",
+   "file": "long-2.md",
+   "kind": "related",
+   "queryEnglish": "book recommendations for the summer holiday"
+  },
+  {
+   "query": "Schneckenplage im Salatbeet bekämpfen",
+   "file": "long-3.md",
+   "kind": "related",
+   "queryEnglish": "fighting a slug plague in the lettuce bed"
+  },
+  {
+   "query": "Regeln für die Rochade",
+   "file": "long-4.md",
+   "kind": "related",
+   "queryEnglish": "rules for castling"
+  },
+  {
+   "query": "Pachtvertrag für Ackerland kündigen",
+   "file": "long-5.md",
+   "kind": "related",
+   "queryEnglish": "terminating a lease for farmland"
+  },
+  {
+   "query": "Steuererklärung für Freiberufler abgeben",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "filing a tax return as a freelancer"
+  },
+  {
+   "query": "Umlaufbahn eines Satelliten berechnen",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "calculating the orbit of a satellite"
+  },
+  {
+   "query": "Rezept für Linsensuppe mit Kokosmilch",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "recipe for lentil soup with coconut milk"
+  },
+  {
+   "query": "Zahnspange bei Erwachsenen",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "braces for adults"
+  },
+  {
+   "query": "Mietminderung wegen Schimmel",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "rent reduction because of mould"
+  },
+  {
+   "query": "Aktienkurse der Autohersteller",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "share prices of car manufacturers"
+  },
+  {
+   "query": "Impfungen für eine Reise nach Kenia",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "vaccinations for a trip to Kenya"
+  },
+  {
+   "query": "Tastenkürzel in der Tabellenkalkulation",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "keyboard shortcuts in the spreadsheet"
+  },
+  {
+   "query": "Geschichte des römischen Limes",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "history of the Roman Limes"
+  },
+  {
+   "query": "Hochzeitsrede für den Bruder schreiben",
+   "file": null,
+   "kind": "foreign",
+   "queryEnglish": "writing a wedding speech for the brother"
+  },
+  {
+   "query": "Futterteig",
+   "file": "short-1.md",
+   "kind": "word",
+   "queryEnglish": "Futterteig"
+  },
+  {
+   "query": "Diskant",
+   "file": "short-2.md",
+   "kind": "word",
+   "queryEnglish": "Diskant"
+  },
+  {
+   "query": "Firnfeld",
+   "file": "short-3.md",
+   "kind": "word",
+   "queryEnglish": "Firnfeld"
+  },
+  {
+   "query": "1240 Grad",
+   "file": "short-4.md",
+   "kind": "word",
+   "queryEnglish": "1240 Grad"
+  },
+  {
+   "query": "21.47 Uhr",
+   "file": "short-5.md",
+   "kind": "word",
+   "queryEnglish": "21.47 Uhr"
+  },
+  {
+   "query": "Lärche",
+   "file": "long-1.md",
+   "kind": "word",
+   "queryEnglish": "Lärche"
+  },
+  {
+   "query": "Mühlgasse",
+   "file": "long-2.md",
+   "kind": "word",
+   "queryEnglish": "Mühlgasse"
+  },
+  {
+   "query": "0,8 bar",
+   "file": "long-3.md",
+   "kind": "word",
+   "queryEnglish": "0,8 bar"
+  },
+  {
+   "query": "Raum 114",
+   "file": "long-4.md",
+   "kind": "word",
+   "queryEnglish": "Raum 114"
+  },
+  {
+   "query": "Frau Albers",
+   "file": "long-5.md",
+   "kind": "word",
+   "queryEnglish": "Frau Albers"
+  },
+  {
+   "query": "short-3.md",
+   "file": "short-3.md",
+   "kind": "word",
+   "queryEnglish": "short-3.md"
+  },
+  {
+   "query": "long-2",
+   "file": "long-2.md",
+   "kind": "word",
+   "queryEnglish": "long-2"
+  }
+ ]
+}

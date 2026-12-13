@@ -17,6 +17,72 @@
 - **docs**: operations.md › Content index › Queue compaction, Lost jobs, a job of a task gone, priority and the queue
   order (with `freshFirst` a job runs the most urgent waiting task; a task in a queue retry waits for its own job).
 
+### Search: meaning hits by their similarity, the floor off, owed meaning and index outages said, further matches without an index query, the floor's modes, no "zahl" for "zahn", warm query model
+
+- **fix(search): `MEANING` hits are ordered by `meaningSimilarity`** (`DriveContentSearchService::sortRankedCandidates()`):
+  inside the class they followed the fused rank, which word and name ranks lift, so below the cut a right file at
+  0.43 stood at rank 37 behind files at 0.34, and right files fell out of the first 50. Now highest first, wherever
+  they matched (facts or passage; only a code passage last), above and below the cut; before only for a question.
+  The end-to-end evaluation through the search path (`tests/Evaluation/MeaningSearchEndToEndEvaluationTest.php`):
+  17 → 18 of 20 right files at rank 1.
+- **fix(search): `qualityCut.meaningFloor` is 0 again** (`DriveContentIndexSettings::DEFAULT_MEANING_FLOOR`): on 40
+  labelled field pairs right (0.33–0.65) and wrong (best wrong 0.25–0.52) meaning answers overlap; the best single
+  floor keeps 88% (`tests/Evaluation/MeaningSearchEvaluationTest.php`, fixture `tests/Evaluation/Fixtures/meaning-pairs.json`).
+- **feat(search): the query instruction is Qwen3's web search instruction**
+  (`DriveContentIndexSettings::DEFAULT_QUERY_PREFIX`): 19 instead of 17 of 20 described files at rank 1 and 9 instead
+  of 5 of 12 word-like queries (names, numbers, file names), German and English. No re-embedding: the instruction is
+  on the query side only, outside the embedding profile; the query vectors are cached per instruction.
+- **feat(search): an answer says when the meaning of its hits is still owed** (`meaningPendingFileCount`, per item
+  `isMeaningPending`; `DriveMeaningBacklogReader`, `DriveMeaningBacklogReader::findNodeIdsWithOwedMeaningVectors()`,
+  `DriveQdrantContentIndex::OWED_MEANING_SCROLL_LIMIT`, `DriveContentSearchHit::$isMeaningPending`,
+  `DriveContentSearchPage::$meaningPendingFileCount`): after an upload the text passages wait for their vectors
+  behind a backlog and the file is found by its name and facts only. One index read per page; null when unknown.
+- **fix(search): no answer without content hits and without a reason**: when the content index fails or passes its
+  time, the names answer with `meaningSkipped`, `meaningSkippedReason` `INDEX_UNAVAILABLE` and `skippedStages`
+  `CONTENT`, `MEANING` (`DriveQueryEmbedding::SKIPPED_REASON_INDEX_UNAVAILABLE`, `DriveSearchService::SKIPPED_STAGE_CONTENT`);
+  the cause is logged.
+- **fix(search): the match line of a picture found by a word is the sentence holding the word**
+  (`DriveSearchService::buildDescriptionMatchLine()`, `DriveSearchService::splitIntoSentences()`): "eye" showed the
+  description "AI image (generate) · model … · 1024×1024". A word or translation hit shows the sentence of the
+  description, a tag or the caption that holds the word (the translated term's), none when only the name matched; a
+  meaning hit shows the caption first.
+
+- **perf(search): further matches come from the text the passage was read from**
+  (`DriveContentSearchService::findFurtherMatchesInText()`, `DriveContentSearchService::buildFoldedTokensPattern()`,
+  `DriveContentSearchService::findPatternWordRanges()`, `DriveContentSearchService::MAX_FURTHER_MATCH_PLACES`,
+  `DriveDocumentText::findPageOfOffset()`, `DriveDocumentText::findPageStartOffset()`,
+  `DriveDocumentText::findPageEndOffset()`). The index query per page took 892 to 1083 ms in the field; the places of
+  the query's words (a translation hit: its term's) in the stored text cost about 0.5 ms per hit at 50 KB, 2 ms at
+  500 KB, 8 ms at 2 MB. Other pages first, never across a page border. A hit found by meaning only gets no further
+  matches (its matched sentence says why it is there). `DriveContentIndex::findFurtherPassagesOfNodes()` is no longer
+  called.
+- **feat(search): `qualityCut.meaningFloorMode`** FIXED (default, unchanged), RELATIVE (`meaningFloorMin`,
+  `meaningFloorMargin`), TEXT_LENGTH (`meaningFloorShortText`, `meaningFloorFullTextCharacters`): field answers
+  overlap at 0.48 (a short file about a fog horn 0.4256 right, "quantenphysik" 0.4211 wrong), the mode is tuned from
+  labelled pairs (`DriveContentIndexSettings::findMeaningFloorOfHit()`). Passages store the length of their text
+  (`DriveIndexPointPayload::$textCharacters`, `DriveIndexPointPayload::findTextCharacters()`).
+- **fix(search): no spelling offer beside strong translation hits**: "zahn" offered "zahl" although its translation
+  "tooth" found pictures at 0.60. A translation hit above the cut with at least
+  `qualityCut.translationUnderstoodMinSimilarity` (0.5) makes the query a word
+  (`DriveContentSearchRun::hasStrongTranslationHitsAboveCut()`, `DriveContentIndexSettings::$translationUnderstoodMinSimilarity`,
+  `DriveContentIndexSettings::DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY`); a correction the translations name ("lernkartne" ->
+  "lernkarten") and the 7-letter rule stay.
+- **fix(search): `isReadByOcr` is null when not known** (past `search.passageHitsPerPage`, a name hit): it answered
+  false, and a scan found by OCR words showed as no scan. Needs mgamadeus/ddd-clouddrive 2.15.0 (`?bool`); with an
+  older client false as before (`DriveSearchService::isPropertyNullable()`).
+- **fix(search): the first query after an idle embedder waits for the model** (`meaningColdAfterIdleSeconds` 300,
+  `meaningColdDeadlineMilliseconds` 6000, `DriveContentIndexService::isQueryEmbedderCold()`,
+  `DriveContentIndexSettings::DEFAULT_MEANING_COLD_AFTER_IDLE_SECONDS`,
+  `DriveContentIndexSettings::DEFAULT_MEANING_COLD_DEADLINE_MILLISECONDS`): after an embedder restart it answered
+  `meaningSkipped` `DEADLINE`. One longer attempt, no background warm-up.
+
+Host notes: the meaning floor is off unless a host set `qualityCut.meaningFloor` itself; a host with its own
+`embedder.queryPrefix` keeps it (the new instruction applies to the shipped default only, no reindex either way).
+`meaningPendingFileCount` and `isMeaningPending` reach a screen with the mgamadeus/ddd-clouddrive release after
+2.15.0 (an older client drops them; `INDEX_UNAVAILABLE` reaches every client that declares `meaningSkippedReason`). Passages written before 3.15.2 have no text length; TEXT_LENGTH knows it for them only when the text
+ended inside its first passage (a reindex fills it, not needed for FIXED or RELATIVE). The first search after five
+idle minutes may take up to 6 s; `meaningColdAfterIdleSeconds` 0 restores the old deadline.
+
 ## 3.15.1 (2026-12-13)
 
 ### The meaning floor is on

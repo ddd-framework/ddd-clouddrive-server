@@ -15,6 +15,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService;
 use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
+use DDD\Infrastructure\Cache\Cache;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveCrossSpaceSearchGetResponseDto;
@@ -139,6 +140,35 @@ class ContentSearchLaneTest extends ServerApiTestCase
         if (property_exists(DriveNodeListItem::class, 'matchedPart')) {
             $this->assertSame(DriveContentSearchHit::MATCHED_PART_PASSAGE, static::elements(static::json($response)['items'])[0]['matchedPart'] ?? null);
         }
+    }
+
+    public function testTheFirstQueryAfterAnIdleEmbedderWaitsForTheModelOnce(): void
+    {
+        $space = $this->createSpace('cold', ['cold']);
+        $claims = static::writerClaims('account:1', ['cold']);
+        $this->uploadFile((int)$space['id'], 'pump.md', 'The heat pump in the basement needs maintenance every spring.', $claims, [], 'cold');
+        $this->runIndexJobs();
+        // a model that loads for 1.5 s on every call; the deadline is 500 ms, the cold deadline 4 s
+        static::setEnvironmentValue(DriveContentIndexSettings::EMBEDDER_QUERY_URL_ENV_NAME, $this->fakeEmbedderTestServer->buildSlowBaseUrl(1500));
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.meaningDeadlineMilliseconds', 500);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.meaningColdAfterIdleSeconds', 300);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.meaningColdDeadlineMilliseconds', 4000);
+        $settings = DriveContentIndexSettings::fromConfig();
+        $lastAnswerCacheKey = DriveContentIndexService::QUERY_EMBEDDER_LAST_ANSWER_KEY_PREFIX . DriveContentIndexService::buildEmbedderRateKey(DriveContentIndexSettings::findQueryEmbedderUrl(), $settings->getEmbeddingProfileKey());
+        Cache::instance()->delete($lastAnswerCacheKey);
+        $driveContentIndexService = $this->getContentIndexService();
+        $this->assertTrue($driveContentIndexService->isQueryEmbedderCold($lastAnswerCacheKey, $settings), 'no answer known: cold');
+
+        $first = $this->getContentSearchService()->searchContentPage('heat pump basement', new DriveNodeListQuery(), [(int)$space['id']], [], 0, 20);
+        $this->assertNotNull($first);
+        $this->assertFalse($first->meaningSkipped, 'the cold query waited for the model: ' . (string)$first->meaningSkippedReason);
+        $this->assertTrue($first->isMeaningSearchAvailable);
+        $this->assertFalse($driveContentIndexService->isQueryEmbedderCold($lastAnswerCacheKey, $settings), 'warm after the answer');
+
+        // warm: the next new query has the normal deadline again
+        $second = $this->getContentSearchService()->searchContentPage('maintenance spring', new DriveNodeListQuery(), [(int)$space['id']], [], 0, 20);
+        $this->assertTrue($second->meaningSkipped);
+        $this->assertSame(DriveQueryEmbedding::SKIPPED_REASON_DEADLINE, $second->meaningSkippedReason);
     }
 
     public function testARefusingQueryEmbedderAnswersByWordsAtOnceAndIsPausedWithoutRetry(): void

@@ -97,6 +97,9 @@ class ContentIndexPriorityTest extends ServerApiTestCase
         $this->assertSame(1, $this->countTasksOfScope(DriveIndexTask::SCOPE_CONTENT), 'the vectors are owed by a CONTENT task');
         $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('handbook marker137'), null, $claims));
         $this->assertSame('handbook.md', static::elements($answer['items'])[0]['name'] ?? null, 'found by its words before any passage vector: ' . json_encode($answer));
+        // the answer says the file's meaning is still owed (3.15.2)
+        $this->assertTrue(static::elements($answer['items'])[0]['isMeaningPending'] ?? null, 'the passages wait for their vectors');
+        $this->assertSame(1, $answer['meaningPendingFileCount'] ?? null);
 
         // the CONTENT task: the first 100 passages get their vectors in slices of 40, the rest is marked
         $this->runQueues();
@@ -106,6 +109,9 @@ class ContentIndexPriorityTest extends ServerApiTestCase
         $this->assertSame(1 + self::MAX_DENSE_PASSAGES_PER_FILE, $this->countEmbeddedTexts(), 'each vector made once');
         $this->assertSame(50, count(array_filter($points, static fn (array $point): bool => ($point['payload']['isDenseSkipped'] ?? false) === true)), 'passages past chunk.maxDensePerFile are marked, not owed');
         $this->assertSame(0, $this->countTasks());
+        $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('handbook marker137'), null, $claims));
+        $this->assertFalse(static::elements($answer['items'])[0]['isMeaningPending'] ?? null, 'marked passages past the limit are not owed');
+        $this->assertSame(0, $answer['meaningPendingFileCount'] ?? null);
 
         // a reconcile embeds nothing
         $this->getContentIndexService()->reconcile([(int)$space['id']]);

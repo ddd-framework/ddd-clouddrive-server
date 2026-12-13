@@ -210,6 +210,62 @@ class DriveDocumentText extends ValueObject
         return trim((string)preg_replace('/\s+/u', ' ', $passage));
     }
 
+    /** @var int[]|null The first character of each page in the joined text (then the text's end), for {@see $pageStartOffsetsPageTexts} */
+    protected ?array $pageStartOffsets = null;
+
+    /** @var string[]|null The page texts {@see $pageStartOffsets} were counted from */
+    protected ?array $pageStartOffsetsPageTexts = null;
+
+    /** The first character (of the joined text) of a 1-based page; null for no such page */
+    public function findPageStartOffset(int $page): ?int
+    {
+        $this->countPageStartOffsets();
+        return $page >= 1 && $page < count($this->pageStartOffsets) ? $this->pageStartOffsets[$page - 1] : null;
+    }
+
+    /** The character after the last one of a 1-based page (its separator, or the text's end); null for no such page */
+    public function findPageEndOffset(int $page): ?int
+    {
+        $this->countPageStartOffsets();
+        return $page >= 1 && $page < count($this->pageStartOffsets) ? ($page < count($this->pageStartOffsets) - 1 ? $this->pageStartOffsets[$page] - 1 : $this->pageStartOffsets[$page]) : null;
+    }
+
+    /** The 1-based page of a place (characters of the joined text); null outside the text */
+    public function findPageOfOffset(int $textOffset): ?int
+    {
+        if ($textOffset < 0 || $this->pageTexts === []) {
+            return null;
+        }
+        $this->countPageStartOffsets();
+        if ($textOffset >= $this->pageStartOffsets[count($this->pageStartOffsets) - 1]) {
+            return null;
+        }
+        $page = 1;
+        for ($pageIndex = 1; $pageIndex < count($this->pageStartOffsets) - 1; $pageIndex++) {
+            if ($this->pageStartOffsets[$pageIndex] > $textOffset) {
+                break;
+            }
+            $page = $pageIndex + 1;
+        }
+        return $page;
+    }
+
+    /** {@see $pageStartOffsets} of the current pages (counted once per pages) */
+    protected function countPageStartOffsets(): void
+    {
+        if ($this->pageStartOffsets === null || $this->pageStartOffsetsPageTexts !== $this->pageTexts) {
+            $this->pageStartOffsetsPageTexts = $this->pageTexts;
+            $this->pageStartOffsets = [];
+            $pageStartOffset = 0;
+            foreach ($this->pageTexts as $pageText) {
+                $this->pageStartOffsets[] = $pageStartOffset;
+                // the page and its separator (one character)
+                $pageStartOffset += mb_strlen($pageText) + 1;
+            }
+            $this->pageStartOffsets[] = max(0, $pageStartOffset - 1);
+        }
+    }
+
     /** The 1-based line of a place (characters of the joined text) within its page; null outside the text */
     public function findLineOfOffset(int $textOffset): ?int
     {

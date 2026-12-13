@@ -75,6 +75,9 @@ class DriveContentIndexService extends Service
 
     public const string QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX = 'clouddrive.queryEmbedderPaused.';
 
+    /** When the query embedder last answered a vector (per embedder and profile, every tenant): a cold model is detected */
+    public const string QUERY_EMBEDDER_LAST_ANSWER_KEY_PREFIX = 'clouddrive.queryEmbedderLastAnswer.';
+
     /**
      * Seconds the index tasks send no document vector request after the document embedder REFUSED or failed a call
      * (not a slow answer): a file's task writes its facts and words without the vectors and leaves them to its CONTENT
@@ -550,7 +553,14 @@ class DriveContentIndexService extends Service
         } catch (Throwable) {
         }
         $this->logOnceWhenQueriesShareTheIndexLane($driveContentIndexSettings);
-        $timeoutSeconds = max(0.1, min($driveContentIndexSettings->queryEmbedderTimeoutSeconds, $deadlineSeconds));
+        $lastAnswerCacheKey = self::QUERY_EMBEDDER_LAST_ANSWER_KEY_PREFIX . static::buildEmbedderRateKey(DriveContentIndexSettings::findQueryEmbedderUrl(), $driveContentIndexSettings->getEmbeddingProfileKey());
+        if ($this->isQueryEmbedderCold($lastAnswerCacheKey, $driveContentIndexSettings)) {
+            // the first query after an idle time loads the model (field: DEADLINE after a restart): one longer attempt
+            $deadlineSeconds = max($deadlineSeconds, $driveContentIndexSettings->meaningColdDeadlineMilliseconds / 1000);
+            $timeoutSeconds = max(0.1, $deadlineSeconds);
+        } else {
+            $timeoutSeconds = max(0.1, min($driveContentIndexSettings->queryEmbedderTimeoutSeconds, $deadlineSeconds));
+        }
         $startedAt = microtime(true);
         try {
             // one attempt, never a retry: a refusal or a failure answers by words at once
@@ -570,12 +580,30 @@ class DriveContentIndexService extends Service
         try {
             if (is_array($queryVector)) {
                 Cache::instance()->set($cacheKey, $queryVector, self::QUERY_VECTOR_CACHE_SECONDS);
+                Cache::instance()->set($lastAnswerCacheKey, time(), max(60, 2 * $driveContentIndexSettings->meaningColdAfterIdleSeconds));
             } elseif ($skippedReason !== null) {
                 Cache::instance()->set($skipCacheKey, $skippedReason, self::QUERY_SKIP_CACHE_SECONDS);
             }
         } catch (Throwable) {
         }
         return $skippedReason !== null ? DriveQueryEmbedding::skipped($skippedReason) : DriveQueryEmbedding::withVector($queryVector);
+    }
+
+    /**
+     * Whether the query embedder may hold no loaded model: no vector answered for `meaningColdAfterIdleSeconds` (or
+     * none known: a fresh cache, a restart). False when the setting is 0 or the cache does not answer.
+     */
+    public function isQueryEmbedderCold(string $lastAnswerCacheKey, DriveContentIndexSettings $driveContentIndexSettings): bool
+    {
+        if ($driveContentIndexSettings->meaningColdAfterIdleSeconds <= 0) {
+            return false;
+        }
+        try {
+            $lastAnswerAt = Cache::instance()->get($lastAnswerCacheKey);
+        } catch (Throwable) {
+            return false;
+        }
+        return !is_int($lastAnswerAt) || time() - $lastAnswerAt > $driveContentIndexSettings->meaningColdAfterIdleSeconds;
     }
 
     /**
@@ -824,6 +852,7 @@ class DriveContentIndexService extends Service
             : [];
         $owedPassageCount = 0;
         $tenantId = $basePayload->tenantId;
+        $textCharacters = mb_strlen($driveDocumentText->getJoinedText());
         foreach ($driveTextChunks->getElements() as $driveTextChunk) {
             $contentPoint = new DriveIndexPoint();
             $contentPoint->pointId = DriveIndexPoint::buildPointId($tenantId, (int)$driveNode->id, DriveIndexPointPayload::KIND_CONTENT, $driveTextChunk->chunkNumber);
@@ -834,6 +863,7 @@ class DriveContentIndexService extends Service
             $contentPoint->payload->textStart = $driveTextChunk->textStart;
             $contentPoint->payload->textLength = $driveTextChunk->textLength;
             $contentPoint->payload->textSha256 = $driveDocumentText->textSha256;
+            $contentPoint->payload->textCharacters = $textCharacters;
             $contentPoint->sparseVector = DriveSparseTextEncoder::encode($driveTextChunk->text);
             $contentPoint->denseVector = $chunkVectors[$driveTextChunk->chunkNumber] ?? null;
             if ($driveTextEmbedder !== null && $contentPoint->denseVector === null) {

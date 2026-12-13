@@ -108,6 +108,23 @@ class DriveContentSearchRun extends ValueObject
     }
 
     /**
+     * Whether a translation hit above the cut is as close to the query by meaning as a meaning hit must be
+     * (`meaningSimilarity` at least `$minMeaningSimilarity`): the query is a word the translations understood ("zahn":
+     * tooth pictures at 0.60), not a typo to offer a correction for
+     */
+    public function hasStrongTranslationHitsAboveCut(float $minMeaningSimilarity): bool
+    {
+        foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            if (!$driveContentSearchHit->isBelowCut && $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS
+                && $driveContentSearchHit->meaningSimilarity !== null && $driveContentSearchHit->meaningSimilarity >= $minMeaningSimilarity) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether any candidate (above or below the cut) was found by a word typed (some, all, the phrase, the name, the
      * description), not only by a translation or by meaning. A typo has none: "lernkatren" is found only by its
      * translation "flashcards".

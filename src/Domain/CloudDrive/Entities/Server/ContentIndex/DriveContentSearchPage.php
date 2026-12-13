@@ -33,6 +33,9 @@ class DriveContentSearchPage extends ValueObject
     /** The best cosine similarity of the meaning search among the run's candidates (null: no meaning hit) */
     public ?float $bestMeaningSimilarity = null;
 
+    /** @var int|null Hits of the page whose meaning vectors are partly owed ({@see DriveContentSearchHit::$isMeaningPending}); null when not known */
+    public ?int $meaningPendingFileCount = null;
+
     /** The fifth best such similarity (the last one when fewer) */
     public ?float $meaningSimilarityAtRank5 = null;
 

@@ -27,6 +27,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchRequest as ServerDriv
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpaces;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
+use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveSparseTextEncoder;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
@@ -61,6 +62,9 @@ class DriveSearchService extends Service
     public const string SKIPPED_STAGE_PLACE_COUNTS = 'PLACE_COUNTS';
 
     public const string SKIPPED_STAGE_FACETS = 'FACETS';
+
+    /** The content search did not answer: the answer is by name only ({@see DriveQueryEmbedding::SKIPPED_REASON_INDEX_UNAVAILABLE}) */
+    public const string SKIPPED_STAGE_CONTENT = 'CONTENT';
 
     /** The answer's `orderedBy` for a search without words: newest change first (the client's `DriveSearchResult::ORDERED_BY_MODIFIED`) */
     public const string ORDERED_BY_MODIFIED = 'MODIFIED';
@@ -157,7 +161,11 @@ class DriveSearchService extends Service
                     $correctedQuery = null;
                 }
             }
-            if ($correctedQuery !== null && $driveSearchOutcome !== $correctedOutcome) {
+            // a word its translations found close by meaning ("zahn": tooth pictures at 0.60) is no typo: no "zahl" offered
+            // (a correction the translations name, "lernkartne" -> "lernkarten", is still offered)
+            $isUnderstoodByTranslations = $spellingOfTranslations === null && !$isCorrectionNamedByTranslations
+                && $driveSearchOutcome->contentSearchPage?->run?->hasStrongTranslationHitsAboveCut(DriveContentIndexSettings::fromConfig()->translationUnderstoodMinSimilarity) === true;
+            if ($correctedQuery !== null && $driveSearchOutcome !== $correctedOutcome && !$isUnderstoodByTranslations) {
                 static::setPropertyWhenKnown($driveSearchResult, 'didYouMean', $correctedQuery);
             }
         }
@@ -275,7 +283,7 @@ class DriveSearchService extends Service
         if ($driveSearchOutcome->contentSearchPage?->meaningSkipped === true) {
             array_unshift($skippedStages, static::SKIPPED_STAGE_MEANING);
         }
-        $skippedStages = array_values(array_unique([...$skippedStages, ...($driveSearchOutcome->contentSearchPage?->skippedStages ?? [])]));
+        $skippedStages = array_values(array_unique([...$skippedStages, ...($driveSearchOutcome->contentSearchPage?->skippedStages ?? []), ...(property_exists($driveSearchOutcome->driveSearchResult, 'skippedStages') ? (array)$driveSearchOutcome->driveSearchResult->skippedStages : [])]));
         static::setPropertyWhenKnown($driveSearchOutcome->driveSearchResult, 'skippedStages', $skippedStages);
         static::setPropertyWhenKnown($driveSearchOutcome->driveSearchResult, 'searchTimings', $serverTiming);
         try {
@@ -327,6 +335,13 @@ class DriveSearchService extends Service
             );
             if ($driveContentSearchPage !== null) {
                 return DriveSearchOutcome::create($this->buildContentSearchResult($driveSearchResult, $driveContentSearchPage, $driveNodeListQuery, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit), $driveContentSearchPage);
+            }
+            if (DriveContentIndexSettings::fromConfig()->isActive()) {
+                // the content search is set up but did not answer (its index failed or passed its time): the names
+                // answer, and the answer says why there is no content and no meaning (never an empty answer without a reason)
+                static::setPropertyWhenKnown($driveSearchResult, 'isMeaningSkipped', true);
+                static::setPropertyWhenKnown($driveSearchResult, 'meaningSkippedReason', DriveQueryEmbedding::SKIPPED_REASON_INDEX_UNAVAILABLE);
+                static::setPropertyWhenKnown($driveSearchResult, 'skippedStages', [static::SKIPPED_STAGE_CONTENT, static::SKIPPED_STAGE_MEANING]);
             }
         }
         $foundNodes = $this->getDriveNodesService()->findNodesOfSpacesByListQuery(
@@ -640,6 +655,7 @@ class DriveSearchService extends Service
         static::setPropertyWhenKnown($driveSearchResult, 'belowCutCount', $driveContentSearchPage->belowCutCount);
         static::setPropertyWhenKnown($driveSearchResult, 'isMeaningUncertain', $driveContentSearchPage->isMeaningUncertain);
         static::setPropertyWhenKnown($driveSearchResult, 'bestMeaningSimilarity', $driveContentSearchPage->bestMeaningSimilarity);
+        static::setPropertyWhenKnown($driveSearchResult, 'meaningPendingFileCount', $driveContentSearchPage->meaningPendingFileCount);
         static::setPropertyWhenKnown($driveSearchResult, 'meaningSimilarityAtRank5', $driveContentSearchPage->meaningSimilarityAtRank5);
         if (property_exists($driveSearchResult, 'unreadableFileCount')) {
             $driveUnreadableFileCounts = $this->getDriveContentSearchService()->countUnreadableFilesByKind(static::findSpaceIds($searchedSpaces), $driveNodeListQuery, $includeSystemOfSpaceIds);
@@ -677,7 +693,7 @@ class DriveSearchService extends Service
             if ($driveContentSearchHit === null) {
                 continue;
             }
-            $passage = $driveContentSearchHit->passage ?? static::buildDescriptionMatchLine($driveContentSearchHit, $driveNodeListItem);
+            $passage = $driveContentSearchHit->passage ?? static::buildDescriptionMatchLine($driveContentSearchHit, $driveNodeListItem, $driveContentSearchPage->queryTokens);
             static::setPropertyWhenKnown($driveNodeListItem, 'passage', $passage);
             static::setPropertyWhenKnown($driveNodeListItem, 'page', $driveContentSearchHit->page);
             static::setPropertyWhenKnown($driveNodeListItem, 'pageKind', $driveContentSearchHit->pageKind);
@@ -692,7 +708,10 @@ class DriveSearchService extends Service
                 $driveNodeListItem->nameHighlights = DriveTextRanges::findWordRanges((string)$driveNodeListItem->name, $driveContentSearchPage->queryTokens, true);
                 $driveNodeListItem->passageHighlights = $passage !== null ? DriveTextRanges::findWordRanges($passage, $driveContentSearchPage->queryTokens) : null;
             }
-            static::setPropertyWhenKnown($driveNodeListItem, 'isReadByOcr', $driveContentSearchHit->isReadByOcr);
+            // null (not known: past the passage limit) only to a client that types it so (2.15.0); an older one keeps false
+            if ($driveContentSearchHit->isReadByOcr !== null || static::isPropertyNullable($driveNodeListItem, 'isReadByOcr')) {
+                static::setPropertyWhenKnown($driveNodeListItem, 'isReadByOcr', $driveContentSearchHit->isReadByOcr);
+            }
             if ($driveContentSearchHit->meaningMatchText !== null) {
                 static::setPropertyWhenKnown($driveNodeListItem, 'meaningMatchText', $driveContentSearchHit->meaningMatchText);
                 if ($driveContentSearchHit->meaningMatchStart !== null && class_exists(DriveTextRange::class) && property_exists($driveNodeListItem, 'meaningMatchRange')) {
@@ -701,6 +720,7 @@ class DriveSearchService extends Service
             }
             static::setPropertyWhenKnown($driveNodeListItem, 'furtherMatches', $driveContentSearchHit->furtherMatches);
             static::setPropertyWhenKnown($driveNodeListItem, 'translatedTerm', $driveContentSearchHit->translatedTerm);
+            static::setPropertyWhenKnown($driveNodeListItem, 'isMeaningPending', $driveContentSearchHit->isMeaningPending);
         }
         $driveSearchResult->items = $driveNodeListItems;
         if ($driveContentSearchPage->hasMore) {
@@ -730,24 +750,56 @@ class DriveSearchService extends Service
     }
 
     /**
-     * The match line of a file found by its facts (`matchedPart` DESCRIPTION, e.g. a picture by its caption): its
-     * description, else its tags (foreign text: shown as text, never interpreted); null for any other hit or a file
-     * without either (its name is the match then).
+     * The match line of a file found by its facts (`matchedPart` DESCRIPTION, e.g. a picture by its caption), from its
+     * description, tags and machine caption (foreign text: shown as text, never interpreted); null for any other hit.
+     * A hit by words or a translation shows the sentence (or tag) that holds a searched word (the translated term's
+     * words for a translation hit), whichever of the three holds it; when none does (the name matched) there is no
+     * line: a description that is a line of facts ("AI image · model · 1024×1024") is never shown for a word it does not
+     * hold (3.15.2). A hit by meaning shows the caption (it says what the picture shows), else the description, else
+     * the tags.
+     *
+     * @param string[] $queryTokens the search's folded words
      */
-    public static function buildDescriptionMatchLine(DriveContentSearchHit $driveContentSearchHit, object $driveNodeListItem): ?string
+    public static function buildDescriptionMatchLine(DriveContentSearchHit $driveContentSearchHit, object $driveNodeListItem, array $queryTokens = []): ?string
     {
         if ($driveContentSearchHit->matchedPart !== DriveContentSearchHit::MATCHED_PART_DESCRIPTION) {
             return null;
         }
         $description = trim((string)($driveNodeListItem->description ?? ''));
-        if ($description === '') {
-            $description = trim(implode(', ', array_map('strval', is_array($driveNodeListItem->tags ?? null) ? $driveNodeListItem->tags : [])));
+        $tags = array_values(array_filter(array_map(static fn (mixed $tag): string => trim((string)$tag), is_array($driveNodeListItem->tags ?? null) ? $driveNodeListItem->tags : []), static fn (string $tag): bool => $tag !== ''));
+        $caption = trim((string)$driveContentSearchHit->captionText);
+        $searchTokens = $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS && $driveContentSearchHit->translatedTerm !== null
+            ? DriveSparseTextEncoder::findQueryContentTokens($driveContentSearchHit->translatedTerm)
+            : $queryTokens;
+        if ($driveContentSearchHit->rankClass !== DriveContentSearchHit::RANK_CLASS_MEANING && $searchTokens !== []) {
+            $pattern = DriveContentSearchService::buildFoldedTokensPattern($searchTokens);
+            if ($pattern === null) {
+                return null;
+            }
+            foreach ([...static::splitIntoSentences($description), ...$tags, ...static::splitIntoSentences($caption)] as $part) {
+                if (preg_match($pattern, $part) === 1) {
+                    return mb_substr($part, 0, DriveContentSearchService::PASSAGE_CHARACTERS);
+                }
+            }
+            return null;
         }
-        if ($description === '') {
-            // a picture without description or tags: its machine caption
-            $description = trim((string)$driveContentSearchHit->captionText);
+        foreach ([$caption, $description, implode(', ', $tags)] as $line) {
+            if ($line !== '') {
+                return mb_substr($line, 0, DriveContentSearchService::PASSAGE_CHARACTERS);
+            }
         }
-        return $description !== '' ? mb_substr($description, 0, DriveContentSearchService::PASSAGE_CHARACTERS) : null;
+        return null;
+    }
+
+    /**
+     * The sentences of a short text (a description, a caption): split after `.`, `!`, `?` and at line breaks
+     *
+     * @return string[]
+     */
+    public static function splitIntoSentences(string $text): array
+    {
+        $sentences = preg_split('/(?<=[.!?])\s+|\R+/u', trim($text), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        return array_values(array_filter(array_map('trim', $sentences), static fn (string $sentence): bool => $sentence !== ''));
     }
 
     /**
@@ -759,6 +811,16 @@ class DriveSearchService extends Service
         if (property_exists($target, $propertyName)) {
             $target->{$propertyName} = $value;
         }
+    }
+
+    /** Whether the target declares the property and it takes null (a client field typed nullable from a version on) */
+    public static function isPropertyNullable(object $target, string $propertyName): bool
+    {
+        if (!property_exists($target, $propertyName)) {
+            return false;
+        }
+        $reflectionType = (new \ReflectionProperty($target, $propertyName))->getType();
+        return $reflectionType === null || $reflectionType->allowsNull();
     }
 
     /**

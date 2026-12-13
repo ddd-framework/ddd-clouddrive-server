@@ -86,6 +86,16 @@ class DriveContentIndexSettings extends ValueObject
     public const int DEFAULT_MEANING_DEADLINE_MILLISECONDS = 1500;
 
     /**
+     * `meaningColdAfterIdleSeconds`: when no query vector was answered for this long (or none since the cache was
+     * empty), the model may have been unloaded or the embedder restarted: the next query gets
+     * `meaningColdDeadlineMilliseconds` (0 = off). 300 is Ollama's default `keep_alive`.
+     */
+    public const int DEFAULT_MEANING_COLD_AFTER_IDLE_SECONDS = 300;
+
+    /** `meaningColdDeadlineMilliseconds`: the deadline of the first query vector after the idle time (a cold model loads) */
+    public const int DEFAULT_MEANING_COLD_DEADLINE_MILLISECONDS = 6000;
+
+    /**
      * An extra floor for a file found only by the meaning of its facts (name, path, description, tags); 0 = none (the
      * quality cut decides: {@see DEFAULT_MEANING_MIN_SCORE}, {@see DEFAULT_MEANING_RELATIVE_MARGIN}). Was 0.5 up to
      * 3.7.x: it dropped every one-word cross-language hit (a one-word query reaches about 0.3 to 0.45 on Qwen3-Embedding-0.6B)
@@ -118,11 +128,51 @@ class DriveContentIndexSettings extends ValueObject
 
     /**
      * `qualityCut.meaningFloor`: a MEANING hit whose cosine similarity is below this lies below the cut; when no hit
-     * stays above it, the answer says `isMeaningUncertain` (0 = off). The value is the shipped embedder's
-     * (`qwen3-embedding:0.6b`): field answers had wrong meaning hits at 0.31 to 0.445 and right ones at 0.52 and above.
-     * Another model has another scale: re-tune it from `bestMeaningSimilarity` of known wrong and right answers.
+     * stays above it, the answer says `isMeaningUncertain` (0 = off). Off by default (3.15.2; 0.48 in 3.15.1): 40
+     * labelled pairs of paraphrase queries showed right files at 0.28 to 0.42 and wrong top hits at 0.29 to 0.54 with the
+     * shipped embedder, no value separates them. Model-specific: tune it from `bestMeaningSimilarity` of known wrong and
+     * right answers (`tests/Evaluation`).
      */
-    public const float DEFAULT_MEANING_FLOOR = 0.48;
+    public const float DEFAULT_MEANING_FLOOR = 0.0;
+
+    /**
+     * `qualityCut.translationUnderstoodMinSimilarity`: a translation hit above the cut at least this close by meaning
+     * makes the query a word its translations understood, no typo: no spelling offer ("zahn": tooth pictures at 0.60;
+     * 0 = any translation hit above the cut)
+     */
+    public const float DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY = 0.5;
+
+
+    /** `qualityCut.meaningFloorMode` FIXED: every MEANING hit below `meaningFloor` lies below the cut */
+    public const string MEANING_FLOOR_MODE_FIXED = 'FIXED';
+
+    /**
+     * `qualityCut.meaningFloorMode` RELATIVE: a MEANING hit stays with at least `meaningFloorMin` and at most
+     * `meaningFloorMargin` below the answer's best MEANING hit (`meaningFloor` unused)
+     */
+    public const string MEANING_FLOOR_MODE_RELATIVE = 'RELATIVE';
+
+    /**
+     * `qualityCut.meaningFloorMode` TEXT_LENGTH: the floor of a hit rises with its file's text from
+     * `meaningFloorShortText` (an empty text) to `meaningFloor` (`meaningFloorFullTextCharacters` and more); a hit
+     * whose text length is not known (a picture's facts) has `meaningFloor`
+     */
+    public const string MEANING_FLOOR_MODE_TEXT_LENGTH = 'TEXT_LENGTH';
+
+    /** @var string[] */
+    public const array MEANING_FLOOR_MODES = [self::MEANING_FLOOR_MODE_FIXED, self::MEANING_FLOOR_MODE_RELATIVE, self::MEANING_FLOOR_MODE_TEXT_LENGTH];
+
+    /** `qualityCut.meaningFloorMin` (RELATIVE) */
+    public const float DEFAULT_MEANING_FLOOR_MIN = 0.4;
+
+    /** `qualityCut.meaningFloorMargin` (RELATIVE) */
+    public const float DEFAULT_MEANING_FLOOR_MARGIN = 0.06;
+
+    /** `qualityCut.meaningFloorShortText` (TEXT_LENGTH) */
+    public const float DEFAULT_MEANING_FLOOR_SHORT_TEXT = 0.4;
+
+    /** `qualityCut.meaningFloorFullTextCharacters` (TEXT_LENGTH) */
+    public const int DEFAULT_MEANING_FLOOR_FULL_TEXT_CHARACTERS = 2000;
 
     /**
      * `qualityCut.meaningBesideWordsMinSimilarity`: beside a file found by the query's own words (a literal class), a
@@ -154,8 +204,13 @@ class DriveContentIndexSettings extends ValueObject
     /** Quality cut: a hit holding some of the query's words is at most this share of words behind the best hit */
     public const float DEFAULT_MAX_WORD_COVERAGE_GAP = 0.25;
 
-    /** The instruction before a query: Qwen3-Embedding wants it on the query only; worded for any language */
-    public const string DEFAULT_QUERY_PREFIX = "Instruct: Given a search query in any language, retrieve files whose name, description or text match it\nQuery: ";
+    /**
+     * The instruction before a query: Qwen3-Embedding wants it on the query only. The model's own web search
+     * instruction (3.15.2): in the meaning evaluation (`tests/Evaluation`, 0.6B) 19 of 20 described files at rank 1
+     * (the earlier "in any language, retrieve files" wording 17) and 9 of 12 word-like queries (names, numbers, file
+     * names; before 5), German and English alike. A change needs no re-embedding (query side only, cached per prefix).
+     */
+    public const string DEFAULT_QUERY_PREFIX = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ";
 
     /** The slot S1 uses (plan: two slots per tenant, `a` and `b`) */
     public const string ACTIVE_SLOT = 'a';
@@ -198,6 +253,12 @@ class DriveContentIndexSettings extends ValueObject
     /** @var int Milliseconds of the meaning part of a content search (query vector); past it: words and name only */
     public int $meaningDeadlineMilliseconds = self::DEFAULT_MEANING_DEADLINE_MILLISECONDS;
 
+    /** `meaningColdAfterIdleSeconds` ({@see DEFAULT_MEANING_COLD_AFTER_IDLE_SECONDS}) */
+    public int $meaningColdAfterIdleSeconds = self::DEFAULT_MEANING_COLD_AFTER_IDLE_SECONDS;
+
+    /** `meaningColdDeadlineMilliseconds` ({@see DEFAULT_MEANING_COLD_DEADLINE_MILLISECONDS}) */
+    public int $meaningColdDeadlineMilliseconds = self::DEFAULT_MEANING_COLD_DEADLINE_MILLISECONDS;
+
     /** @var float A hit found only by the meaning of a file's facts point needs this similarity (else it is dropped) */
     public float $factsMeaningScoreFloor = self::DEFAULT_FACTS_MEANING_SCORE_FLOOR;
 
@@ -221,6 +282,24 @@ class DriveContentIndexSettings extends ValueObject
 
     /** @var float `qualityCut.meaningFloor` ({@see DEFAULT_MEANING_FLOOR}) */
     public float $meaningFloor = self::DEFAULT_MEANING_FLOOR;
+
+    /** `qualityCut.translationUnderstoodMinSimilarity` ({@see DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY}) */
+    public float $translationUnderstoodMinSimilarity = self::DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY;
+
+    /** `qualityCut.meaningFloorMode` ({@see MEANING_FLOOR_MODES}; an unknown value is FIXED) */
+    public string $meaningFloorMode = self::MEANING_FLOOR_MODE_FIXED;
+
+    /** `qualityCut.meaningFloorMin` ({@see DEFAULT_MEANING_FLOOR_MIN}) */
+    public float $meaningFloorMin = self::DEFAULT_MEANING_FLOOR_MIN;
+
+    /** `qualityCut.meaningFloorMargin` ({@see DEFAULT_MEANING_FLOOR_MARGIN}) */
+    public float $meaningFloorMargin = self::DEFAULT_MEANING_FLOOR_MARGIN;
+
+    /** `qualityCut.meaningFloorShortText` ({@see DEFAULT_MEANING_FLOOR_SHORT_TEXT}) */
+    public float $meaningFloorShortText = self::DEFAULT_MEANING_FLOOR_SHORT_TEXT;
+
+    /** `qualityCut.meaningFloorFullTextCharacters` ({@see DEFAULT_MEANING_FLOOR_FULL_TEXT_CHARACTERS}) */
+    public int $meaningFloorFullTextCharacters = self::DEFAULT_MEANING_FLOOR_FULL_TEXT_CHARACTERS;
 
     /** @var float `qualityCut.meaningBesideWordsMinSimilarity` ({@see DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY}) */
     public float $meaningBesideWordsMinSimilarity = self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY;
@@ -353,6 +432,8 @@ class DriveContentIndexSettings extends ValueObject
         $settings->queryEmbedderTimeoutSeconds = max(0.2, (float)($embedderConfig['queryTimeoutSeconds'] ?? self::DEFAULT_QUERY_EMBEDDER_TIMEOUT_SECONDS));
         $settings->embedderMaxBatchSeconds = max(0, (int)($embedderConfig['maxBatchSeconds'] ?? self::DEFAULT_MAX_BATCH_SECONDS));
         $settings->meaningDeadlineMilliseconds = max(100, (int)($contentIndexConfig['meaningDeadlineMilliseconds'] ?? self::DEFAULT_MEANING_DEADLINE_MILLISECONDS));
+        $settings->meaningColdAfterIdleSeconds = max(0, (int)($contentIndexConfig['meaningColdAfterIdleSeconds'] ?? self::DEFAULT_MEANING_COLD_AFTER_IDLE_SECONDS));
+        $settings->meaningColdDeadlineMilliseconds = max(100, (int)($contentIndexConfig['meaningColdDeadlineMilliseconds'] ?? self::DEFAULT_MEANING_COLD_DEADLINE_MILLISECONDS));
         $settings->factsMeaningScoreFloor = (float)($contentIndexConfig['factsMeaningScoreFloor'] ?? self::DEFAULT_FACTS_MEANING_SCORE_FLOOR);
         $settings->embedderBatchSize = max(1, min(256, (int)($embedderConfig['batchSize'] ?? self::DEFAULT_EMBEDDER_BATCH_SIZE)));
         $configuredTimeoutSeconds = $embedderConfig['timeoutSeconds'] ?? null;
@@ -375,6 +456,13 @@ class DriveContentIndexSettings extends ValueObject
         $settings->meaningUncertainBestScoreFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainBestScoreFloor'] ?? self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR)));
         $settings->meaningBesideWordsMinShare = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinShare'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE)));
         $settings->meaningFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningFloor'] ?? self::DEFAULT_MEANING_FLOOR)));
+        $settings->translationUnderstoodMinSimilarity = max(0.0, min(1.0, (float)($qualityCutConfig['translationUnderstoodMinSimilarity'] ?? self::DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY)));
+        $meaningFloorMode = strtoupper((string)($qualityCutConfig['meaningFloorMode'] ?? self::MEANING_FLOOR_MODE_FIXED));
+        $settings->meaningFloorMode = in_array($meaningFloorMode, self::MEANING_FLOOR_MODES, true) ? $meaningFloorMode : self::MEANING_FLOOR_MODE_FIXED;
+        $settings->meaningFloorMin = max(0.0, min(1.0, (float)($qualityCutConfig['meaningFloorMin'] ?? self::DEFAULT_MEANING_FLOOR_MIN)));
+        $settings->meaningFloorMargin = max(0.0, min(1.0, (float)($qualityCutConfig['meaningFloorMargin'] ?? self::DEFAULT_MEANING_FLOOR_MARGIN)));
+        $settings->meaningFloorShortText = max(0.0, min(1.0, (float)($qualityCutConfig['meaningFloorShortText'] ?? self::DEFAULT_MEANING_FLOOR_SHORT_TEXT)));
+        $settings->meaningFloorFullTextCharacters = max(1, (int)($qualityCutConfig['meaningFloorFullTextCharacters'] ?? self::DEFAULT_MEANING_FLOOR_FULL_TEXT_CHARACTERS));
         $settings->meaningBesideWordsMinSimilarity = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinSimilarity'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SIMILARITY)));
         $settings->meaningBesideNamePrefixMaxLetters = max(0, (int)($qualityCutConfig['meaningBesideNamePrefixMaxLetters'] ?? self::DEFAULT_MEANING_BESIDE_NAME_PREFIX_MAX_LETTERS));
         $settings->translatedOnlyMaxHitsAboveCut = max(0, (int)($qualityCutConfig['translatedOnlyMaxHitsAboveCut'] ?? self::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT));
@@ -492,5 +580,25 @@ class DriveContentIndexSettings extends ValueObject
     public function uniqueKey(): string
     {
         return self::uniqueKeyStatic('contentIndexSettings');
+    }
+
+    /**
+     * The meaning floor of one MEANING hit by `qualityCut.meaningFloorMode`: FIXED `meaningFloor`; RELATIVE the higher of
+     * `meaningFloorMin` and the best MEANING similarity of the answer less `meaningFloorMargin`; TEXT_LENGTH from
+     * `meaningFloorShortText` (no text) up to `meaningFloor` (`meaningFloorFullTextCharacters` or more), `meaningFloor`
+     * when the length is not known. FIXED and TEXT_LENGTH are off with `meaningFloor` 0, RELATIVE has its own values.
+     */
+    public function findMeaningFloorOfHit(?int $textCharacters, float $bestMeaningSimilarity): float
+    {
+        if ($this->meaningFloor <= 0.0 && $this->meaningFloorMode !== self::MEANING_FLOOR_MODE_RELATIVE) {
+            return 0.0;
+        }
+        return match ($this->meaningFloorMode) {
+            self::MEANING_FLOOR_MODE_RELATIVE => max($this->meaningFloorMin, $bestMeaningSimilarity - $this->meaningFloorMargin),
+            self::MEANING_FLOOR_MODE_TEXT_LENGTH => $textCharacters === null
+                ? $this->meaningFloor
+                : $this->meaningFloorShortText + ($this->meaningFloor - $this->meaningFloorShortText) * min(1.0, max(0, $textCharacters) / $this->meaningFloorFullTextCharacters),
+            default => $this->meaningFloor,
+        };
     }
 }

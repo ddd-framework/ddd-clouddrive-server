@@ -17,6 +17,12 @@ class DriveQueryEmbedding extends ValueObject
 
     public const string SKIPPED_REASON_EMBEDDER_UNAVAILABLE = 'EMBEDDER_UNAVAILABLE';
 
+    /**
+     * The content search did not answer (the index failed or passed its time): the answer is by name only and says so
+     * (`meaningSkippedReason`, `skippedStages` CONTENT; 3.15.2: such an answer had no reason)
+     */
+    public const string SKIPPED_REASON_INDEX_UNAVAILABLE = 'INDEX_UNAVAILABLE';
+
     /** @var float[]|null The query's dense vector */
     public ?array $vector = null;
 

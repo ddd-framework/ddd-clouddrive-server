@@ -81,7 +81,7 @@ class DriveContentSearchRankingTest extends TestCase
         $this->assertFalse($configured->isQualityCutEnabled);
         $this->assertSame([0.4, 0.1, 0.3, 0.5], [$configured->meaningMinScore, $configured->meaningRelativeMargin, $configured->minWordCoverage, $configured->maxWordCoverageGap]);
         $this->assertSame(0.25, $settings->denseScoreThreshold);
-        $this->assertStringContainsString('any language', $settings->queryPrefix);
+        $this->assertStringContainsString('web search query', $settings->queryPrefix);
     }
 
     public function testTheContentWordsOfAQuestion(): void

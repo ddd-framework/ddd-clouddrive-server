@@ -35,7 +35,7 @@ class DriveMeaningFloorFieldValuesTest extends TestCase
     public function testAWrongMeaningAnswerIsUncertain(float $bestMeaningSimilarity): void
     {
         $candidates = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_MEANING, $bestMeaningSimilarity], [DriveContentSearchHit::RANK_CLASS_MEANING, $bestMeaningSimilarity - 0.02], [DriveContentSearchHit::RANK_CLASS_MEANING, 0.3328]]);
-        $this->assertTrue(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($candidates, DriveContentIndexSettings::fromArray([]), ['query']));
+        $this->assertTrue(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($candidates, DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningFloor' => 0.48]]), ['query']));
         $this->assertSame([true, true, true], $this->findBelowCutFlags($candidates));
     }
 
@@ -43,7 +43,7 @@ class DriveMeaningFloorFieldValuesTest extends TestCase
     public function testARightMeaningAnswerStays(float $bestMeaningSimilarity): void
     {
         $candidates = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_MEANING, $bestMeaningSimilarity], [DriveContentSearchHit::RANK_CLASS_MEANING, 0.4449]]);
-        $this->assertFalse(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($candidates, DriveContentIndexSettings::fromArray([]), ['query']));
+        $this->assertFalse(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($candidates, DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningFloor' => 0.48]]), ['query']));
         $this->assertSame([false, true], $this->findBelowCutFlags($candidates), 'the right hit stays, the noise beside it goes');
     }
 
@@ -51,13 +51,13 @@ class DriveMeaningFloorFieldValuesTest extends TestCase
     {
         // "zahn": the tooth pictures by their translation "tooth", 0.60 down to 0.47
         $candidates = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, 0.60], [DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, 0.47], [DriveContentSearchHit::RANK_CLASS_MEANING, 0.44]]);
-        $this->assertFalse(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($candidates, DriveContentIndexSettings::fromArray([]), ['zahn']));
+        $this->assertFalse(DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($candidates, DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningFloor' => 0.48]]), ['zahn']));
         $this->assertSame([false, false, true], $this->findBelowCutFlags($candidates));
     }
 
     public function testTheCutIsMonotonic(): void
     {
-        $settings = DriveContentIndexSettings::fromArray([]);
+        $settings = DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningFloor' => 0.48]]);
         $isKeptBySimilarity = [];
         foreach ([0.3135, 0.3328, 0.3646, 0.4211, 0.4418, 0.4449, 0.5208, 0.6481] as $similarity) {
             $candidates = $this->buildCandidates([[DriveContentSearchHit::RANK_CLASS_MEANING, $similarity]]);
