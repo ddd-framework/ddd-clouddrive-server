@@ -22,7 +22,9 @@ use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
  * gateway ({@see GatewayEmulationTestRouter}) and several PHP workers: while every interactive slot of the main lane
  * is taken, 40 derivative reads sent at once with `X-Drive-Call-Class: preview` all answer 200 with their picture;
  * the same read without the header (an older client) is an interactive call and waits for a main slot like before;
- * `preview` on any other route is interactive; the token is checked on the lane as everywhere.
+ * the issue of a preview (E3, `POST /api/drive/deliveries` sent as `preview`) runs on the lane too and answers while
+ * the main lane is full, without the header it is refused there; `preview` on any other route is interactive; the
+ * token is checked on the lane as everywhere.
  */
 class PreviewLaneTest extends ServerApiTestCase
 {
@@ -85,6 +87,14 @@ class PreviewLaneTest extends ServerApiTestCase
         $previewRecords = GatewayEmulationTestRouter::createSlotFile($this->gatewayDirectory, DriveAdmissionSlotFile::LANE_PREVIEW)->readRecords();
         $this->assertSame(0, $previewRecords->countHeldOfCallClass(DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE), 'the preview lane holds no interactive call');
 
+        // the issue of a preview runs on the lane too: a grid's issues are not refused while the main lane is full
+        $issueBody = ['driveNodeId' => $node['id'], 'derivative' => 'TILE', 'cacheUntil' => time() + 600];
+        $previewIssueAnswer = $this->sendIssue($issueBody, $claims, ['X-Drive-Call-Class: preview']);
+        $this->assertSame(200, $previewIssueAnswer['status'], $previewIssueAnswer['body'] . "\n" . $this->multiWorkerTestServer->readLogTail(1500));
+        $this->assertStringStartsWith('/drive-content/deliveries?', (string)(json_decode($previewIssueAnswer['body'], true)['url'] ?? ''));
+        $interactiveIssueAnswer = $this->sendIssue($issueBody, $claims, []);
+        $this->assertSame(429, $interactiveIssueAnswer['status'], 'an issue without the header is interactive: the main lane is full');
+
         // an older client (no header) is interactive: the main lane is full, it waits as before
         $interactiveAnswer = $this->sendReadsConcurrently([$deliveryPaths[0]], [])[0];
         $this->assertSame(429, $interactiveAnswer['status'], $interactiveAnswer['body']);
@@ -132,6 +142,36 @@ class PreviewLaneTest extends ServerApiTestCase
         }
         curl_multi_close($multiHandle);
         return $answers;
+    }
+
+    /**
+     * Sends the issue E3 (`POST /api/drive/deliveries`) through the gateway with the host's credential, a context of
+     * `$claims` and `$headers`
+     *
+     * @param array<string, mixed> $issueBody
+     * @param array<string, mixed> $claims
+     * @param string[] $headers
+     * @return array{status: int, body: string} (test helper)
+     */
+    protected function sendIssue(array $issueBody, array $claims, array $headers): array
+    {
+        $curlHandle = curl_init($this->multiWorkerTestServer->baseUrl . '/api/drive/deliveries');
+        curl_setopt_array($curlHandle, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 60,
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => (string)json_encode($issueBody),
+            CURLOPT_HTTPHEADER => array_merge([
+                'Authorization: Bearer ' . ServerTestEnvironment::NORMAL_CREDENTIAL,
+                'Content-Type: application/json',
+                'Accept: application/json',
+                'X-Drive-Context: ' . static::signContext('POST', '/api/drive/deliveries', $claims),
+            ], $headers),
+        ]);
+        $body = (string)curl_exec($curlHandle);
+        $status = (int)curl_getinfo($curlHandle, CURLINFO_RESPONSE_CODE);
+        curl_close($curlHandle);
+        return ['status' => $status, 'body' => $body];
     }
 
     protected function deriveBlobOfVersion(int $driveFileVersionId): void

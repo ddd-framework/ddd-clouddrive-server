@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The issue of a preview runs on the preview lane.** A folder page of tiles sends two requests per tile: the issue
+  E3 `POST /api/drive/deliveries` and the read `GET /drive-content/deliveries`, both with `X-Drive-Call-Class: preview`.
+  Only the read had the preview lane (3.5.1); the issues took the 14 main slots (11 without the background reserve)
+  beside the screen's other calls and were refused 429 `slots`, which the host's content route answered its browser as
+  503 (about one tile in ten of a 20-picture folder). The shipped nginx now admits the issue sent as `preview` on the
+  lane like its read (`location = /api/drive/deliveries`: the lane's admission, slot file and FPM pool `preview`);
+  without the header it stays on the main lane. Its budget was already the preview one (3.7.0). Tests: the location in
+  `docker/nginx.conf`, the gateway emulation's lane, and an issue answering 200 on the lane while the main lane is
+  full (`PreviewLaneTest`).
+
+### Host / operator
+
+- An image step only. **An nginx configuration of your own** adds the location `= /api/drive/deliveries` as the
+  delivery read's (`auth_request /internal/drive-admit-delivery`, `fastcgi_pass $drive_delivery_upstream`, the lane's
+  `DRIVE_SLOT_*` parameters); without it the issues stay on the main slots as before. `mgamadeus/ddd-clouddrive` from
+  its next release also sends a gateway refusal of an issue again instead of failing the tile.
+
 ## 3.7.2
 
 ### Fixed

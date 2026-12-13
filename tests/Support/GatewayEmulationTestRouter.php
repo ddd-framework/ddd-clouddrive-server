@@ -9,8 +9,8 @@ use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveGatewayAdmissio
 
 /**
  * The shipped nginx gateway (docker/nginx.conf), emulated in the router of {@see MultiWorkerTestServer}: the lane of a
- * request as nginx's maps choose it (GET /drive-content/deliveries with `X-Drive-Call-Class: preview` → the preview
- * lane, else the main lane), the admission of the `admit` pool ({@see DriveGatewayAdmission::admitRequest()}) on the
+ * request as nginx's maps choose it (GET /drive-content/deliveries and its issue POST /api/drive/deliveries with
+ * `X-Drive-Call-Class: preview` → the preview lane, else the main lane), the admission of the `admit` pool ({@see DriveGatewayAdmission::admitRequest()}) on the
  * lane's slot file in `$gatewayDirectory`, the refusal as `@drive_refused` answers it, else the FastCGI parameters of
  * the serving location in `$_SERVER` (the application binds the admission to its worker).
  */
@@ -56,7 +56,7 @@ class GatewayEmulationTestRouter
     {
         $requestPath = (string)parse_url((string)($serverParameters['REQUEST_URI'] ?? ''), PHP_URL_PATH);
         $callClassHeader = strtolower(trim((string)($serverParameters['HTTP_X_DRIVE_CALL_CLASS'] ?? '')));
-        return $requestPath === '/drive-content/deliveries' && $callClassHeader === DriveAdmissionSlotFile::CALL_CLASS_PREVIEW
+        return in_array($requestPath, ['/drive-content/deliveries', '/api/drive/deliveries'], true) && $callClassHeader === DriveAdmissionSlotFile::CALL_CLASS_PREVIEW
             ? DriveAdmissionSlotFile::LANE_PREVIEW
             : DriveAdmissionSlotFile::LANE_MAIN;
     }

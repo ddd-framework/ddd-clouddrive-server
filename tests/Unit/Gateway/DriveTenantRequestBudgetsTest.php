@@ -11,6 +11,7 @@ use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveGatewayAdmissio
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveGatewayAdmissionResult;
 use DDD\Presentation\Api\Server\CloudDrive\Security\Gateway\DriveTenantRequestRate;
 use DDD\Tests\CloudDriveServer\Support\TenantFileFixture;
+use DDD\Tests\CloudDriveServer\Support\GatewayEmulationTestRouter;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -100,17 +101,44 @@ class DriveTenantRequestBudgetsTest extends TestCase
     }
 
     /**
-     * nginx asks the admission once per client request: `auth_request` only in the three client locations, none in the
+     * nginx asks the admission once per client request: `auth_request` only in the four client locations, none in the
      * front controller (reached by an internal redirect) or the refusal location
      */
     public function testNginxAsksTheAdmissionOncePerRequest(): void
     {
         $nginxConfiguration = (string)file_get_contents(dirname(__DIR__, 3) . '/docker/nginx.conf');
-        $this->assertSame(3, preg_match_all('/^\s*auth_request \/internal\/drive-admit(-delivery)?;/m', $nginxConfiguration));
+        $this->assertSame(4, preg_match_all('/^\s*auth_request \/internal\/drive-admit(-delivery)?;/m', $nginxConfiguration));
         foreach (['location = /index.php {', 'location @drive_refused {', 'location = /internal/drive-admit {', 'location = /internal/drive-admit-delivery {'] as $locationStart) {
             $locationBlock = $this->findLocationBlock($nginxConfiguration, $locationStart);
             $this->assertStringNotContainsString('auth_request ', $locationBlock, $locationStart);
         }
+    }
+
+    /**
+     * The issue E3 of a preview runs on the preview lane like its read: nginx admits `POST /api/drive/deliveries`
+     * against the slot file of the call's lane and passes it to that lane's pool, so a page of tiles never waits for
+     * (or is refused) a main slot for its issues; without `preview` it stays on the main lane
+     */
+    public function testTheIssueOfAPreviewRunsOnThePreviewLane(): void
+    {
+        $nginxConfiguration = (string)file_get_contents(dirname(__DIR__, 3) . '/docker/nginx.conf');
+        $issueBlock = $this->findLocationBlock($nginxConfiguration, 'location = /api/drive/deliveries {');
+        foreach ([
+            'auth_request /internal/drive-admit-delivery;',
+            'fastcgi_pass $drive_delivery_upstream;',
+            'fastcgi_param DRIVE_SLOT_FILE $drive_delivery_slot_file;',
+            'fastcgi_param DRIVE_SLOT_COUNT $drive_delivery_slot_count;',
+            'fastcgi_param DRIVE_SLOT_LANE $drive_delivery_lane;',
+            'fastcgi_param DRIVE_GATEWAY 1;',
+            'error_page 403 = @drive_refused;',
+        ] as $expectedLine) {
+            $this->assertStringContainsString($expectedLine, $issueBlock);
+        }
+        // the lane comes from the header alone: `preview` → the preview lane, anything else → main
+        $this->assertStringContainsString('map $http_x_drive_call_class $drive_delivery_lane { ~*^\s*preview\s*$ preview; default main; }', $nginxConfiguration);
+        $this->assertSame(DriveAdmissionSlotFile::LANE_PREVIEW, GatewayEmulationTestRouter::findLaneOfRequest(['REQUEST_URI' => '/api/drive/deliveries', 'HTTP_X_DRIVE_CALL_CLASS' => 'preview']));
+        $this->assertSame(DriveAdmissionSlotFile::LANE_MAIN, GatewayEmulationTestRouter::findLaneOfRequest(['REQUEST_URI' => '/api/drive/deliveries']));
+        $this->assertSame(DriveAdmissionSlotFile::LANE_MAIN, GatewayEmulationTestRouter::findLaneOfRequest(['REQUEST_URI' => '/api/drive/system/blobs/1/deliveries', 'HTTP_X_DRIVE_CALL_CLASS' => 'preview']));
     }
 
     public function testTheBudgetOfARequest(): void

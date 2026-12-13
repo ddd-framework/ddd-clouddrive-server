@@ -652,8 +652,10 @@ slots and their reserves, so a page of 30–60 lazy tiles is not refused while p
 slots. The read is checked as every delivery read (credential, token, tenant) and counts against the tenant's
 preview budget (`previewRequestsPerMinute`, like E3 sent with `X-Drive-Call-Class: preview`; 1.8), not its
 interactive `requestsPerMinute`; one tenant holds at most 75 % of the lane (counted of its slots or the pool's 24 children, whichever is fewer: 18); the lane ends a read after 60 s (meant for small
-reads: a large download goes without the header). On every other route `preview` is an `interactive` call, and a
-delivery read without the header is `interactive` as before (an older client works unchanged, on the main slots).
+reads: a large download goes without the header). The issue of such a read (E3 `POST /api/drive/deliveries` sent
+with `X-Drive-Call-Class: preview`) runs on the same lane (its own location in the shipped nginx), so a page of tiles
+does not have its issues refused 429 on full main slots while its reads have a lane. On every other route `preview` is
+an `interactive` call, and a delivery read or issue without the header is `interactive` as before (an older client works unchanged, on the main slots).
 The client `mgamadeus/ddd-clouddrive` sends `preview` on previews and thumbnail reads; in `x-accel` mode the host's
 PHP names it in its answer and the host's nginx forwards it (1.7).
 

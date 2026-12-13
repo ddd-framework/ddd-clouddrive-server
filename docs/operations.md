@@ -1504,8 +1504,10 @@ volume, `DRIVE_SLOT_COUNT` (nginx) and the entrypoint's slot count with it.
 
 **Preview lane (from 3.5.1).** A folder page loads 30–60 lazy tiles at once; on the 14 main slots (3 kept for
 background calls) such a page drew 10–17 × 503 and 3–4 × 429 per load in the field. `GET /drive-content/deliveries` with
-`X-Drive-Call-Class: preview` (docs/api.md 4.6) now has a lane of its own: nginx's exact location for the delivery
-reads maps the header to `$drive_delivery_lane` and admits the read through `/internal/drive-admit-delivery` against
+`X-Drive-Call-Class: preview` (docs/api.md 4.6), and from the next release after 3.7.2 also its issue E3
+`POST /api/drive/deliveries` sent as `preview` (a location of its own, `location = /api/drive/deliveries`: before, the
+issues of a page of tiles took the main slots and drew 429 `slots`, which a host answered its browser as 503), now has
+a lane of its own: nginx's exact locations for the delivery reads and their issue map the header to `$drive_delivery_lane` and admits the read through `/internal/drive-admit-delivery` against
 the slot file `/tmp/clouddrive-gateway/preview-slots` (`$drive_delivery_slot_count` 64 reads at once, FastCGI
 parameter `DRIVE_SLOT_LANE preview`; the entrypoint writes it as the main one) and passes it to the FPM pool
 `preview` (127.0.0.1:9003, `pm = ondemand`, 24 children, `memory_limit` 256M, `request_terminate_timeout` 60 s). A slot

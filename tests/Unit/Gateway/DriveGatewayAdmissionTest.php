@@ -110,7 +110,7 @@ class DriveGatewayAdmissionTest extends TestCase
             '/if \(\$drive_refusal = ' . DriveGatewayAdmission::REFUSAL_NO_SLOT . '\) \{ add_header Retry-After 1 always; add_header X-Drive-Refusal slots always; return 429 /',
             $nginxConfiguration
         );
-        $this->assertSame(3, substr_count($nginxConfiguration, 'auth_request_set $drive_retry_after $upstream_http_x_drive_retry_after;'), 'every admitted location passes it on (the byte routes, the delivery reads, the rest)');
+        $this->assertSame(4, substr_count($nginxConfiguration, 'auth_request_set $drive_retry_after $upstream_http_x_drive_retry_after;'), 'every admitted location passes it on (the byte routes, the delivery reads, the delivery issue, the rest)');
     }
 
     public function testTheSecondsUntilTheNextMinute(): void
