@@ -378,7 +378,6 @@ class DriveContentSearchService extends Service
             $driveContentSearchRun->isQualityCutApplied = true;
             $driveContentSearchRun->isMeaningUncertain = static::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $driveContentIndexSettings);
         }
-        $rankClassOrder = array_flip(DriveContentSearchHit::RANK_CLASSES);
         // above the cut first, then by class, then by fused score (the fused order is kept inside a class)
         $fusedPositions = array_flip(array_keys($fusedScores));
         // inside DESCRIPTION_WORDS by the length-normalised score, elsewhere by the fused order
@@ -387,8 +386,10 @@ class DriveContentSearchService extends Service
             : (float)$fusedPositions[$driveContentSearchHit->driveNodeId];
         // inside a class a file found by its name, caption or description comes before one found in a passage, and a
         // passage of a code or markup file comes last ("fuß": the picture of a foot before a style sheet holding it)
-        $driveContentSearchCandidates->sort(static fn (DriveContentSearchCandidate $first, DriveContentSearchCandidate $second): int => [$first->hit->isBelowCut, $rankClassOrder[$first->hit->rankClass], static::findMatchedPartOrder($first), $orderInClass($first->hit)]
-            <=> [$second->hit->isBelowCut, $rankClassOrder[$second->hit->rankClass], static::findMatchedPartOrder($second), $orderInClass($second->hit)]);
+        // a file holding all the words only in a passage of code or markup ranks after the translation hits ("zahn": the
+        // picture whose caption says "tooth" before a style sheet or a page source holding "zahn")
+        $driveContentSearchCandidates->sort(static fn (DriveContentSearchCandidate $first, DriveContentSearchCandidate $second): int => [$first->hit->isBelowCut, static::findRankClassOrder($first), static::findMatchedPartOrder($first), $orderInClass($first->hit)]
+            <=> [$second->hit->isBelowCut, static::findRankClassOrder($second), static::findMatchedPartOrder($second), $orderInClass($second->hit)]);
         $phaseMilliseconds['rank'] = static::findElapsedMilliseconds($phaseStartedAt);
         $driveContentSearchRun->candidateLimit = $candidateLimit;
         $driveContentSearchRun->phaseTimings = implode(' ', array_map(static fn (string $phase, int $milliseconds): string => $phase . '=' . $milliseconds, array_keys($phaseMilliseconds), $phaseMilliseconds));
@@ -1123,6 +1124,40 @@ class DriveContentSearchService extends Service
     }
 
     /** PASSAGE (a passage of the text) or DESCRIPTION (the facts: name, path, description, tags); null for a name hit */
+    /** Extensions of markup text files: a literal hit only in their passages ranks like one in code ({@see isCodeOrMarkupPassageHit()}) */
+    public const array MARKUP_TEXT_EXTENSIONS = ['md', 'markdown', 'mdx', 'rst', 'adoc', 'asciidoc', 'tex', 'textile'];
+
+    /** Content types of markup text files (beside {@see MARKUP_TEXT_EXTENSIONS}) */
+    public const array MARKUP_TEXT_CONTENT_TYPES = ['text/markdown', 'text/x-markdown', 'text/x-rst', 'text/asciidoc', 'text/x-tex'];
+
+    /**
+     * The place of a candidate's rank class in the order ({@see DriveContentSearchHit::RANK_CLASSES}): an ALL_WORDS hit
+     * found only in a passage of a code or markup file sits right after TRANSLATED_WORDS (a translation in a name,
+     * caption or description is the better answer than a page source); every other hit at its class
+     */
+    public static function findRankClassOrder(DriveContentSearchCandidate $driveContentSearchCandidate): float
+    {
+        $rankClassOrder = (float)array_search($driveContentSearchCandidate->hit->rankClass, DriveContentSearchHit::RANK_CLASSES, true);
+        if ($driveContentSearchCandidate->hit->rankClass === DriveContentSearchHit::RANK_CLASS_ALL_WORDS && static::isCodeOrMarkupPassageHit($driveContentSearchCandidate)) {
+            return (float)array_search(DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, DriveContentSearchHit::RANK_CLASSES, true) + 0.5;
+        }
+        return $rankClassOrder;
+    }
+
+    /** Whether a candidate was found in a passage of a code file ({@see DriveFileFamily::FAMILY_CODE}) or a markup text file */
+    public static function isCodeOrMarkupPassageHit(DriveContentSearchCandidate $driveContentSearchCandidate): bool
+    {
+        $payload = $driveContentSearchCandidate->indexHit?->payload;
+        if ($driveContentSearchCandidate->hit->matchedPart !== DriveContentSearchHit::MATCHED_PART_PASSAGE || $payload === null) {
+            return false;
+        }
+        if ($payload->family === DriveFileFamily::FAMILY_CODE) {
+            return true;
+        }
+        $contentType = strtolower(trim(explode(';', (string)$payload->contentType)[0]));
+        return in_array(strtolower(ltrim((string)$payload->extension, '.')), static::MARKUP_TEXT_EXTENSIONS, true) || in_array($contentType, static::MARKUP_TEXT_CONTENT_TYPES, true);
+    }
+
     /**
      * The order of a candidate inside its rank class by where it matched: 0 its facts (name, caption, description,
      * tags), 1 a passage, 2 a passage of a code or markup file ({@see DriveFileFamily::FAMILY_CODE}); a candidate
@@ -1133,7 +1168,7 @@ class DriveContentSearchService extends Service
         if ($driveContentSearchCandidate->hit->matchedPart !== DriveContentSearchHit::MATCHED_PART_PASSAGE) {
             return 0;
         }
-        return $driveContentSearchCandidate->indexHit?->payload->family === DriveFileFamily::FAMILY_CODE ? 2 : 1;
+        return static::isCodeOrMarkupPassageHit($driveContentSearchCandidate) ? 2 : 1;
     }
 
     public static function findMatchedPart(?DriveIndexHit $driveIndexHit): ?string

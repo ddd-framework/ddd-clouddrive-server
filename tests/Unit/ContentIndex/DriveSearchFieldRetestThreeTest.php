@@ -46,16 +46,28 @@ class DriveSearchFieldRetestThreeTest extends TestCase
         $this->assertSame('changed', $driveDocumentText->getJoinedText(), 'new pages: joined again');
     }
 
-    protected function buildCandidate(?string $matchedPart, ?string $family): DriveContentSearchCandidate
+    public function testALiteralHitOnlyInCodeOrMarkupRanksAfterTranslationHits(): void
+    {
+        $translatedOrder = DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_DESCRIPTION, DriveFileFamily::FAMILY_IMAGE, null, DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS));
+        $this->assertGreaterThan($translatedOrder, DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_PASSAGE, DriveFileFamily::FAMILY_CODE, 'html')), 'source.html');
+        $this->assertGreaterThan($translatedOrder, DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_PASSAGE, DriveFileFamily::FAMILY_TEXT, 'md')), 'page.md');
+        $descriptionOrder = DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_DESCRIPTION, null, null, DriveContentSearchHit::RANK_CLASS_DESCRIPTION_WORDS));
+        $this->assertLessThan($descriptionOrder, DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_PASSAGE, DriveFileFamily::FAMILY_CODE, 'html')), 'still before the description-word class');
+        $this->assertLessThan($translatedOrder, DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_PASSAGE, DriveFileFamily::FAMILY_PDF, 'pdf')), 'a normal document keeps its place');
+        $this->assertLessThan($translatedOrder, DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_PASSAGE, DriveFileFamily::FAMILY_TEXT, 'txt')), 'plain text too');
+        $this->assertLessThan($translatedOrder, DriveContentSearchService::findRankClassOrder($this->buildCandidate(DriveContentSearchHit::MATCHED_PART_DESCRIPTION, DriveFileFamily::FAMILY_CODE, 'html')), 'a code file found by its facts too');
+    }
+
+    protected function buildCandidate(?string $matchedPart, ?string $family, ?string $extension = null, string $rankClass = DriveContentSearchHit::RANK_CLASS_ALL_WORDS): DriveContentSearchCandidate
     {
         $driveContentSearchHit = new DriveContentSearchHit();
         $driveContentSearchHit->driveNodeId = 1;
-        $driveContentSearchHit->rankClass = DriveContentSearchHit::RANK_CLASS_ALL_WORDS;
+        $driveContentSearchHit->rankClass = $rankClass;
         $driveContentSearchHit->matchedPart = $matchedPart;
         $driveIndexHit = null;
         if ($matchedPart !== null) {
             $driveIndexHit = new DriveIndexHit();
-            $driveIndexHit->payload = DriveIndexPointPayload::fromEnginePayload(['tenantId' => 't', 'driveNodeId' => 1, 'driveSpaceId' => 1, 'kind' => $matchedPart === DriveContentSearchHit::MATCHED_PART_PASSAGE ? 'CONTENT' : 'FACTS', 'family' => $family]);
+            $driveIndexHit->payload = DriveIndexPointPayload::fromEnginePayload(['tenantId' => 't', 'driveNodeId' => 1, 'driveSpaceId' => 1, 'kind' => $matchedPart === DriveContentSearchHit::MATCHED_PART_PASSAGE ? 'CONTENT' : 'FACTS', 'family' => $family, 'extension' => $extension]);
         }
         return DriveContentSearchCandidate::create($driveContentSearchHit, $driveIndexHit, 1.0);
     }

@@ -824,6 +824,26 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertNull($real['correctedQuery'] ?? null);
     }
 
+    public function testALiteralHitOnlyInCodeOrMarkupRanksAfterATranslationInTheFacts(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'translatedTerms')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        $space = $this->createSpace('zahnarzt', ['zahnarzt']);
+        $claims = static::writerClaims('account:1', ['zahnarzt']);
+        $this->uploadFile((int)$space['id'], 'source.html', '<html><body><p class="zahn">zahn</p></body></html>', $claims, [], 'html');
+        $this->uploadFile((int)$space['id'], 'page.md', '# Seite' . "\n\n" . 'Ein Absatz über den zahn.', $claims, [], 'md');
+        $this->uploadFile((int)$space['id'], 'molar-tooth.dat', 'binary', $claims, [], 'chart');
+        $this->uploadFile((int)$space['id'], 'brief.txt', 'Der zahn tut seit Montag weh.', $claims, [], 'brief');
+        $this->runIndexJobs();
+        $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=zahn&translatedTerms=tooth&includeBelowCut=true', null, $claims));
+        $items = static::elements($answer['items']);
+        $names = array_column($items, 'name');
+        $this->assertSame('brief.txt', $names[0] ?? null, 'a literal hit in a normal document stays above translations');
+        $this->assertSame('molar-tooth.dat', $names[1] ?? null, 'the translation in the name before code and markup');
+        $this->assertEqualsCanonicalizing(['source.html', 'page.md'], array_slice($names, 2, 2));
+    }
+
     public function testAWordRecognisedAsAFilterLeavesTheTranslationsToo(): void
     {
         if (!property_exists(DriveSearchRequest::class, 'recognizeFilters')) {
