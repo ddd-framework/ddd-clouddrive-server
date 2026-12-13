@@ -58,7 +58,9 @@ class DriveContentSearchMatchTest extends TestCase
 
     public function testIndexBatchesShrinkToTheTimeTheyMayTake(): void
     {
-        $this->assertSame(8, DriveContentIndexService::findBatchSizeForTime(8, 15.0, null), 'no measurement yet: the batch size');
+        $this->assertSame(DriveContentIndexService::FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT, DriveContentIndexService::findBatchSizeForTime(8, 15.0, null), 'no measurement at all: a small first batch');
+        $this->assertSame(2, DriveContentIndexService::findBatchSizeForTime(2, 15.0, null), 'never above the batch size');
+        $this->assertSame(8, DriveContentIndexService::findBatchSizeForTime(8, 0.0, null), 'not bounded by time: the batch size');
         $this->assertSame(2, DriveContentIndexService::findBatchSizeForTime(8, 15.0, 5.2), '5.2 s per passage: 2 fit into 15 s');
         $this->assertSame(1, DriveContentIndexService::findBatchSizeForTime(8, 15.0, 40.0), 'at least one passage');
         $this->assertSame(8, DriveContentIndexService::findBatchSizeForTime(8, 15.0, 0.5), 'never above the batch size');
@@ -74,6 +76,32 @@ class DriveContentSearchMatchTest extends TestCase
         // next batches grow back to the batch size
         $this->assertSame([2, 5], $scriptedEmbedder->batchSizes);
         $this->assertCount(2, $measuredRates, 'every batch is measured');
+    }
+
+    public function testAFilesFirstBatchIsSizedFromTheLastMeasuredRateOfTheEmbedder(): void
+    {
+        $driveContentIndexService = new DriveContentIndexService();
+        $embedderRateKey = DriveContentIndexService::buildEmbedderRateKey('http://embedder-' . bin2hex(random_bytes(6)) . ':11434', 'profile');
+        $this->assertNotSame($embedderRateKey, DriveContentIndexService::buildEmbedderRateKey('http://other-embedder:11434', 'profile'), 'one figure per embedder URL');
+        $this->assertNull($driveContentIndexService->findKnownSecondsPerPassage($embedderRateKey), 'nothing measured yet');
+
+        // the first file: no figure at all, the first batch is small; every batch is remembered for the next file
+        $firstFileEmbedder = new ScriptedTimeoutDriveTextEmbedder(8);
+        DriveContentIndexService::embedTextsInBatches($firstFileEmbedder, array_fill(0, 6, 'passage'), 8, 64.0, 15.0, $driveContentIndexService->findKnownSecondsPerPassage($embedderRateKey), static function (float $secondsPerPassage) use ($driveContentIndexService, $embedderRateKey): void {
+            $driveContentIndexService->rememberSecondsPerPassage($embedderRateKey, $secondsPerPassage);
+        });
+        $this->assertSame(DriveContentIndexService::FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT, $firstFileEmbedder->batchSizes[0]);
+        $this->assertNotNull($driveContentIndexService->findKnownSecondsPerPassage($embedderRateKey), 'kept by the worker across files');
+
+        // a slow embedder measured on an earlier file: the next file's first batch fits maxBatchSeconds at once
+        $driveContentIndexService->rememberSecondsPerPassage($embedderRateKey, 5.2);
+        $this->assertSame(5.2, $driveContentIndexService->findKnownSecondsPerPassage($embedderRateKey));
+        $nextFileEmbedder = new ScriptedTimeoutDriveTextEmbedder(8);
+        DriveContentIndexService::embedTextsInBatches($nextFileEmbedder, array_fill(0, 3, 'passage'), 8, 64.0, 15.0, $driveContentIndexService->findKnownSecondsPerPassage($embedderRateKey));
+        $this->assertSame(2, $nextFileEmbedder->batchSizes[0], '5.2 s per passage: 2 fit into 15 s, not the batch size of 8');
+
+        $driveContentIndexService->rememberSecondsPerPassage($embedderRateKey, 0.0);
+        $this->assertSame(5.2, $driveContentIndexService->findKnownSecondsPerPassage($embedderRateKey), 'no figure of 0 is kept');
     }
 
     public function testFunctionWordsAreNoWordMatchOfAQuery(): void

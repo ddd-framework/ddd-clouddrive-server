@@ -18,6 +18,16 @@
   `DriveContentGrantsService::findReleasedPreviewSourceVersionOfFile()`; `findReleasedPictureVersionOfFile()` stays);
   rights and tenant scoping are unchanged. Clients that show a READY TILE for any file type need no change.
 
+### Fixed
+
+- **A file's first embedder batch is bounded by time too:** the last measured seconds per passage is kept per
+  embedder (its URL and embedding profile, the same for every tenant) across files, by the worker itself and for
+  600 s in the cache for the other workers (`DriveContentIndexService::findKnownSecondsPerPassage()`,
+  `DriveContentIndexService::rememberSecondsPerPassage()`, `DriveContentIndexService::buildEmbedderRateKey()`), so a
+  file's first batch is sized to `embedder.maxBatchSeconds` from it. With no figure at all the first batch holds
+  `DriveContentIndexService::FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT` (4) passages. Before, a file's first batch took
+  the full `batchSize` whenever the per-tenant figure was missing (no cache in the worker) and could run 25 s.
+
 ### Host / operator
 
 - **New settings** (`CloudDrive.Server.settings.derivatives`): `maxPdfSourceBytes` (512 MiB; never more than

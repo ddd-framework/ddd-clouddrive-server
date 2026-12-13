@@ -1966,10 +1966,14 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   `embedder.timeoutSeconds` is not set: 8 s per passage, at least 30 s (`DriveContentIndexSettings::deriveEmbedderTimeoutSeconds()`;
   64 s for 8). An explicit `timeoutSeconds` always wins, also below the derived value. A batch that times out is sent
   once more in two halves before the job fails (`DriveContentIndexService::embedBatchRetryingInHalvesOnTimeout()`).
-- **Batches bounded by time:** from the measured seconds per passage (kept per tenant and profile for an hour) the next
-  batch holds only what fits `embedder.maxBatchSeconds` (15 s), at least one passage
-  (`DriveContentIndexService::findBatchSizeForTime()`): at 5 s per passage the batches are 3 passages, so a query on
-  the same embedder waits behind 15 s at most.
+- **Batches bounded by time:** from the measured seconds per passage the next batch holds only what fits
+  `embedder.maxBatchSeconds` (15 s), at least one passage (`DriveContentIndexService::findBatchSizeForTime()`): at 5 s
+  per passage the batches are 3 passages, so a query on the same embedder waits behind 15 s at most. The last measured
+  figure is kept per embedder (its URL and embedding profile, the same for every tenant) across files: by the worker
+  itself and for 600 s in the cache for the other workers (`DriveContentIndexService::findKnownSecondsPerPassage()`,
+  `DriveContentIndexService::rememberSecondsPerPassage()`), so a file's first batch is sized from it too (3.6.0; before,
+  a file's first batch could take 25 s). With no figure at all, the first batch holds
+  `DriveContentIndexService::FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT` (4) passages.
 - **A large file never holds the queue:** one `drive_index` job embeds at most `maxPassagesPerTaskRun` (64) passages of
   a file; the vectors made so far are stored next to the blob (the file's `.index-embeddings-<profile>.json`), the
   file's task goes back to `PENDING` with a new job at the end of `drive_index`

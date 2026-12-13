@@ -30,6 +30,7 @@ return [
         'DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistryLoader::$currentCheckedAt' => 'the time the tenant file was last checked',
     ],
     'tenantNeutral' => [
+        'DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService->$measuredSecondsPerPassageByEmbedderRateKey' => 'the speed of the platform\'s embedder (by its URL and embedding profile), measured by this worker: no tenant data, sizes the next file\'s first batch',
         'DDD\Domain\CloudDrive\MessageHandlers\Anchors\RefreshDriveSpaceTitlesMessage::$messageHandler' => 'the handler class of the client package\'s message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskMessage::$messageHandler' => 'the handler class of the message: code',

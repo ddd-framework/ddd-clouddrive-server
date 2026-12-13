@@ -67,6 +67,27 @@ class DriveContentIndexService extends Service
 
     public const string EMBEDDER_RATE_CACHE_KEY_PREFIX = 'clouddrive.embedderSecondsPerPassage.';
 
+    /**
+     * Seconds the last measured seconds per passage of one embedder (its URL and embedding profile) are kept in the
+     * cache for every worker and tenant: a file's first batch is sized from it
+     */
+    public const int EMBEDDER_URL_RATE_CACHE_SECONDS = 600;
+
+    /** Platform key prefix of that figure (no tenant: the embedder is the platform's) */
+    public const string EMBEDDER_URL_RATE_CACHE_KEY_PREFIX = 'clouddrive.embedderUrlSecondsPerPassage.';
+
+    /**
+     * The passages of a first batch while no seconds per passage are known at all (no earlier batch of this worker,
+     * nothing in the cache) and batches are bounded by time (`embedder.maxBatchSeconds`)
+     */
+    public const int FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT = 4;
+
+    /**
+     * @var array<string, float> The last measured seconds per passage by embedder rate key ({@see buildEmbedderRateKey()}):
+     *     this worker's own figure, kept across files and tenants (a property of the platform's embedder, no tenant data)
+     */
+    protected array $measuredSecondsPerPassageByEmbedderRateKey = [];
+
     public function getSettings(): DriveContentIndexSettings
     {
         return DriveContentIndexSettings::fromConfig();
@@ -579,20 +600,16 @@ class DriveContentIndexService extends Service
         $isDerivedObjectWriteAllowed = DriveCallContextService::instance()->isDerivedObjectWriteAllowed();
         $isSliced = $isSliced && $isDerivedObjectWriteAllowed && $driveContentIndexSettings->maxPassagesPerTaskRun > 0 && count($missingChunkTexts) > $driveContentIndexSettings->maxPassagesPerTaskRun;
         $chunkTextsOfThisRun = $isSliced ? array_slice($missingChunkTexts, 0, $driveContentIndexSettings->maxPassagesPerTaskRun, true) : $missingChunkTexts;
-        $rateCacheKey = DriveTenantContextService::instance()->buildCacheKey(self::EMBEDDER_RATE_CACHE_KEY_PREFIX . $driveContentIndexSettings->getEmbeddingProfileKey());
+        $embedderRateKey = static::buildEmbedderRateKey(DriveContentIndexSettings::findEmbedderUrl(), $driveContentIndexSettings->getEmbeddingProfileKey());
         $vectors = static::embedTextsInBatches(
             $driveTextEmbedder,
             $chunkTextsOfThisRun,
             $driveContentIndexSettings->embedderBatchSize,
             (float)$driveContentIndexSettings->embedderTimeoutSeconds,
             (float)$driveContentIndexSettings->embedderMaxBatchSeconds,
-            $this->findMeasuredSecondsPerPassage($rateCacheKey),
-            static function (float $secondsPerPassage) use ($rateCacheKey): void {
-                try {
-                    Cache::instance()->set($rateCacheKey, $secondsPerPassage, self::EMBEDDER_RATE_CACHE_SECONDS);
-                } catch (Throwable) {
-                    // without a cache each run measures its first batch again
-                }
+            $this->findKnownSecondsPerPassage($embedderRateKey),
+            function (float $secondsPerPassage) use ($embedderRateKey): void {
+                $this->rememberSecondsPerPassage($embedderRateKey, $secondsPerPassage);
             }
         ) + $vectors;
         ksort($vectors);
@@ -641,11 +658,18 @@ class DriveContentIndexService extends Service
         return $vectorsByKey;
     }
 
-    /** The passages of the next batch: `$batchSize`, cut to what fits `$maxBatchSeconds` at the measured rate (at least 1) */
+    /**
+     * The passages of the next batch: `$batchSize`, cut to what fits `$maxBatchSeconds` at the measured rate (at least
+     * 1); without any measured rate {@see FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT} at most (a first batch on a slow
+     * embedder never takes the whole batch's time)
+     */
     public static function findBatchSizeForTime(int $batchSize, float $maxBatchSeconds, ?float $secondsPerPassage): int
     {
-        if ($maxBatchSeconds <= 0.0 || $secondsPerPassage === null || $secondsPerPassage <= 0.0) {
+        if ($maxBatchSeconds <= 0.0) {
             return max(1, $batchSize);
+        }
+        if ($secondsPerPassage === null || $secondsPerPassage <= 0.0) {
+            return max(1, min($batchSize, self::FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT));
         }
         return max(1, min($batchSize, (int)floor($maxBatchSeconds / $secondsPerPassage)));
     }
@@ -674,6 +698,42 @@ class DriveContentIndexService extends Service
             }
         }
         return $vectors;
+    }
+
+    /**
+     * The key of one embedder's speed: its URL (the platform's, `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`) and the embedding
+     * profile (adapter, model, dimensions, chunking); the same for every tenant that uses that embedder and profile
+     */
+    public static function buildEmbedderRateKey(?string $embedderUrl, string $embeddingProfileKey): string
+    {
+        return substr(hash('sha256', (string)$embedderUrl . '|' . $embeddingProfileKey), 0, 24);
+    }
+
+    /**
+     * The last known seconds per passage of an embedder: this worker's own measurement (any earlier file, any tenant),
+     * else the cache's of any worker (`EMBEDDER_URL_RATE_CACHE_SECONDS`); null when nothing is known
+     */
+    public function findKnownSecondsPerPassage(string $embedderRateKey): ?float
+    {
+        $secondsPerPassage = $this->measuredSecondsPerPassageByEmbedderRateKey[$embedderRateKey] ?? null;
+        if ($secondsPerPassage !== null && $secondsPerPassage > 0.0) {
+            return $secondsPerPassage;
+        }
+        return $this->findMeasuredSecondsPerPassage(self::EMBEDDER_URL_RATE_CACHE_KEY_PREFIX . $embedderRateKey);
+    }
+
+    /** Keeps a measured seconds per passage of an embedder for this worker's next batch and, briefly, in the cache */
+    public function rememberSecondsPerPassage(string $embedderRateKey, float $secondsPerPassage): void
+    {
+        if ($secondsPerPassage <= 0.0) {
+            return;
+        }
+        $this->measuredSecondsPerPassageByEmbedderRateKey[$embedderRateKey] = $secondsPerPassage;
+        try {
+            Cache::instance()->set(self::EMBEDDER_URL_RATE_CACHE_KEY_PREFIX . $embedderRateKey, $secondsPerPassage, self::EMBEDDER_URL_RATE_CACHE_SECONDS);
+        } catch (Throwable) {
+            // without a cache the worker's own figure still sizes its next file's first batch
+        }
     }
 
     /** The embedder's seconds per passage measured by an earlier run (cache), null when unknown */
