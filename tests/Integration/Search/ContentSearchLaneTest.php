@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration\Search;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItem;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveQueryEmbedding;
@@ -16,6 +17,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
+use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveCrossSpaceSearchGetResponseDto;
 use DDD\Tests\CloudDriveServer\Support\FakeEmbedderTestServer;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
@@ -121,6 +123,14 @@ class ContentSearchLaneTest extends ServerApiTestCase
         $this->assertSame(200, $response->getStatusCode());
         $this->assertSame(['pump.md'], array_column(static::elements(static::json($response)['items']), 'name'));
         $this->assertFalse(static::json($response)['isMeaningSearchAvailable']);
+        if (property_exists(DriveCrossSpaceSearchGetResponseDto::class, 'meaningSkipped')) {
+            // a client release that declares the fields: the answer says the meaning part was skipped, and why
+            $this->assertTrue(static::json($response)['meaningSkipped'] ?? null, json_encode(static::json($response)));
+            $this->assertSame(DriveQueryEmbedding::SKIPPED_REASON_DEADLINE, static::json($response)['meaningSkippedReason'] ?? null);
+        }
+        if (property_exists(DriveNodeListItem::class, 'matchedPart')) {
+            $this->assertSame(DriveContentSearchHit::MATCHED_PART_PASSAGE, static::elements(static::json($response)['items'])[0]['matchedPart'] ?? null);
+        }
     }
 
     public function testOneQueryVectorPerRequestAcrossSpaces(): void

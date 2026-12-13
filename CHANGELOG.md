@@ -52,8 +52,9 @@
   `DriveContentIndexUnavailableException::withTimeoutReason()` (`withReason()` unchanged). A subclass that overrides
   `runTask()` or `indexFile()` is no longer called by the job: override the `…Slice()` method instead.
 - **Fields from a client release:** `meaningSkipped`, `meaningSkippedReason` (C3, C4 answers) and `matchedPart`
-  (list items) are set when the installed `mgamadeus/ddd-clouddrive` declares them under these names, like the other
-  content search fields; with 2.4 they are left out and the answer is the one 2.4 documents.
+  (list items) are set when the installed `mgamadeus/ddd-clouddrive` declares them (2.5.1: the answer DTOs and
+  `DriveNodeListItem`; the result's `DriveSearchResult::$isMeaningSkipped` is answered as `meaningSkipped`), like the
+  other content search fields; with an older client they are left out and the answer is the one it documents.
 
 ### Host / operator
 
