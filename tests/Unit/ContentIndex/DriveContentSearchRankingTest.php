@@ -6,6 +6,8 @@ namespace DDD\Tests\CloudDriveServer\Unit\ContentIndex;
 
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveTextRanges;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchCandidate;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchCandidates;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHit;
@@ -52,7 +54,7 @@ class DriveContentSearchRankingTest extends TestCase
     public function testTheQualityCutKeepsMeaningNearTheBestAndWordsNearTheBestCoverage(): void
     {
         $settings = DriveContentIndexSettings::fromArray([]);
-        $candidates = [
+        $candidates = DriveContentSearchCandidates::fromCandidates([
             $this->buildCandidate(1, DriveContentSearchHit::RANK_CLASS_MEANING, 0.36, 0.0),
             $this->buildCandidate(2, DriveContentSearchHit::RANK_CLASS_MEANING, 0.33, 0.0),
             $this->buildCandidate(3, DriveContentSearchHit::RANK_CLASS_MEANING, 0.30, 0.0),
@@ -60,18 +62,20 @@ class DriveContentSearchRankingTest extends TestCase
             $this->buildCandidate(5, DriveContentSearchHit::RANK_CLASS_SOME_WORDS, null, 1 / 3),
             $this->buildCandidate(6, DriveContentSearchHit::RANK_CLASS_SOME_WORDS, null, 2 / 3),
             $this->buildCandidate(7, DriveContentSearchHit::RANK_CLASS_NAME_PREFIX, null, 0.0),
-        ];
+        ]);
         DriveContentSearchService::markHitsBelowQualityCut($candidates, $settings);
         $belowCutByNodeId = [];
-        foreach ($candidates as $candidate) {
-            $belowCutByNodeId[$candidate['hit']->driveNodeId] = $candidate['hit']->isBelowCut;
+        foreach ($candidates->getElements() as $candidate) {
+            $belowCutByNodeId[$candidate->hit->driveNodeId] = $candidate->hit->isBelowCut;
         }
         $this->assertSame([1 => false, 2 => false, 3 => true, 4 => false, 5 => true, 6 => true, 7 => false], $belowCutByNodeId);
 
         // a query nothing matches (no words; the best meaning far off): every meaning hit is cut, the answer is empty
-        $farOff = [$this->buildCandidate(1, DriveContentSearchHit::RANK_CLASS_MEANING, 0.28, 0.0), $this->buildCandidate(2, DriveContentSearchHit::RANK_CLASS_MEANING, 0.27, 0.0)];
+        $farOff = DriveContentSearchCandidates::fromCandidates([$this->buildCandidate(1, DriveContentSearchHit::RANK_CLASS_MEANING, 0.28, 0.0), $this->buildCandidate(2, DriveContentSearchHit::RANK_CLASS_MEANING, 0.27, 0.0)]);
         DriveContentSearchService::markHitsBelowQualityCut($farOff, $settings);
-        $this->assertTrue($farOff[0]['hit']->isBelowCut && $farOff[1]['hit']->isBelowCut);
+        foreach ($farOff->getElements() as $candidate) {
+            $this->assertTrue($candidate->hit->isBelowCut);
+        }
 
         $configured = DriveContentIndexSettings::fromArray(['qualityCut' => ['enabled' => false, 'meaningMinScore' => 0.4, 'meaningRelativeMargin' => 0.1, 'minWordCoverage' => 0.3, 'maxWordCoverageGap' => 0.5]]);
         $this->assertFalse($configured->isQualityCutEnabled);
@@ -132,11 +136,11 @@ class DriveContentSearchRankingTest extends TestCase
     }
 
     /** @return array{hit: DriveContentSearchHit, indexHit: ?DriveIndexHit, wordCoverage: float} */
-    protected function buildCandidate(int $driveNodeId, string $rankClass, ?float $denseScore, float $wordCoverage): array
+    protected function buildCandidate(int $driveNodeId, string $rankClass, ?float $denseScore, float $wordCoverage): DriveContentSearchCandidate
     {
         $driveContentSearchHit = new DriveContentSearchHit();
         $driveContentSearchHit->driveNodeId = $driveNodeId;
         $driveContentSearchHit->rankClass = $rankClass;
-        return ['hit' => $driveContentSearchHit, 'indexHit' => $denseScore !== null ? $this->buildIndexHit($driveNodeId, false, $denseScore) : null, 'wordCoverage' => $wordCoverage];
+        return DriveContentSearchCandidate::create($driveContentSearchHit, $denseScore !== null ? $this->buildIndexHit($driveNodeId, false, $denseScore) : null, $wordCoverage);
     }
 }

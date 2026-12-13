@@ -601,7 +601,7 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $claimedRows = EntityManagerFactory::getInstance()->getConnection()->fetchFirstColumn(
             'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "attempts" = "attempts" + 1, "updated" = NOW()
-             WHERE "driveBlobId" = ? AND "variant" IN (?, ?) AND "state" = ? RETURNING "kind"',
+             WHERE "driveBlobId" = ? AND "variant" IN (' . static::buildPlaceholders(DriveBlobDerivative::JOB_VARIANTS) . ') AND "state" = ? RETURNING "kind"',
             [DriveBlobDerivative::STATE_RUNNING, $driveBlobId, ...DriveBlobDerivative::JOB_VARIANTS, DriveBlobDerivative::STATE_PENDING]
         );
         return array_values(array_intersect(DriveBlobDerivative::JOB_KINDS, array_map('strval', $claimedRows)));
@@ -624,7 +624,7 @@ class DriveBlobDerivativesService extends EntitiesService
         $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
             'WITH "stale" AS (
                 SELECT d."id", ' . $deathsExpression . ' AS "deaths" FROM "' . $tableName . '" d
-                WHERE d."state" = ? AND d."variant" IN (?, ?) AND d."updated" < NOW() - make_interval(secs => ?)' . ($driveBlobId !== null ? ' AND d."driveBlobId" = ?' : '') . '
+                WHERE d."state" = ? AND d."variant" IN (' . static::buildPlaceholders(DriveBlobDerivative::JOB_VARIANTS) . ') AND d."updated" < NOW() - make_interval(secs => ?)' . ($driveBlobId !== null ? ' AND d."driveBlobId" = ?' : '') . '
                 ORDER BY d."id" LIMIT ' . self::MAINTENANCE_BATCH_ROWS . ' FOR UPDATE SKIP LOCKED
              )
              UPDATE "' . $tableName . '" t SET
@@ -1265,7 +1265,7 @@ class DriveBlobDerivativesService extends EntitiesService
         EntityManagerFactory::getInstance()->getConnection()->executeStatement(
             'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(),
                     "generatorVersion" = ?, "updated" = NOW()
-             WHERE "driveBlobId" = ? AND "variant" IN (?, ?) AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
+             WHERE "driveBlobId" = ? AND "variant" IN (' . static::buildPlaceholders(DriveBlobDerivative::JOB_VARIANTS) . ') AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
             [
                 $isNotApplicable ? DriveBlobDerivative::STATE_NOT_APPLICABLE : DriveBlobDerivative::STATE_FAILED,
                 $failureReasonCode, mb_substr($failureDetail, 0, self::MAX_FAILURE_DETAIL_LENGTH), self::GENERATOR_VERSION,
@@ -1285,7 +1285,7 @@ class DriveBlobDerivativesService extends EntitiesService
         try {
             EntityManagerFactory::getInstance()->getConnection()->executeStatement(
                 'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "updated" = NOW()
-                 WHERE "driveBlobId" = ? AND "variant" IN (?, ?) AND "state" = ? AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
+                 WHERE "driveBlobId" = ? AND "variant" IN (' . static::buildPlaceholders(DriveBlobDerivative::JOB_VARIANTS) . ') AND "state" = ? AND "kind" IN (' . implode(', ', array_fill(0, count($kinds), '?')) . ')',
                 [DriveBlobDerivative::STATE_PENDING, $driveBlobId, ...DriveBlobDerivative::JOB_VARIANTS, DriveBlobDerivative::STATE_RUNNING, ...$kinds]
             );
         } catch (Throwable) {
@@ -1309,7 +1309,7 @@ class DriveBlobDerivativesService extends EntitiesService
             'SELECT "id", "driveSpaceId", "driveBlobId", "kind", "variant", "state", "contentType", "byteSize", "width", "height", "storageKey", "sha256",
                     "placeholder", "generatorVersion", "failureReasonCode"
              FROM "' . DBDriveBlobDerivativeModel::getTableName() . '"
-             WHERE "variant" IN (?, ?) AND "driveBlobId" IN (' . implode(', ', array_fill(0, count($driveBlobIds), '?')) . ')',
+             WHERE "variant" IN (' . static::buildPlaceholders(DriveBlobDerivative::JOB_VARIANTS) . ') AND "driveBlobId" IN (' . implode(', ', array_fill(0, count($driveBlobIds), '?')) . ')',
             [...DriveBlobDerivative::JOB_VARIANTS, ...$driveBlobIds]
         );
         foreach ($rows as $row) {
@@ -1545,7 +1545,7 @@ class DriveBlobDerivativesService extends EntitiesService
             return $driveBlobDerivatives;
         }
         $driveBlobIds = array_values(array_unique(array_filter(array_map('intval', $driveBlobIds), static fn(int $driveBlobId): bool => $driveBlobId > 0)));
-        $whereSql = '"state" = ? AND "variant" IN (?, ?) AND "failureReasonCode" IN (' . implode(', ', array_fill(0, count($failureReasonCodes), '?')) . ')'
+        $whereSql = '"state" = ? AND "variant" IN (' . static::buildPlaceholders(DriveBlobDerivative::JOB_VARIANTS) . ') AND "failureReasonCode" IN (' . implode(', ', array_fill(0, count($failureReasonCodes), '?')) . ')'
             . ($driveBlobIds !== [] ? ' AND "driveBlobId" IN (' . implode(', ', array_fill(0, count($driveBlobIds), '?')) . ')' : '');
         $whereParameters = [DriveBlobDerivative::STATE_FAILED, ...DriveBlobDerivative::JOB_VARIANTS, ...$failureReasonCodes, ...$driveBlobIds];
         $connection = EntityManagerFactory::getInstance()->getConnection();

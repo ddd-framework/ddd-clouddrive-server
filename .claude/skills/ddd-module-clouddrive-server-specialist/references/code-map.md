@@ -289,7 +289,7 @@ words from `DriveSparseTextEncoder::findQueryContentTokens()`, `DriveContentSear
 `DriveContentSearchHit::RANK_CLASS_EXACT_NAME`, `DriveContentSearchHit::RANK_CLASS_NAME_PREFIX`,
 `DriveContentSearchHit::RANK_CLASS_PHRASE`, `DriveContentSearchHit::RANK_CLASS_ALL_WORDS`,
 `DriveContentSearchHit::RANK_CLASS_MEANING`, `DriveContentSearchHit::RANK_CLASS_SOME_WORDS`), marks weak hits
-(`DriveContentSearchService::markHitsBelowQualityCut()`, `DriveContentSearchHit::$isBelowCut`; settings
+(`DriveContentSearchService::markHitsBelowQualityCut()` over `DriveContentSearchCandidates` of `DriveContentSearchCandidate` (`DriveContentSearchCandidate::create()`, `DriveContentSearchCandidates::fromCandidates()`: hit, index hit, word coverage), `DriveContentSearchHit::$isBelowCut`; settings
 `DriveContentIndexSettings::$isQualityCutEnabled`, `DriveContentIndexSettings::$meaningMinScore`,
 `DriveContentIndexSettings::$meaningRelativeMargin`, `DriveContentIndexSettings::$minWordCoverage`,
 `DriveContentIndexSettings::$maxWordCoverageGap`, defaults `DriveContentIndexSettings::DEFAULT_MEANING_MIN_SCORE`,
@@ -297,7 +297,7 @@ words from `DriveSparseTextEncoder::findQueryContentTokens()`, `DriveContentSear
 `DriveContentIndexSettings::DEFAULT_MAX_WORD_COVERAGE_GAP`; the engine floor `DriveContentIndexSettings::DEFAULT_DENSE_SCORE_THRESHOLD`,
 the query instruction `DriveContentIndexSettings::DEFAULT_QUERY_PREFIX`), counts them (`DriveContentSearchPage::$isQualityCutApplied`,
 `DriveContentSearchPage::$belowCutCount`), reads the page's passages in one parallel round
-(`DriveContentSearchService::addPassagesOfPage()`, `DriveDocumentTextService::findTextsOfBlobs()`), cut at word
+(`DriveContentSearchService::addPassagesOfPage()`, `DriveDocumentTextService::findTextsOfBlobs()` → `DriveBlobDocumentTexts` of `DriveBlobDocumentText` (`DriveBlobDocumentText::create()`, `DriveBlobDocumentTexts::findTextOfBlob()`)), cut at word
 boundaries (`DriveDocumentText::PASSAGE_WORD_REACH_CHARACTERS`) with page kind (`DriveContentSearchService::findPageKind()`,
 `DriveContentSearchHit::$pageKind`: `DriveContentSearchHit::PAGE_KIND_PAGE`, `DriveContentSearchHit::PAGE_KIND_SLIDE`,
 `DriveContentSearchHit::PAGE_KIND_SHEET`) and line (`DriveDocumentText::findLineOfOffset()`, `DriveContentSearchHit::$line`),

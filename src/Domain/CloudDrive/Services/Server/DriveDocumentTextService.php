@@ -7,6 +7,8 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentText;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentTexts;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
 use DDD\Infrastructure\ObjectStorage\ParallelReadableObjectStorage;
@@ -69,10 +71,11 @@ class DriveDocumentTextService extends Service
      * absent.
      *
      * @param DriveBlob[] $driveBlobs
-     * @return array<int, DriveDocumentText> texts keyed by blob id (method-local map)
+     * @return DriveBlobDocumentTexts the texts, one per blob ({@see DriveBlobDocumentTexts::findTextOfBlob()})
      */
-    public function findTextsOfBlobs(array $driveBlobs): array
+    public function findTextsOfBlobs(array $driveBlobs): DriveBlobDocumentTexts
     {
+        $driveBlobDocumentTexts = new DriveBlobDocumentTexts();
         $blobIdsByTextKey = [];
         foreach ($driveBlobs as $driveBlob) {
             if ($driveBlob instanceof DriveBlob && (string)$driveBlob->storageKey !== '') {
@@ -80,7 +83,7 @@ class DriveDocumentTextService extends Service
             }
         }
         if ($blobIdsByTextKey === []) {
-            return [];
+            return $driveBlobDocumentTexts;
         }
         $storedJsonsByKey = [];
         try {
@@ -93,17 +96,17 @@ class DriveDocumentTextService extends Service
                 }
             }
         } catch (Throwable) {
-            return [];
+            return $driveBlobDocumentTexts;
         }
-        $textsByBlobId = [];
         foreach ($blobIdsByTextKey as $textKey => $driveBlobId) {
             $storedJson = $storedJsonsByKey[$textKey] ?? null;
             $driveDocumentText = is_string($storedJson) ? DriveDocumentText::fromStoredJson($storedJson) : null;
             if ($driveDocumentText !== null) {
-                $textsByBlobId[$driveBlobId] = $driveDocumentText;
+                $driveBlobDocumentText = DriveBlobDocumentText::create($driveBlobId, $driveDocumentText);
+                $driveBlobDocumentTexts->add($driveBlobDocumentText);
             }
         }
-        return $textsByBlobId;
+        return $driveBlobDocumentTexts;
     }
 
     /** Asks for a blob's text on `drive_derive` (the job writes the index tasks of its files when it is done) */

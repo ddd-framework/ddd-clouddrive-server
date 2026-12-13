@@ -91,6 +91,10 @@
   over 1 s logs its phases (`[CloudDrive] content search took …`).
 - **feat: `app:drive:index:fill-missing-vectors [--dryRun] [--limit=10000] [--format=json]`** counts the points
   without a meaning vector (FACTS and CONTENT) and queues an index task per file holding one.
+- **refactor: typed surface of the ranking.** `DriveContentSearchService::markHitsBelowQualityCut()` takes
+  `DriveContentSearchCandidates` (of `DriveContentSearchCandidate`: hit, index hit, word coverage) and
+  `DriveDocumentTextService::findTextsOfBlobs()` answers `DriveBlobDocumentTexts` (`findTextOfBlob()`) instead of
+  arrays. The derivative queries build their `"variant" IN (…)` placeholders from `DriveBlobDerivative::JOB_VARIANTS`.
 
 ### Host / operator (search)
 
