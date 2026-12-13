@@ -709,12 +709,16 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`, `PDF_UNRENDERABLE`, `RENDER_PROCESS_DIED`) are never tried again.
 - **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds`, `maxSourceBytes` (64 MiB,
   pictures), `maxPdfSourceBytes` (512 MiB, PDFs; never more than `ingest.localScratchBytes`),
-  `pdfRenderTimeoutSeconds` (60), `maxSourcePixels` (50 M), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
+  `pdfRenderTimeoutSeconds` (60), `maxSourcePixels` (50 M), `maxJpegSourcePixels` (200 M, 3.7.1), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
   `pendingResendSeconds`, `maxAttempts`, `maxProcessDeaths` (2, 3.7.1; at most `queue.maxDeathsPerJob` − 1).
 - **Decode (3.7.1):** the picture's size is read from its header first (`RasterImageDecoder::probe()`, nothing
-  decoded) and refused above `maxSourcePixels` (FAILED `TOO_MANY_PIXELS`: a pixel bomb never reaches the decoder). A
+  decoded) and refused above its cap (FAILED `TOO_MANY_PIXELS`: a pixel bomb never reaches the decoder). A
   JPEG at least twice the PREVIEW edge (4096 px) is decoded shrunk on load (`jpeg:size` of its own aspect at the
-  PREVIEW edge: libjpeg decodes at 1/2, 1/4 or 1/8); a smaller one is decoded whole. The decoded picture is scaled
+  PREVIEW edge: libjpeg decodes at 1/2, 1/4 or 1/8) and has its own cap, `maxJpegSourcePixels` (200 M: 50 MP phone
+  modes of 8160 × 6144, 61 MP cameras and 200 MP phone modes get previews); every other picture, and a smaller JPEG
+  (decoded whole), keeps `maxSourcePixels` (50 M). No side may exceed 16384 px (the decoder's limit). Measured in the
+  image: a 200 MP baseline JPEG peaks at about 280 MB, a progressive one (libjpeg keeps its coefficients whole) at
+  about 730 MB, within the `drive_render` memory limit. The decoded picture is scaled
   once to the PREVIEW edge and every kind is cut from that. Before 3.7.1 the hint was a 4096 px square: ImageMagick 6
   (the image's) turned it into a scale of 0 for every JPEG with an edge below 4096 and libjpeg answered with a 2×
   **upscale** (a 12-megapixel phone photo decoded as 48 megapixels), and decoded 24–48 megapixel photos whole.
@@ -725,27 +729,30 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   (the uploads between kinds never use it up) and runs ImageMagick with one thread. A consumer starved of CPU (a 20m
   request on a node whose other pods use their limits) can still pass 30 s on one step: request at least **500m** for
   `drive_render` (Resources). Such a death is logged with the cause `DECODER_TIME_LIMIT` (Job queue › Death log).
-- **Poison pictures:** a picture whose job took its consumer down `maxProcessDeaths` times (2) is FAILED
-  `RENDER_PROCESS_DIED` and never tried again. The redelivery of a job whose consumer died takes over the rows its dead
-  predecessor left RUNNING (one attempt more) and tries again; at the second death it marks them FAILED instead. A
-  RUNNING row older than 30 minutes (a job that never came back) goes back to PENDING after one attempt and is FAILED
-  `RENDER_PROCESS_DIED` after `maxProcessDeaths`. The maintenance sends PENDING rows with fewer attempts first. With
-  the shipped `redeliver_timeout` (3600 s) a dead job's row comes back after the 30 minutes, so in practice the
-  maintenance reaches the rows first: it turns them back to PENDING and sends a new job (another `originUuid`, whose
-  death is again a first death for the quarantine), and FAILs them at the next stale RUNNING once `attempts` reached
-  `maxProcessDeaths`. `attempts` counts every claim, also one that ended without a death (a store error).
-- **Upgrade to 3.7.1 and pictures that died before:** a RUNNING row with `attempts` at `maxProcessDeaths` or more, or
-  the redelivery of a job the control store already counted `maxProcessDeaths` deaths for, is FAILED
-  `RENDER_PROCESS_DIED` without another try, although the cause may be the decode fixed in 3.7.1; before 3.7.1 such
-  pictures also ended FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts` jobs, and rows marked FAILED by hand stay
-  FAILED. After every `drive_render` consumer runs 3.7.1 and one `app:drive:maintain` has passed, clear them once:
-  `DELETE FROM "DriveBlobDerivatives" WHERE "state" = 'FAILED' AND "failureReasonCode" IN ('RENDER_PROCESS_DIED',
-  'ATTEMPTS_EXHAUSTED')` in each tenant's database (add the code an operator used by hand, or the blob ids); the backfill
-  (`backfill.ratePerMinute`) sends them again, newest first.
-- **Find and clear poison items:** `app:db:read "SELECT \"driveBlobId\", kind, attempts, \"failureDetail\" FROM
-  \"DriveBlobDerivatives\" WHERE \"failureReasonCode\" = 'RENDER_PROCESS_DIED'"`; the death log lines name the blob
-  (`job DriveDeriveBlobMessage driveBlobId=<id>`). After a fix (more CPU, a newer image) a picture is tried again by
-  deleting its rows: the next maintenance backfills it (`DELETE FROM "DriveBlobDerivatives" WHERE "driveBlobId" = <id>`).
+- **Poison pictures:** each death of a render process is counted on the picture's rows (`failureDetail`
+  `process deaths: <n>` of a PENDING or RUNNING row; no schema step), once, whichever path finds it: a RUNNING row
+  older than 30 minutes (`RUNNING_STALE_SECONDS`, far above any handle deadline, so a row a live job holds is never
+  touched) lost its process. A job of the picture (the dead job's redelivery, or any later one) takes such rows over
+  (one attempt more) and tries again; the maintenance turns them back to PENDING. At `maxProcessDeaths` deaths (2)
+  they are FAILED `RENDER_PROCESS_DIED` instead and never tried again. A store error (back to PENDING) is no death, so
+  it never brings a picture closer to FAILED. A row whose process died waits `PROCESS_DEATH_RESEND_SECONDS` (2 h)
+  before the maintenance sends a new job: the dead job's own queue row comes back first (`redeliver_timeout` 3600 s,
+  then behind fresh rows for at most 3600 s), and a second death of that job never counts again for the tenant's
+  quarantine (a new job's would); only when that row was lost does a new job go out. The maintenance sends PENDING
+  rows with fewer attempts first. A row of an older release counts its deaths from 0.
+- **Upgrade to 3.7.1 and pictures that died before:** rows left RUNNING by deaths before 3.7.1 count their first death
+  under 3.7.1 and are tried again with the fixed decode. Pictures that ended FAILED `ATTEMPTS_EXHAUSTED` before (after
+  `maxAttempts` jobs), and rows marked FAILED by hand, stay FAILED: after every `drive_render` consumer runs 3.7.1,
+  retry them once per tenant, `app:drive:derivatives:retry-failed --tenant=<id> --reason=ATTEMPTS_EXHAUSTED` (add the
+  code an operator set by hand, e.g. `--reason=UNDECODABLE`; `--dryRun` first). Pictures refused `TOO_MANY_PIXELS`
+  that are JPEGs within `maxJpegSourcePixels` come back the same way (`--reason=TOO_MANY_PIXELS`; one that is still
+  too large is refused again at once, from its header).
+- **Find and retry poison items:** `app:drive:derivatives:retry-failed --reason=RENDER_PROCESS_DIED --dryRun` lists
+  them per reason with their blob ids (multi-tenant: `--tenant=<id>`); the death log lines name the blob too
+  (`job DriveDeriveBlobMessage driveBlobId=<id>`). After a fix (more CPU, a newer image) the same command without
+  `--dryRun` puts them back to PENDING (attempts 0, failure and death marks cleared) and the next `app:drive:maintain`
+  sends their jobs. `--reason` takes several codes (repeated or comma separated: `RENDER_PROCESS_DIED,ATTEMPTS_EXHAUSTED,UNDECODABLE`),
+  also a code an operator set by hand; `--blob=<id>` (several) narrows it to blobs. Other FAILED rows stay FAILED.
 - **READ_ONLY credential:** never requests or makes previews; existing ones are served.
 - **Find the state:** `app:db:read "SELECT state, \"failureReasonCode\", count(*) FROM \"DriveBlobDerivatives\" GROUP BY 1, 2"`.
 
@@ -1375,7 +1382,7 @@ a container restart (the pod's `emptyDir`); a pod that disappears with an unappl
 (never read) to the ancestors of its job directory (`DriveConverterIsolationService::grantConverterGroupTraversalOfAncestors()`).
 
 **Death log** (3.7.1). The child's standard error passes through the supervisor (unchanged in the pod log) and its last
-4 KiB are kept. A child that ends with an exit code other than 0 or by a signal is logged by the supervisor at WARNING:
+4 KiB since the child's last FETCH are kept: the job it died on, never a line of an earlier job. A child that ends with an exit code other than 0 or by a signal is logged by the supervisor at WARNING:
 `[CloudDrive] drive queue consumer died: consumer <id>, queue <queue>, cause <cause>, exit code <n|->, signal <n|->,
 phase <phase>, lease <id|->, job <message class> <ids|->`, with `stderrTail` (the last 1,500 printable characters) in
 its context. The job is what the child announced after its HANDLE phase (a `JOB` line of the phase pipe: the short
@@ -1832,8 +1839,9 @@ file's number. When heartbeats stop, burst work stops before reserved work.
 - **Quarantine:** 3 job deaths of a tenant on one queue within the queue's window, 3 × (handle deadline + 120 s) +
   10 min, pause that tenant on that queue for 30 minutes (`tenant_queue_pauses.paused_until`, never shortened). From
   3.7.1 only the **first** death of a job (`originUuid`) counts: a job that dies again is one poison item, bounded by
-  `queue.maxDeathsPerJob` and its handler's own limit (previews: `derivatives.maxProcessDeaths`), and never pauses the
-  tenant's lane; three different jobs dying still do. Only
+  `queue.maxDeathsPerJob` and its handler's own limit (previews: `derivatives.maxProcessDeaths`, counted per picture;
+  the maintenance waits for the dead job's redelivery before it sends a new job, so a poison picture costs the tenant
+  one quarantine death), and never pauses the tenant's lane; three different jobs dying still do. Only
   deaths after a pause ended count towards the next (those that caused it, and jobs that were still running and died
   while it ran, do not). Other tenants are not affected. An operator who fixed the
   cause lifts it at once: `app:drive:tenants:queue-unpause <tenantId> <queue>` (platform command; the deaths that
@@ -2239,6 +2247,7 @@ locks every larger upload until step 3.
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
 | `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans (of every SCAN_FAILED blob, a version's or an EXTERNAL space's blob without one; one waiting job per blob), released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0) |
+| `app:drive:derivatives:retry-failed --reason=<code>[,<code>…] [--blob=<id>…] [--dryRun]` | FAILED previews of the named failure reason codes (also set by hand) back to PENDING with attempts 0; the next `app:drive:maintain` sends their jobs; `--dryRun` lists the blob ids per reason (Previews › Find and retry poison items). Multi-tenant: `--tenant=<id>` |
 | `app:drive:scan:rescan-blocked-by-scan-limit [--dryRun]` | after the scan limit was raised: files locked `SCAN_TOO_LARGE` that the limit now allows go back to the scan, then every failed scan is dispatched again; `app:drive:maintain` does the same every round (Malware scan › Large files). Multi-tenant: `--tenant=<id>` or `--all-tenants` |
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |

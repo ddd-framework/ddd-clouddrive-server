@@ -13,7 +13,7 @@
   and the uploads between them. On a CPU-starved pod (20m requested on a busy node) 1–2 % of ordinary JPEGs passed
   30 s and took the consumer with them, 20–80 s after pickup. Those deaths were counted towards the tenant's queue
   quarantine. Now the job reads the picture's size from its header first (`RasterImageDecoder::probe()`; nothing is
-  decoded above `derivatives.maxSourcePixels`, so a pixel bomb is FAILED `TOO_MANY_PIXELS`). A JPEG of at least
+  decoded above its cap, so a pixel bomb is FAILED `TOO_MANY_PIXELS`). A JPEG of at least
   4096 px is shrunk on load to the PREVIEW edge in its own aspect (`buildJpegDecodeSizeHint()`); a smaller one is
   decoded whole, never enlarged. The picture is scaled once to 2048 px, and every kind is cut from that. ImageMagick's
   clock starts again before the decode, after it and before each kind, and ImageMagick runs with one thread. On the
@@ -21,14 +21,22 @@
   to 280 MB.
 - **A poison picture ends FAILED, not in a loop of deaths.** When a job's consumer died, its redelivery found the rows
   RUNNING and did nothing. The rows waited 30 minutes for the maintenance, which sent a new job that died again (up to
-  `maxAttempts`). Now the redelivery takes over the rows its dead predecessor left RUNNING and tries once more. At
-  `derivatives.maxProcessDeaths` deaths it marks them FAILED `RENDER_PROCESS_DIED` and releases them. The maintenance
-  also marks a stale RUNNING row FAILED `RENDER_PROCESS_DIED` once it has had `maxProcessDeaths` attempts, and it
-  resends rows with fewer attempts first.
+  `maxAttempts`). Now each death of a render process is counted on the picture's rows (`failureDetail`
+  `process deaths: <n>` while PENDING or RUNNING), once, whichever path finds it: a RUNNING row older than 30 minutes
+  lost its process (no live job holds a row that long, so a live job's rows are never touched). A job of the picture
+  takes such rows over and tries again, the maintenance turns them back to PENDING; at
+  `derivatives.maxProcessDeaths` deaths they are FAILED `RENDER_PROCESS_DIED` and released. A store error is no
+  death and never brings a picture closer to FAILED. The maintenance resends rows with fewer attempts first.
 - **A job that dies again never quarantines its tenant's lane.** Only the first death of a job (`originUuid`) counts
   towards the tenant's queue quarantine (3 deaths in the window). Repeats are bounded by `queue.maxDeathsPerJob` and
-  by the handler's own limit. Three different jobs that die still pause the tenant; a job the maintenance sends
-  again for the same picture is another job, and its first death counts.
+  by the handler's own limit. Three different jobs that die still pause the tenant. A picture whose process died
+  waits 2 hours (`DriveBlobDerivativesService::PROCESS_DEATH_RESEND_SECONDS`) before the maintenance sends a new job,
+  so the dead job's own redelivery comes first and a poison picture costs its tenant one quarantine death, not two.
+- **Large photos get previews.** A JPEG decoded shrunk on load (long edge of 4096 px or more) has its own cap,
+  `derivatives.maxJpegSourcePixels` (200 M): 50 MP phone modes (8160 × 6144), 61 MP cameras and 200 MP phone modes
+  were FAILED `TOO_MANY_PIXELS` under the 50 M of `maxSourcePixels`, which still holds for every other picture. No side
+  above 16384 px. Measured in the image: a 200 MP baseline JPEG peaks at about 280 MB, a progressive one at about
+  730 MB.
 - **After a quarantine, the lane does not start with the job that caused it.** A queue row delivered before (its
   consumer died) now goes behind the rows never delivered. After 3600 s past its `redeliver_timeout` it goes first
   again, so a backlog never starves it (`DriveDoctrineConnection::REDELIVERY_DEFERRAL_SECONDS`).
@@ -41,26 +49,33 @@
   error in its context (`stderrTail`). The causes are `DECODER_TIME_LIMIT`, `KILLED` (SIGKILL: OOM killer, sandbox or
   container memory), `SIGNAL`, `PHP_FATAL`, `CONSUMER_ENDED` and `EXIT`. A kill at a deadline is logged too, with
   `DEADLINE_FETCH`, `DEADLINE_HANDLE`, `DEADLINE_ACK` or `DEADLINE_IDLE`. The child's standard error still reaches the
-  pod log unchanged. Heartbeats are written by the supervisor, not the child, so a busy decode never makes one stale.
-- **New setting** `CloudDrive.Server.settings.derivatives.maxProcessDeaths` (default 2; at most
-  `queue.maxDeathsPerJob` − 1): the deaths after which a picture's previews are FAILED `RENDER_PROCESS_DIED`.
+  pod log unchanged; the tail holds what the child wrote since its last fetch (the job it died on, never an earlier
+  job's lines). Heartbeats are written by the supervisor, not the child, so a busy decode never makes one stale.
+- **New settings** `CloudDrive.Server.settings.derivatives.maxProcessDeaths` (default 2; at most
+  `queue.maxDeathsPerJob` − 1): the deaths of its render process after which a picture's previews are FAILED
+  `RENDER_PROCESS_DIED`; `derivatives.maxJpegSourcePixels` (default 200000000, never below `maxSourcePixels`): the
+  cap of a JPEG decoded shrunk on load. A host that lowered `maxSourcePixels` for memory should lower this one too.
 - **CPU for `drive_render`:** request at least 500m (`docs/operations.md` › Resources, the Kubernetes example now does).
   A picture's decode step must finish within ImageMagick's 30 s on the wall clock.
-- **Find poison items:** `app:db:read "SELECT \"driveBlobId\", kind, attempts, \"failureDetail\" FROM
-  \"DriveBlobDerivatives\" WHERE \"failureReasonCode\" = 'RENDER_PROCESS_DIED'"`. **Clear one** after a fix (more CPU,
-  this release): delete its rows, `DELETE FROM "DriveBlobDerivatives" WHERE "driveBlobId" = <id>`, and the next
-  `app:drive:maintain` backfills it. Pictures that died before this release need a reset after the rollout:
-  before 3.7.1 they ended FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts` jobs (or were marked FAILED by hand), and a
-  row still RUNNING with `attempts` at `maxProcessDeaths`, or the redelivery of a job that already died that often,
-  is FAILED `RENDER_PROCESS_DIED` by 3.7.1 without another try. Once every `drive_render` consumer runs 3.7.1 and one
-  `app:drive:maintain` has passed, delete them once in each tenant's database: `DELETE FROM "DriveBlobDerivatives"
-  WHERE "state" = 'FAILED' AND "failureReasonCode" IN ('RENDER_PROCESS_DIED', 'ATTEMPTS_EXHAUSTED')` (plus a code set
-  by hand); the backfill sends them again (`docs/operations.md` › Previews › Upgrade to 3.7.1). A tenant paused now can
+- **New command `app:drive:derivatives:retry-failed`** (`DriveDerivativesRetryFailed`): FAILED previews of the
+  named failure reason codes go back to PENDING (attempts 0, failure and death marks cleared) and the next
+  `app:drive:maintain` sends their jobs. `--reason` (required, several, repeated or comma separated, also a code set by
+  hand: `--reason=RENDER_PROCESS_DIED,ATTEMPTS_EXHAUSTED,UNDECODABLE`), `--blob=<id>` (several), `--dryRun` (lists the
+  blob ids per reason, changes nothing); multi-tenant `--tenant=<id>`. **Find poison items** with
+  `app:drive:derivatives:retry-failed --reason=RENDER_PROCESS_DIED --dryRun`; retry them after a fix (more CPU, this
+  release) without `--dryRun`. Rows left RUNNING by deaths before this release count their first death under
+  3.7.1 and are tried again with the fixed decode; they need nothing. Pictures that ended FAILED
+  `ATTEMPTS_EXHAUSTED` before (after `maxAttempts` jobs), JPEGs refused `TOO_MANY_PIXELS` that are now within
+  `maxJpegSourcePixels`, and rows marked FAILED by hand stay FAILED: once every `drive_render` consumer runs 3.7.1,
+  retry them once per tenant, e.g. `app:drive:derivatives:retry-failed --tenant=<id>
+  --reason=ATTEMPTS_EXHAUSTED,TOO_MANY_PIXELS,UNDECODABLE` (`UNDECODABLE` for rows an operator set by hand;
+  `--dryRun` first; `docs/operations.md` › Previews › Upgrade to 3.7.1). A tenant paused now can
   be lifted with `app:drive:tenants:queue-unpause <tenantId> drive_render`.
 - **No public or protected signature changed** since 3.7.0 (only additions). `failureReasonCode` is a string column:
   `RENDER_PROCESS_DIED` needs no enum or schema step, and a 3.7.0 pod reads it as any other FAILED code.
-- **No schema step**, no new table or column. The death count of a job travels from the transport's check to the
-  handler in memory.
+- **No schema step**, no new table or column. A picture's process deaths live in the existing `failureDetail` text
+  column of its PENDING or RUNNING rows; a 3.7.0 pod reads such a row as before (it ignores the detail of a row that
+  is not FAILED).
 
 ## 3.7.0
 
