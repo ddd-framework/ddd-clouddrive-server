@@ -467,7 +467,10 @@ class DriveNodesService extends EntitiesService
         $driveNode->name = $newName;
         $driveNode->nameSlot = $newName;
         $driveNode->nameFolded = DriveNode::foldName($newName);
+        // a move is no change of the file: its last change (`updated`, the expiry clock of a system folder) is kept
+        $lastChangeBeforeMove = $this->findLastChangeOfNodeForUpdate($driveNode);
         $driveNode->updatePartialIgnoringRights('parentNodeId', 'name', 'nameSlot', 'nameFolded');
+        $isExpiryRestarted = false;
         $isSystemTarget = $this->isSystemLocation($targetFolderNode, $newName, $driveNode->isFolder());
         if (!(bool)$driveNode->isSystem && $isSystemTarget) {
             $this->markSubtreeAsSystem($driveNode);
@@ -483,7 +486,11 @@ class DriveNodesService extends EntitiesService
             if ($driveSystemFolderSettings?->expiryDays !== null && $systemFolderName !== $previousSystemFolderName) {
                 // entered a system folder with an expiry (from outside, or from another system folder): its age there starts now
                 $this->restartSystemFolderExpiryOfSubtree($driveNode);
+                $isExpiryRestarted = true;
             }
+        }
+        if (!$isExpiryRestarted) {
+            $this->restoreLastChangeOfNode($driveNode, $lastChangeBeforeMove);
         }
         if ($previousParentNodeId !== (int)$targetFolderNode->id) {
             $this->adjustChildCount($previousParentNodeId, -1);
@@ -491,6 +498,36 @@ class DriveNodesService extends EntitiesService
         }
         $eventType = $previousParentNodeId === (int)$targetFolderNode->id ? DriveChangeEvent::EVENT_RENAMED : DriveChangeEvent::EVENT_MOVED;
         $this->getDriveChangesService()->recordChange($driveNode, $eventType, path: $this->buildPath($driveNode), previousPath: $previousPath, workingCopyKey: $workingCopyKey);
+    }
+
+    /**
+     * The stored last change of a node (`updated`, null for a row that never had one), its row locked for the write that
+     * follows. Read before a write of the framework that is no change of the node (a move, a rename): every framework
+     * write sets `updated` to its own time, {@see restoreLastChangeOfNode()} puts the stored one back.
+     */
+    protected function findLastChangeOfNodeForUpdate(DriveNode $driveNode): ?string
+    {
+        $lastChange = EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT "updated" FROM "' . DBDriveNodeModel::getTableName() . '" WHERE "id" = ? FOR NO KEY UPDATE',
+            [(int)$driveNode->id]
+        );
+        return is_string($lastChange) ? $lastChange : null;
+    }
+
+    /**
+     * Writes back the last change of a node read by {@see findLastChangeOfNodeForUpdate()} after a write that is no
+     * change of it: a move or rename keeps the node's `updated`, and with it the expiry clock of a system folder
+     * ({@see DriveMaintenanceService::expireSystemFolderFiles()}: unchanged for `expiryDays`), the `modifiedFrom` /
+     * `modifiedTo` filters and the order by last change. Only a move INTO a system folder with an expiry restarts the
+     * clock ({@see restartSystemFolderExpiryOfSubtree()}).
+     */
+    protected function restoreLastChangeOfNode(DriveNode $driveNode, ?string $lastChange): void
+    {
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . DBDriveNodeModel::getTableName() . '" SET "updated" = ? WHERE "id" = ?',
+            [$lastChange, (int)$driveNode->id]
+        );
+        DoctrineEntityRegistry::getInstance()->forgetEntity(DBDriveNode::class, (int)$driveNode->id);
     }
 
     /**

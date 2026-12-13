@@ -511,6 +511,23 @@ class SystemFoldersTest extends ServerApiTestCase
         $this->assertContains(sprintf('trashed system file %d of space %d in "work" (unchanged for 7 days)', $old['id'], $space['id']), static::getDriveMaintenanceService()->expireSystemFolderFiles(false));
     }
 
+    public function testAMoveOrRenameKeepsTheLastChangeOfTheNode(): void
+    {
+        $space = $this->createSpace('library', ['library']);
+        $writer = static::writerClaims('account:1', ['library'], ['WRITE']);
+        $archiveFolder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'archive'], $writer, 'folder-archive'))['driveNode'];
+        $report = $this->uploadFile((int)$space['id'], 'report.txt', 'a report', $writer)['driveNode'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('UPDATE "DriveNodes" SET "created" = NOW() - INTERVAL \'30 days\', "updated" = NOW() - INTERVAL \'20 days\' WHERE "id" = ?', [(int)$report['id']]);
+        $lastChange = $connection->fetchOne('SELECT "updated" FROM "DriveNodes" WHERE "id" = ?', [(int)$report['id']]);
+
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $report['id'] . '/move', ['targetFolderNodeId' => $archiveFolder['id']], $writer, 'move-report')->getStatusCode());
+        $this->assertSame($lastChange, $connection->fetchOne('SELECT "updated" FROM "DriveNodes" WHERE "id" = ?', [(int)$report['id']]), 'a move is no change of the file');
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $report['id'] . '/move', ['name' => 'report-2025.txt'], $writer, 'rename-report')->getStatusCode());
+        $this->assertSame('report-2025.txt', $connection->fetchOne('SELECT "name" FROM "DriveNodes" WHERE "id" = ?', [(int)$report['id']]));
+        $this->assertSame($lastChange, $connection->fetchOne('SELECT "updated" FROM "DriveNodes" WHERE "id" = ?', [(int)$report['id']]), 'nor is a rename');
+    }
+
     public function testTheMoveOutAndItsRequeueRollBackTogether(): void
     {
         $space = $this->createSpace('library', ['library']);

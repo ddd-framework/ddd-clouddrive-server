@@ -9,6 +9,14 @@
 
 ### Fixed
 
+- **A move or rename keeps the node's last change, and with it the expiry clock of a system folder:** since
+  `mgamadeus/ddd` 4.4.0 every write of the framework sets `updated` to its own time, so the move's write of the node
+  restarted the clock: a file moved inside `work/` (into a subfolder) was trashed only `expiryDays` after the move,
+  not after its last change.
+  `writeMovedNode()` now reads the stored `updated` before the write and puts it back after it
+  (`DriveNodesService::findLastChangeOfNodeForUpdate()`, `restoreLastChangeOfNode()`); only a move into a system folder
+  with an expiry restarts the clock (`restartSystemFolderExpiryOfSubtree()`), as before. The `modifiedFrom` /
+  `modifiedTo` filters and the order by last change thus see a move or rename as no change, as up to 3.4.0.
 - **A hostile PDF cannot run `drive_derive` out of memory:** the content index's PDF text is read from `pdftotext`'s
   stdout as it comes, up to `contentIndex.maxExtractedTextBytes` (16 MB; the process is stopped there, the text read so
   far is kept), of at most `contentIndex.maxExtractedPages` pages (1000, `pdftotext -l`); its error output is discarded

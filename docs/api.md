@@ -808,7 +808,8 @@ or a rename / move of a folder to the root under that name).
 - **Move in:** a node that enters a system folder with an `expiryDays` (from outside, or from another system folder)
   gets `updated` = the time of the move with everything below it
   (`DriveNodesService::restartSystemFolderExpiryOfSubtree()`): its expiry counts from the move, not from its last
-  change elsewhere. A move inside the same system folder keeps the clock.
+  change elsewhere. A move inside the same system folder keeps the clock: any other move or rename keeps the node's
+  `updated` (its last change), it is no change of the file.
 
 - **Lists and searches:** C1, C2, C3, C18, C19, E5 take `includeSystem`: true shows system nodes, false hides them for
   every caller, not given shows them only to a caller with MANAGE on the space. C4 applies the same per searched space.
