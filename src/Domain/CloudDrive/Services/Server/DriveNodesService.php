@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivatives;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
@@ -1459,6 +1461,17 @@ class DriveNodesService extends EntitiesService
         /** @var DriveContentGrantsService $driveContentGrantsService */
         $driveContentGrantsService = DDDService::instance()->getService(DriveContentGrantsService::class);
         $driveOfficeRenditionsService = $this->getDriveOfficeRenditionsService();
+        /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+        $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+        // the previews of the shown pictures: one query for the list (nothing without the derivatives table)
+        $pictureBlobIds = [];
+        foreach ($driveBlobsById as $driveBlob) {
+            if ($driveBlob->state === DriveBlob::STATE_RELEASED && DriveBlobDerivativesService::isPictureSourceContentType($driveBlob->contentType)) {
+                $pictureBlobIds[] = (int)$driveBlob->id;
+            }
+        }
+        $isPreviewAvailable = $pictureBlobIds !== [] && $driveBlobDerivativesService->isAvailable();
+        $driveBlobDerivatives = $isPreviewAvailable ? $driveBlobDerivativesService->findDerivativesOfBlobIds($pictureBlobIds) : new DriveBlobDerivatives();
         $driveNodeListItems = new DriveNodeListItems();
         foreach ($driveNodes->getElements() as $driveNode) {
             $driveNodeListItem = new DriveNodeListItem();
@@ -1521,12 +1534,41 @@ class DriveNodesService extends EntitiesService
             $driveNodeListItem->hasPdfRendition = $shownBlob !== null && $shownBlob->isReadableByPeople()
                 && $driveOfficeRenditionsService->isRenditionOffered($driveNode, (int)$shownBlob->sizeBytes, $shownBlob->contentType)
                 && $driveContentGrantsService->isVariantAllowed($driveNode, DriveContentGrant::PURPOSE_RENDITION, $audience);
+            if ($isPreviewAvailable && $shownVersion !== null && $shownBlob !== null && $shownBlob->state === DriveBlob::STATE_RELEASED
+                && (int)$driveNode->currentVersionId === (int)$shownVersion->id && in_array((int)$shownBlob->id, $pictureBlobIds, true)
+            ) {
+                static::applyPreviewToListItem($driveNodeListItem, $driveBlobDerivatives, (int)$shownBlob->id, (int)$shownVersion->id);
+            }
             $driveNodeListItem->hasSanitizedImage = $shownBlob !== null && $shownBlob->isReadableByPeople()
                 && $driveContentGrantsService->isSanitizedImageOffered($shownBlob->contentType, (int)$shownBlob->sizeBytes)
                 && $driveContentGrantsService->isVariantAllowed($driveNode, DriveContentGrant::PURPOSE_INLINE, $audience);
             $driveNodeListItems->add($driveNodeListItem);
         }
         return $driveNodeListItems;
+    }
+
+    /**
+     * The preview fields of a released picture's list item from its blob's derivatives: the THUMBNAIL's state (PENDING
+     * while its rows are not made yet), the READY kinds, the version they belong to, the placeholder and the size of
+     * the largest READY one.
+     */
+    public static function applyPreviewToListItem(DriveNodeListItem $driveNodeListItem, DriveBlobDerivatives $driveBlobDerivatives, int $driveBlobId, int $driveFileVersionId): void
+    {
+        $thumbnailDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, DriveBlobDerivative::KIND_THUMBNAIL);
+        $driveNodeListItem->previewState = $thumbnailDerivative?->state ?? DriveBlobDerivative::STATE_PENDING;
+        $driveNodeListItem->previewVersionId = $driveFileVersionId;
+        $driveNodeListItem->previewPlaceholder = $thumbnailDerivative?->placeholder;
+        $previewKinds = [];
+        foreach (DriveBlobDerivative::PICTURE_KINDS as $kind) {
+            $driveBlobDerivative = $driveBlobDerivatives->findByBlobIdAndKind($driveBlobId, $kind);
+            if ($driveBlobDerivative === null || !$driveBlobDerivative->isReady()) {
+                continue;
+            }
+            $previewKinds[] = $kind;
+            $driveNodeListItem->previewWidth = $driveBlobDerivative->width;
+            $driveNodeListItem->previewHeight = $driveBlobDerivative->height;
+        }
+        $driveNodeListItem->previewKinds = $previewKinds;
     }
 
     /**

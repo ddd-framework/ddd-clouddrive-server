@@ -1,0 +1,235 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Tests\CloudDriveServer\Integration;
+
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobDerivativesService;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
+use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+
+/**
+ * Previews of pictures (docs/api.md 4.11, docs/operations.md › Previews): a released picture gets PENDING derivatives
+ * and a `drive_render` job; the job makes the WebP pictures; the list items carry their state and kinds; E3 with
+ * `derivative` delivers them cacheable for the host's window; a trashed file answers 404; a file the decoder refuses is
+ * FAILED and never tried again; the maintenance backfills older pictures; the purge deletes objects and rows; a
+ * database without the table works as before.
+ */
+class BlobDerivativesTest extends ServerApiTestCase
+{
+    public function testAReleasedPictureGetsItsPreviewsAndTheyAreDelivered(): void
+    {
+        $space = $this->createSpace('previews', ['previews']);
+        $claims = static::writerClaims('account:3', ['previews']);
+        $node = $this->uploadFile((int)$space['id'], 'photo.png', DrivePictureFixtures::buildPng(1200, 800), $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+
+        $this->assertSame(['PREVIEW' => 'PENDING', 'THUMBNAIL' => 'PENDING', 'TILE' => 'PENDING'], $this->findDerivativeStates($driveBlobId));
+        $this->assertSame(1, $this->countQueuedMessages('drive_render'), 'one job of drive_render');
+        $item = $this->findListItem((int)$space['id'], 'photo.png', $claims);
+        $this->assertSame('PENDING', $item['previewState'] ?? null);
+        $this->assertSame([], $item['previewKinds'] ?? null);
+
+        $this->deriveBlob($driveBlobId);
+        $rows = $this->findDerivativeRows($driveBlobId);
+        $this->assertSame(['READY', 'READY', 'READY'], array_column($rows, 'state'));
+        $this->assertSame([1200, 800], [(int)$rows['PREVIEW']['width'], (int)$rows['PREVIEW']['height']], 'never enlarged');
+        $this->assertSame([960, 640], [(int)$rows['TILE']['width'], (int)$rows['TILE']['height']]);
+        $this->assertSame([320, 213], [(int)$rows['THUMBNAIL']['width'], (int)$rows['THUMBNAIL']['height']]);
+        $this->assertStringStartsWith('data:image/webp;base64,', (string)$rows['THUMBNAIL']['placeholder']);
+        $this->assertNull($rows['TILE']['placeholder']);
+
+        $item = $this->findListItem((int)$space['id'], 'photo.png', $claims);
+        $this->assertSame('READY', $item['previewState'] ?? null);
+        $this->assertSame(['THUMBNAIL', 'TILE', 'PREVIEW'], $item['previewKinds'] ?? null);
+        $this->assertSame((int)$node['currentVersionId'], $item['previewVersionId'] ?? null);
+        $this->assertSame([1200, 800], [$item['previewWidth'] ?? null, $item['previewHeight'] ?? null]);
+
+        $cacheUntil = time() + 1800;
+        $delivery = static::json($this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'versionId' => $node['currentVersionId'], 'derivative' => 'THUMBNAIL', 'cacheUntil' => $cacheUntil], $claims));
+        $stream = $this->callBytes('GET', $delivery['url']);
+        $this->assertSame(200, $stream->getStatusCode());
+        $this->assertSame('image/webp', $stream->headers->get('Content-Type'));
+        $webpBytes = static::body($stream);
+        $this->assertSame(['RIFF', 'WEBP'], [substr($webpBytes, 0, 4), substr($webpBytes, 8, 4)]);
+        $cacheControl = (string)$stream->headers->get('Cache-Control');
+        $this->assertStringContainsString('private', $cacheControl);
+        $this->assertStringContainsString('immutable', $cacheControl);
+        $this->assertMatchesRegularExpression('/max-age=(\d+)/', $cacheControl);
+        preg_match('/max-age=(\d+)/', $cacheControl, $maxAgeMatches);
+        $this->assertEqualsWithDelta(1800, (int)$maxAgeMatches[1], 10, 'the browser keeps it until the window ends');
+        $etag = (string)$stream->headers->get('ETag');
+        $this->assertNotSame('', $etag);
+        $this->assertSame(304, $this->callBytes('GET', $delivery['url'], null, ['If-None-Match' => $etag])->getStatusCode());
+
+        // a window further ahead than urlWindowSeconds is cut to it
+        $farDelivery = static::json($this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'TILE', 'cacheUntil' => time() + 86400], $claims));
+        preg_match('/max-age=(\d+)/', (string)$this->callBytes('GET', $farDelivery['url'])->headers->get('Cache-Control'), $farMatches);
+        $this->assertLessThanOrEqual(3600, (int)($farMatches[1] ?? 0));
+
+        // E3 checks the reader, the kind, and the trash
+        $this->assertSame(404, $this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'THUMBNAIL'], static::userClaims('account:8'))->getStatusCode());
+        $this->assertSame(400, $this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'POSTER'], $claims)->getStatusCode());
+        $this->callApi('POST', '/api/drive/nodes/' . $node['id'] . '/trash', null, $claims, 'trash-photo');
+        $this->assertSame(404, $this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'THUMBNAIL'], $claims)->getStatusCode(), 'a trashed file has no preview');
+        $this->assertSame(404, $this->callBytes('GET', $delivery['url'])->getStatusCode(), 'its preview URL answers 404');
+
+        // the purge of the blob deletes the objects and the rows
+        $driveBlobsService = $this->getDriveBlobsService();
+        $driveBlob = $driveBlobsService->find($driveBlobId, false);
+        $storageKeys = DriveBlobDerivativesService::buildStorageKeysOfBlob((string)$driveBlob->storageKey);
+        $this->assertTrue($driveBlobsService->getObjectStorage()->objectExists($storageKeys[0]));
+        $driveBlobsService->deleteDerivedObjects($driveBlob);
+        foreach ($storageKeys as $storageKey) {
+            $this->assertFalse($driveBlobsService->getObjectStorage()->objectExists($storageKey));
+        }
+        $this->assertSame([], $this->findDerivativeStates($driveBlobId));
+    }
+
+    public function testAPictureTheDecoderRefusesIsFailedAndNeverTriedAgain(): void
+    {
+        $space = $this->createSpace('broken', ['broken']);
+        $claims = static::writerClaims('account:3', ['broken']);
+        // a PNG cut after its header: typed as a picture, not decodable
+        $node = $this->uploadFile((int)$space['id'], 'broken.png', substr(DrivePictureFixtures::buildPng(400, 300), 0, 60), $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+        $this->assertCount(3, $this->findDerivativeStates($driveBlobId));
+
+        $this->deriveBlob($driveBlobId);
+        $rows = $this->findDerivativeRows($driveBlobId);
+        $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($rows, 'state'));
+        $this->assertSame(DriveBlobDerivative::FAILURE_UNDECODABLE, $rows['THUMBNAIL']['failureReasonCode']);
+        $this->assertSame(1, (int)$rows['THUMBNAIL']['attempts']);
+
+        // neither the job nor the maintenance touches a FAILED derivative again
+        $this->deriveBlob($driveBlobId);
+        $this->runDerivativesMaintenance();
+        $rows = $this->findDerivativeRows($driveBlobId);
+        $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($rows, 'state'));
+        $this->assertSame(1, (int)$rows['THUMBNAIL']['attempts']);
+        $this->assertSame('FAILED', $this->findListItem((int)$space['id'], 'broken.png', $claims)['previewState'] ?? null);
+    }
+
+    public function testTheMaintenanceBackfillsOlderPicturesAndSweepsUnreleasedBlobs(): void
+    {
+        $space = $this->createSpace('older', ['older']);
+        $claims = static::writerClaims('account:3', ['older']);
+        $node = $this->uploadFile((int)$space['id'], 'old.png', DrivePictureFixtures::buildPng(40, 30), $claims)['driveNode'];
+        $text = $this->uploadFile((int)$space['id'], 'notes.txt', 'no picture', $claims)['driveNode'];
+        $driveBlobId = $this->findBlobIdOfVersion((int)$node['currentVersionId']);
+        // a picture released before the derivatives existed: no rows, no job
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('DELETE FROM "' . DBDriveBlobDerivativeModel::getTableName() . '"');
+        $connection->executeStatement('DELETE FROM ' . DriveDoctrineTransportFactory::TABLE_NAME);
+
+        $this->runDerivativesMaintenance();
+        $this->assertSame(['PREVIEW' => 'PENDING', 'THUMBNAIL' => 'PENDING', 'TILE' => 'PENDING'], $this->findDerivativeStates($driveBlobId));
+        $this->assertSame([], $this->findDerivativeStates($this->findBlobIdOfVersion((int)$text['currentVersionId'])), 'no picture, no previews');
+        $this->assertSame(1, $this->countQueuedMessages('drive_render'));
+        $this->deriveBlob($driveBlobId);
+        $this->assertSame(['PREVIEW' => 'READY', 'THUMBNAIL' => 'READY', 'TILE' => 'READY'], $this->findDerivativeStates($driveBlobId));
+
+        // a blob that is no longer released loses its previews at the next run
+        $connection->executeStatement('UPDATE "DriveBlobs" SET "state" = \'BLOCKED\' WHERE "id" = ?', [$driveBlobId]);
+        $this->runDerivativesMaintenance();
+        $this->assertSame([], $this->findDerivativeStates($driveBlobId));
+    }
+
+    public function testADatabaseWithoutTheTableWorksAsBefore(): void
+    {
+        $space = $this->createSpace('legacy', ['legacy']);
+        $claims = static::writerClaims('account:3', ['legacy']);
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $tableName = DBDriveBlobDerivativeModel::getTableName();
+        $connection->executeStatement('ALTER TABLE "' . $tableName . '" RENAME TO "' . $tableName . 'Hidden"');
+        try {
+            $node = $this->uploadFile((int)$space['id'], 'legacy.png', DrivePictureFixtures::buildPng(20, 10), $claims)['driveNode'];
+            $this->assertNotNull($node['currentVersionId'] ?? null, 'released as before');
+            $item = $this->findListItem((int)$space['id'], 'legacy.png', $claims);
+            $this->assertNull($item['previewState'] ?? null);
+            $this->assertSame(0, $this->countQueuedMessages('drive_render'));
+            $this->assertSame([], $this->runDerivativesMaintenance());
+            $this->assertSame(404, $this->callApi('POST', '/api/drive/deliveries', ['driveNodeId' => $node['id'], 'derivative' => 'THUMBNAIL'], $claims)->getStatusCode());
+        } finally {
+            $connection->executeStatement('ALTER TABLE "' . $tableName . 'Hidden" RENAME TO "' . $tableName . '"');
+        }
+    }
+
+    protected function deriveBlob(int $driveBlobId): void
+    {
+        DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('derive'), $this->getDriveBlobDerivativesService()->deriveBlob(...), $driveBlobId);
+    }
+
+    /** @return string[] */
+    protected function runDerivativesMaintenance(): array
+    {
+        /** @var \DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService $driveMaintenanceService */
+        $driveMaintenanceService = DDDService::instance()->getService(\DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService::class);
+        return DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('maintain'), $driveMaintenanceService->maintainBlobDerivatives(...), false);
+    }
+
+    protected function findBlobIdOfVersion(int $driveFileVersionId): int
+    {
+        return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT "driveBlobId" FROM "' . DBDriveFileVersionModel::getTableName() . '" WHERE "id" = ?',
+            [$driveFileVersionId]
+        );
+    }
+
+    /** @return array<string, array<string, mixed>> rows by kind */
+    protected function findDerivativeRows(int $driveBlobId): array
+    {
+        $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
+            'SELECT * FROM "' . DBDriveBlobDerivativeModel::getTableName() . '" WHERE "driveBlobId" = ? ORDER BY "kind"',
+            [$driveBlobId]
+        );
+        return array_column($rows, null, 'kind');
+    }
+
+    /** @return array<string, string> state by kind */
+    protected function findDerivativeStates(int $driveBlobId): array
+    {
+        return array_map(static fn(array $row): string => (string)$row['state'], $this->findDerivativeRows($driveBlobId));
+    }
+
+    protected function countQueuedMessages(string $queueName): int
+    {
+        return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT COUNT(*) FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ?',
+            [$queueName]
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $claims
+     * @return array<string, mixed>
+     */
+    protected function findListItem(int $driveSpaceId, string $name, array $claims): array
+    {
+        $children = static::json($this->callApi('GET', '/api/drive/spaces/' . $driveSpaceId . '/children', null, $claims));
+        return array_column(static::elements($children['items'] ?? null), null, 'name')[$name] ?? [];
+    }
+
+    protected function getDriveBlobsService(): DriveBlobsService
+    {
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        return $driveBlobsService;
+    }
+
+    protected function getDriveBlobDerivativesService(): DriveBlobDerivativesService
+    {
+        /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+        $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+        return $driveBlobDerivativesService;
+    }
+}

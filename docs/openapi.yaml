@@ -4854,6 +4854,28 @@ components:
           - 'null'
           enum: [UPLOAD, AGENT, COPY, IMPORT, MIGRATED, null]
           description: The origin of the version the file shows (current, else the newest); null where origin is null
+        previewState:
+          type:
+          - string
+          - 'null'
+          enum: [PENDING, RUNNING, READY, FAILED, NOT_APPLICABLE, null]
+          description: The previews of a released picture (the THUMBNAIL's state); null for every other file and where the service has no previews (api.md 4.15)
+        previewKinds:
+          type: array
+          items: {type: string, enum: [THUMBNAIL, TILE, PREVIEW]}
+          description: The READY preview kinds; the client mints their URLs (E3 with derivative)
+        previewVersionId:
+          type: [integer, 'null']
+          description: The version the previews belong to (the current one)
+        previewPlaceholder:
+          type: [string, 'null']
+          description: A tiny data:image/webp;base64 picture shown while the thumbnail loads
+        previewWidth:
+          type: [integer, 'null']
+          description: Width of the largest READY preview (its aspect is the picture's)
+        previewHeight:
+          type: [integer, 'null']
+          description: Height of the largest READY preview
     DriveNodeListItems:
       type: array
       items:
@@ -6210,6 +6232,19 @@ components:
           - 'null'
         purpose:
           type: string
+        derivative:
+          type:
+          - string
+          - 'null'
+          enum: [THUMBNAIL, TILE, PREVIEW, null]
+          description: A preview of the file instead of its content (WebP, 320 / 960 / 2048 px on the long edge); 404 while it is not READY,
+            for a file in the trash, or where the service has no previews (api.md 4.15)
+        cacheUntil:
+          type:
+          - integer
+          - 'null'
+          description: With derivative, the unix time until which the reader's browser may keep it (Cache-Control private, max-age, immutable);
+            at most derivatives.urlWindowSeconds (3600) ahead
       required:
       - driveNodeId
       - purpose

@@ -7,6 +7,7 @@ namespace DDD\Presentation\Api\Server\CloudDrive;
 use DDD\Domain\CloudDrive\Entities\Content\DriveContentGrant;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersion;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobDerivativesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentGrantsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
@@ -68,10 +69,17 @@ class DriveContentController extends DriveServiceController
     #[Post('/deliveries')]
     #[Summary('DriveContent Delivery')]
     #[DriveRoute]
-    public function createDriveContentDelivery(DriveContentDeliveryRequestDto $requestDto, DriveNodesService $driveNodesService, DriveVersionsService $driveVersionsService, DriveContentGrantsService $driveContentGrantsService): DriveContentDeliveryResponseDto
+    public function createDriveContentDelivery(DriveContentDeliveryRequestDto $requestDto, DriveNodesService $driveNodesService, DriveVersionsService $driveVersionsService, DriveContentGrantsService $driveContentGrantsService, DriveBlobDerivativesService $driveBlobDerivativesService): DriveContentDeliveryResponseDto
     {
         $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
-        $driveContentGrant = $driveContentGrantsService->createDelivery(
+        $driveContentGrant = $requestDto->derivative !== null && $requestDto->derivative !== ''
+            ? $driveBlobDerivativesService->createDerivativeDelivery(
+                $driveNode,
+                $requestDto->derivative,
+                static::findVersionOfNode($driveNode, $requestDto->versionId, $driveVersionsService),
+                $requestDto->cacheUntil
+            )
+            : $driveContentGrantsService->createDelivery(
             $driveNode,
             static::requirePurpose($requestDto->purpose),
             static::findVersionOfNode($driveNode, $requestDto->versionId, $driveVersionsService)

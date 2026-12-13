@@ -108,6 +108,7 @@ class DriveMaintenanceService extends Service
                 ...$this->scanReleasedBlobsWithoutScanRecord($isDryRun),
                 ...$this->reingestStaleVersions($isDryRun),
                 ...$this->sweepBlobs($isDryRun),
+                ...$this->maintainBlobDerivatives($isDryRun),
                 ...$this->sweepAbandonedPendingBlobs($isDryRun),
                 ...$this->sweepUploadAttempts($isDryRun),
                 ...$this->abortUnfinishedMultipartUploads($isDryRun),
@@ -119,6 +120,36 @@ class DriveMaintenanceService extends Service
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }
+    }
+
+    /**
+     * The previews of pictures ({@see DriveBlobDerivativesService::runMaintenance()}): derivatives of blobs gone or no
+     * longer released deleted, lost jobs sent again, released pictures without previews backfilled (rate-limited).
+     * Nothing without the table `DriveBlobDerivatives`.
+     *
+     * @return string[]
+     */
+    public function maintainBlobDerivatives(bool $isDryRun): array
+    {
+        /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+        $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+        if (!$driveBlobDerivativesService->isAvailable()) {
+            return [];
+        }
+        if ($isDryRun) {
+            return ['previews: lost jobs sent again, released pictures backfilled, previews of unreleased blobs deleted on a real run'];
+        }
+        $driveBlobDerivativesMaintenance = $driveBlobDerivativesService->runMaintenance();
+        if (!$driveBlobDerivativesMaintenance->hasWork()) {
+            return [];
+        }
+        return [sprintf(
+            'previews: %d blobs backfilled, %d sent again, %d failed after their last attempt, %d blobs\' previews deleted',
+            $driveBlobDerivativesMaintenance->backfilledBlobs,
+            $driveBlobDerivativesMaintenance->resentBlobs,
+            $driveBlobDerivativesMaintenance->exhaustedRows,
+            $driveBlobDerivativesMaintenance->deletedBlobs
+        )];
     }
 
     /**

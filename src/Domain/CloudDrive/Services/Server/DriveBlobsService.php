@@ -2059,6 +2059,12 @@ class DriveBlobsService extends EntitiesService
         if (DriveOfficeRenditionsService::isRenditionSourceContentType($driveBlob->contentType)) {
             $objectStorage->deleteObjects(DriveOfficeRenditionsService::buildDerivedStorageKeys((string)$driveBlob->storageKey));
         }
+        if (DriveBlobDerivativesService::isPictureSourceContentType($driveBlob->contentType)) {
+            // the previews (objects next to the blob, and their rows)
+            /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+            $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+            $driveBlobDerivativesService->deleteDerivativesOfBlob((int)$driveBlob->id, (string)$driveBlob->storageKey);
+        }
     }
 
     /** The key of a blob's sanitised SVG copy ({@see DriveSvgSanitizer}): next to the blob, deleted with it */

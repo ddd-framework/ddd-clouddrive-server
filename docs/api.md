@@ -311,8 +311,8 @@ exist.
 |---|---|---|---|---|---|
 | E1 | `GET /nodes/{driveNodeId}/content` | U/S, R | `DriveContentGetRequestDto` → `DriveContentGrantResponseDto` | – | 404 not released / no rendition (the message names the outcome of the version read, for a file never released of its newest version: blocked by the malware scan, refused by the type rules, a scan that could not run and runs again, content not available, or waiting for its scan; never the scanner's words); 404 a `versionId` in the trash on its own (also E2, E3); 400 purpose; `grant.url` empty (the client mints the host URL) |
 | E2 | `GET /nodes/{driveNodeId}/rendition` | U/S, R | `DriveRenditionGetRequestDto` → `DriveRenditionResponseDto` | – | 400 not an Office file; `grant.url` empty |
-| E3 | `POST /deliveries` | U/S, R | `DriveContentDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: same checks as E1 under the current context; answers the internal path `/drive-content/deliveries?token=…` (60 s, bound to the calling host), which the host streams or hands to its nginx (1.7); 403 / 404 as E1 |
-| E4 | `GET`/`HEAD /drive-content/deliveries?token=` | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only) |
+| E3 | `POST /deliveries` | U/S, R | `DriveContentDeliveryRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: same checks as E1 under the current context; answers the internal path `/drive-content/deliveries?token=…` (60 s, bound to the calling host), which the host streams or hands to its nginx (1.7); 403 / 404 as E1. With `derivative` (THUMBNAIL, TILE, PREVIEW) and `cacheUntil`: a preview of the file instead of its content (4.15), 404 while it is not READY or for a file in the trash, 400 another kind |
+| E4 | `GET`/`HEAD /drive-content/deliveries?token=` | credential + token | — → bytes | – | 401 without the credential (also with a valid token); 403 `TOKEN_INVALID` (forged, other host), 403 `TOKEN_EXPIRED`; 404; 206 / 416 / 304; under a READ_ONLY credential nothing is written (no sanitised SVG stored; it is sanitised for the answer only). A preview (E3 with `derivative`): `image/webp`, `Cache-Control: private, max-age=<until cacheUntil>, immutable`, ETag, no access event; checked again on every fetch (404 once the file is trashed or purged) |
 | E5 | `POST /spaces/{driveSpaceId}/archives` | U/S, R (READ_ONLY credential 403) | `DriveArchiveCreateRequestDto` → `DriveArchiveResponseDto` | – | ZIP of files and folders (4.9): `driveNodeIds` (≤ `archives.maxSelection`, 500), `fileName`, `includeSystem` (as C1); folders with their subtree, a node inside a selected folder once; files without released content left out (`skippedItems`); answers `driveArchiveId`, `fileName`, `fileCount`, `folderCount`, `totalBytes`, `expiresAt`, `skippedItems` (`path`, `reasonCode`, `reason`); 400 `ARCHIVE_LIMIT_EXCEEDED` (files, bytes or selection above `archives`), 400 `ARCHIVE_EMPTY` (nothing downloadable), 404 space |
 | E6 | `POST /archives/{driveArchiveId}/deliveries` | U/S (READ_ONLY credential 403) | `DriveArchiveRequestDto` → `DriveContentDeliveryResponseDto` | – | the host's fetch: the internal path `/drive-content/archives?token=…` (60 s, bound to the calling host); only the principal and host that prepared the archive, before its `expiresAt` (404 otherwise) |
 | E7 | `GET`/`HEAD /drive-content/archives?token=` | credential + token | — → `application/zip` | – | the ZIP streamed from the store, entry by entry (no local copy): stored, exact `Content-Length`, Zip64, UTF-8 names, `Content-Disposition: attachment`; a file no longer released is moved to the list of what is left out; 401 without the credential; 403 `TOKEN_INVALID` / `TOKEN_EXPIRED`; 404 archive expired; no ranges |
@@ -848,3 +848,27 @@ new name and is refused. A ZIP entry (E5, K18) replaces the refused characters w
 stored name. The rule lives in `DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN` (refused) and `DriveNode::JOINERS_ONLY_NAME_PATTERN` of
 the service, the message's escape in `DriveNode::ESCAPED_NAME_CHARACTERS_PATTERN` (the refused characters and the
 joiners); the client 0.15.8 checks the same list before it calls (`DriveNode::findUnsafeNameCharactersReason()`).
+
+### 4.15 Previews of pictures (`previewState`, E3 `derivative`)
+
+- **What:** a released picture (JPEG, PNG, GIF, WebP, HEIC, SVG) gets three WebP pictures, made once per content
+  (blob) in a job of the transport `drive_render` after its release: THUMBNAIL (320 px on the long edge), TILE (960)
+  and PREVIEW (2048), never enlarged, upright, without metadata (the colour profile stays), the first frame of an
+  animation; the THUMBNAIL also carries a placeholder (`previewPlaceholder`, a 16-pixel `data:image/webp;base64,…`).
+  Raster pictures are decoded by the pinned decoder (`RasterImageDecoder`), an SVG is sanitised and drawn by
+  rsvg-convert (`SvgRasterizer`), never by ImageMagick. Sizes and qualities: `derivatives.kinds`.
+- **List items (C1, C3, …):** `previewState` is the THUMBNAIL's state (`PENDING` while the job has not run, also
+  before its rows exist; `READY`; `FAILED` = the file cannot give a picture, never tried again; `NOT_APPLICABLE` = no
+  renderer here, e.g. an SVG without rsvg-convert); `previewKinds` the READY kinds; `previewVersionId` the current
+  version they belong to; `previewWidth` / `previewHeight` the largest READY one's size. All null / empty for every
+  other file, for a file whose newest version waits, and where the service has no previews (a database without the
+  table `DriveBlobDerivatives`).
+- **Fetch:** the host's URL of a preview names the node, `previewVersionId`, the kind and the end of its window; on
+  each request the host calls E3 with `derivative` and `cacheUntil` (the window's end) under the reader's context:
+  the reader's read right, a released blob of that version of the file, the file not in the trash, the preview READY.
+  E4 answers `private, max-age=<cacheUntil - now>, immutable` (at most `derivatives.urlWindowSeconds`, 3600) and an
+  ETag; a browser asks again only after the window. A new version changes `previewVersionId` and so the URL.
+- **Lifecycle:** the previews belong to the content: a purge deletes their objects (`<blob key>.derivative.<kind>.webp`)
+  and rows; the maintenance deletes those of a blob that is no longer released, sends lost jobs again (`FAILED` with
+  `ATTEMPTS_EXHAUSTED` after `derivatives.maxAttempts`), and backfills released pictures without previews
+  (`derivatives.backfill.ratePerMinute` × 15 per run). A READ_ONLY credential never writes them.

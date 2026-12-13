@@ -21,7 +21,7 @@ consumers:
   - {transport: drive_ingest, replicas: 2, limit: 50, memoryLimit: 512M, memory: 768Mi, sleep: 0.2, terminationGracePeriodSeconds: 600}
   # bulk ingest (imports, transfers, sink writes marked isBulk): never delays drive_ingest
   - {transport: drive_ingest_bulk, replicas: 1, limit: 50, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}
-  # Office → PDF renditions (LibreOffice, prlimit-capped)
+  # Office → PDF renditions (LibreOffice, prlimit-capped) and the WebP previews of pictures
   - {transport: drive_render, replicas: 1, limit: 20, memoryLimit: 1024M, memory: 1536Mi, scratchDir: /tmp/drive-render, ephemeralStorage: 2Gi, terminationGracePeriodSeconds: 600}
   # asynchronous transfers (setting `asyncTransfer`; idle otherwise)
   - {transport: drive_transfer, replicas: 1, limit: 20, memoryLimit: 512M, memory: 768Mi, terminationGracePeriodSeconds: 600}

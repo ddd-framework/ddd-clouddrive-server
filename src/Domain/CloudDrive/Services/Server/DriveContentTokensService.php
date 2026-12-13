@@ -81,6 +81,7 @@ class DriveContentTokensService extends Service
             'o' => $driveDeliveryToken->onBehalfOfPrincipalKey,
             'u' => $driveDeliveryToken->audience,
             'e' => $driveDeliveryToken->expiresAt,
+            ...($driveDeliveryToken->derivativeKind !== null ? ['d' => $driveDeliveryToken->derivativeKind, 'm' => $driveDeliveryToken->cacheUntil] : []),
         ]);
     }
 
@@ -113,6 +114,8 @@ class DriveContentTokensService extends Service
         $driveDeliveryToken->audience = is_string($payload['u'] ?? null) ? $payload['u'] : '';
         $driveDeliveryToken->hostId = is_string($payload['h'] ?? null) ? $payload['h'] : null;
         $driveDeliveryToken->expiresAt = $payload['e'];
+        $driveDeliveryToken->derivativeKind = !$isOfBlob && is_string($payload['d'] ?? null) ? $payload['d'] : null;
+        $driveDeliveryToken->cacheUntil = is_int($payload['m'] ?? null) ? $payload['m'] : null;
         return $driveDeliveryToken;
     }
 

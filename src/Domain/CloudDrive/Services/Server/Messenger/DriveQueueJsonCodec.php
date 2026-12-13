@@ -8,6 +8,7 @@ use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueField;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueFields;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveQueueMessageInterface;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage;
@@ -47,6 +48,7 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
         DriveIngestBlobMessage::class,
         DriveOfficeRenditionMessage::class,
         DriveSpaceTransferMessage::class,
+        DriveDeriveBlobMessage::class,
     ];
 
     /** @var class-string<StampInterface>[] The only stamps a row carries */
@@ -69,6 +71,7 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
         DriveIngestBlobMessage::class => ['drive_ingest'],
         DriveOfficeRenditionMessage::class => ['drive_render'],
         DriveSpaceTransferMessage::class => ['drive_transfer'],
+        DriveDeriveBlobMessage::class => ['drive_render'],
     ];
 
     public const string STAMP_HEADER_PREFIX = 'X-Message-Stamp-';

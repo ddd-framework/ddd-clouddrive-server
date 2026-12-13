@@ -6,6 +6,7 @@ namespace DDD\Symfony\Commands\CloudDrive;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage;
+use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineConnection;
@@ -56,6 +57,7 @@ class DriveQueueResign extends Command
         DriveIngestVersionMessage::class => 'drive_ingest',
         DriveOfficeRenditionMessage::class => 'drive_render',
         DriveSpaceTransferMessage::class => 'drive_transfer',
+        DriveDeriveBlobMessage::class => 'drive_render',
     ];
 
     public const int IN_HAND_SECONDS = 3600;

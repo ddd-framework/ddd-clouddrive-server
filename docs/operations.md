@@ -588,6 +588,31 @@ has no routing line: a bulk ingest is stamped to it at dispatch. Failed messages
 job that took its worker down more than `jobs.maxDeliveries` times (Poison messages). The `drive_render` container
 needs `SETUID` / `SETGID` for the converter uid (Converter isolation).
 
+## Previews
+
+Released pictures (JPEG, PNG, GIF, WebP, HEIC, SVG) get WebP previews (`docs/api.md` 4.15): THUMBNAIL 320, TILE 960,
+PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in a job of `drive_render`
+(`DriveDeriveBlobMessage`) right after the release; the objects lie next to the blob
+(`<blob key>.derivative.<kind>.webp`), the rows in the table `DriveBlobDerivatives`.
+
+- **Schema:** the table comes with `app:drive:schema:apply` (additive). Code before schema: without the table nothing
+  is requested, listed or served, uploads work as before; the next maintenance after the schema step backfills.
+- **Workers:** no new consumer. The `drive_render` consumer makes the previews beside the Office renditions (decoding
+  through Core's pinned `RasterImageDecoder`; an SVG through `SvgRasterizer`, which needs `rsvg-convert` and `prlimit`
+  in the image, else SVG previews are NOT_APPLICABLE). A job reads the picture into the consumer's scratch
+  (`--scratchRoot`), decodes it once (a JPEG at a reduced size) and needs about 200–400 MB for a 50-megapixel picture
+  (`memoryLimit` 1024M of the shipped list is enough). Without a `drive_render` consumer the jobs wait in the queue.
+- **Backfill:** `app:drive:maintain` (every 900 s) requests previews for released pictures without them, at most
+  `derivatives.backfill.ratePerMinute` × 15 blobs per run (default 20/min = 300 per run, newest first; 0 = off), sends
+  jobs again that waited longer than `pendingResendSeconds` (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`), and
+  deletes the previews of blobs that are gone or no longer released. FAILED previews (file-caused: `SOURCE_TOO_LARGE`,
+  `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`) are never tried again.
+- **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds`, `maxSourceBytes` (64 MiB),
+  `maxSourcePixels` (50 M), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
+  `pendingResendSeconds`, `maxAttempts`.
+- **READ_ONLY credential:** never requests or makes previews; existing ones are served.
+- **Find the state:** `app:db:read "SELECT state, \"failureReasonCode\", count(*) FROM \"DriveBlobDerivatives\" GROUP BY 1, 2"`.
+
 ## Converter isolation
 
 LibreOffice (the Office renditions, `drive_render`) opens foreign files; an exploit inside it must not reach the

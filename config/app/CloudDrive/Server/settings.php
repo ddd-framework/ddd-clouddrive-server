@@ -266,4 +266,26 @@ return [
         // the list of what the archive leaves out (blocked, not yet checked …), a text file at the archive's root
         'skippedListFileName' => '_not-included.txt',
     ],
+    // previews of pictures (docs/operations.md › Previews): WebP derivatives made after a picture's release in a
+    // `drive_render` consumer (THUMBNAIL, TILE, PREVIEW: the long edge in pixels, the WebP quality); a tenant without
+    // the table DriveBlobDerivatives works as before (no previews)
+    'derivatives' => [
+        'enabled' => true,
+        'kinds' => [
+            'THUMBNAIL' => ['longEdge' => 320, 'quality' => 80],
+            'TILE' => ['longEdge' => 960, 'quality' => 82],
+            'PREVIEW' => ['longEdge' => 2048, 'quality' => 85],
+        ],
+        // a larger blob or picture gets no derivative (FAILED, never tried again)
+        'maxSourceBytes' => 64 * 1024 * 1024,
+        'maxSourcePixels' => 50000000,
+        // the longest a host may let a browser keep a derivative (its URL window, Cache-Control max-age)
+        'urlWindowSeconds' => 3600,
+        // backfill of pictures released before the derivatives (or whose job got lost): blobs per minute of the
+        // maintenance interval; 0 = no backfill
+        'backfill' => ['ratePerMinute' => 20],
+        // a PENDING derivative older than this is sent again by the maintenance (at most maxAttempts jobs)
+        'pendingResendSeconds' => 900,
+        'maxAttempts' => 5,
+    ],
 ];

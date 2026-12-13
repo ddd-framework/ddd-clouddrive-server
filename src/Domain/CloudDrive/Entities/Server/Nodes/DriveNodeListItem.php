@@ -41,4 +41,26 @@ class DriveNodeListItem extends ClientDriveNodeListItem
      *     none is released the newest); null for folders and links
      */
     public ?string $currentVersionOrigin = null;
+
+    /**
+     * @var string|null The previews of a released picture (`DriveBlobDerivative::STATE_*` of its THUMBNAIL: PENDING,
+     *     RUNNING, READY, FAILED, NOT_APPLICABLE); null for every other file, and where the service has no previews.
+     *     Declared here until the server requires a client that carries it
+     */
+    public ?string $previewState = null;
+
+    /** @var string[] The preview kinds that are READY (THUMBNAIL, TILE, PREVIEW): the host mints their URLs */
+    public array $previewKinds = [];
+
+    /** @var int|null The version the previews belong to (the shown version): part of the host's preview URL */
+    public ?int $previewVersionId = null;
+
+    /** @var string|null A tiny `data:image/webp;base64,…` picture to show while the thumbnail loads */
+    public ?string $previewPlaceholder = null;
+
+    /** @var int|null Width of the largest READY preview (its aspect is the picture's) */
+    public ?int $previewWidth = null;
+
+    /** @var int|null Height of the largest READY preview */
+    public ?int $previewHeight = null;
 }

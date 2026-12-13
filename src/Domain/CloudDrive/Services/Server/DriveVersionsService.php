@@ -316,6 +316,8 @@ class DriveVersionsService extends EntitiesService
         // lease fencing: an ingest that outlived its queue lease (taken over) releases nothing
         DriveQueueConsumerService::assertLeaseOfCurrentJobIsLive('releasing the version');
         $this->releaseVersion($driveFileVersion, $effectiveBlob, $workingCopyKey);
+        // a released picture gets its previews (a job of drive_render; nothing without the derivatives table)
+        $this->getDriveBlobDerivativesService()->requestDerivativesOfBlob($effectiveBlob);
         if (!$isScanned) {
             $this->requeueBlobReleasedUnscannedIfShownWhereScanned($effectiveBlob);
         }
@@ -1105,5 +1107,12 @@ class DriveVersionsService extends EntitiesService
         /** @var DriveChangesService $driveChangesService */
         $driveChangesService = DDDService::instance()->getService(DriveChangesService::class);
         return $driveChangesService;
+    }
+
+    public function getDriveBlobDerivativesService(): DriveBlobDerivativesService
+    {
+        /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+        $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+        return $driveBlobDerivativesService;
     }
 }

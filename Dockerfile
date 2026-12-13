@@ -49,10 +49,11 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 # conversion and text merge in a sandbox of its own (isolation `sandbox`, always in multi-tenant mode; the container
 # needs user namespaces and an unmasked /proc for it, docs/operations.md › Converter isolation › Sandbox; util-linux
 # 2.36.1 or later: Core creates the sandbox's network namespace with `unshare --map-user`, checked here); file/libmagic
-# for content sniffing; bash for the `web` entrypoint (and the descriptor closing of isolated processes)
+# for content sniffing; bash for the `web` entrypoint (and the descriptor closing of isolated processes); rsvg-convert
+# (librsvg2-bin) draws the previews of SVG pictures (Core's SvgRasterizer, capped by prlimit)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin bubblewrap \
+        nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin bubblewrap librsvg2-bin \
         libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
         libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
         fonts-dejavu fonts-liberation2 fonts-noto-core fonts-crosextra-carlito fonts-crosextra-caladea \

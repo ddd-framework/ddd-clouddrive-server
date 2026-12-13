@@ -67,10 +67,40 @@ class DriveContentStreamsService extends Service
     /** E4 under the token's claims */
     protected function streamDeliveryOfToken(DriveDeliveryToken $driveDeliveryToken, Request $request): Response
     {
+        if ($driveDeliveryToken->derivativeKind !== null && !$driveDeliveryToken->isOfBlob()) {
+            return $this->streamDerivativeOfToken($driveDeliveryToken, $request);
+        }
         $driveContentDelivery = $driveDeliveryToken->isOfBlob()
             ? $this->resolveDeliveryOfBlobToken($driveDeliveryToken)
             : $this->resolveDeliveryOfNodeToken($driveDeliveryToken, $request);
         return $this->streamDelivery($driveContentDelivery, $request, max(0, $driveDeliveryToken->expiresAt - time()));
+    }
+
+    /**
+     * A derivative of a file (the WebP picture of a kind): the checks of a THUMBNAIL read again, a file in the trash or
+     * a derivative not READY answers 404; no access record (a list shows pictures, nobody opened the file). The
+     * reader's browser may keep it until the token's `cacheUntil` (`private, max-age, immutable`): the host's URL of
+     * it stays the same within its window.
+     *
+     * @throws NotFoundException
+     * @throws InternalErrorException
+     */
+    protected function streamDerivativeOfToken(DriveDeliveryToken $driveDeliveryToken, Request $request): Response
+    {
+        $driveNode = $this->getDriveNodesService()->find((int)$driveDeliveryToken->driveNodeId, false);
+        $driveFileVersion = $this->getDriveVersionsService()->find((int)$driveDeliveryToken->driveFileVersionId, false);
+        if (!$driveNode instanceof DriveNode || !$driveFileVersion instanceof DriveFileVersion) {
+            throw new NotFoundException('The file of this preview no longer exists.');
+        }
+        /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+        $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+        $driveContentDelivery = $driveBlobDerivativesService->resolveDerivativeDelivery($driveNode, (string)$driveDeliveryToken->derivativeKind, $driveFileVersion);
+        $cacheUntil = $driveBlobDerivativesService->clampCacheUntil($driveDeliveryToken->cacheUntil);
+        $response = $this->streamDelivery($driveContentDelivery, $request, $cacheUntil !== null ? $cacheUntil - time() : 0);
+        if ($cacheUntil !== null) {
+            $response->headers->set('Cache-Control', sprintf('private, max-age=%d, immutable', max(0, $cacheUntil - time())));
+        }
+        return $response;
     }
 
     /**

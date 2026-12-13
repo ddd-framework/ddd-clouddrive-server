@@ -34,6 +34,7 @@ return [
         'DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage::$messageHandler' => 'the handler class of the message: code',
+        'DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage::$messageHandler' => 'the handler class of the message: code',
         'DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService::$converterIdentitiesByRunnerBinary' => 'the uid/gid of the converter runner of the image',
         'DDD\Domain\CloudDrive\Services\Server\DriveConverterIsolationService::$isWeakIsolationLogged' => 'a log-once switch of the process',

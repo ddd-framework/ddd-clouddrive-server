@@ -29,6 +29,12 @@ class DriveDeliveryToken extends ValueObject
 
     public string $purpose = '';
 
+    /** @var string|null A derivative of the file instead of its content (`DriveBlobDerivative::KIND_*`, a THUMBNAIL read) */
+    public ?string $derivativeKind = null;
+
+    /** @var int|null A derivative: until when the reader's browser may keep it (`Cache-Control: max-age`) */
+    public ?int $cacheUntil = null;
+
     public string $principalKey = '';
 
     public ?string $onBehalfOfPrincipalKey = null;

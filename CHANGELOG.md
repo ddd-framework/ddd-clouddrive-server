@@ -12,11 +12,40 @@
 - **C4 `origin`:** the search over several spaces takes `origin` like the file lists (files only; unknown = 400);
   before it was ignored (server `DriveSearchRequest` with `origins`).
 
+### Added
+
+- **Previews of pictures** (`docs/api.md` 4.15): a released picture (JPEG, PNG, GIF, WebP, HEIC, SVG) gets three WebP
+  previews, THUMBNAIL 320, TILE 960 and PREVIEW 2048 px on the long edge (never enlarged, upright, no metadata but the
+  colour profile, first frame), made once per blob by a job of `drive_render` (`DriveDeriveBlobMessage`,
+  `DriveBlobDerivativesService`, table `DriveBlobDerivatives`); decoded only by Core's `RasterImageDecoder` /
+  `SvgRasterizer`. The THUMBNAIL carries a 16-pixel placeholder. List items carry `previewState`, `previewKinds`,
+  `previewVersionId`, `previewPlaceholder`, `previewWidth`, `previewHeight`. E3 `POST /deliveries` takes `derivative`
+  (THUMBNAIL, TILE, PREVIEW) and `cacheUntil`; E4 then answers `image/webp` with `Cache-Control: private,
+  max-age=<until cacheUntil, at most urlWindowSeconds>, immutable` and an ETag, 404 for a trashed file or a preview not
+  READY; rights are checked on every fetch. A file the decoder refuses is FAILED with its reason and never tried again;
+  a failure of the environment stays PENDING. The purge deletes the previews' objects and rows; `app:drive:maintain`
+  deletes those of unreleased blobs, sends lost jobs again (FAILED `ATTEMPTS_EXHAUSTED` after `maxAttempts`) and
+  backfills released pictures without previews. A database without the table works as before (nothing requested,
+  listed or served).
+
 ### Host / operator
 
 - **Schema:** `app:drive:schema:apply` adds one index (`CREATE INDEX … USING gin ((ddd_fold("nameFolded") COLLATE "C")
   gin_trgm_ops)` on `DriveNodes`), additive. On a large table it builds while the table is locked for writes:
   apply it in a quiet minute.
+- **Schema:** `app:drive:schema:apply` creates the table `DriveBlobDerivatives` (additive). The code runs before it;
+  the first maintenance after the schema step starts the backfill (`derivatives.backfill.ratePerMinute`, default 20 a
+  minute = 300 per 15-minute run, newest first).
+- **Workers:** no new consumer or deployment: the `drive_render` consumer makes the previews (it must run; its
+  `memoryLimit` 1024M covers a 50-megapixel picture). **Image:** the shipped image now installs `librsvg2-bin`
+  (`rsvg-convert`, with `prlimit` the renderer of SVG previews); an own image without it leaves SVG previews
+  NOT_APPLICABLE. HEIC needs ImageMagick with HEIC support.
+- **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds` (edge and quality per kind),
+  `maxSourceBytes` (64 MiB), `maxSourcePixels` (50 M), `urlWindowSeconds` (3600), `backfill.ratePerMinute` (20),
+  `pendingResendSeconds` (900), `maxAttempts` (5).
+- **Callers:** `mgamadeus/ddd-clouddrive` with previews mints the preview URLs and sends `derivative` / `cacheUntil`;
+  an older client ignores the new list fields and keeps its thumbnails of the original. An older server ignores
+  `derivative` and serves the original (a client checks `previewState` before it asks for a preview).
 
 ## 3.4.0
 

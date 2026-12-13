@@ -35,3 +35,4 @@ framework:
       DDD\Domain\CloudDrive\MessageHandlers\DriveIngestBlobMessage: drive_ingest
       DDD\Domain\CloudDrive\MessageHandlers\DriveOfficeRenditionMessage: drive_render
       DDD\Domain\CloudDrive\MessageHandlers\DriveSpaceTransferMessage: drive_transfer
+      DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveBlobMessage: drive_render

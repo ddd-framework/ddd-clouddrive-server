@@ -19,4 +19,12 @@ class DriveContentDeliveryRequestDto extends RequestDto
     /** @var string|null DOWNLOAD (default), INLINE, THUMBNAIL or RENDITION */
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?string $purpose = null;
+
+    /** @var string|null A derivative instead of the content: THUMBNAIL, TILE or PREVIEW (WebP; 404 while it is not made) */
+    #[Parameter(in: Parameter::BODY, required: false)]
+    public ?string $derivative = null;
+
+    /** @var int|null A derivative: until when (unix time) the reader's browser may keep it, at most `derivatives.urlWindowSeconds` ahead */
+    #[Parameter(in: Parameter::BODY, required: false)]
+    public ?int $cacheUntil = null;
 }
