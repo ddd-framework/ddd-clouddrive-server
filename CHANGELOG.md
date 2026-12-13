@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **No ImageMagick time limit in the image.** `docker/imagemagick-policy.xml` set a `time` resource of 60 s, and up to
+  3.7.1 Core's `RasterImageDecoder` set 30 s (the preview job restarted that clock before each step). On ImageMagick 6
+  (the image's) an exceeded time limit does not throw: it ends the whole PHP process (`php: time limit exceeded …
+  GetImagePixelCache`, exit code 1), and its clock is process-wide, so a long-running consumer could die on a small
+  picture. The policy drops its `time` line, and mgamadeus/ddd 4.7.0 (the new floor) sets no time limit and lifts a
+  finite one before every read. The preview job keeps its one-thread cap and applies the decoder's limits as before;
+  its comments no longer speak of a clock. A picture's time is bounded by the queue supervisor's HANDLE deadline.
+  `ImageConfigTest::testImageMagickHasNoTimeLimit()` fails on a policy `time` line, a `MAGICK_TIME_LIMIT` setting and
+  a `RESOURCETYPE_TIME` in the source. The death cause `DECODER_TIME_LIMIT` stays for older images and host policies.
+
+### Host / operator note
+
+- The image no longer limits ImageMagick's time. mgamadeus/ddd **4.7.0** is the floor. No schema step
+  (`app:drive:schema:apply` is a no-op). A policy of your own mounted over `/etc/ImageMagick-6/policy.xml` must drop
+  its `time` resource: from Core 4.7.0 `app:untrusted-input:check-runtime` reports `imagemagick-time-limit` UNSAFE
+  (exit 1) on ImageMagick 6 while it is there. Set no `MAGICK_TIME_LIMIT` on any role. `docs/operations.md` › Rollout /
+  Upgrade › Unreleased and › Previews › CPU and ImageMagick's time.
+
 ## 3.7.1
 
 ### Fixed

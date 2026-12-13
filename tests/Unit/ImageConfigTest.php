@@ -71,4 +71,28 @@ class ImageConfigTest extends TestCase
         $this->assertContains('poppler-utils', $installedPackages);
         $this->assertContains('bubblewrap', $installedPackages);
     }
+
+    /**
+     * No ImageMagick time limit anywhere (Core 4.7.0): on ImageMagick 6 an exceeded one ends the whole PHP process, not
+     * the call, and its clock is process-wide; `app:untrusted-input:check-runtime` fails the build on a policy `time`.
+     */
+    public function testImageMagickHasNoTimeLimit(): void
+    {
+        $policyXml = (string)file_get_contents(static::DOCKER_DIRECTORY . '/imagemagick-policy.xml');
+        $this->assertStringContainsString('<policy domain="resource" name="memory"', $policyXml, 'the policy keeps its other resources');
+        $this->assertDoesNotMatchRegularExpression('/<policy\s[^>]*domain="resource"[^>]*name="time"/i', $policyXml);
+        $this->assertDoesNotMatchRegularExpression('/<policy\s[^>]*name="time"[^>]*domain="resource"/i', $policyXml);
+        $repositoryDirectory = static::DOCKER_DIRECTORY . '/..';
+        foreach (['Dockerfile', 'docker', 'docs', 'config', 'src'] as $relativePath) {
+            $path = $repositoryDirectory . '/' . $relativePath;
+            $files = is_dir($path) ? new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS)) : [new \SplFileInfo($path)];
+            foreach ($files as $file) {
+                $content = (string)file_get_contents($file->getPathname());
+                $this->assertDoesNotMatchRegularExpression('/MAGICK_TIME_LIMIT\s*[=:]/', $content, $file->getPathname() . ' sets MAGICK_TIME_LIMIT');
+                if ($file->getExtension() === 'php') {
+                    $this->assertStringNotContainsString('RESOURCETYPE_TIME', $content, $file->getPathname() . ' sets an ImageMagick time limit');
+                }
+            }
+        }
+    }
 }

@@ -326,8 +326,8 @@ class DriveQueueSupervise extends Command
     }
 
     /**
-     * The cause of a child's end for its death log line: the decoder's time limit (ImageMagick ends the whole process
-     * with `time limit exceeded`), a kill (SIGKILL: the kernel's OOM killer, the sandbox's or container's memory
+     * The cause of a child's end for its death log line: an ImageMagick time limit (ImageMagick 6 ends the whole process
+     * with `time limit exceeded`; the image sets none since 3.7.2, an older image or a host `policy.xml` may), a kill (SIGKILL: the kernel's OOM killer, the sandbox's or container's memory
      * limit), another signal (a crash such as SIGSEGV), a PHP fatal error, the consumer ending itself before an ack, or
      * another exit code
      *

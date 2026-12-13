@@ -3,8 +3,9 @@
 The image `ghcr.io/ddd-framework/ddd-clouddrive-server` (tag = package version, built and pushed by the release
 workflow on every tag `vX.Y.Z`) comes from this repository's `Dockerfile`: the reference
 kernel (`app/`), PHP 8.3 with Imagick, nginx + php-fpm on port 8080, LibreOffice and fonts for the PDF renditions.
-ImageMagick runs under the allow-list `docker/imagemagick-policy.xml` (raster coders only); the build fails when
-`app:untrusted-input:check-runtime` finds an interpreter coder open or Ghostscript on the PATH.
+ImageMagick runs under the allow-list `docker/imagemagick-policy.xml` (raster coders only, resource ceilings, no `time`
+resource); the build fails when `app:untrusted-input:check-runtime` finds an interpreter coder open, Ghostscript on the
+PATH or (ImageMagick 6) a `time` resource in the policy.
 PostgreSQL only. clamd is not in the image; it runs beside it. The service calls nothing but its database, its object
 store and clamd: no host callback (the host pulls `/api/drive/changes`), no internet.
 
@@ -77,6 +78,19 @@ The same step is the backstop of anything else that leaves a blob released witho
 worker releases, a restore to the root out of a trashed `work/` folder, and a restore of a trashed file or version are
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
+
+**Unreleased** (no schema change, `app:drive:schema:apply` is a no-op; an image step only; mgamadeus/ddd 4.7.0 is the
+floor): the image no longer limits ImageMagick's time. Its `docker/imagemagick-policy.xml` drops the `time` resource
+(60 s), and Core's `RasterImageDecoder` no longer sets one (it lifts a finite one before every read). On ImageMagick 6
+(the image's) an exceeded time limit does not throw: it ends the whole PHP process, and its clock is process-wide, so a
+long-running consumer could die on a tiny picture. What an operator changes:
+1. **Image** of this version for every role (the schema apply is a no-op).
+2. **A policy of your own** (mounted over `/etc/ImageMagick-6/policy.xml`): remove its `<policy domain="resource"
+   name="time" …/>` line. `app:untrusted-input:check-runtime` reports `imagemagick-time-limit` UNSAFE (exit 1) on
+   ImageMagick 6 while the line is there; the image build runs the same check.
+3. **Environment:** set no `MAGICK_TIME_LIMIT` on any role. The decoder lifts it, other ImageMagick code would not.
+A picture's time stays bounded by the queue supervisor's HANDLE deadline (Job queue). The death cause
+`DECODER_TIME_LIMIT` remains for older images and host policies that still carry a time resource.
 
 **3.7.0** (no schema change, `app:drive:schema:apply` is a no-op; no breaking change: the `DriveTenantLimits`
 constructor gains two optional parameters): a tenant's requests are counted in three budgets per pod, interactive,
@@ -210,7 +224,8 @@ PHP process (segmentation fault) and TEXT aborted it. The service reads pictures
    own outside the image): start from `docker/imagemagick-policy.xml`. It must deny every coder (`domain="coder"
    pattern="*"`) and every module except JPEG, PNG, GIF, WebP and HEIC / HEIF — PS, EPS, PDF, XPS, SVG, MVG, MSL, TEXT
    and the pseudo-formats stay closed —, every delegate (`domain="delegate" pattern="*"`), every filter, `@` file
-   lists (`domain="path" pattern="@*"`), and keep resource ceilings. With mgamadeus/ddd below 4.3.3 an open MSL or
+   lists (`domain="path" pattern="@*"`), and keep resource ceilings, but no `time` resource (from mgamadeus/ddd 4.7.0
+   the check reports it UNSAFE on ImageMagick 6: an exceeded one ends the process). With mgamadeus/ddd below 4.3.3 an open MSL or
    TEXT coder ends the check with exit 139 and no output; from 4.3.3 the check reports it UNSAFE
    (`crashed while reading MSL (signal 11)`) and exits 1.
 
@@ -722,13 +737,15 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   once to the PREVIEW edge and every kind is cut from that. Before 3.7.1 the hint was a 4096 px square: ImageMagick 6
   (the image's) turned it into a scale of 0 for every JPEG with an edge below 4096 and libjpeg answered with a 2×
   **upscale** (a 12-megapixel phone photo decoded as 48 megapixels), and decoded 24–48 megapixel photos whole.
-- **CPU and the decoder's time limit:** Core's `RasterImageDecoder` gives ImageMagick a `time` limit of 30 s, counted
-  on the wall clock from the decode. ImageMagick 6 does not throw at the limit: it ends the **whole process**
-  (`php: time limit exceeded 'Operation canceled' @ fatal/cache.c/GetImagePixelCache`, exit code 1), so the consumer
-  dies with the job in hand. The job now starts the clock again before the decode, after it and before each kind
-  (the uploads between kinds never use it up) and runs ImageMagick with one thread. A consumer starved of CPU (a 20m
-  request on a node whose other pods use their limits) can still pass 30 s on one step: request at least **500m** for
-  `drive_render` (Resources). Such a death is logged with the cause `DECODER_TIME_LIMIT` (Job queue › Death log).
+- **CPU and ImageMagick's time:** ImageMagick runs with **no time limit** and one thread. On ImageMagick 6 (the
+  image's) an exceeded time limit does not throw: it ends the **whole process** (`php: time limit exceeded 'Operation
+  canceled' @ fatal/cache.c/GetImagePixelCache`, exit code 1), and its clock is process-wide. Up to 3.7.1 Core's
+  `RasterImageDecoder` set 30 s (the job restarted that clock before each step) and the image's policy 60 s; from
+  mgamadeus/ddd 4.7.0 the decoder sets none and lifts a finite one (`MAGICK_TIME_LIMIT`, another library), and the
+  image's policy carries no `time` resource. A picture's time is bounded by the queue supervisor's HANDLE deadline
+  (Job queue). Still request at least **500m** for `drive_render` (Resources): a CPU-starved consumer (a 20m request
+  on a busy node) is slow on every picture. A death with the cause `DECODER_TIME_LIMIT` (Job queue › Death log) means
+  an older image or a policy of your own with a `time` resource.
 - **Poison pictures:** each death of a render process is counted on the picture's rows (`failureDetail`
   `process deaths: <n>` of a PENDING or RUNNING row; no schema step), once, whichever path finds it: a RUNNING row
   older than 30 minutes (`RUNNING_STALE_SECONDS`, far above any handle deadline, so a row a live job holds is never
@@ -1387,8 +1404,8 @@ a container restart (the pod's `emptyDir`); a pod that disappears with an unappl
 phase <phase>, lease <id|->, job <message class> <ids|->`, with `stderrTail` (the last 1,500 printable characters) in
 its context. The job is what the child announced after its HANDLE phase (a `JOB` line of the phase pipe: the short
 message class and its `drive…Id` fields, e.g. `DriveDeriveBlobMessage driveBlobId=42`; never names or contents).
-Causes (`DriveQueueSupervise::classifyChildDeath()`): `DECODER_TIME_LIMIT` (ImageMagick's time limit ended the
-process, Previews › CPU), `KILLED` (SIGKILL: the kernel's OOM killer, the sandbox's or the container's memory limit),
+Causes (`DriveQueueSupervise::classifyChildDeath()`): `DECODER_TIME_LIMIT` (an ImageMagick time limit ended the
+process: an older image or a host policy with a `time` resource, Previews › CPU), `KILLED` (SIGKILL: the kernel's OOM killer, the sandbox's or the container's memory limit),
 `SIGNAL` (another signal, e.g. SIGSEGV), `PHP_FATAL` (a fatal PHP error such as the memory limit), `CONSUMER_ENDED`
 (exit 70: the consumer ended itself before an ack), `EXIT` (any other code). A kill at a passed deadline is logged
 the same way before the kill, its cause the deadline that fired: `DEADLINE_FETCH`, `DEADLINE_HANDLE`, `DEADLINE_ACK`,
@@ -2447,7 +2464,7 @@ does not mount keeps the package default.
 |---|---|---|
 | web (nginx + 16 fpm children + 4 `admit` and 2 `probe` children) | 250m | 512Mi / 1Gi; spool volume 1152Mi |
 | drive_ingest, drive_ingest_bulk | 100m | 256Mi / 768Mi |
-| drive_render | 500m (never far below: a picture's decode step must finish within ImageMagick's 30 s on the wall clock, Previews › CPU) | 768Mi / 1536Mi, 2Gi ephemeral |
+| drive_render | 500m (never far below: a starved consumer is slow on every picture and nears its HANDLE deadline, Previews › CPU) | 768Mi / 1536Mi, 2Gi ephemeral |
 | drive_transfer | 100m | 256Mi / 768Mi |
 | drive_derive, drive_index | 20m | 160Mi / 768Mi |
 | search service (Qdrant, beside) | 100m, limit 2 | 512Mi / 2Gi; ~1.2 KB RAM per passage of 1024 dimensions with int8 quantisation |

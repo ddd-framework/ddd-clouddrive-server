@@ -724,8 +724,9 @@ class DriveBlobDerivativesService extends EntitiesService
      * kind's long edge: its size probed from the header first ({@see RasterImageDecoder::probe()}, nothing decoded) and
      * refused above `derivatives.maxSourcePixels` (FAILED `TOO_MANY_PIXELS`); a JPEG at least twice the largest kind is
      * decoded shrunk on load ({@see buildJpegDecodeSizeHint()}); the decoded picture is scaled once to the largest kind,
-     * so every kind is cut from a small picture. ImageMagick's clock (its `time` limit ends the whole process, not the
-     * call) starts again before the decode and after it, and runs with {@see RENDER_THREAD_LIMIT} thread.
+     * so every kind is cut from a small picture. The decoder's resource limits are applied before the decode and after
+     * it (no time limit: see {@see applyRenderResourceLimits()}), and ImageMagick runs with {@see RENDER_THREAD_LIMIT}
+     * thread.
      *
      * @throws DriveDerivativeSourceException
      */
@@ -786,8 +787,10 @@ class DriveBlobDerivativesService extends EntitiesService
     }
 
     /**
-     * Starts ImageMagick's clock again (the decoder's resource limits; its `time` limit counts from here and, once
-     * passed, ends the process at the next pixel access) and caps its threads at {@see RENDER_THREAD_LIMIT}
+     * Applies the decoder's resource limits and caps ImageMagick's threads at {@see RENDER_THREAD_LIMIT}. No time limit:
+     * on ImageMagick 6 an exceeded one ends the whole process, not the call, so {@see RasterImageDecoder::applyResourceLimits()}
+     * lifts any finite one (`MAGICK_TIME_LIMIT`, other code) and nothing here sets a time resource. A picture's time
+     * is bounded by the queue supervisor's HANDLE deadline instead.
      */
     protected function applyRenderResourceLimits(): void
     {
@@ -849,7 +852,7 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
         foreach ($claimedKinds as $kind) {
-            // each kind gets ImageMagick's whole time limit: the uploads between them never use up the next one's
+            // the limits again before each kind: the thread cap holds whatever ran between the kinds
             $this->applyRenderResourceLimits();
             $kindImagick = clone $imagick;
             try {

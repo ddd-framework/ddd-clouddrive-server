@@ -392,9 +392,9 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           readinessProbe: {exec: {command: [php, app/bin/console, app:drive:queue:check-control-store, --no-debug]}, periodSeconds: 30, timeoutSeconds: 15, failureThreshold: 2}
           # memory: PHP + addressSpaceBytes in use + the largest tmpfs (renditionScratchBytes) + headroom
-          # cpu: at least 500m requested. A picture's decode runs under ImageMagick's wall-clock time limit (30 s per
-          # step, an expiry ends the consumer); on a busy node a 20m request starves it into that limit
-          # (docs/operations.md › Previews › CPU and the decoder's time limit)
+          # cpu: at least 500m requested. ImageMagick runs without a time limit (never set MAGICK_TIME_LIMIT here: on
+          # ImageMagick 6 an expiry ends the consumer); on a busy node a 20m request starves every picture towards
+          # the HANDLE deadline (docs/operations.md › Previews › CPU and ImageMagick's time)
           resources: {requests: {cpu: 500m, memory: 768Mi}, limits: {memory: 2560Mi}}
       # volumes: as the web pod's
 ---

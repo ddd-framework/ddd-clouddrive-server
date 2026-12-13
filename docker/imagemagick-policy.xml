@@ -2,7 +2,8 @@
 <!-- The ImageMagick policy of the image: an allow-list. Every coder, delegate, filter and @file list is refused; only
      the raster coders the service reads and writes are open (Core's RasterImageDecoder pins them). Replaces the
      distribution's default, which refuses PostScript and PDF only: MVG decoded, MSL and TEXT crashed the process.
-     The image build checks it with `app:untrusted-input:check-runtime`. -->
+     No `time` resource: on ImageMagick 6 an exceeded time limit ends the whole PHP process (no exception), and its
+     clock is process-wide. The image build checks it with `app:untrusted-input:check-runtime`. -->
 <policymap>
   <policy domain="resource" name="memory" value="256MiB"/>
   <policy domain="resource" name="map" value="512MiB"/>
@@ -10,7 +11,6 @@
   <policy domain="resource" name="width" value="16KP"/>
   <policy domain="resource" name="height" value="16KP"/>
   <policy domain="resource" name="area" value="128MP"/>
-  <policy domain="resource" name="time" value="60"/>
   <policy domain="resource" name="list-length" value="32"/>
   <policy domain="system" name="max-memory-request" value="256MiB"/>
 
