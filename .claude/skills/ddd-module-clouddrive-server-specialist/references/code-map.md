@@ -112,6 +112,25 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 declares a size limit and the local room it needs (above the limit a file is blocked with the scan-limit reason and
 rescanned when the limit rises).
 
+**Scan limit (clamd).** `DriveScanLimitsService::findLargestAcceptedFileBytes()` (the largest spaceKinds
+`maxFileSizeBytes`, `DriveScanLimitsService::findLargestSpaceKindMaxFileSizeBytes()`, and the spaces' own,
+`DriveScanLimitsService::findLargestSpaceOwnMaxFileSizeBytes()`, capped by a tenant's `limits.maxFileBytes`) is what
+`ClamdDriveMalwareScannerService::findMaxScannableFileBytes()` takes for each unset clamd size setting
+(`ClamdDriveMalwareScannerService::findConfiguredMaxScannableFileBytes()`), capped by the StreamMaxLength clamd takes
+(`ClamdDriveMalwareScannerService::probeClamdStreamMaxLengthIfDue()` → `ClamdDriveMalwareScannerService::findClamdStreamMaxLengthBytes()`
+→ `ClamdDriveMalwareScannerService::probeStreamMaxLength()`: `zINSTREAM` plus one chunk length without data, clamd refuses a length above
+its quota at once, `ClamdDriveMalwareScannerService::interpretStreamProbeReply()`). The wait for clamd is
+`ClamdDriveMalwareScannerService::findScanTimeoutSeconds()` (at least `ClamdDriveMalwareScannerService::findMaxScanTimeSeconds()` + 60).
+`ClamdDriveMalwareScannerService::findScanLimitProblem()` feeds L1 `scanLimitProblem`; L2 `maxScannableFileBytes`.
+Constants: `ClamdDriveMalwareScannerService::SIZE_LIMIT_SETTING_NAMES` (the three size settings, each read by
+`ClamdDriveMalwareScannerService::findSizeLimitSettingBytes()`), `ClamdDriveMalwareScannerService::STREAM_PROBE_REPLY_MICROSECONDS`
+(the wait for a refusal), `ClamdDriveMalwareScannerService::STREAM_PROBE_PRECISION_BYTES` (the step of the search),
+`ClamdDriveMalwareScannerService::STREAM_PROBE_CACHE_SECONDS` (a probe reused that long per process),
+`ClamdDriveMalwareScannerService::MAX_INSTREAM_CHUNK_LENGTH` (the largest length one probe announces),
+`ClamdDriveMalwareScannerService::DEFAULT_MAX_SCAN_TIME_SECONDS` and `ClamdDriveMalwareScannerService::SCAN_TIMEOUT_MARGIN_SECONDS`.
+`DriveMaintenanceService::rescanBlobsBlockedByScanLimitNow()` is `app:drive:scan:rescan-blocked-by-scan-limit`
+(`DriveScanRescanBlockedByScanLimit`).
+
 ## Tenants (3.0.0, `src/Modules/CloudDriveServer/Tenants/` unless named)
 
 | Class | Role |

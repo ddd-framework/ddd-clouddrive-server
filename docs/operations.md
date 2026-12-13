@@ -382,6 +382,8 @@ files of the same paths, or a stage file `app/config/app/@stages/<APP_STAGE>/…
 | `Common.ObjectStorage.stores.clouddrive` `driver`, `pathStyle`, `httpVersion` | `s3`, `false`, `1.1` | `httpVersion` `1.1` where the store's HTTP/2 misbehaves |
 | `Common.ObjectStorage.stores.clouddrive.prefix` | none | key prefix of every object, e.g. the workspace name (development: one bucket for all workspaces). Every read, write, sweep and listing stays below it (Core's store adapter; `MaintenanceAndReconcileTest::testStorePrefixConfinesObjectsAndSweeps`). Single-tenant only: a tenant's bucket takes the tenant's own `storage/prefix` (Tenants › Secrets layout) |
 | `CloudDrive.Server.settings.malwareScanner` | `clamd` | `none` releases unscanned: local tests only |
+| `CloudDrive.Server.settings.clamd` `maxFileSize`, `maxScanSize`, `streamMaxLength` | null | mirror clamd.conf; null = the largest file the drive accepts (Malware scan, below); a value set caps the scan lower |
+| `CloudDrive.Server.settings.clamd` `maxScanTimeSeconds`, `timeoutSeconds` | null (600), null | clamd.conf MaxScanTime in seconds; the wait for clamd is at least `maxScanTimeSeconds` + 60 |
 | `CloudDrive.Server.settings.asyncIngest` | `true` | `false` ingests in the request |
 | `CloudDrive.Server.settings.asyncTransfer` | `false` | `true` runs H2 as a job (`isQueued`) |
 | `CloudDrive.Server.settings.archives.maxFiles`, `.maxTotalBytes` | 5000, 10 GiB | the limits of the ZIP downloads (E5, K18; Limits below); a larger selection answers 400 `ARCHIVE_LIMIT_EXCEEDED` |
@@ -1833,8 +1835,9 @@ One clamd serves every tenant. Before the first tenant goes live, and after ever
       internet egress, or an egress proxy limited to the mirror hostnames (`docs/examples/kubernetes-multi-tenant.yaml`).
 - [ ] Σ live ingest consumers (`drive_ingest` + `drive_ingest_bulk`) ≤ clamd `MaxThreads` − 1, so a scan never waits
       for a thread.
-- [ ] `StreamMaxLength` and the scan limits are the same for every tenant. A tenant's `maxFileBytes` above the
-      scanner's limit is blocked `SCAN_TOO_LARGE` as in single-tenant mode.
+- [ ] `StreamMaxLength` and the scan limits are the same for every tenant, at least the largest `maxFileBytes` of
+      a tenant (Malware scan › Large files). A file above the scanner's limit is blocked `SCAN_TOO_LARGE` as in
+      single-tenant mode.
 
 A tenant sees only the outcome of a scan (`stateReasonCode` `SCAN_INFECTED`, `SCAN_FAILED`, `SCAN_TOO_LARGE`, …) and a
 generic text. The signature name and clamd's reply go to the platform log only.
@@ -1907,12 +1910,59 @@ dispatched again; `app:drive:index:reconcile` fills in what is missing.
 **Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status
 [--format=json]`, `app:drive:index:drop --confirm` (a retired tenant).
 
+## Malware scan › Large files
+
+Every file a space accepts is scanned whole, streamed from the store to clamd (INSTREAM, `chunkBytes` per chunk; no
+local copy, no split, no partial scan). The scan limit therefore follows the largest file the drive accepts: the
+largest spaceKinds `maxFileSizeBytes` (default 250 MB), a space's own `maxFileSizeBytes`, capped by a tenant's
+`limits.maxFileBytes` in multi-tenant mode. The clamd settings `maxFileSize`, `maxScanSize` and `streamMaxLength` ship
+unset (null) and take that size; a value set there caps the scan lower. A file above the limit is BLOCKED
+`SCAN_TOO_LARGE` with the limit in its reason (unreadable) and goes back to the scan by itself once the limit allows it.
+
+**clamd.conf must take that size.** With `AlertExceedsMax no` (clamd's default) a file beyond MaxFileSize or
+MaxScanSize passes unscanned as clean; with `yes` it is a finding the service records as a failed scan. Values:
+
+| Largest accepted file | StreamMaxLength | MaxFileSize | MaxScanSize | MaxScanTime (ms) | MaxThreads | clamd temp dir (emptyDir) |
+|---|---|---|---|---|---|---|
+| 100 MB | 110M | 110M | 400M | 300000 | 4 | 1Gi |
+| 250 MB | 260M | 260M | 1000M | 300000 | 3 | 2Gi |
+| 1 GiB | 1030M | 1030M | 4000M | 600000 | 2 | 4Gi |
+
+Always: `AlertExceedsMax yes`, `AlertEncrypted yes`, `DisableCache yes` (shared), TemporaryDirectory on the emptyDir
+of the table (clamd writes the stream and unpacked archive members there: about the file plus what it unpacks, per
+scan thread). Keep `StreamMaxLength` slightly above the largest file. In the service's settings `maxScanTimeSeconds`
+mirrors MaxScanTime (default 600); the wait for clamd's answer is at least `maxScanTimeSeconds` + 60 whatever
+`timeoutSeconds` says (a shorter wait would cut a large file's scan and repeat it). Σ live ingest consumers ≤
+`MaxThreads` − 1.
+
+**Memory.** The signatures take about 1.2–1.5 GiB RSS; during a signature reload with `ConcurrentDatabaseReload yes`
+(clamd's default) the new set loads beside the old one: about twice that for a minute. Each scan thread adds what it
+unpacks. Requests and limits: 2Gi / 5Gi for files up to 1 GiB with `MaxThreads 2`; on a small single-node dev cluster a
+CPU request of 100m with a limit of 1–2 CPUs (the signature load bursts), memory 2Gi / 4Gi. On a node too small for two
+signature sets, `ConcurrentDatabaseReload no`: clamd stops scanning while it reloads (a scan in that minute waits, up
+to `unreachableRetrySeconds`, then is FAILED and rescanned by the maintenance).
+
+**Check.** L1 (`GET /system/status`) answers `scanLimitBytes`, `largestAcceptedFileBytes` and `scanLimitProblem`: a
+size setting below the largest accepted file, a clamd that refuses a stream of that size (the service asks clamd: a
+`zINSTREAM` announcing one chunk of that length without sending it; clamd refuses a length above its StreamMaxLength at
+once, waits for the data otherwise), a `timeoutSeconds` below MaxScanTime + 60. It never makes the service unready.
+MaxFileSize and MaxScanSize cannot be asked over clamd's socket: compare them with `clamconf | grep -E
+"MaxFileSize|MaxScanSize|StreamMaxLength|AlertExceedsMax"` in the clamd container. The scanning workers ask clamd
+themselves (every 5 minutes) and lock a file above what clamd takes at once instead of sending it.
+
+**Rollout of a larger limit:** 1. raise clamd.conf (table above) and clamd's memory and emptyDir, roll out clamd and
+wait until it answers (`PONG` after the signature load); 2. deploy the service (settings unset, or the new values);
+3. the next `app:drive:maintain` round (every 15 minutes) puts the locked files back to the scan, or at once:
+`app:drive:scan:rescan-blocked-by-scan-limit` (multi-tenant: `--all-tenants`). Raising the spaces' limit before clamd
+locks every larger upload until step 3.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
 | `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans (of every SCAN_FAILED blob, a version's or an EXTERNAL space's blob without one; one waiting job per blob), released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0) |
+| `app:drive:scan:rescan-blocked-by-scan-limit [--dryRun]` | after the scan limit was raised: files locked `SCAN_TOO_LARGE` that the limit now allows go back to the scan, then every failed scan is dispatched again; `app:drive:maintain` does the same every round (Malware scan › Large files). Multi-tenant: `--tenant=<id>` or `--all-tenants` |
 | `app:drive:reconcile [--apply] [--verifyContent] [--maxBlobs=N]` | after a restore: blobs whose object is missing in the bucket, with their versions and nodes; `--verifyContent` also reads every present object (streamed) and compares size and sha256 with the blob; `--apply` marks them FAILED (`STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`; reads answer 404). Checks object by object (`HEAD`), never lists the bucket. A progress line every 100 blobs and every 30 s (`progress: <checked> of <total> blobs checked, <missing> without their object[, <differing> with other content, <bytes> read, <rate>/s], <seconds> s`; the bracket with `--verifyContent`), the findings and the summary at the end. **Exit 1 already on the first finding** (one blob missing or, with `--verifyContent`, one object with other size or sha256): a script or job that runs it fails on a single finding; exit 0 only when every checked blob is in order. The host's side (links to unknown nodes) is the host's run over K6/D5/C7 |
 | `app:drive:import-0.9 <file> [--dryRun] [--verify] [--expectSourceDatabase=…] [--wipeTarget=<db>]` | imports a 0.9 export into the empty drive database (below: Import of a 0.9 drive). Exit 0 `IMPORTED`, `DRY_RUN`, `ALREADY_IMPORTED`, `VERIFIED`; 1 `REFUSED` or a failed check (nothing written) |
 | `app:drive:import-objects --sourceStore=<name> [--dryRun] [--verifyExisting] [--maxBlobs=N] [--shard=i/n]` | copies every blob's objects from another store into the drive's store, checked against size and sha256; `--dryRun` by HEAD only; a progress line every 100 blobs and 30 s; the summary counts blobs and objects apart (below). Exit 0 all present or copied, 1 an object missing, differing or failed, 2 without `--sourceStore` or with a malformed `--shard` |
@@ -2116,7 +2166,7 @@ does not mount keeps the package default.
 | drive_derive, drive_index | 20m | 160Mi / 768Mi |
 | search service (Qdrant, beside) | 100m, limit 2 | 512Mi / 2Gi; ~1.2 KB RAM per passage of 1024 dimensions with int8 quantisation |
 | embedder (CPU, beside) | 250m, limit 4 | 2Gi / 4Gi |
-| clamd (beside, not in the image) | 250m | 1.5Gi / 3Gi (signatures in memory) |
+| clamd (beside, not in the image) | 250m (100m on a small dev node, limit e.g. 2 for the signature load) | 2Gi / 5Gi for whole-file scans up to 1 GiB (Malware scan › Large files); 1.5Gi / 3Gi with small files and the reload off |
 | database | e.g. `drive_prod` / `drive_dev_<workspace>`, own role, own pooler pool in production; connections: 16 FPM + 5 consumers + 1 loop + the schema job | |
 
 ## Logging

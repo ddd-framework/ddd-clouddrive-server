@@ -556,6 +556,27 @@ class DriveMaintenanceService extends Service
     }
 
     /**
+     * The scan-limit part of the maintenance at once (`app:drive:scan:rescan-blocked-by-scan-limit`): blobs blocked
+     * only for their size go back on the scan path once the limit allows them ({@see rescanBlobsBlockedByScanLimit()}),
+     * then every failed scan is dispatched again ({@see rescanFailedScans()}), so the raised limit applies without
+     * waiting for the next `app:drive:maintain` round. Rights lifted as in {@see runMaintenance()}.
+     *
+     * @return string[]
+     */
+    public function rescanBlobsBlockedByScanLimitNow(bool $isDryRun = false): array
+    {
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            return [
+                ...$this->rescanBlobsBlockedByScanLimit($isDryRun),
+                ...$this->rescanFailedScans($isDryRun),
+            ];
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+    }
+
+    /**
      * Puts blobs that were blocked only because they were above the scanner's limit back on the scan path once the
      * limit allows them (`stateReasonCode` SCAN_TOO_LARGE, size at most the current limit, `scanLimitBytes` lower or
      * unknown: an unknown limit counts as raised). The next step ({@see rescanFailedScans()}) scans them; a finding
@@ -565,6 +586,11 @@ class DriveMaintenanceService extends Service
      */
     public function rescanBlobsBlockedByScanLimit(bool $isDryRun): array
     {
+        // the limit clamd takes now (a raised StreamMaxLength), not the one this process probed before
+        $configuredScanner = $this->getDriveBlobsService()->getDriveMalwareScannersService()->findConfiguredScanner();
+        if ($configuredScanner instanceof ClamdDriveMalwareScannerService) {
+            $configuredScanner->probeClamdStreamMaxLengthIfDue();
+        }
         $maxScannableBytes = $this->getDriveBlobsService()->getDriveMalwareScannersService()->findMaxScannableFileBytes();
         if ($maxScannableBytes === null) {
             return [];

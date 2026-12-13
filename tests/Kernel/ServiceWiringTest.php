@@ -28,7 +28,7 @@ class ServiceWiringTest extends TestCase
     public function testCommandsAreRegistered(): void
     {
         $application = new \Symfony\Bundle\FrameworkBundle\Console\Application(TestKernelRegistry::get());
-        foreach (['app:drive:maintain', 'app:drive:reconcile', 'app:drive:schema:apply', 'app:drive:spaces:create'] as $commandName) {
+        foreach (['app:drive:maintain', 'app:drive:reconcile', 'app:drive:schema:apply', 'app:drive:spaces:create', 'app:drive:scan:rescan-blocked-by-scan-limit'] as $commandName) {
             $this->assertTrue($application->has($commandName), $commandName);
         }
     }

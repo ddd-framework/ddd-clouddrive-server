@@ -136,9 +136,13 @@ return [
         'timeoutSeconds' => 600,
     ],
     // `malwareScanner: clamd`: a running clamd over its socket (INSTREAM), streamed from the store: no local copy, no
-    // signature load per file. The limits mirror clamd.conf (MaxFileSize, MaxScanSize, StreamMaxLength; clamd's own
-    // defaults when unset): a file above the smallest is not sent (BLOCKED with the scan-limit reason). clamd.conf
-    // needs AlertExceedsMax / AlertEncrypted yes (otherwise a file beyond the limits passes as scanned).
+    // signature load per file. The size limits mirror clamd.conf (MaxFileSize, MaxScanSize, StreamMaxLength). Unset
+    // (null), each follows the largest file the drive accepts (spaceKinds `maxFileSizeBytes`, the spaces' own values,
+    // a tenant's `limits.maxFileBytes`): every file a space takes is scanned, and clamd.conf must be raised to match
+    // (docs/operations.md › Malware scan; /system/status names a clamd that refuses that size). A value set here wins
+    // when lower: a file above it is not sent (BLOCKED with the scan-limit reason, rescanned by app:drive:maintain once
+    // the limit is up). clamd.conf needs AlertExceedsMax / AlertEncrypted yes (otherwise a file beyond clamd's limits
+    // passes as scanned).
     'clamd' => [
         // the address is a platform value, never set here: env CLOUDDRIVE_SERVER_CLAMD_URL, tcp://host:port (e.g.
         // tcp://clamd.clamd:3310) or unix:///path/to/clamd.sock; unset = no clamd (every scan FAILED)
@@ -146,13 +150,16 @@ return [
         // a refused connection is tried again every 2 s for this long (clamd restarting loads its signatures for
         // ~40 s); after it the scan is FAILED and the maintenance scans the blob again. 0 = no waiting
         'unreachableRetrySeconds' => 60,
-        // the longest wait for clamd on one read or write (its answer comes after the whole stream is scanned): keep it
-        // above clamd.conf MaxScanTime (clamd's default 120 s)
-        'timeoutSeconds' => 300,
+        // clamd.conf MaxScanTime in seconds (clamd.conf takes milliseconds): a large file needs minutes; null = 600
+        'maxScanTimeSeconds' => null,
+        // the longest wait for clamd on one read or write (its answer comes after the whole stream is scanned): at least
+        // maxScanTimeSeconds + 60 whatever is set here (a lower value is raised and reported); null = exactly that
+        'timeoutSeconds' => null,
         'chunkBytes' => '1M',
-        'maxFileSize' => '100M',
-        'maxScanSize' => '400M',
-        'streamMaxLength' => '25M',
+        // e.g. '100M' to cap the scan below the drive's largest file; null = the largest file the drive accepts
+        'maxFileSize' => null,
+        'maxScanSize' => null,
+        'streamMaxLength' => null,
         // signatures older than this (clamd's VERSION date) fail the scan; null = not checked
         'maxSignatureAgeHours' => 72,
     ],

@@ -37,6 +37,14 @@ class DriveServiceSettingsResponseDto extends RestResponseDto
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public DriveSpaceKindSettingsList $spaceKinds;
 
+    /**
+     * @var int|null The largest file the malware scan checks, in bytes; a version above it stays locked (not readable)
+     *     until the limit is raised. Follows the largest file the drive accepts unless the deployment caps it. null = no
+     *     limit known (no scanner, a scanner without one, a service before this field): a client warns only with a value
+     */
+    #[Parameter(in: Parameter::RESPONSE, required: false)]
+    public ?int $maxScannableFileBytes = null;
+
     /** @var bool The service puts single versions in the trash (D6–D9); a client offers "Delete version" only then */
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public bool $versionTrashEnabled = true;

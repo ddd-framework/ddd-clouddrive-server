@@ -1529,6 +1529,14 @@ class DriveNodesService extends EntitiesService
                 $driveNodeListItem->latestVersionNumber = $latestVersion->versionNumber;
                 $driveNodeListItem->latestVersionScanStatus = $latestBlob->findScanStatus();
                 $driveNodeListItem->latestVersionStateReason = $latestBlob->isReadableByPeople() ? null : $latestBlob->stateReason;
+                // the code a screen reads (SCAN_TOO_LARGE: locked above the scan limit, with that limit); set only where
+                // the list item of the installed ddd-clouddrive carries them (older releases do not)
+                if (property_exists($driveNodeListItem, 'latestVersionStateReasonCode')) {
+                    $driveNodeListItem->latestVersionStateReasonCode = $latestBlob->isReadableByPeople() ? null : $latestBlob->stateReasonCode;
+                }
+                if (property_exists($driveNodeListItem, 'latestVersionScanLimitBytes')) {
+                    $driveNodeListItem->latestVersionScanLimitBytes = $latestBlob->isReadableByPeople() ? null : $latestBlob->scanLimitBytes;
+                }
             }
             // no URL in a service answer (docs/api.md 3.1): the client mints the thumbnail URL of a released raster image
             $driveNodeListItem->hasPdfRendition = $shownBlob !== null && $shownBlob->isReadableByPeople()

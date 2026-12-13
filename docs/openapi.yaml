@@ -4766,6 +4766,17 @@ components:
           type:
           - string
           - 'null'
+        latestVersionStateReasonCode:
+          type:
+          - string
+          - 'null'
+          description: The stateReasonCode of the newest version's blob while it is not readable (e.g. SCAN_TOO_LARGE)
+        latestVersionScanLimitBytes:
+          type:
+          - integer
+          - 'null'
+          description: The scan limit the newest version's blob was checked against while it is not readable (with
+            SCAN_TOO_LARGE, the limit it is above)
         hasWorkingCopyChanges:
           type: boolean
         isContentUntrusted:
@@ -7472,6 +7483,22 @@ components:
           type: integer
         bulkIngestBacklog:
           type: integer
+        scanLimitBytes:
+          type:
+          - integer
+          - 'null'
+          description: The largest file the malware scan checks, in bytes; null when the scanner names no limit
+        largestAcceptedFileBytes:
+          type:
+          - integer
+          - 'null'
+          description: The largest file the drive accepts (the size the scan must check), in bytes
+        scanLimitProblem:
+          type:
+          - string
+          - 'null'
+          description: Why the scan does not check every file the drive accepts (a clamd size setting below the largest
+            accepted file, a clamd whose StreamMaxLength refuses that size, a timeout below MaxScanTime); null when it does
         renditionsEnabled:
           type: boolean
         renditionRoutingProblem:
@@ -7526,3 +7553,9 @@ components:
         emptyTrashGrantEnabled:
           type: boolean
           description: Scope grants take canEmptyTrash (emptying the trash with WRITE, without MANAGE)
+        maxScannableFileBytes:
+          type:
+          - integer
+          - 'null'
+          description: The largest file the malware scan checks, in bytes; a version above it stays locked (SCAN_TOO_LARGE)
+            until the limit is raised. null = no limit known

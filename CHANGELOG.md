@@ -14,6 +14,18 @@
 
 ### Added
 
+- **Large files are scanned whole:** the clamd size settings `maxFileSize`, `maxScanSize`, `streamMaxLength` ship
+  unset and follow the largest file the drive accepts (`DriveScanLimitsService`: spaceKinds and the spaces' own
+  `maxFileSizeBytes`, capped by a tenant's `limits.maxFileBytes`); a value set caps the scan lower. The scanning workers
+  ask clamd which stream it takes (a `zINSTREAM` announcing one chunk without data; clamd refuses a length above its
+  StreamMaxLength at once) and lock a larger file `SCAN_TOO_LARGE` instead of sending it. New `maxScanTimeSeconds`
+  (clamd.conf MaxScanTime, default 600); the wait for clamd is at least that plus 60 s (before: `timeoutSeconds` 300).
+- **L1** `scanLimitBytes`, `largestAcceptedFileBytes`, `scanLimitProblem` (a size setting or clamd below the largest
+  accepted file, a timeout below MaxScanTime; never unready). **L2** `maxScannableFileBytes` (null = no limit known).
+- **List items** `latestVersionStateReasonCode`, `latestVersionScanLimitBytes` (filled with a ddd-clouddrive that carries them).
+- **`app:drive:scan:rescan-blocked-by-scan-limit [--dryRun]`:** the scan-limit rescan and the rescan of failed scans
+  at once (`app:drive:maintain` does it every round); `--tenant` / `--all-tenants`.
+
 - **Previews of pictures** (`docs/api.md` 4.15): a released picture (JPEG, PNG, GIF, WebP, HEIC, SVG) gets three WebP
   previews, THUMBNAIL 320, TILE 960 and PREVIEW 2048 px on the long edge (never enlarged, upright, no metadata but the
   colour profile, first frame), made once per blob by a job of `drive_render` (`DriveDeriveBlobMessage`,
@@ -50,6 +62,18 @@
 
 ### Host / operator
 
+- **Malware scan of large files** (`docs/operations.md` › Malware scan › Large files): clamd.conf must take the
+  largest accepted file (default 250 MB): `StreamMaxLength` and `MaxFileSize` a little above it, `MaxScanSize` about
+  4×, `AlertExceedsMax yes`, `MaxScanTime` in ms. 100 MB: 110M / 110M / 400M, MaxScanTime 300000, MaxThreads 4, temp
+  emptyDir 1Gi; 250 MB: 260M / 260M / 1000M, 300000, MaxThreads 3, 2Gi; 1 GiB: 1030M / 1030M / 4000M, 600000,
+  MaxThreads 2, 4Gi. Memory: signatures 1.2–1.5 GiB RSS, about twice during a reload with
+  `ConcurrentDatabaseReload yes` (`no` on a small node: no scans for that minute); requests/limits for up to 1 GiB
+  2Gi / 5Gi, CPU request 100m–250m with a burst limit of 1–2. Settings left unset take the drive's largest file; a
+  deployment that set `streamMaxLength: 25M` etc. keeps its values.
+- **Rollout:** 1. raise clamd.conf, clamd's memory and emptyDir, roll out clamd (wait for PONG); 2. deploy the server;
+  3. the next `app:drive:maintain` round puts files locked `SCAN_TOO_LARGE` back to the scan, or run
+  `app:drive:scan:rescan-blocked-by-scan-limit` (multi-tenant `--all-tenants`). L1 `scanLimitProblem` names what is
+  still too low.
 - **Schema:** `app:drive:schema:apply` adds one index (`CREATE INDEX … USING gin ((ddd_fold("nameFolded") COLLATE "C")
   gin_trgm_ops)` on `DriveNodes`), additive. On a large table it builds while the table is locked for writes:
   apply it in a quiet minute.

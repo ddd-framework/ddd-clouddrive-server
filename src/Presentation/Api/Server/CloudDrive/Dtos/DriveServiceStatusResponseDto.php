@@ -23,6 +23,21 @@ class DriveServiceStatusResponseDto extends RestResponseDto
     #[Parameter(in: Parameter::RESPONSE, required: false)]
     public ?string $scannerProblem = null;
 
+    /** @var int|null The largest file the scan checks, in bytes; null when the scanner names no limit */
+    #[Parameter(in: Parameter::RESPONSE, required: false)]
+    public ?int $scanLimitBytes = null;
+
+    /** @var int|null The largest file the drive accepts (the size the scan must check), in bytes */
+    #[Parameter(in: Parameter::RESPONSE, required: false)]
+    public ?int $largestAcceptedFileBytes = null;
+
+    /**
+     * @var string|null Why the scan does not check every file the drive accepts: a size limit of the clamd settings
+     *     below the largest accepted file, or a clamd whose StreamMaxLength refuses that size; null when it does
+     */
+    #[Parameter(in: Parameter::RESPONSE, required: false)]
+    public ?string $scanLimitProblem = null;
+
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public int $ingestBacklog = 0;
 

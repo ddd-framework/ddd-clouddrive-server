@@ -440,8 +440,8 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 
 | # | Route | Mode | Response | Notes |
 |---|---|---|---|---|
-| L1 | `GET /system/status` | S | `DriveServiceStatusResponseDto` | scanner name and reachability, signature age, ingest backlog per transport, renditions enabled and routed, `converterSandboxProblem` (why renditions and merges are off although configured on: the converter sandbox cannot run), transfers PREPARED for longer than one hour |
-| L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults, `versionTrashEnabled` (D6–D9 exist), `trashAcrossSpacesEnabled` (C20 exists), `originFilterEnabled` (list items carry origins, C1 / C3 take `origin`, 4.11), `emptyTrashGrantEnabled` (scope grants take `canEmptyTrash`, 4.12) |
+| L1 | `GET /system/status` | S | `DriveServiceStatusResponseDto` | scanner name and reachability, signature age, ingest backlog per transport, renditions enabled and routed, `converterSandboxProblem` (why renditions and merges are off although configured on: the converter sandbox cannot run), the scan limit (`scanLimitBytes`, `largestAcceptedFileBytes`, `scanLimitProblem`: why the scan does not check every file the drive accepts, clamd asked whether it takes that size; never makes the service unready), transfers PREPARED for longer than one hour |
+| L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults, `versionTrashEnabled` (D6–D9 exist), `trashAcrossSpacesEnabled` (C20 exists), `originFilterEnabled` (list items carry origins, C1 / C3 take `origin`, 4.11), `emptyTrashGrantEnabled` (scope grants take `canEmptyTrash`, 4.12), `maxScannableFileBytes` (the largest file the malware scan checks; a version above it stays locked with `SCAN_TOO_LARGE` until the limit is raised and is scanned then by itself; null = no limit known, warn only with a value) |
 | L3 | `GET /healthz`, `GET /readyz` (outside `/api/drive`) | none | 200 / 503 (JSON) | probes without a credential: alive = the process answers; ready = the database is reachable. No data in the answer |
 | L4 | `GET /metrics` (outside `/api/drive`) | credential, no context | Prometheus text 0.0.4 | the monitoring's scrape (READ_ONLY suffices): `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` (waiting messages of every queue, `drive_failed` included, 0 when empty), `drive_queue_oldest_age_seconds{queue_name}` (seconds since the oldest message ready for a consumer — not delivered, `available_at` reached — became available; same queues, 0 when none), `drive_scanner_up`, `drive_scanner_signature_age_hours` (absent without a date), `drive_scanner_problem`, `drive_transfers_stale` (PREPARED longer than `preparedTransferWarningMinutes`), `drive_renditions_problem` (not routed to a worker, or the converter sandbox cannot run) |
 
@@ -488,7 +488,10 @@ tables stay on the host side (3.2).
 States the caller sees: blob `UPLOADING`, `STAGED`, `PENDING`, `RELEASED`, `BLOCKED`, `SCAN_FAILED`, `FAILED`,
 `PURGING`, with `stateReasonCode` (`SCAN_INFECTED`, `SCAN_TOO_LARGE`, `SCAN_NO_LOCAL_ROOM`, `SCAN_FAILED`,
 `SCAN_TIME_LIMIT`, `TYPE_POLICY`, `STORE_OBJECT_MISSING`, `CONTENT_MISMATCH`); list `scanStatus` `UPLOADING`, `PENDING`,
-`CLEAN`, `INFECTED`, `FAILED`, `PURGING`, `BLOCKED`; rendition `READY`, `PENDING`, `FAILED`; node types `FOLDER`,
+`CLEAN`, `INFECTED`, `FAILED`, `PURGING`, `BLOCKED` (a list item's newest version beside the current one: `latestVersionScanStatus`,
+`latestVersionStateReason`, and while that version is not readable `latestVersionStateReasonCode` and
+`latestVersionScanLimitBytes`: with `SCAN_TOO_LARGE` the limit it is above; it is scanned by itself once the limit is
+raised); rendition `READY`, `PENDING`, `FAILED`; node types `FOLDER`,
 `FILE`, `LINK`; origins `UPLOAD`, `AGENT`, `COPY`, `MIGRATED`, `IMPORT`.
 
 ### 3.2 The host's mirror tables of connected drives

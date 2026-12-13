@@ -14,10 +14,12 @@ use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
 use DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveScanLimitsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTransfersService;
 use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveDoctrineTransportFactory;
 use DDD\Infrastructure\Libs\Config;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveServiceSettingsResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveServiceStatusResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Security\DriveRoute;
@@ -39,18 +41,23 @@ class DriveServiceStatusController extends DriveServiceController
         DriveOfficeRenditionsService $driveOfficeRenditionsService,
         DriveTransfersService $driveTransfersService
     ): DriveServiceStatusResponseDto {
-        return static::collectStatus($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService);
+        return static::collectStatus($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService, true);
     }
 
     /**
      * L1's facts, also read by `/metrics` ({@see DriveMetricsController}). Multi-tenant mode asks no shared clamd here:
-     * `isScannerReachable` true, no signature age, no problem text (the platform monitors clamd itself).
+     * `isScannerReachable` true, no signature age, no problem text (the platform monitors clamd itself), and the scan
+     * limit's problem from the settings only. `$probesScanLimit`: ask clamd whether it takes a stream of the largest
+     * accepted file ({@see ClamdDriveMalwareScannerService::probeStreamMaxLength()}, up to a second; L1 does, `/metrics` not).
      */
     public static function collectStatus(
         DriveMalwareScannersService $driveMalwareScannersService,
         DriveOfficeRenditionsService $driveOfficeRenditionsService,
-        DriveTransfersService $driveTransfersService
+        DriveTransfersService $driveTransfersService,
+        bool $probesScanLimit = false
     ): DriveServiceStatusResponseDto {
+        /** @var DriveScanLimitsService $driveScanLimitsService */
+        $driveScanLimitsService = DDDService::instance()->getService(DriveScanLimitsService::class);
         $responseDto = new DriveServiceStatusResponseDto();
         $responseDto->scannerName = $driveMalwareScannersService->findConfiguredScannerName();
         $driveMalwareScanner = $driveMalwareScannersService->findConfiguredScanner();
@@ -59,14 +66,20 @@ class DriveServiceStatusController extends DriveServiceController
             // tenant learns nothing of it here (no reply text of clamd reaches a tenant, §3.3.17)
             $responseDto->isScannerReachable = true;
             $responseDto->scannerProblem = null;
+            $responseDto->scanLimitProblem = $driveMalwareScanner->findScanLimitProblem(false);
         } elseif ($driveMalwareScanner instanceof ClamdDriveMalwareScannerService) {
             $responseDto->isScannerReachable = $driveMalwareScanner->isReachable();
             $versionReply = $responseDto->isScannerReachable ? $driveMalwareScanner->findVersion() : null;
             $responseDto->signatureAgeHours = static::findSignatureAgeHours($versionReply);
             $responseDto->scannerProblem = $driveMalwareScanner->findSignatureRefusal();
+            $responseDto->scanLimitProblem = $driveMalwareScanner->findScanLimitProblem($probesScanLimit && $responseDto->isScannerReachable);
         } else {
             $responseDto->isScannerReachable = $driveMalwareScanner !== null;
             $responseDto->scannerProblem = $driveMalwareScanner === null ? 'no malware scanner configured' : null;
+        }
+        if ($driveMalwareScanner !== null) {
+            $responseDto->scanLimitBytes = $driveMalwareScannersService->findMaxScannableFileBytes();
+            $responseDto->largestAcceptedFileBytes = $driveScanLimitsService->findLargestAcceptedFileBytes();
         }
         $responseDto->ingestBacklog = static::countWaitingMessages(DriveIngestVersionHandler::TRANSPORT);
         $responseDto->bulkIngestBacklog = static::countWaitingMessages(DriveIngestVersionHandler::BULK_TRANSPORT);
@@ -85,7 +98,7 @@ class DriveServiceStatusController extends DriveServiceController
     #[Get('/settings')]
     #[Summary('DriveService Settings')]
     #[DriveRoute]
-    public function getDriveServiceSettings(DriveOfficeRenditionsService $driveOfficeRenditionsService): DriveServiceSettingsResponseDto
+    public function getDriveServiceSettings(DriveOfficeRenditionsService $driveOfficeRenditionsService, DriveMalwareScannersService $driveMalwareScannersService): DriveServiceSettingsResponseDto
     {
         $driveTransferSettings = DriveTransferSettings::fromConfig();
         $responseDto = new DriveServiceSettingsResponseDto();
@@ -97,6 +110,8 @@ class DriveServiceStatusController extends DriveServiceController
         $driveOfficeRenditionSettings = $driveOfficeRenditionsService->getSettings();
         $responseDto->officeRenditionsEnabled = $driveOfficeRenditionSettings->enabled;
         $responseDto->officeRenditionMaxSourceBytes = $driveOfficeRenditionSettings->maxSourceBytes;
+        // null = no scan limit known (no scanner, a scanner without one): a client warns only when it knows one
+        $responseDto->maxScannableFileBytes = $driveMalwareScannersService->findMaxScannableFileBytes();
         $responseDto->spaceKinds = new DriveSpaceKindSettingsList();
         $spaceKinds = (array)(DriveServerSettings::get('spaceKinds') ?? []);
         $defaultKind = (array)($spaceKinds['default'] ?? []);
