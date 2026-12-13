@@ -248,6 +248,10 @@ return [
         'maxSourceBytes' => 50 * 1024 * 1024,
         // the seconds `pdftotext` may run for one file
         'extractionTimeoutSeconds' => 60,
+        // the text read from `pdftotext` at most (bytes; the process is stopped there, the text read so far is kept)
+        // and the pages of a PDF it reads (`-l`): a hostile PDF cannot run the drive_derive worker out of memory
+        'maxExtractedTextBytes' => 16 * 1024 * 1024,
+        'maxExtractedPages' => 1000,
         // the depth of a place, first matching rule wins (keys spaceKind, audience INTERNAL / SHARED, rootFolder =
         // the name of a root folder of the space; a missing key matches every value); depth off | facts | content.
         // System folders (`work/`, `.agent/`) are never indexed (the name search still finds them).

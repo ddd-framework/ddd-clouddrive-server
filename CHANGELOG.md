@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **A hostile PDF cannot run `drive_derive` out of memory:** the content index's PDF text is read from `pdftotext`'s
+  stdout as it comes, up to `contentIndex.maxExtractedTextBytes` (16 MB; the process is stopped there, the text read so
+  far is kept), of at most `contentIndex.maxExtractedPages` pages (1000, `pdftotext -l`); its error output is discarded
+  as it is read. Before, the whole text file was read at once, without a cap. A timeout, a failed start or a signal of
+  the tool is an `EXTRACTION_FAILED` text, never a throw (`DriveDocumentTextService::readPdfTextOfWorkingDirectory()`).
 - **Writes side by side into one folder no longer deadlock (500):** new files (F5), copies (F7) and new folders by
   path into one folder at the same moment (an image set of up to four pictures, parallel agent copies) waited for each
   other in a circle: each held the folder `FOR SHARE` (`requireWritableFolder()`) and then wanted to update its child

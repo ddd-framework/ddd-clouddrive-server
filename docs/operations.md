@@ -1923,6 +1923,7 @@ backfill embeds about one passage per second on 4 cores: 10,000 files of 5 passa
 | `denseScoreThreshold` | 0.35 | cosine below which a meaning hit is dropped |
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
 | `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
+| `maxExtractedTextBytes`, `maxExtractedPages` | 16 MB, 1000 | a PDF's text is read from `pdftotext` up to these (the process is stopped at the byte cap, its error output discarded); the text read so far is kept |
 | `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
 | `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
 | `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts; a lost job is dispatched again by `app:drive:maintain` |

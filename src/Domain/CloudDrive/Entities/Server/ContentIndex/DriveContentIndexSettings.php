@@ -88,6 +88,12 @@ class DriveContentIndexSettings extends ValueObject
 
     public int $extractionTimeoutSeconds = 60;
 
+    /** Bytes of text read from an extractor (`pdftotext`) at most; the rest of a longer text is not read */
+    public int $maxExtractedTextBytes = 16 * 1024 * 1024;
+
+    /** Pages of a PDF whose text is read at most (`pdftotext -l`) */
+    public int $maxExtractedPages = 1000;
+
     public DriveIndexDepthRules $depthRules;
 
     public string $defaultDepth = self::DEPTH_CONTENT;
@@ -138,6 +144,8 @@ class DriveContentIndexSettings extends ValueObject
         $settings->maxChunksPerFile = max(1, (int)($chunkConfig['maxPerFile'] ?? 400));
         $settings->maxSourceBytes = max(1, (int)($contentIndexConfig['maxSourceBytes'] ?? 50 * 1024 * 1024));
         $settings->extractionTimeoutSeconds = max(1, (int)($contentIndexConfig['extractionTimeoutSeconds'] ?? 60));
+        $settings->maxExtractedTextBytes = max(1024, (int)($contentIndexConfig['maxExtractedTextBytes'] ?? 16 * 1024 * 1024));
+        $settings->maxExtractedPages = max(1, (int)($contentIndexConfig['maxExtractedPages'] ?? 1000));
         foreach (is_array($contentIndexConfig['depthRules'] ?? null) ? $contentIndexConfig['depthRules'] : [] as $ruleConfig) {
             if (is_array($ruleConfig)) {
                 $driveIndexDepthRule = DriveIndexDepthRule::fromArray($ruleConfig);

@@ -12,6 +12,8 @@ use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
+use Symfony\Component\Process\Exception\ExceptionInterface as ProcessExceptionInterface;
+use Symfony\Component\Process\Process;
 use Throwable;
 
 /**
@@ -168,29 +170,88 @@ class DriveDocumentTextService extends Service
             // a tenant's PDF is never parsed outside a sandbox of its own (as the converters: Converter isolation)
             return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_SANDBOX_UNAVAILABLE);
         }
+        $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
+        $driveContentIndexSettings->extractionTimeoutSeconds = $timeoutSeconds;
         $driveConverterIsolationService = $this->getDriveConverterIsolationService();
         $workingDirectory = $driveConverterIsolationService->createJobWorkingDirectory('index-text');
         try {
             $this->getDriveBlobsService()->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $workingDirectory . '/source.pdf');
-            // a form feed after every page tells the pages apart
-            $arguments = ['-enc', 'UTF-8', '-q', 'source.pdf', 'text.txt'];
-            if ($isMultiTenantMode) {
-                $process = IsolatedProcess::createSandboxed(self::PDF_TO_TEXT_BINARY, $arguments, $workingDirectory, null, $timeoutSeconds)->process;
-            } else {
-                $process = IsolatedProcess::create(self::PDF_TO_TEXT_BINARY, $arguments, $workingDirectory, $timeoutSeconds);
-            }
-            $process->run();
-            if (!$process->isSuccessful() || !is_file($workingDirectory . '/text.txt')) {
-                return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_EXTRACTION_FAILED);
-            }
-            $pageTexts = explode("\f", static::convertToUtf8((string)file_get_contents($workingDirectory . '/text.txt')));
-            if (count($pageTexts) > 1 && trim((string)end($pageTexts)) === '') {
-                array_pop($pageTexts);
-            }
-            return DriveDocumentText::forPages($pageTexts);
+            return $this->readPdfTextOfWorkingDirectory($workingDirectory, $driveContentIndexSettings, $isMultiTenantMode);
         } finally {
             IsolatedProcess::removeWorkingDirectory($workingDirectory);
         }
+    }
+
+    /**
+     * Runs `pdftotext` over `source.pdf` of the working directory and reads its text from stdout as it comes, up to
+     * `contentIndex.maxExtractedTextBytes` (there the process is stopped and the text read so far is kept) and of at
+     * most `contentIndex.maxExtractedPages` pages (`-l`); stderr is discarded as it is read. A timeout, a failed start
+     * or a signal is a failure, never a throw.
+     */
+    protected function readPdfTextOfWorkingDirectory(string $workingDirectory, DriveContentIndexSettings $driveContentIndexSettings, bool $isMultiTenantMode): DriveDocumentText
+    {
+        // `-` writes the text to stdout; a form feed after every page tells the pages apart
+        $arguments = ['-enc', 'UTF-8', '-q', '-l', (string)$driveContentIndexSettings->maxExtractedPages, 'source.pdf', '-'];
+        $maxTextBytes = $driveContentIndexSettings->maxExtractedTextBytes;
+        $textBytes = '';
+        $errorOutputBytes = 0;
+        $isTextCapReached = false;
+        $process = null;
+        try {
+            $process = $this->createPdfToTextProcess($arguments, $workingDirectory, $driveContentIndexSettings->extractionTimeoutSeconds, $isMultiTenantMode);
+            $process->start();
+            // the iterator clears what it yields: neither stream is kept in the process object
+            foreach ($process->getIterator() as $outputType => $outputChunk) {
+                if ($outputType === Process::ERR) {
+                    $errorOutputBytes += strlen($outputChunk);
+                    continue;
+                }
+                $textBytes .= $outputChunk;
+                if (strlen($textBytes) >= $maxTextBytes) {
+                    $textBytes = substr($textBytes, 0, $maxTextBytes);
+                    $isTextCapReached = true;
+                    break;
+                }
+            }
+            if ($isTextCapReached) {
+                $process->stop(0);
+            } elseif (!$process->isSuccessful()) {
+                DDDService::instance()->getLogger()->warning(sprintf(
+                    '[CloudDrive] pdftotext ended with exit code %s (%d bytes of error output discarded)',
+                    (string)$process->getExitCode(),
+                    $errorOutputBytes
+                ));
+                return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_EXTRACTION_FAILED);
+            }
+        } catch (ProcessExceptionInterface $processException) {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] pdftotext failed: ' . substr($processException->getMessage(), 0, 300));
+            return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_EXTRACTION_FAILED);
+        } finally {
+            if ($process !== null && $process->isRunning()) {
+                $process->stop(0);
+            }
+        }
+        $pageTexts = explode("\f", static::convertToUtf8($textBytes));
+        unset($textBytes);
+        if (count($pageTexts) > 1 && trim((string)end($pageTexts)) === '') {
+            array_pop($pageTexts);
+        }
+        return DriveDocumentText::forPages($pageTexts);
+    }
+
+    /** The `pdftotext` process (in multi-tenant mode in a sandbox of its own), not started */
+    protected function createPdfToTextProcess(array $arguments, string $workingDirectory, int $timeoutSeconds, bool $isMultiTenantMode): Process
+    {
+        if ($isMultiTenantMode) {
+            return IsolatedProcess::createSandboxed($this->getPdfToTextBinary(), $arguments, $workingDirectory, null, $timeoutSeconds)->process;
+        }
+        return IsolatedProcess::create($this->getPdfToTextBinary(), $arguments, $workingDirectory, $timeoutSeconds);
+    }
+
+    /** The binary that reads a PDF's text layer */
+    protected function getPdfToTextBinary(): string
+    {
+        return self::PDF_TO_TEXT_BINARY;
     }
 
     /** Word, Excel, PowerPoint and OpenDocument through Core's extraction (pure PHP, archive and XML guarded) */
