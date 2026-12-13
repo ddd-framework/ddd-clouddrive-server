@@ -33,10 +33,20 @@
   (the tenant is skipped as invalid). Add `previewRequestsPerMinute` / `backgroundRequestsPerMinute` to the tenant
   file only after every pod (web, consumers, maintenance) runs this release. The defaults need no tenant file change.
 - **Call classes of callers:** `mgamadeus/ddd-clouddrive` sends `background` from workers and commands (agent tool
-  runs in workers included), `interactive` from web requests and `preview` for preview reads. The sandbox runner's
-  transfer proxy forwards the class its caller sends; transfers that send none (saves and restores from inside a
-  sandbox) are interactive.
-- **No schema step, no image or nginx change** (the shipped `docker/nginx.conf` only changes a comment).
+  runs in workers included), `interactive` from web requests and `preview` for preview reads. The transfer role of
+  the sandbox broker (`mgamadeus/ddd-agent-sandbox` 3.4.2) sends `background` on a transfer (saves and restores from
+  inside a sandbox) that names no class and keeps a class its caller names; an older broker sends none, so its
+  transfers count as interactive. Release that broker with this server; the order between the two does not matter.
+- **The class is the caller's claim:** a tenant may send any of its calls as `background` (and any delivery read
+  with its E3 issue as `preview`, also a small content read: the lane is not limited to derivatives), moving them into another of its own budgets; it never reaches another tenant's budget or slots, and
+  `preview` counts against the preview budget only on the preview lane and E3 (on every other route it is
+  interactive). Size `backgroundRequestsPerMinute` with that in mind.
+- **No breaking change:** no public or protected signature changed since 3.6.0 except the two optional parameters
+  appended to the `DriveTenantLimits` constructor (`backgroundRequestsPerMinute`, `previewRequestsPerMinute`; positional
+  callers keep working). One behaviour of an existing method: `DriveTenantRequestRate::countAndCheck()` (the interactive
+  budget) no longer keeps the count of a request it refuses.
+- **No schema step, no nginx or FPM configuration change** (the shipped `docker/nginx.conf` only changes a comment):
+  an image step only (`docs/operations.md` › Rollout / Upgrade › 3.7.0).
 
 ## 3.6.0
 

@@ -78,6 +78,20 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.7.0** (no schema change, `app:drive:schema:apply` is a no-op; no breaking change: the `DriveTenantLimits`
+constructor gains two optional parameters): a tenant's requests are counted in three budgets per pod, interactive,
+background and preview, and only admitted requests count (› Tenants › Limits). What an operator changes:
+1. **Image** 3.7.0 for every role; no nginx or FPM configuration change (an nginx configuration of your own keeps
+   working: the admission reads the class from `X-Drive-Call-Class` and the lane it already gets).
+2. **Tenant file, after the rollout:** `limits.backgroundRequestsPerMinute` and `limits.previewRequestsPerMinute` are
+   optional. A server up to 3.6.0 skips a tenant entry whose `limits` holds an unknown key as invalid, so add them only
+   after every pod (web, consumers, maintenance) runs 3.7.0; back to 3.6.0, remove them first.
+3. **Higher ceiling:** with only `requestsPerMinute` set, a tenant may now send that many interactive plus as many
+   background plus at least 6000 preview requests per minute and pod (before: `requestsPerMinute` for all of them).
+   Set the two new keys lower to keep a tighter ceiling; the web shares and slots still bound the concurrent load.
+4. **Sandbox broker:** ddd-agent-sandbox 3.4.2 sends its drive transfers as `background`; an older broker's transfers
+   stay interactive. Either order works.
+
 **3.6.0** (no schema change, `app:drive:schema:apply` is a no-op; no breaking change, no public or protected
 signature changed): released PDFs get previews of their first page (› Previews), and a file's first embedder batch is
 sized from the embedder's last measured rate (› Content index). What an operator changes:
@@ -1891,6 +1905,10 @@ request ends 429 `TOO_MANY_REQUESTS` before its body is read.
   backfill and every other consumer job make no gateway request and count against nothing. Sizing: a drive screen
   loads up to ~200 tiles per folder page (400 preview requests); interactive and background are sized for the calls
   of the people and the agents of the whole host (every user and worker of one tenant shares them).
+  **The class is the caller's claim:** a tenant may send any of its calls as `background`, or any delivery read and
+  its E3 as `preview`; that only moves the call into another budget of the same tenant (never another tenant's), and
+  `preview` on any other route is interactive. The effective ceiling of a tenant is therefore the sum of its three
+  budgets.
 - `limits.maxFileBytes` caps a tenant's file (a space's own maximum is capped by it); the ingest reads at most that
   many bytes from the store.
 - `limits.renditionScratchBytes`: the tmpfs of each of the tenant's rendition jobs (Converter isolation › Sandbox);
