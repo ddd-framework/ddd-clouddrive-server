@@ -64,9 +64,10 @@ class DriveGatewayAdmission
         }
         try {
             $driveAdmissionSlotFile = DriveAdmissionSlotFile::fromServerParameters($serverParameters);
+            $callClass = DriveAdmissionSlotFile::findCallClassOfServerParameters($serverParameters);
             $admissionId = $driveTenantRegistry === null
-                ? $driveAdmissionSlotFile->admit()
-                : $driveAdmissionSlotFile->admit($tenantId, DriveAdmissionTenantShares::fromRegistry($driveTenantRegistry));
+                ? $driveAdmissionSlotFile->admitCallOfClass($callClass)
+                : $driveAdmissionSlotFile->admitCallOfClass($callClass, $tenantId, DriveAdmissionTenantShares::fromRegistry($driveTenantRegistry));
         } catch (DriveAdmissionUnavailableException) {
             return DriveGatewayAdmissionResult::createRefused(self::REFUSAL_GATEWAY_UNAVAILABLE);
         }

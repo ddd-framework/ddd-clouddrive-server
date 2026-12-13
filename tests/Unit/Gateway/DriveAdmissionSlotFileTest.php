@@ -52,6 +52,71 @@ class DriveAdmissionSlotFileTest extends TestCase
         $this->assertNotNull($slotFile->admit());
     }
 
+    public function testEachCallClassKeepsItsReserveAgainstTheOther(): void
+    {
+        $slotFile = new DriveAdmissionSlotFile($this->directory . '/slots', 6, $this->directory . '/spool', 900, $this->directory . '/proc', 2, 2);
+        $slotFile->initialize();
+        $backgroundAdmissionIds = [];
+        while (($backgroundAdmissionId = $slotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND)) !== null) {
+            $backgroundAdmissionIds[] = $backgroundAdmissionId;
+        }
+        $this->assertCount(4, $backgroundAdmissionIds, 'a wave of background calls leaves the 2 interactive slots');
+        $this->assertNotNull($slotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE));
+        $this->assertNotNull($slotFile->admit(), 'a call without a class is interactive');
+        $this->assertNull($slotFile->admit(), 'every slot taken');
+
+        // the other way round: interactive reads leave the background reserve
+        $slotFile->initialize();
+        $interactiveCount = 0;
+        while ($slotFile->admitCallOfClass('anything') !== null) {
+            $interactiveCount++;
+        }
+        $this->assertSame(4, $interactiveCount);
+        $this->addMainPoolChild(140);
+        $backgroundAdmissionId = (string)$slotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND);
+        $this->assertNotSame('', $backgroundAdmissionId);
+        $this->assertTrue($slotFile->bindCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND, $backgroundAdmissionId, 140));
+        $records = $slotFile->readRecords();
+        $this->assertSame(1, $records->countHeldOfCallClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND), 'the class survives the record file');
+        $this->assertSame(4, $records->countHeldOfCallClass(DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE));
+        $this->assertNotNull($slotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND));
+        $this->assertNull($slotFile->admitCallOfClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND));
+    }
+
+    public function testTheReservesComeFromTheServerParametersAndStayBelowHalfTheSlots(): void
+    {
+        $slotFile = DriveAdmissionSlotFile::fromServerParameters([DriveAdmissionSlotFile::SLOT_FILE_PARAMETER => $this->directory . '/slots', DriveAdmissionSlotFile::SLOT_COUNT_PARAMETER => '14']);
+        $this->assertSame(DriveAdmissionSlotFile::DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS, $slotFile->getReservedSlotsOfCallClass(DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE));
+        $this->assertSame(DriveAdmissionSlotFile::DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS, $slotFile->getReservedSlotsOfCallClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND));
+        $slotFile = DriveAdmissionSlotFile::fromServerParameters([
+            DriveAdmissionSlotFile::SLOT_COUNT_PARAMETER => '14',
+            DriveAdmissionSlotFile::RESERVED_INTERACTIVE_PARAMETER => '0',
+            DriveAdmissionSlotFile::RESERVED_BACKGROUND_PARAMETER => '40',
+        ]);
+        $this->assertSame(0, $slotFile->getReservedSlotsOfCallClass(DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE));
+        $this->assertSame(6, $slotFile->getReservedSlotsOfCallClass(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND), 'at most half of the slots but one');
+        $this->assertSame(DriveAdmissionSlotFile::CALL_CLASS_BACKGROUND, DriveAdmissionSlotFile::findCallClassOfServerParameters(['HTTP_X_DRIVE_CALL_CLASS' => ' Background ']));
+        $this->assertSame(DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE, DriveAdmissionSlotFile::findCallClassOfServerParameters([]));
+        $this->assertSame(DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE, DriveAdmissionSlotFile::findCallClassOfServerParameters(['HTTP_X_DRIVE_CALL_CLASS' => 'urgent']));
+    }
+
+    public function testANoSlotRefusalOfTheBindCarriesRetryAfter(): void
+    {
+        $slotFile = $this->createSlotFile(1);
+        $slotFile->initialize();
+        $this->assertNotNull($slotFile->admit());
+        $request = Request::create('/api/drive/spaces/1', 'GET', [], [], [], [
+            'DRIVE_GATEWAY' => '1',
+            DriveAdmissionSlotFile::SLOT_FILE_PARAMETER => $this->directory . '/slots',
+            DriveAdmissionSlotFile::SLOT_COUNT_PARAMETER => '1',
+            DriveAdmissionSlotFile::ADMISSION_ID_PARAMETER => str_repeat('a', 32),
+        ]);
+        $refusalResponse = (new DriveGatewaySubscriber())->bindAdmission($request);
+        $this->assertNotNull($refusalResponse);
+        $this->assertSame(429, $refusalResponse->getStatusCode());
+        $this->assertSame((string)DriveGatewaySubscriber::NO_SLOT_RETRY_AFTER_SECONDS, $refusalResponse->headers->get('Retry-After'));
+    }
+
     public function testAnAdmissionThatWasNeverBoundExpires(): void
     {
         $slotFile = $this->createSlotFile(1);

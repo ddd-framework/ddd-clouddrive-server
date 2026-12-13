@@ -40,6 +40,9 @@ class DriveAdmissionSlotRecord
     /** The holding child's start time (field 22 of `/proc/<pid>/stat`): tells it from a later process with its pid; 0 = unknown */
     public int $processStartTime = 0;
 
+    /** @var string The class of the call that holds it (DriveAdmissionSlotFile::CALL_CLASS_*) */
+    public string $callClass = DriveAdmissionSlotFile::CALL_CLASS_INTERACTIVE;
+
     public static function create(string $state, int $processId, int $since, string $admissionId, string $tenantId): static
     {
         $record = new static();

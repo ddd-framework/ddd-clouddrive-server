@@ -42,6 +42,9 @@ class DriveGatewaySubscriber implements EventSubscriberInterface
 
     public const string REASON_ADMISSION_REFUSED = 'TOO_MANY_REQUESTS';
 
+    /** The `Retry-After` of a 429 for no free slot (nginx's refusal of the admission sends the same) */
+    public const int NO_SLOT_RETRY_AFTER_SECONDS = 1;
+
     public const string REASON_GATEWAY_UNAVAILABLE = 'GATEWAY_UNAVAILABLE';
 
     public const string REASON_BODY_TOO_SLOW = 'BODY_TOO_SLOW';
@@ -90,12 +93,15 @@ class DriveGatewaySubscriber implements EventSubscriberInterface
             $tenantId = (string)($request->attributes->get(DriveTenantRequestSubscriber::ATTRIBUTE_TENANT_ID) ?? DriveAdmissionSlotFile::DEFAULT_TENANT_ID);
             $driveTenantContextService = DriveTenantContextService::instance();
             $driveAdmissionTenantShares = $driveTenantContextService->isMultiTenantMode() ? DriveAdmissionTenantShares::fromRegistry($driveTenantContextService->getRegistry()) : null;
-            $isBound = $driveAdmissionSlotFile->bind($admissionId, (int)getmypid(), $tenantId, max(0, (int)$request->server->get('CONTENT_LENGTH', 0)), $driveAdmissionTenantShares);
+            $callClass = DriveAdmissionSlotFile::normalizeCallClass($request->headers->get(DriveAdmissionSlotFile::CALL_CLASS_HEADER));
+            $isBound = $driveAdmissionSlotFile->bindCallOfClass($callClass, $admissionId, (int)getmypid(), $tenantId, max(0, (int)$request->server->get('CONTENT_LENGTH', 0)), $driveAdmissionTenantShares);
         } catch (DriveAdmissionUnavailableException) {
             return static::buildRefusalResponse(Response::HTTP_SERVICE_UNAVAILABLE, self::REASON_GATEWAY_UNAVAILABLE, 'The admission of the service is not available.');
         }
         if (!$isBound) {
-            return static::buildRefusalResponse(Response::HTTP_TOO_MANY_REQUESTS, self::REASON_ADMISSION_REFUSED, 'The service has no free slot for this call; retry later.');
+            $refusalResponse = static::buildRefusalResponse(Response::HTTP_TOO_MANY_REQUESTS, self::REASON_ADMISSION_REFUSED, 'The service has no free slot for this call; retry later.');
+            $refusalResponse->headers->set('Retry-After', (string)self::NO_SLOT_RETRY_AFTER_SECONDS);
+            return $refusalResponse;
         }
         $this->boundAdmissionId = $admissionId;
         $this->driveAdmissionSlotFile = $driveAdmissionSlotFile;

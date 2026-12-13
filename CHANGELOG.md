@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Call classes in the web gateway:** a call names its class in `X-Drive-Call-Class` — `interactive` (a person
+  waits; also every call without the header) or `background` (a worker, a command, an agent's tool run). Each class
+  keeps a reserve of the pod's slots the other class cannot take (`DriveAdmissionSlotFile::isWithinCallClassReserve()`,
+  `admitCallOfClass()`, `bindCallOfClass()`; nginx maps `$drive_slot_reserved_interactive` and
+  `$drive_slot_reserved_background`, 3 each of 14, into `DRIVE_SLOT_RESERVED_INTERACTIVE` /
+  `DRIVE_SLOT_RESERVED_BACKGROUND`; 0 = no reserve). A wave of an agent's tool runs storing pictures no longer takes
+  the slots a person's tile and preview reads need, and the other way round. A caller without the header counts as
+  interactive, so a host on an older client keeps 11 of 14 slots for its calls while no background call holds the
+  background reserve.
+- A 429 for no free slot carries `Retry-After: 1` (nginx's refusal of the admission and the bind's refusal).
+
+Upgrade: a host that ships its own nginx configuration adds the two maps and the two FastCGI parameters
+(`docker/nginx.conf`); without them the defaults (3 each) apply. The slot file's records grow to 122 bytes; the
+entrypoint writes a fresh file at every start, no step.
+
 ## 3.2.1
 
 ### Fixed

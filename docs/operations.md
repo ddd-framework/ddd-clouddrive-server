@@ -1221,7 +1221,12 @@ From 2.0.0 the web pod reads no body byte of a call it has not admitted (`docker
    the slot file unusable: 503 (`admit` answers 403 with `X-Drive-Refusal`, nginx maps it). Multi-tenant: the tenant
    file's credentials; a tenant waiting for its secrets 503 `TENANT_UNAVAILABLE` with `Retry-After: 10`; the platform
    credential passes for `/metrics` only (the platform view, no reserved slot). The slots are
-   `pm.max_children` − 2 of the main pool (14). `/healthz` and `/readyz` bypass the admission and run on a pool of
+   `pm.max_children` − 2 of the main pool (14). **Call classes** (from 3.3.0): a call that says
+   `X-Drive-Call-Class: background` (a worker, a command, an agent's tool run) and every other call (interactive: a
+   person waits) each keep a reserve the other class cannot take — nginx maps `$drive_slot_reserved_interactive` and
+   `$drive_slot_reserved_background` (3 each; 0 = no reserve; a reserve is at most half of the slots but one) into the
+   FastCGI parameters `DRIVE_SLOT_RESERVED_INTERACTIVE` / `DRIVE_SLOT_RESERVED_BACKGROUND` of the admission and the
+   main pool. A 429 for no free slot carries `Retry-After: 1`. `/healthz` and `/readyz` bypass the admission and run on a pool of
    their own (`probe`, 2 children, 127.0.0.1:9002): GET or HEAD only (405), no body (413, before any byte is read),
    10 requests a second per source and four at once per pod.
 4. **Bind and body** (`DriveGatewaySubscriber`, first listener of the request): the admission is bound to the FPM
@@ -1241,7 +1246,7 @@ From 2.0.0 the web pod reads no body byte of a call it has not admitted (`docker
 5. **Release:** the child's last shutdown function frees the slot once PHP has handed the last byte of the answer to
    nginx (a download larger than nginx's buffers, about 8 MiB, holds its slot while the reader is slow).
 
-**Slot file** (`/tmp/clouddrive-gateway/slots`, records of 121 bytes from 3.0.0 (a tenant id of up to 40 characters), written fresh by the entrypoint before FPM starts, **after** the spool
+**Slot file** (`/tmp/clouddrive-gateway/slots`, records of 121 bytes from 3.0.0 (a tenant id of up to 40 characters), 122 bytes from 3.3.0 (the call class), written fresh by the entrypoint before FPM starts, **after** the spool
 is emptied and checked: `admit.php --init <slot file> <slots> <spool>`; a spool that cannot be emptied stops the
 container's start, exit 1; records under `flock`): a missing, short or corrupt record counts as occupied until reconciled. Before every admission, records of
 admissions never bound within 10 s are freed, and a record whose pid is no live main-pool child is freed **after** every

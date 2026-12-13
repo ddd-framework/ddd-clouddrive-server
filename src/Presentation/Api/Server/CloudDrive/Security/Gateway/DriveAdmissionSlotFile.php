@@ -40,6 +40,13 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
  *   the file cut to its records; any step that fails throws {@see DriveAdmissionUnavailableException}, so an admission
  *   or bind whose record did not reach the file is never answered as done.
  * - **Size.** `slotCount` records = `pm.max_children` − 2 of the main pool: two children always stay for the probes.
+ * - **Call classes.** A caller names its call `interactive` (a person waits: tiles, previews, lists) or `background` (a
+ *   worker, an agent's tool run) in `X-Drive-Call-Class` ({@see CALL_CLASS_HEADER}; none or another value:
+ *   interactive). Each class keeps a reserve the other class cannot take ({@see $interactiveReservedSlots},
+ *   {@see $backgroundReservedSlots}, FastCGI parameters `DRIVE_SLOT_RESERVED_INTERACTIVE` /
+ *   `DRIVE_SLOT_RESERVED_BACKGROUND`, default {@see DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS} each): a wave of tool runs
+ *   never starves the person's reads, and a screen full of tiles never starves the tool runs
+ *   ({@see isWithinCallClassReserve()}). A reserve is at most half of the slots but one.
  *
  * Plain PHP: no container, no settings (the admit pool runs no kernel). Path, slot count and spool directory come from
  * the FastCGI parameters of the shipped nginx configuration.
@@ -61,10 +68,26 @@ class DriveAdmissionSlotFile
     /** Seconds between the admit answer and the bind (the kernel boot runs in between) */
     public const int ADMISSION_TTL_SECONDS = 10;
 
-    /** state (1), pid (4), since (8), admission id (32), tenant (40, the longest tenant id), declared length (8), checkpoint at (8), checkpoint bytes (8), process start time (8), crc32 (4) */
-    public const int RECORD_BYTES = 121;
+    /** state (1), pid (4), since (8), admission id (32), tenant (40, the longest tenant id), declared length (8), checkpoint at (8), checkpoint bytes (8), process start time (8), call class (1), crc32 (4) */
+    public const int RECORD_BYTES = 122;
 
-    public const string RECORD_FORMAT = 'a1Na8a32a40a8a8a8a8';
+    public const string RECORD_FORMAT = 'a1Na8a32a40a8a8a8a8a1';
+
+    /** The request header that names the class of a call: {@see CALL_CLASS_INTERACTIVE} or {@see CALL_CLASS_BACKGROUND} */
+    public const string CALL_CLASS_HEADER = 'X-Drive-Call-Class';
+
+    /** A person waits for the call (the default of a call that names no class) */
+    public const string CALL_CLASS_INTERACTIVE = 'interactive';
+
+    /** A worker, a command or an agent's tool run makes the call */
+    public const string CALL_CLASS_BACKGROUND = 'background';
+
+    /** The slots each call class keeps for itself when the FastCGI parameters name none */
+    public const int DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS = 3;
+
+    public const string RESERVED_INTERACTIVE_PARAMETER = 'DRIVE_SLOT_RESERVED_INTERACTIVE';
+
+    public const string RESERVED_BACKGROUND_PARAMETER = 'DRIVE_SLOT_RESERVED_BACKGROUND';
 
     /** The minimum rate of a body: bytes the reading child must have read per second since its checkpoint */
     public const int MIN_BODY_BYTES_PER_SECOND = 64 * 1024;
@@ -88,8 +111,41 @@ class DriveAdmissionSlotFile
         public readonly int $slotCount,
         public readonly ?string $spoolDirectory = null,
         public readonly int $staleSeconds = 900,
-        public readonly string $procRoot = '/proc'
+        public readonly string $procRoot = '/proc',
+        public readonly int $interactiveReservedSlots = 0,
+        public readonly int $backgroundReservedSlots = 0
     ) {
+    }
+
+    /** The class of a call from its header value: background only when it says so, else interactive */
+    public static function normalizeCallClass(?string $headerValue): string
+    {
+        return strtolower(trim((string)$headerValue)) === self::CALL_CLASS_BACKGROUND ? self::CALL_CLASS_BACKGROUND : self::CALL_CLASS_INTERACTIVE;
+    }
+
+    /** The class of the request whose server parameters these are (`HTTP_X_DRIVE_CALL_CLASS`) */
+    public static function findCallClassOfServerParameters(array $serverParameters): string
+    {
+        $headerValue = $serverParameters['HTTP_' . strtoupper(str_replace('-', '_', self::CALL_CLASS_HEADER))] ?? null;
+        return static::normalizeCallClass(is_string($headerValue) ? $headerValue : null);
+    }
+
+    /** The slots `$callClass` keeps for itself: its configured reserve, at most half of the slots but one */
+    public function getReservedSlotsOfCallClass(string $callClass): int
+    {
+        $reservedSlots = $callClass === self::CALL_CLASS_BACKGROUND ? $this->backgroundReservedSlots : $this->interactiveReservedSlots;
+        return max(0, min($reservedSlots, intdiv(max(0, $this->slotCount - 1), 2)));
+    }
+
+    /**
+     * Whether one more slot for `$callClass` leaves the reserve of the other class: the free slots that remain after it
+     * still cover what the other class's reserve does not hold yet
+     */
+    public function isWithinCallClassReserve(DriveAdmissionSlotRecords $records, string $callClass): bool
+    {
+        $otherCallClass = $callClass === self::CALL_CLASS_BACKGROUND ? self::CALL_CLASS_INTERACTIVE : self::CALL_CLASS_BACKGROUND;
+        $unusedReserveOfOtherClass = max(0, $this->getReservedSlotsOfCallClass($otherCallClass) - $records->countHeldOfCallClass($otherCallClass));
+        return $records->countInState(self::STATE_FREE) - 1 >= $unusedReserveOfOtherClass;
     }
 
     /** FastCGI parameter: `1` on every request that passed the admission (nginx sets it; the probes do not) */
@@ -119,11 +175,17 @@ class DriveAdmissionSlotFile
         $slotCount = (int)($serverParameters[self::SLOT_COUNT_PARAMETER] ?? 0);
         $staleSeconds = (int)($serverParameters[self::STALE_SECONDS_PARAMETER] ?? 0);
         $spoolDirectory = (string)ini_get('upload_tmp_dir');
+        $readReservedSlots = static fn(string $parameterName): int => isset($serverParameters[$parameterName]) && is_numeric($serverParameters[$parameterName])
+            ? max(0, (int)$serverParameters[$parameterName])
+            : self::DEFAULT_RESERVED_SLOTS_PER_CALL_CLASS;
         return new static(
             (string)($serverParameters[self::SLOT_FILE_PARAMETER] ?? '') !== '' ? (string)$serverParameters[self::SLOT_FILE_PARAMETER] : self::DEFAULT_PATH,
             $slotCount > 0 && $slotCount <= 1024 ? $slotCount : self::DEFAULT_SLOT_COUNT,
             $spoolDirectory !== '' ? $spoolDirectory : null,
-            $staleSeconds > 0 ? $staleSeconds : 900
+            $staleSeconds > 0 ? $staleSeconds : 900,
+            '/proc',
+            $readReservedSlots(self::RESERVED_INTERACTIVE_PARAMETER),
+            $readReservedSlots(self::RESERVED_BACKGROUND_PARAMETER)
         );
     }
 
@@ -190,14 +252,28 @@ class DriveAdmissionSlotFile
      */
     public function admit(string $tenantId = self::DEFAULT_TENANT_ID, ?DriveAdmissionTenantShares $driveAdmissionTenantShares = null): ?string
     {
-        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($tenantId, $driveAdmissionTenantShares): ?string {
+        return $this->admitCallOfClass(self::CALL_CLASS_INTERACTIVE, $tenantId, $driveAdmissionTenantShares);
+    }
+
+    /**
+     * {@see admit()} for a call of `$callClass`: also within the reserve the other class keeps
+     * ({@see isWithinCallClassReserve()})
+     *
+     * @throws DriveAdmissionUnavailableException the slot file cannot be opened or locked
+     */
+    public function admitCallOfClass(string $callClass, string $tenantId = self::DEFAULT_TENANT_ID, ?DriveAdmissionTenantShares $driveAdmissionTenantShares = null): ?string
+    {
+        $callClass = static::normalizeCallClass($callClass);
+        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($callClass, $tenantId, $driveAdmissionTenantShares): ?string {
             $this->reconcile($records);
             $freeRecord = $records->findFirstInState(self::STATE_FREE);
-            if ($freeRecord === null || !static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares)) {
+            if ($freeRecord === null || !static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares) || !$this->isWithinCallClassReserve($records, $callClass)) {
                 return null;
             }
             $admissionId = bin2hex(random_bytes(16));
-            $records->replace($freeRecord->slotIndex, DriveAdmissionSlotRecord::create(self::STATE_ADMITTED, 0, time(), $admissionId, $tenantId));
+            $admittedRecord = DriveAdmissionSlotRecord::create(self::STATE_ADMITTED, 0, time(), $admissionId, $tenantId);
+            $admittedRecord->callClass = $callClass;
+            $records->replace($freeRecord->slotIndex, $admittedRecord);
             return $admissionId;
         });
     }
@@ -239,9 +315,21 @@ class DriveAdmissionSlotFile
      */
     public function bind(string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID, int $declaredBodyLength = 0, ?DriveAdmissionTenantShares $driveAdmissionTenantShares = null): bool
     {
+        return $this->bindCallOfClass(self::CALL_CLASS_INTERACTIVE, $admissionId, $processId, $tenantId, $declaredBodyLength, $driveAdmissionTenantShares);
+    }
+
+    /**
+     * {@see bind()} for a call of `$callClass`: a fresh slot (the admission expired) only within the reserve the other
+     * class keeps; the bound record keeps the class
+     *
+     * @throws DriveAdmissionUnavailableException
+     */
+    public function bindCallOfClass(string $callClass, string $admissionId, int $processId, string $tenantId = self::DEFAULT_TENANT_ID, int $declaredBodyLength = 0, ?DriveAdmissionTenantShares $driveAdmissionTenantShares = null): bool
+    {
+        $callClass = static::normalizeCallClass($callClass);
         $checkpointBytes = $declaredBodyLength > 0 ? ($this->readProcessReadBytes($processId) ?? 0) : 0;
         $processStartTime = $this->readProcessStartTime($processId) ?? 0;
-        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($admissionId, $processId, $tenantId, $declaredBodyLength, $checkpointBytes, $processStartTime, $driveAdmissionTenantShares): bool {
+        return $this->withLockedRecords(function (DriveAdmissionSlotRecords $records) use ($callClass, $admissionId, $processId, $tenantId, $declaredBodyLength, $checkpointBytes, $processStartTime, $driveAdmissionTenantShares): bool {
             foreach ($records->getElements() as $record) {
                 if (static::isHeldByChild($record) && $record->processId === $processId && $record->admissionId !== $admissionId) {
                     $records->replace($record->slotIndex, DriveAdmissionSlotRecord::free($record->slotIndex));
@@ -258,13 +346,14 @@ class DriveAdmissionSlotFile
                 if ($admittedRecord === null) {
                     // a fresh slot (the admission expired or is gone): only within the tenant's share, as an admission
                     $admittedRecord = $records->findFirstInState(self::STATE_FREE);
-                    if ($admittedRecord === null || !static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares)) {
+                    if ($admittedRecord === null || !static::isWithinTenantShare($records, $tenantId, $driveAdmissionTenantShares) || !$this->isWithinCallClassReserve($records, $callClass)) {
                         return false;
                     }
                 }
             }
             $boundRecord = DriveAdmissionSlotRecord::create($declaredBodyLength > 0 ? self::STATE_READING_BODY : self::STATE_BOUND, $processId, time(), $admissionId, $tenantId);
             $boundRecord->processStartTime = $processStartTime;
+            $boundRecord->callClass = $callClass;
             if ($declaredBodyLength > 0) {
                 $boundRecord->declaredBodyLength = $declaredBodyLength;
                 $boundRecord->progressCheckpointAt = time();
@@ -536,7 +625,7 @@ class DriveAdmissionSlotFile
 
     public static function packRecord(DriveAdmissionSlotRecord $record): string
     {
-        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId, pack('J', $record->declaredBodyLength), pack('J', $record->progressCheckpointAt), pack('J', $record->progressCheckpointBytes), pack('J', $record->processStartTime));
+        $body = pack(self::RECORD_FORMAT, $record->state, $record->processId, pack('J', $record->since), $record->admissionId, $record->tenantId, pack('J', $record->declaredBodyLength), pack('J', $record->progressCheckpointAt), pack('J', $record->progressCheckpointBytes), pack('J', $record->processStartTime), $record->callClass === self::CALL_CLASS_BACKGROUND ? 'B' : 'I');
         return $body . pack('N', crc32($body));
     }
 
@@ -548,7 +637,7 @@ class DriveAdmissionSlotFile
         }
         $body = substr($bytes, 0, self::RECORD_BYTES - 4);
         $checksum = unpack('N', substr($bytes, -4))[1];
-        $fields = unpack('a1state/NprocessId/a8since/a32admissionId/a40tenantId/a8declaredBodyLength/a8progressCheckpointAt/a8progressCheckpointBytes/a8processStartTime', $body);
+        $fields = unpack('a1state/NprocessId/a8since/a32admissionId/a40tenantId/a8declaredBodyLength/a8progressCheckpointAt/a8progressCheckpointBytes/a8processStartTime/a1callClass', $body);
         if ($checksum !== crc32($body) || !is_array($fields) || !in_array($fields['state'], [self::STATE_FREE, self::STATE_ADMITTED, self::STATE_READING_BODY, self::STATE_BOUND], true)) {
             return DriveAdmissionSlotRecord::unknown($slotIndex, $readAt);
         }
@@ -559,6 +648,7 @@ class DriveAdmissionSlotFile
         $record->progressCheckpointAt = (int)unpack('J', str_pad($fields['progressCheckpointAt'], 8, "\0"))[1];
         $record->progressCheckpointBytes = (int)unpack('J', str_pad($fields['progressCheckpointBytes'], 8, "\0"))[1];
         $record->processStartTime = (int)unpack('J', str_pad($fields['processStartTime'], 8, "\0"))[1];
+        $record->callClass = $fields['callClass'] === 'B' ? self::CALL_CLASS_BACKGROUND : self::CALL_CLASS_INTERACTIVE;
         return $record;
     }
 
