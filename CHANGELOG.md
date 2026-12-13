@@ -1,8 +1,8 @@
 # Changelog
 
-## 3.14.0 (2026-12-13)
+## Unreleased
 
-### Meaning similarities and thresholds (3.15.0)
+### Meaning similarities and thresholds, the type filter across spaces
 
 - **feat: the raw cosine similarity of the meaning search on the answer**: `meaningSimilarity` on every hit the
   meaning search found (`DriveContentSearchHit::$meaningSimilarity`), `bestMeaningSimilarity` and
@@ -14,7 +14,6 @@
   a MEANING hit below the floor lies below the cut (none left: `isMeaningUncertain`); beside the query's own word hits
   a MEANING hit needs its own floor; a one-word query of at most 5 letters that names files ("lernk") keeps no MEANING
   hit. The two floors default to 0 (off) until the field values are known; the letters rule is on (5).
-
 - **fix: the all-areas search takes the type filter as `families`** (`family` adds one) like the space search
   (`DriveSearchService::buildListQuery()`; with a client from 2.14.0): `/search?families=PDF` answered "A search needs
   words or a filter". Hits of a search without words carry no `matchedBy` / `rankClass` (checked: nothing matched).
@@ -23,6 +22,8 @@ Host notes: to tune, read `meaningSimilarity` and `bestMeaningSimilarity` / `mea
 and right meaning hits, then set `contentIndex.qualityCut.meaningFloor` and `meaningBesideWordsMinSimilarity` in the
 host's `CloudDrive/Server/settings.php` (per stage if needed). `meaningBesideNamePrefixMaxLetters` 0 restores the old
 behaviour for short queries.
+
+## 3.14.0 (2026-12-13)
 
 ### Scanned PDFs after the sandbox failure, filter-only search, ranking, facets
 
