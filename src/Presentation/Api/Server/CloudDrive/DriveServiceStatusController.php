@@ -41,7 +41,19 @@ class DriveServiceStatusController extends DriveServiceController
         DriveOfficeRenditionsService $driveOfficeRenditionsService,
         DriveTransfersService $driveTransfersService
     ): DriveServiceStatusResponseDto {
-        return static::collectStatus($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService, true);
+        return static::collectStatusWithScanLimitProbe($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService, true);
+    }
+
+    /**
+     * L1's facts without the scan limit probe, as read by `/metrics` ({@see DriveMetricsController}); the 3.4.0
+     * signature, see {@see collectStatusWithScanLimitProbe()}
+     */
+    public static function collectStatus(
+        DriveMalwareScannersService $driveMalwareScannersService,
+        DriveOfficeRenditionsService $driveOfficeRenditionsService,
+        DriveTransfersService $driveTransfersService
+    ): DriveServiceStatusResponseDto {
+        return static::collectStatusWithScanLimitProbe($driveMalwareScannersService, $driveOfficeRenditionsService, $driveTransfersService, false);
     }
 
     /**
@@ -50,11 +62,11 @@ class DriveServiceStatusController extends DriveServiceController
      * limit's problem from the settings only. `$probesScanLimit`: ask clamd whether it takes a stream of the largest
      * accepted file ({@see ClamdDriveMalwareScannerService::probeStreamMaxLength()}, up to a second; L1 does, `/metrics` not).
      */
-    public static function collectStatus(
+    public static function collectStatusWithScanLimitProbe(
         DriveMalwareScannersService $driveMalwareScannersService,
         DriveOfficeRenditionsService $driveOfficeRenditionsService,
         DriveTransfersService $driveTransfersService,
-        bool $probesScanLimit = false
+        bool $probesScanLimit
     ): DriveServiceStatusResponseDto {
         /** @var DriveScanLimitsService $driveScanLimitsService */
         $driveScanLimitsService = DDDService::instance()->getService(DriveScanLimitsService::class);
@@ -98,8 +110,10 @@ class DriveServiceStatusController extends DriveServiceController
     #[Get('/settings')]
     #[Summary('DriveService Settings')]
     #[DriveRoute]
-    public function getDriveServiceSettings(DriveOfficeRenditionsService $driveOfficeRenditionsService, DriveMalwareScannersService $driveMalwareScannersService): DriveServiceSettingsResponseDto
+    public function getDriveServiceSettings(DriveOfficeRenditionsService $driveOfficeRenditionsService): DriveServiceSettingsResponseDto
     {
+        /** @var DriveMalwareScannersService $driveMalwareScannersService */
+        $driveMalwareScannersService = DDDService::instance()->getService(DriveMalwareScannersService::class);
         $driveTransferSettings = DriveTransferSettings::fromConfig();
         $responseDto = new DriveServiceSettingsResponseDto();
         $responseDto->partBytes = $driveTransferSettings->partBytes;

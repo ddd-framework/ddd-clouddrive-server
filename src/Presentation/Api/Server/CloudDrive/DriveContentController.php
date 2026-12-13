@@ -12,6 +12,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveContentGrantsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveVersionsService;
+use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Base\DateTime\DateTime;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Exceptions\NotFoundException;
@@ -69,11 +70,11 @@ class DriveContentController extends DriveServiceController
     #[Post('/deliveries')]
     #[Summary('DriveContent Delivery')]
     #[DriveRoute]
-    public function createDriveContentDelivery(DriveContentDeliveryRequestDto $requestDto, DriveNodesService $driveNodesService, DriveVersionsService $driveVersionsService, DriveContentGrantsService $driveContentGrantsService, DriveBlobDerivativesService $driveBlobDerivativesService): DriveContentDeliveryResponseDto
+    public function createDriveContentDelivery(DriveContentDeliveryRequestDto $requestDto, DriveNodesService $driveNodesService, DriveVersionsService $driveVersionsService, DriveContentGrantsService $driveContentGrantsService): DriveContentDeliveryResponseDto
     {
         $driveNode = $this->requireDriveNode($requestDto->driveNodeId, $driveNodesService);
         $driveContentGrant = $requestDto->derivative !== null && $requestDto->derivative !== ''
-            ? $driveBlobDerivativesService->createDerivativeDelivery(
+            ? $this->getDriveBlobDerivativesService()->createDerivativeDelivery(
                 $driveNode,
                 $requestDto->derivative,
                 static::findVersionOfNode($driveNode, $requestDto->versionId, $driveVersionsService),
@@ -88,6 +89,14 @@ class DriveContentController extends DriveServiceController
         $responseDto->url = (string)$driveContentGrant->url;
         $responseDto->expiresAt = $driveContentGrant->expiresAt ?? DateTime::fromTimestamp(time() + 60);
         return $responseDto;
+    }
+
+    /** The derivatives service, fetched here so that the action keeps its 3.4.0 signature (subclasses override it) */
+    protected function getDriveBlobDerivativesService(): DriveBlobDerivativesService
+    {
+        /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+        $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+        return $driveBlobDerivativesService;
     }
 
     /**
