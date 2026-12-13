@@ -44,8 +44,13 @@
 
 ### Changed
 
-- **Code:** `DriveContentIndexService::runTask()` and `indexFile()` answer `bool` (false: slices of the file are still
-  owed, the task is queued again); a subclass that overrides them declares the return type.
+- **Code, no signature changed:** the `drive_index` job runs the new `DriveContentIndexService::runTaskSlice()` and
+  `indexFileSlice()` (false while slices of the file are owed; protected `addContentPointsOfSlice()`,
+  `findOrMakeChunkVectorsOfSlice()`); `runTask()`, `indexFile()`, `addContentPoints()` and `findOrMakeChunkVectors()`
+  keep their 3.5.0 signatures and index a file whole, as before. Query vectors come from the new
+  `createQueryTextEmbedder()` (`createTextEmbedder()` unchanged); a timed-out embedder call is
+  `DriveContentIndexUnavailableException::withTimeoutReason()` (`withReason()` unchanged). A subclass that overrides
+  `runTask()` or `indexFile()` is no longer called by the job: override the `…Slice()` method instead.
 - **Fields from a client release:** `meaningSkipped`, `meaningSkippedReason` (C3, C4 answers) and `matchedPart`
   (list items) are set when the installed `mgamadeus/ddd-clouddrive` declares them under these names, like the other
   content search fields; with 2.4 they are left out and the answer is the one 2.4 documents.

@@ -29,11 +29,18 @@ class DriveContentIndexUnavailableException extends RuntimeException
     /** @var bool Whether the call timed out (an embedder batch that timed out is sent once more in two halves) */
     public bool $isTimeout = false;
 
-    public static function withReason(string $reasonCode, string $message, bool $isTimeout = false): static
+    public static function withReason(string $reasonCode, string $message): static
     {
         $exception = new static($reasonCode . ': ' . $message);
         $exception->reasonCode = $reasonCode;
-        $exception->isTimeout = $isTimeout;
+        return $exception;
+    }
+
+    /** {@see withReason()} of a call that timed out ({@see $isTimeout}) */
+    public static function withTimeoutReason(string $reasonCode, string $message): static
+    {
+        $exception = static::withReason($reasonCode, $message);
+        $exception->isTimeout = true;
         return $exception;
     }
 

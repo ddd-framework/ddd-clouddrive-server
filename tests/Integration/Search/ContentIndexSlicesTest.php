@@ -6,10 +6,12 @@ namespace DDD\Tests\CloudDriveServer\Integration\Search;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTaskModel;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
 use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
 use DDD\Infrastructure\Libs\Config;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
@@ -152,6 +154,33 @@ class ContentIndexSlicesTest extends ServerApiTestCase
         $this->getContentIndexService()->reconcile([(int)$space['id']]);
         $this->consumeQueues();
         $this->assertCount(121, $this->scrollPointsOfNode($driveNodeId));
+    }
+
+    public function testIndexFileKeepsItsSignatureAndIndexesAFileWhole(): void
+    {
+        $space = $this->createSpace('whole-file', ['whole-file']);
+        $claims = static::writerClaims('account:1', ['whole-file']);
+        $file = $this->uploadFile((int)$space['id'], 'guide.md', static::buildPassagesText(200, 'guide'), $claims, [], 'whole');
+        $driveNodeId = (int)$file['driveNode']['id'];
+        // the job made its first slice; the method of 3.5.0 then makes the rest in one call
+        $this->consumeQueues(static fn (array $entry): bool => $entry['driveNodeId'] === $driveNodeId && $entry['storedVectorCount'] === self::PASSAGES_PER_TASK_RUN);
+        $this->assertSame(1, $this->getContentIndexService()->createContentIndex()->countPointsOfNode($driveNodeId));
+
+        $driveContentIndexService = $this->getContentIndexService();
+        /** @var DriveNodesService $driveNodesService */
+        $driveNodesService = DDDService::instance()->getService(DriveNodesService::class);
+        $driveNode = $driveNodesService->find($driveNodeId, false);
+        $this->assertInstanceOf(DriveNode::class, $driveNode);
+        DDDService::instance()->deactivateEntityRightsRestrictions();
+        try {
+            $answer = $driveContentIndexService->indexFile($driveNode, $driveContentIndexService->createContentIndex(), $driveContentIndexService->getSettings());
+        } finally {
+            DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
+        }
+        $this->assertNull($answer, 'indexFile() answers nothing, as in 3.5.0');
+        $this->assertSame(201, $driveContentIndexService->createContentIndex()->countPointsOfNode($driveNodeId), 'every passage in one call');
+        $this->assertSame(200, $this->countStoredVectorsOfNode($driveNodeId));
+        $this->deleteQueuedIndexJobs();
     }
 
     /** `$count` paragraphs of about 180 characters, each one passage, each with its own marker word */

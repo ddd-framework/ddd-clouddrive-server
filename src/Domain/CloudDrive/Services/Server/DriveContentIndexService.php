@@ -90,18 +90,27 @@ class DriveContentIndexService extends Service
         return new DriveQdrantContentIndex($qdrantUrl, $this->findQdrantApiKey(), $driveContentIndexSettings->buildCollectionName($tenantId), $tenantId, $timeoutSeconds);
     }
 
-    /**
-     * The embedder of the settings; null for `none` or an adapter without its URL. Query vectors
-     * (`$isForQueries`) go to `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` when it is set (an embedder of their own with
-     * the same model and settings: the same vector space), else to the index's embedder.
-     */
-    public function createTextEmbedder(?DriveContentIndexSettings $driveContentIndexSettings = null, bool $isForQueries = false): ?DriveTextEmbedder
+    /** The embedder of the settings (the index's: `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`); null for `none` or an adapter without its URL */
+    public function createTextEmbedder(?DriveContentIndexSettings $driveContentIndexSettings = null): ?DriveTextEmbedder
     {
-        $driveContentIndexSettings ??= $this->getSettings();
+        return $this->createTextEmbedderForUrl($driveContentIndexSettings ?? $this->getSettings(), DriveContentIndexSettings::findEmbedderUrl());
+    }
+
+    /**
+     * The embedder of query vectors: `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` when it is set (an embedder of their own
+     * with the same model and settings: the same vector space), else the index's embedder ({@see createTextEmbedder()})
+     */
+    public function createQueryTextEmbedder(?DriveContentIndexSettings $driveContentIndexSettings = null): ?DriveTextEmbedder
+    {
+        return $this->createTextEmbedderForUrl($driveContentIndexSettings ?? $this->getSettings(), DriveContentIndexSettings::findQueryEmbedderUrl());
+    }
+
+    /** The embedder of the settings at `$embedderUrl`; null for `none` or without a URL (the fake adapter needs none) */
+    protected function createTextEmbedderForUrl(DriveContentIndexSettings $driveContentIndexSettings, ?string $embedderUrl): ?DriveTextEmbedder
+    {
         if ($driveContentIndexSettings->embedderAdapter === DriveContentIndexSettings::EMBEDDER_FAKE) {
             return new DriveFakeTextEmbedder($driveContentIndexSettings->dimensions);
         }
-        $embedderUrl = $isForQueries ? DriveContentIndexSettings::findQueryEmbedderUrl() : DriveContentIndexSettings::findEmbedderUrl();
         if ($driveContentIndexSettings->embedderAdapter !== DriveContentIndexSettings::EMBEDDER_OPEN_AI_COMPATIBLE || $embedderUrl === null) {
             return null;
         }
@@ -136,7 +145,7 @@ class DriveContentIndexService extends Service
             return;
         }
         try {
-            if ($this->runTask($driveIndexTask, $driveContentIndexSettings)) {
+            if ($this->runTaskSlice($driveIndexTask, $driveContentIndexSettings)) {
                 $driveIndexTasksService->finishTask($driveIndexTask);
             } else {
                 $driveIndexTasksService->requeueTask($driveIndexTask);
@@ -156,14 +165,26 @@ class DriveContentIndexService extends Service
     }
 
     /**
-     * Brings the index in line with PostgreSQL for one task: a space erased (its points deleted) or to be indexed
-     * again (a task for each of its files); a node gone (its points and those below it deleted), a folder (a task for
-     * each file below it, or their points deleted when it is trashed), a file ({@see indexFile()}). False when a slice
-     * of a file's passages was embedded and more are owed (the task is queued again); true when the task is done.
+     * Brings the index in line with PostgreSQL for one task, a file's passages all in this call (as up to 3.5.0;
+     * {@see runTaskSlice()} with `$isSliced` false). The `drive_index` job runs {@see runTaskSlice()}.
      *
      * @throws DriveContentIndexUnavailableException
      */
-    public function runTask(DriveIndexTask $driveIndexTask, DriveContentIndexSettings $driveContentIndexSettings): bool
+    public function runTask(DriveIndexTask $driveIndexTask, DriveContentIndexSettings $driveContentIndexSettings): void
+    {
+        $this->runTaskSlice($driveIndexTask, $driveContentIndexSettings, false);
+    }
+
+    /**
+     * Brings the index in line with PostgreSQL for one task: a space erased (its points deleted) or to be indexed
+     * again (a task for each of its files); a node gone (its points and those below it deleted), a folder (a task for
+     * each file below it, or their points deleted when it is trashed), a file ({@see indexFileSlice()}). With
+     * `$isSliced` false when a slice of a file's passages was embedded and more are owed (the task is queued again);
+     * true when the task is done.
+     *
+     * @throws DriveContentIndexUnavailableException
+     */
+    public function runTaskSlice(DriveIndexTask $driveIndexTask, DriveContentIndexSettings $driveContentIndexSettings, bool $isSliced = true): bool
     {
         $driveContentIndex = $this->createContentIndex($driveContentIndexSettings);
         DDDService::instance()->deactivateEntityRightsRestrictions();
@@ -195,10 +216,21 @@ class DriveContentIndexService extends Service
                 $driveContentIndex->deletePointsOfNode((int)$driveNode->id);
                 return true;
             }
-            return $this->indexFile($driveNode, $driveContentIndex, $driveContentIndexSettings);
+            return $this->indexFileSlice($driveNode, $driveContentIndex, $driveContentIndexSettings, $isSliced);
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }
+    }
+
+    /**
+     * The points of one file, its passages all in this call (as up to 3.5.0; {@see indexFileSlice()} with `$isSliced`
+     * false)
+     *
+     * @throws DriveContentIndexUnavailableException
+     */
+    public function indexFile(DriveNode $driveNode, DriveContentIndex $driveContentIndex, DriveContentIndexSettings $driveContentIndexSettings): void
+    {
+        $this->indexFileSlice($driveNode, $driveContentIndex, $driveContentIndexSettings, false);
     }
 
     /**
@@ -207,7 +239,7 @@ class DriveContentIndexService extends Service
      * `TEXT`, one `CONTENT` point per passage. A missing `TEXT` is asked for on `drive_derive` (its job brings the
      * task back). Points of another blob, text or chunk count are deleted after the write.
      *
-     * The passages' vectors are made at most `maxPassagesPerTaskRun` per call: while some are owed, the vectors made so
+     * With `$isSliced` the passages' vectors are made at most `maxPassagesPerTaskRun` per call: while some are owed, the vectors made so
      * far are stored next to the blob (the `EMBEDDINGS` object of the profile, keyed by the text's hash and passage
      * count), the index is not touched (the points of the last complete run stay, no half file is searchable) and the
      * answer is false; the call that makes the last vectors writes every point and deletes the stale ones. A new
@@ -217,7 +249,7 @@ class DriveContentIndexService extends Service
      * @return bool true when the file's points are written (or deleted), false when more slices are owed
      * @throws DriveContentIndexUnavailableException
      */
-    public function indexFile(DriveNode $driveNode, DriveContentIndex $driveContentIndex, DriveContentIndexSettings $driveContentIndexSettings): bool
+    public function indexFileSlice(DriveNode $driveNode, DriveContentIndex $driveContentIndex, DriveContentIndexSettings $driveContentIndexSettings, bool $isSliced = true): bool
     {
         $driveSpace = $this->getDriveSpacesService()->find((int)$driveNode->driveSpaceId, false);
         $ancestorNodes = array_values($this->getDriveNodesService()->findAncestors($driveNode)->getElements());
@@ -251,7 +283,7 @@ class DriveContentIndexService extends Service
         // the passages first: while slices are owed nothing else is embedded or written
         $contentPoints = new DriveIndexPoints();
         if ($driveIndexDepthRule->depth === DriveContentIndexSettings::DEPTH_CONTENT
-            && !$this->addContentPoints($contentPoints, $driveNode, $driveBlob, $basePayload, $driveContentIndexSettings, $isDenseAllowed ? $driveTextEmbedder : null)) {
+            && !$this->addContentPointsOfSlice($contentPoints, $driveNode, $driveBlob, $basePayload, $driveContentIndexSettings, $isDenseAllowed ? $driveTextEmbedder : null, $isSliced)) {
             return false;
         }
         $driveIndexPoints = new DriveIndexPoints();
@@ -298,7 +330,7 @@ class DriveContentIndexService extends Service
      */
     public function embedQueryWithinDeadline(string $query, DriveContentIndexSettings $driveContentIndexSettings, float $deadlineSeconds): DriveQueryEmbedding
     {
-        $driveTextEmbedder = $this->createTextEmbedder($driveContentIndexSettings, true);
+        $driveTextEmbedder = $this->createQueryTextEmbedder($driveContentIndexSettings);
         if ($driveTextEmbedder === null) {
             return new DriveQueryEmbedding();
         }
@@ -437,13 +469,23 @@ class DriveContentIndexService extends Service
     }
 
     /**
-     * The `CONTENT` points of a file: its passages with their vectors (the stored `EMBEDDINGS` of the profile when they
-     * match the text, else made now and stored); a missing or outdated `TEXT` is asked for instead. False (no point
-     * added) when a slice of the vectors was made and more are owed ({@see findOrMakeChunkVectors()}).
+     * The `CONTENT` points of a file, every vector in this call (as up to 3.5.0; {@see addContentPointsOfSlice()})
      *
      * @throws DriveContentIndexUnavailableException
      */
-    protected function addContentPoints(DriveIndexPoints $driveIndexPoints, DriveNode $driveNode, DriveBlob $driveBlob, DriveIndexPointPayload $basePayload, DriveContentIndexSettings $driveContentIndexSettings, ?DriveTextEmbedder $driveTextEmbedder): bool
+    protected function addContentPoints(DriveIndexPoints $driveIndexPoints, DriveNode $driveNode, DriveBlob $driveBlob, DriveIndexPointPayload $basePayload, DriveContentIndexSettings $driveContentIndexSettings, ?DriveTextEmbedder $driveTextEmbedder): void
+    {
+        $this->addContentPointsOfSlice($driveIndexPoints, $driveNode, $driveBlob, $basePayload, $driveContentIndexSettings, $driveTextEmbedder, false);
+    }
+
+    /**
+     * The `CONTENT` points of a file: its passages with their vectors (the stored `EMBEDDINGS` of the profile when they
+     * match the text, else made now and stored); a missing or outdated `TEXT` is asked for instead. With `$isSliced`
+     * false (no point added) when a slice of the vectors was made and more are owed ({@see findOrMakeChunkVectorsOfSlice()}).
+     *
+     * @throws DriveContentIndexUnavailableException
+     */
+    protected function addContentPointsOfSlice(DriveIndexPoints $driveIndexPoints, DriveNode $driveNode, DriveBlob $driveBlob, DriveIndexPointPayload $basePayload, DriveContentIndexSettings $driveContentIndexSettings, ?DriveTextEmbedder $driveTextEmbedder, bool $isSliced): bool
     {
         $driveDocumentTextService = $this->getDriveDocumentTextService();
         if (!$driveDocumentTextService->isTextExtractable($driveBlob->contentType ?? $driveNode->contentType, (string)$driveNode->name)) {
@@ -460,7 +502,7 @@ class DriveContentIndexService extends Service
             return true;
         }
         $driveTextChunks = DriveTextChunker::chunkText($driveDocumentText, $driveContentIndexSettings->chunkCharacters, $driveContentIndexSettings->chunkOverlapPercent, $driveContentIndexSettings->maxChunksPerFile);
-        $chunkVectors = $driveTextEmbedder !== null ? $this->findOrMakeChunkVectors($driveBlob, $driveDocumentText, $driveTextChunks, $driveContentIndexSettings, $driveTextEmbedder) : [];
+        $chunkVectors = $driveTextEmbedder !== null ? $this->findOrMakeChunkVectorsOfSlice($driveBlob, $driveDocumentText, $driveTextChunks, $driveContentIndexSettings, $driveTextEmbedder, $isSliced) : [];
         if ($chunkVectors === null) {
             return false;
         }
@@ -483,8 +525,19 @@ class DriveContentIndexService extends Service
     }
 
     /**
+     * The vectors of a text's passages, every one in this call (as up to 3.5.0; {@see findOrMakeChunkVectorsOfSlice()})
+     *
+     * @return array<int, float[]> vectors by chunk number (method-local)
+     * @throws DriveContentIndexUnavailableException
+     */
+    protected function findOrMakeChunkVectors(DriveBlob $driveBlob, DriveDocumentText $driveDocumentText, DriveTextChunks $driveTextChunks, DriveContentIndexSettings $driveContentIndexSettings, DriveTextEmbedder $driveTextEmbedder): array
+    {
+        return $this->findOrMakeChunkVectorsOfSlice($driveBlob, $driveDocumentText, $driveTextChunks, $driveContentIndexSettings, $driveTextEmbedder, false) ?? [];
+    }
+
+    /**
      * The vectors of a text's passages: read from the stored `EMBEDDINGS` of the profile when they were made from the
-     * same text and chunks (a rebuild buys no vector twice), else made in batches and stored. With
+     * same text and chunks (a rebuild buys no vector twice), else made in batches and stored. With `$isSliced` and
      * `maxPassagesPerTaskRun` (and a credential that may write derived objects) at most that many are made per call:
      * the stored object then holds the vectors made so far (fewer than `chunkCount`; a reader before 3.5.1 sees an
      * incomplete object and makes them all) and the answer is null while some are owed. Without the right to write,
@@ -493,7 +546,7 @@ class DriveContentIndexService extends Service
      * @return array<int, float[]>|null vectors by chunk number (method-local); null when more slices are owed
      * @throws DriveContentIndexUnavailableException
      */
-    protected function findOrMakeChunkVectors(DriveBlob $driveBlob, DriveDocumentText $driveDocumentText, DriveTextChunks $driveTextChunks, DriveContentIndexSettings $driveContentIndexSettings, DriveTextEmbedder $driveTextEmbedder): ?array
+    protected function findOrMakeChunkVectorsOfSlice(DriveBlob $driveBlob, DriveDocumentText $driveDocumentText, DriveTextChunks $driveTextChunks, DriveContentIndexSettings $driveContentIndexSettings, DriveTextEmbedder $driveTextEmbedder, bool $isSliced): ?array
     {
         $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
         $embeddingsKey = static::buildEmbeddingsStorageKey((string)$driveBlob->storageKey, $driveContentIndexSettings->getEmbeddingProfileKey());
@@ -524,7 +577,7 @@ class DriveContentIndexService extends Service
             return $vectors;
         }
         $isDerivedObjectWriteAllowed = DriveCallContextService::instance()->isDerivedObjectWriteAllowed();
-        $isSliced = $isDerivedObjectWriteAllowed && $driveContentIndexSettings->maxPassagesPerTaskRun > 0 && count($missingChunkTexts) > $driveContentIndexSettings->maxPassagesPerTaskRun;
+        $isSliced = $isSliced && $isDerivedObjectWriteAllowed && $driveContentIndexSettings->maxPassagesPerTaskRun > 0 && count($missingChunkTexts) > $driveContentIndexSettings->maxPassagesPerTaskRun;
         $chunkTextsOfThisRun = $isSliced ? array_slice($missingChunkTexts, 0, $driveContentIndexSettings->maxPassagesPerTaskRun, true) : $missingChunkTexts;
         $rateCacheKey = DriveTenantContextService::instance()->buildCacheKey(self::EMBEDDER_RATE_CACHE_KEY_PREFIX . $driveContentIndexSettings->getEmbeddingProfileKey());
         $vectors = static::embedTextsInBatches(

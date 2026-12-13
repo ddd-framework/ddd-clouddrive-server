@@ -31,7 +31,7 @@ class ScriptedTimeoutDriveTextEmbedder implements DriveTextEmbedder
             throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, 'the embedder answered 500');
         }
         if (count($texts) > $this->largestBatchAnswered) {
-            throw DriveContentIndexUnavailableException::withReason(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, 'timed out after ' . (int)($timeoutSeconds * 1000) . ' ms', true);
+            throw DriveContentIndexUnavailableException::withTimeoutReason(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, 'timed out after ' . (int)($timeoutSeconds * 1000) . ' ms');
         }
         $vectors = [];
         foreach ($texts as $text) {
