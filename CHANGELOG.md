@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.15.3 (2026-12-14)
 
 ### Skipped tenant entries in the log, `app:drive:tenants:check`
 
