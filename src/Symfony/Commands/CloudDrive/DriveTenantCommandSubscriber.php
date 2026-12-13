@@ -10,6 +10,7 @@ use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\ConsoleEvents;
 use Symfony\Component\Console\Event\ConsoleCommandEvent;
@@ -223,8 +224,12 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
             if (!$driveTenant->isEnabled) {
                 continue;
             }
-            if ($this->isTenantBreakerOpen($driveTenant)) {
-                $output->writeln(sprintf('<comment>tenant %s skipped: its breaker is open</comment>', $driveTenant->id));
+            $driveTenantBreakerState = $this->findTenantBreakerState($driveTenant);
+            if ($driveTenantBreakerState->isOpen) {
+                // an open breaker only when the store says so; a store that cannot be read is named with its failure
+                $output->writeln($driveTenantBreakerState->isUnread()
+                    ? sprintf('<comment>tenant %s skipped: the control store could not be read for its breaker (%s)</comment>', $driveTenant->id, $driveTenantBreakerState->unreadReason)
+                    : sprintf('<comment>tenant %s skipped: its breaker is open</comment>', $driveTenant->id));
                 $worstExitCode = max($worstExitCode, self::EXIT_TENANT_UNAVAILABLE);
                 continue;
             }
@@ -407,9 +412,15 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
 
     protected function isTenantBreakerOpen(DriveTenant $driveTenant): bool
     {
+        return $this->findTenantBreakerState($driveTenant)->isOpen;
+    }
+
+    /** The tenant's breaker as the store holds it, or unread (open, fail closed) with the read failure */
+    protected function findTenantBreakerState(DriveTenant $driveTenant): DriveTenantBreakerState
+    {
         /** @var DriveTenantBreakerService $driveTenantBreakerService */
         $driveTenantBreakerService = DDDService::instance()->getService(DriveTenantBreakerService::class);
-        return $driveTenantBreakerService->isOpen($driveTenant);
+        return $driveTenantBreakerService->findState($driveTenant->id);
     }
 
     /**

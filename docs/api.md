@@ -962,27 +962,32 @@ answer is as before). Every new answer field is nullable or false by default.
 |---|---|
 | `recognizeFilters=true` | type words in the tenant languages (`search.queryLanguages`, default de, en) and English (`pdf`, `bild`, `tabellen`), patterns (`*.pdf`, `.pdf`) and time words (`heute`, `gestern`, `letzte Woche`, `this month`, `2025`) become filters (`kinds`, the changed window; never over a filter the request names itself) and leave the words: `recognizedFilters` `{elements: [{filterName, value, queryText, recognizedAs}]}` (`kinds` / `changed`; `TYPE_WORD`, `WILDCARD`, `TIME_WORD`). Without words left the request lists the filters' files, newest change first: `*.pdf` lists the PDFs, `lernkarten pdf` searches `lernkarten` in PDFs. Wildcards inside a word (`rech*`) stay words (the names match by prefix anyway) |
 | `declinedRecognizedFilters=kinds:PDF,changed:…` | those filters are not applied, their words search as text |
-| `autoCorrect=true`, `literalQuery=true` | without a literal hit (no hit, or only `MEANING`, `SOME_WORDS` or `DESCRIPTION_WORDS`) the service looks for a close word among the names of the searched spaces (pg_trgm word similarity on the folded names, `search.spelling.minWordSimilarity` 0.5, then at most one edit per four characters): `didYouMean`; with `autoCorrect` the answer is searched corrected and says so: `correctedQuery`, `originalQueryHadNoHits` true. `literalQuery` searches exactly as typed (no recognition, no spelling, no translation) |
+| `autoCorrect=true`, `literalQuery=true` | without a literal hit (no hit, or only `TRANSLATED_WORDS`, `MEANING`, `SOME_WORDS` or `DESCRIPTION_WORDS`: translations of a misspelt word do not hide its correction) the service looks for a close word among the names of the searched spaces (pg_trgm word similarity on the folded names, `search.spelling.minWordSimilarity` 0.5, then at most one edit per four characters): `didYouMean`; with `autoCorrect` the answer is searched corrected (without the `translatedTerms`, which were made of the misspelt word) and says so: `correctedQuery`, `originalQueryHadNoHits` true. `literalQuery` searches exactly as typed (no recognition, no spelling, no translation) |
 | `placeCounts=true` | `placeCounts` `{elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]}`: the hits above the cut of the folder (C3 with `inFolderId`), the space and all readable spaces, without their hits; a content search counts with up to 400 candidates (`isAtLeast` when reached), a name search exactly. Also `unreadableFiles` |
 | `facets=true`, `timeZone=Europe/Berlin` | `facets.families` (the families of `FILE_FAMILIES`, counts above 0) and `facets.recentPeriods` (`TODAY`, `LAST_7_DAYS`, `LAST_30_DAYS`, `THIS_YEAR` from local midnight of `timeZone`, default UTC): one aggregate query over the search's files without its type and time filters; a family count keeps the time filter, a period count the type filter |
 | `unreadable=SCANNED_PDF,PICTURE_WITHOUT_DESCRIPTION` | only those files (a PDF whose text job found no text and OCR did not read, a picture without description, tags and caption): the list of what the content search cannot read. `unreadableFiles` `{totalCount, scannedPdfCount, pictureWithoutDescriptionCount}` splits `unreadableFileCount` |
-| `translatedTerms=eye\|eyes` (`|`-separated, at most 6 of 60 characters) | the host's translations of a short query (the service has no language model): searched as words and names of a lower class, `rankClass` `TRANSLATED_WORDS` (below the literal classes, above `MEANING`), `matchedBy` `TRANSLATION`, `translatedTerm` the term that found the file |
+| `translatedTerms=eye\|eyes` (`|`-separated, at most 6 of 60 characters) | the host's translations of a short query (the service has no language model): searched as words and names of a lower class, `rankClass` `TRANSLATED_WORDS` (below the literal classes, above `MEANING`), `matchedBy` `TRANSLATION`, `translatedTerm` the term that found the file. A term matches whole words only (`ear` never finds `feel-fear.png`), a term of several words only a file holding all of them (`spring sale` never finds a file with `sale` alone); a term equal to the query but for case, spaces and hyphens is dropped (`E-Bike-Leasing` for `e-bike leasing`). Beside a file found by its name (`EXACT_NAME`, `NAME_PREFIX`) every translation hit lies below the cut (`qualityCut.translationsBesideNameHits` false); when no file matched by name or all its words, at most `qualityCut.translatedOnlyMaxHitsAboveCut` (10) stay above it, the best first |
 
 Further answer fields: per item `folderNames` (the folders from the space's root down to the file's folder, one
 recursive query per page), `furtherMatches` (`{elements: [{passage, page, pageKind, line, highlights}]}`: up to
 `search.furtherMatchesPerHit` (3) further passages of the same file, one index query per page), `meaningMatchText`
 with `meaningMatchRange` `{start, length}` (the sentence of the passage closest to the query by meaning: the page's
 sentences embedded in one call, at most 32, within `search.meaningMatchDeadlineMilliseconds` (300) or left out);
-`isMeaningUncertain` (C3, C4): every hit above the cut was a `MEANING` hit and their similarities do not stand apart
+`isMeaningUncertain` (C3, C4): every hit above the cut was a `MEANING` hit (or a `SOME_WORDS` hit beside them) and their similarities do not stand apart
 from the other meaning candidates (the best less than `qualityCut.meaningUncertainMinSpread` (0.1, a share of the
 best) above the fifth best, or below `qualityCut.meaningUncertainBestScoreFloor`, 0 = off): all of them go below the
-cut, `belowCutCount` names them ("nothing certain found, N weak hits").
+cut, `belowCutCount` names them ("nothing certain found, N weak hits"). Beside a file found by its words (name, text,
+caption, translation, description) a `MEANING` hit stays above the cut only with at least
+`qualityCut.meaningBesideWordsMinShare` (0.9) of the best similarity of those files; when none of them has a
+similarity, only when the meaning hits stand apart as above (0 = off).
 
 `DESCRIPTION_WORDS`: a hit whose words stand only in the description or the tags (not in the name, a passage or a
 machine caption) — an AI picture whose description holds its whole generation prompt — ranks below the literal and
 translated classes, by its score divided by `1 + ln(1 + description length / 200)`; it lies below the cut when the
 search has name or text hits, and always when the words stand there only inside compounds (`hand` in `hand-drawn`:
-the index splits words at hyphens and underscores, the check reads the description itself).
+the index splits words at hyphens and underscores, the check reads the description itself). A machine caption describes the picture's content and
+ranks like it (`ALL_WORDS`, `matchedPart` `DESCRIPTION`) even when the description holds the word only inside a
+compound: the caption's whole words decide.
 
 A search without words (filters only, e.g. a recognised `*.pdf`) lists by type (files, folders, links), within each the
 newest change first, then by name (before 3.10.0: by name).

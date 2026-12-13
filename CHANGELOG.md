@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Search field retest: whole-word translations, cuts of weak hits, the breaker message
+
+- **fix: a translation matches whole words only.** `ohr` → `ear` no longer finds `feel-fear.png`; a term of several
+  words (`spring sale`, `quantum physics`, `back tooth`) finds only files holding all of them (one index query per
+  term), names and descriptions are read as words, not substrings.
+- **fix: a translation equal to the query but for case, spaces and hyphens is dropped** (`E-Bike-Leasing` for
+  `e-bike leasing`).
+- **fix: translation hits beside a name hit go below the cut** (`lernk`, `english-body-emotion-cards`: names, not words
+  to translate; `qualityCut.translationsBesideNameHits` true keeps them), and **without a name or all-words hit at most
+  `qualityCut.translatedOnlyMaxHitsAboveCut` (10) translation hits stay above the cut** (`quantenphysik`,
+  `Frühjahrsaktion Hauptpreis`; 0 = no cap).
+- **fix: translations no longer hide a spelling correction.** A search with only translation hits gets `didYouMean`
+  / `correctedQuery` (`lernkraten`); a corrected search drops the translations of the misspelt word.
+- **fix: weak meaning hits beside a word hit go below the cut.** A `MEANING` hit stays above the cut beside a file
+  found by its words only with `qualityCut.meaningBesideWordsMinShare` (0.9) of that file's similarity; without a
+  similarity of the word hit, only when the meaning hits stand apart (`auge`, `wut`).
+- **fix: the uncertainty guard also fires beside `SOME_WORDS` hits** (`gewinnspiel preise`: ten logos by meaning and
+  one file holding one word answered without `isMeaningUncertain`).
+- **docs: a machine caption ranks as content** (`ALL_WORDS`, deliberate), also when the description holds the word
+  only inside a compound; `DESCRIPTION_WORDS` stays for the file's own description and tags.
+- **fix: `--all-tenants` names why a tenant is skipped.** "its breaker is open" only when the control store holds an
+  open breaker; a store that cannot be read (a blocked connection) is named with its error class and message, without
+  hosts, addresses or credentials. The exit code stays 75.
+
+Host/operator notes: new settings `contentIndex.qualityCut.meaningBesideWordsMinShare` (0.9),
+`translationsBesideNameHits` (false), `translatedOnlyMaxHitsAboveCut` (10); defaults apply without a change. No
+schema change, no reindex.
+
 ## 3.10.0 (2026-12-13)
 
 ### Search release 2: places, facets, understood words, spelling, translations, rank fixes

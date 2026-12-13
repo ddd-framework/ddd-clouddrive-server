@@ -110,6 +110,18 @@ class DriveContentIndexSettings extends ValueObject
     /** `qualityCut.meaningUncertainBestScoreFloor`: ... and the best similarity reaches this (0 = no floor) */
     public const float DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR = 0.0;
 
+    /**
+     * `qualityCut.meaningBesideWordsMinShare`: beside a file found by words, a meaning hit stays above the cut only with
+     * at least this share of that file's similarity (0 = off)
+     */
+    public const float DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE = 0.9;
+
+    /**
+     * `qualityCut.translatedOnlyMaxHitsAboveCut`: when no file matched by its name or all its words, at most this many
+     * translation hits (TRANSLATED_WORDS) stay above the cut, the best first (0 = no cap)
+     */
+    public const int DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT = 10;
+
     /** Quality cut: a hit holding some, not all, of the query's words holds at least this share of them */
     public const float DEFAULT_MIN_WORD_COVERAGE = 0.5;
 
@@ -177,6 +189,15 @@ class DriveContentIndexSettings extends ValueObject
 
     /** @var float `qualityCut.meaningUncertainBestScoreFloor` */
     public float $meaningUncertainBestScoreFloor = self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR;
+
+    /** @var float `qualityCut.meaningBesideWordsMinShare` */
+    public float $meaningBesideWordsMinShare = self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE;
+
+    /** `qualityCut.translatedOnlyMaxHitsAboveCut` ({@see DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT}) */
+    public int $translatedOnlyMaxHitsAboveCut = self::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT;
+
+    /** `qualityCut.translationsBesideNameHits`: translation hits stay above the cut beside a file found by its name (default false) */
+    public bool $isTranslationsBesideNameHitsKept = false;
 
     /** @var float `qualityCut.minWordCoverage` */
     public float $minWordCoverage = self::DEFAULT_MIN_WORD_COVERAGE;
@@ -314,6 +335,9 @@ class DriveContentIndexSettings extends ValueObject
         $settings->meaningRelativeMargin = max(0.0, (float)($qualityCutConfig['meaningRelativeMargin'] ?? self::DEFAULT_MEANING_RELATIVE_MARGIN));
         $settings->meaningUncertainMinSpread = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainMinSpread'] ?? self::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD)));
         $settings->meaningUncertainBestScoreFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainBestScoreFloor'] ?? self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR)));
+        $settings->meaningBesideWordsMinShare = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinShare'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE)));
+        $settings->translatedOnlyMaxHitsAboveCut = max(0, (int)($qualityCutConfig['translatedOnlyMaxHitsAboveCut'] ?? self::DEFAULT_TRANSLATED_ONLY_MAX_HITS_ABOVE_CUT));
+        $settings->isTranslationsBesideNameHitsKept = ($qualityCutConfig['translationsBesideNameHits'] ?? false) === true;
         $settings->minWordCoverage = max(0.0, min(1.0, (float)($qualityCutConfig['minWordCoverage'] ?? self::DEFAULT_MIN_WORD_COVERAGE)));
         $settings->maxWordCoverageGap = max(0.0, min(1.0, (float)($qualityCutConfig['maxWordCoverageGap'] ?? self::DEFAULT_MAX_WORD_COVERAGE_GAP)));
         $chunkConfig = is_array($contentIndexConfig['chunk'] ?? null) ? $contentIndexConfig['chunk'] : [];

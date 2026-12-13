@@ -293,6 +293,15 @@ return [
             // embedder's similarity scale differs: raise it for yours, above meaningMinScore)
             'meaningUncertainMinSpread' => 0.1,
             'meaningUncertainBestScoreFloor' => 0.0,
+            // beside a file found by its words (name, text, caption, translation, description), a meaning hit stays above
+            // the cut only with at least this share of that file's similarity; when no word hit has a similarity, only
+            // when the meaning hits stand apart (meaningUncertainMinSpread). 0 = off
+            'meaningBesideWordsMinShare' => 0.9,
+            // translation hits (TRANSLATED_WORDS): beside a file found by its name (EXACT_NAME, NAME_PREFIX) all go
+            // below the cut (translationsBesideNameHits true keeps them); when no file matched by name or all its words,
+            // at most translatedOnlyMaxHitsAboveCut stay above it, the best first (0 = no cap)
+            'translationsBesideNameHits' => false,
+            'translatedOnlyMaxHitsAboveCut' => 10,
             'minWordCoverage' => 0.5,
             'maxWordCoverageGap' => 0.25,
         ],

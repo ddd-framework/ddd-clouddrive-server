@@ -20,7 +20,23 @@ class DriveTenantBreakerState
         public readonly ?int $probeDueAt = null,
         public readonly int $openCount = 0,
         public readonly int $readAt = 0,
+        public readonly ?string $unreadReason = null,
     ) {
+    }
+
+    /**
+     * A breaker that reads as open only because the control store could not be read (fail closed), not because it was
+     * opened: `$unreadReason` names the failure (error class and message, without hosts, addresses or credentials)
+     */
+    public static function createUnread(string $tenantId, int $readAt, string $unreadReason): static
+    {
+        return new static($tenantId, true, 0, $readAt, 0, $readAt, $unreadReason);
+    }
+
+    /** Whether this state was not read from the control store (it reads as open, fail closed) */
+    public function isUnread(): bool
+    {
+        return $this->unreadReason !== null;
     }
 
     public static function createClosed(string $tenantId, int $readAt): static

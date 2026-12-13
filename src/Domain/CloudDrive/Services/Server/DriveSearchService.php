@@ -86,6 +86,10 @@ class DriveSearchService extends Service
             if ($correctedQuery !== null && (bool)($driveSearchRequest->autoCorrect ?? false)) {
                 $searchedRequest = clone $driveSearchRequest;
                 $searchedRequest->query = $correctedQuery;
+                // the host's translations were made of the misspelt word: the corrected one is searched without them
+                if (property_exists($searchedRequest, 'translatedTerms')) {
+                    $searchedRequest->translatedTerms = [];
+                }
                 $driveSearchOutcome = $this->runSearch($searchedRequest, $readableSpaces, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
                 $driveSearchResult = $driveSearchOutcome->driveSearchResult;
                 static::setPropertyWhenKnown($driveSearchResult, 'recognizedFilters', $recognizedFilters);

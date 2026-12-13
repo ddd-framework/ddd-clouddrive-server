@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Support;
 
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenant;
+use DDD\Modules\CloudDriveServer\Tenants\DriveTenantBreakerState;
 use DDD\Symfony\Commands\CloudDrive\DriveTenantCommandSubscriber;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Process\Process;
@@ -14,6 +15,9 @@ class RecordingDriveTenantCommandSubscriber extends DriveTenantCommandSubscriber
 {
     /** @var string[] tenant ids whose breaker is open */
     public array $openBreakerTenantIds = [];
+
+    /** @var array<string, string> tenant id => the read failure of a control store that could not be read */
+    public array $unreadBreakerReasonsByTenantId = [];
 
     /** @var string[] the tenant ids a child was started for */
     public array $startedTenantIds = [];
@@ -50,9 +54,12 @@ class RecordingDriveTenantCommandSubscriber extends DriveTenantCommandSubscriber
         return $this->runForEveryTenant($output, $parallel, $commandName);
     }
 
-    protected function isTenantBreakerOpen(DriveTenant $driveTenant): bool
+    protected function findTenantBreakerState(DriveTenant $driveTenant): DriveTenantBreakerState
     {
-        return in_array($driveTenant->id, $this->openBreakerTenantIds, true);
+        if (isset($this->unreadBreakerReasonsByTenantId[$driveTenant->id])) {
+            return DriveTenantBreakerState::createUnread($driveTenant->id, time(), $this->unreadBreakerReasonsByTenantId[$driveTenant->id]);
+        }
+        return new DriveTenantBreakerState($driveTenant->id, in_array($driveTenant->id, $this->openBreakerTenantIds, true), 0, null, 0, time());
     }
 
     protected function createTenantChildProcess(array $commandLine, string $tenantId): Process

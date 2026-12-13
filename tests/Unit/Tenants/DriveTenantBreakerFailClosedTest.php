@@ -21,6 +21,23 @@ class DriveTenantBreakerFailClosedTest extends TestCase
         $this->assertTrue((new UnreadableStoreDriveTenantBreakerService())->findState('tenant-a')->isOpen);
     }
 
+    public function testAnUnreadableStoreNamesItsReadFailureWithoutHostsOrCredentials(): void
+    {
+        $driveTenantBreakerState = (new UnreadableStoreDriveTenantBreakerService())->findState('tenant-a');
+        $this->assertTrue($driveTenantBreakerState->isOpen);
+        $this->assertTrue($driveTenantBreakerState->isUnread());
+        $this->assertNotNull($driveTenantBreakerState->unreadReason);
+        $this->assertFalse(DriveTenantBreakerState::createClosed('tenant-a', time())->isUnread());
+        $described = DriveTenantBreakerService::describeReadFailure(new \RuntimeException(
+            'SQLSTATE[08006] [7] connection to server at "db-7.tenants.example.com" (10.42.0.7), port 5432 failed: timeout expired host=db-7.tenants.example.com user=drive password=s3cret'
+        ));
+        $this->assertStringStartsWith('RuntimeException: SQLSTATE[08006] [7] connection to server at', $described);
+        $this->assertStringContainsString('failed: timeout expired', $described);
+        foreach (['db-7', '10.42.0.7', 'example.com', 'drive password', 's3cret'] as $secret) {
+            $this->assertStringNotContainsString($secret, $described);
+        }
+    }
+
     public function testTheLastStateReadIsServedUpToTheStaleServingBoundThenOpen(): void
     {
         $unreadableStoreDriveTenantBreakerService = new UnreadableStoreDriveTenantBreakerService();

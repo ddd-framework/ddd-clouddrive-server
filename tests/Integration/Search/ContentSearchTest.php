@@ -673,6 +673,71 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertSame((int)$eye['driveNode']['id'], static::elements($listed['items'])[0]['id']);
     }
 
+    public function testCaptionWordsAreFoundAndTranslationsMatchWholeWordsOnly(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'translatedTerms')) {
+            $this->markTestSkipped('Needs a client that declares translatedTerms.');
+        }
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.queryPrefix', '');
+        $space = $this->createSpace('retest', ['retest']);
+        $claims = static::writerClaims('account:1', ['retest']);
+        $earPicture = $this->uploadFile((int)$space['id'], 'body-ear.png', DrivePictureFixtures::buildPng(11, 11), $claims, [], 'retest-ear');
+        $bellyPicture = $this->uploadFile((int)$space['id'], 'body-belly.png', DrivePictureFixtures::buildPng(12, 12), $claims, [], 'retest-belly');
+        $this->uploadFile((int)$space['id'], 'feel-fear.png', DrivePictureFixtures::buildPng(13, 13), $claims, [], 'retest-fear');
+        $this->uploadFile((int)$space['id'], 'posture.md', 'Keep your back straight while sitting.', $claims, [], 'retest-back');
+        $this->uploadFile((int)$space['id'], 'teeth.md', 'The last back tooth is the wisdom tooth.', $claims, [], 'retest-tooth');
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        // the generation prompts of the field: English, a German word inside a compound ("Rohrzange")
+        $connection->executeStatement('UPDATE "DriveNodes" SET "description" = ? WHERE "id" = ?', ['A hand-drawn vocabulary card, a Rohrzange in the corner, soft colours', (int)$earPicture['driveNode']['id']]);
+        $connection->executeStatement('UPDATE "DriveNodes" SET "description" = ? WHERE "id" = ?', ['A hand-drawn vocabulary card, soft colours, white background', (int)$bellyPicture['driveNode']['id']]);
+        $captions = [
+            [$earPicture, 'Eine Zeichnung: das Ohr eines Kindes.', ['Ohr', 'ear'], 'Ohr'],
+            [$bellyPicture, 'Eine Zeichnung: der Bauch.', ['Bauch', 'belly'], null],
+        ];
+        $this->runIndexJobs();
+        foreach ($captions as [$picture, $captionText, $keywords, $visibleText]) {
+            $driveNodeId = (int)$picture['driveNode']['id'];
+            $driveBlobId = (int)$connection->fetchOne('SELECT "driveBlobId" FROM "DriveFileVersions" WHERE "driveNodeId" = ? ORDER BY "id" DESC LIMIT 1', [$driveNodeId]);
+            $connection->executeStatement(
+                'INSERT INTO "DriveBlobDerivatives" ("driveSpaceId", "driveBlobId", "kind", "variant", "state", "storageKey", "priority", "attempts", "created", "updated")
+                 VALUES (?, ?, ?, ?, ?, ?, 0, 0, NOW(), NOW())
+                 ON CONFLICT ("driveBlobId", "kind", "variant") DO UPDATE SET "state" = EXCLUDED."state", "storageKey" = EXCLUDED."storageKey"',
+                [(int)$space['id'], $driveBlobId, 'TILE', 'webp', 'READY', 'test-tile-key-' . $driveNodeId]
+            );
+            $kept = $this->callApi('PUT', '/api/drive/system/nodes/' . $driveNodeId . '/caption', [
+                'driveBlobId' => $driveBlobId, 'text' => $captionText, 'keywords' => $keywords, 'visibleText' => $visibleText,
+                'languageCode' => 'de', 'model' => 'TEST.VISION_MODEL', 'inputKind' => 'tile',
+            ], static::systemClaims());
+            $this->assertSame(200, $kept->getStatusCode(), (string)$kept->getContent());
+        }
+        $this->runIndexJobs();
+        $base = '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&includeBelowCut=true';
+
+        // the caption's words are words: above the cut, also beside a description that holds "ohr" inside a compound
+        foreach (['ohr' => 'body-ear.png', 'bauch' => 'body-belly.png'] as $query => $expectedName) {
+            $answer = static::json($this->callApi('GET', $base . '&query=' . $query, null, $claims));
+            $itemsByName = array_column(static::elements($answer['items']), null, 'name');
+            $this->assertArrayHasKey($expectedName, $itemsByName, $query . ': ' . json_encode($answer));
+            $this->assertFalse($itemsByName[$expectedName]['isBelowCut'], $query . ': ' . json_encode($itemsByName[$expectedName]));
+            $this->assertSame(DriveContentSearchHit::RANK_CLASS_ALL_WORDS, $itemsByName[$expectedName]['rankClass'], $query);
+        }
+
+        // "ohr" translated to "ear": the ear picture, never "feel-fear.png" ("ear" inside "fear")
+        $translated = static::json($this->callApi('GET', $base . '&translatedTerms=ear&query=' . rawurlencode('oreille'), null, $claims));
+        $names = array_column(static::elements($translated['items']), 'name');
+        $this->assertContains('body-ear.png', $names, json_encode($translated));
+        $translatedByName = array_column(static::elements($translated['items']), null, 'name');
+        $this->assertSame(DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, $translatedByName['body-ear.png']['rankClass']);
+        $this->assertNotSame(DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, $translatedByName['feel-fear.png']['rankClass'] ?? null, json_encode($translatedByName['feel-fear.png'] ?? null));
+
+        // "backenzahn" → "molar|back tooth": a term counts with all of its words, never by one word of it
+        $molar = static::json($this->callApi('GET', $base . '&translatedTerms=' . rawurlencode('molar|back tooth') . '&query=backenzahn', null, $claims));
+        $molarByName = array_column(static::elements($molar['items']), null, 'name');
+        $this->assertSame(DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, $molarByName['teeth.md']['rankClass'] ?? null, json_encode($molar));
+        $this->assertSame('back tooth', $molarByName['teeth.md']['translatedTerm']);
+        $this->assertNotSame(DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, $molarByName['posture.md']['rankClass'] ?? null, json_encode($molarByName['posture.md'] ?? null));
+    }
+
     public function testReleaseTwoLatencyIsMeasured(): void
     {
         if (!property_exists(DriveSearchRequest::class, 'placeCounts')) {

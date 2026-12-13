@@ -91,6 +91,24 @@ class DriveTenantProcessGuardTest extends TestCase
         $this->assertSame(DriveTenantCommandSubscriber::EXIT_CHILD_TIMED_OUT, $exitCode);
     }
 
+    public function testASkippedTenantNamesAnOpenBreakerOrTheReadFailureOfTheControlStore(): void
+    {
+        // field finding: a blocked connection was reported as an open breaker
+        $this->tenantFileFixture->addTenant('tenant-b');
+        $this->tenantFileFixture->addTenant('tenant-c');
+        $this->tenantFileFixture->installMultiTenantProcess();
+        $recordingDriveTenantCommandSubscriber = new RecordingDriveTenantCommandSubscriber();
+        $recordingDriveTenantCommandSubscriber->openBreakerTenantIds = ['tenant-a'];
+        $recordingDriveTenantCommandSubscriber->unreadBreakerReasonsByTenantId = ['tenant-b' => 'ConnectionException: connection to server at "…" failed: timeout expired'];
+        $output = new BufferedOutput();
+        $this->assertSame(DriveTenantCommandSubscriber::EXIT_TENANT_UNAVAILABLE, $recordingDriveTenantCommandSubscriber->runChildrenForEveryTenant($output));
+        $text = $output->fetch();
+        $this->assertStringContainsString('tenant tenant-a skipped: its breaker is open', $text);
+        $this->assertStringContainsString('tenant tenant-b skipped: the control store could not be read for its breaker (ConnectionException: connection to server at "…" failed: timeout expired)', $text);
+        $this->assertStringNotContainsString('tenant tenant-b skipped: its breaker is open', $text);
+        $this->assertSame(['tenant-c'], $recordingDriveTenantCommandSubscriber->startedTenantIds);
+    }
+
     public function testAllTenantsRunsUpToParallelTenantsAtOnce(): void
     {
         $this->tenantFileFixture->addTenant('tenant-b');

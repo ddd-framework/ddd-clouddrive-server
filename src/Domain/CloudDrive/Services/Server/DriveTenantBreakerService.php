@@ -75,6 +75,7 @@ class DriveTenantBreakerService extends Service
         }
         $driveControlStoreService = $this->getDriveControlStoreService();
         $driveTenantBreakerState = null;
+        $unreadReason = 'a read of the control store failed moments ago and is not tried again yet';
         // a read that failed a moment ago (this or another worker of the pool) is not tried again, and after it one
         // caller asks while the others wait for nothing: the answer comes from what is known now, never after another
         // statement timeout
@@ -82,8 +83,9 @@ class DriveTenantBreakerService extends Service
             try {
                 $driveTenantBreakerState = $driveControlStoreService->findTenantBreakerState($tenantId);
                 $driveControlStoreService->noteStoreReadSucceeded();
-            } catch (Throwable) {
+            } catch (Throwable $throwable) {
                 $driveControlStoreService->rememberReadFailure();
+                $unreadReason = static::describeReadFailure($throwable);
             }
         }
         if ($driveTenantBreakerState === null) {
@@ -94,10 +96,26 @@ class DriveTenantBreakerService extends Service
             if ($lastReadState !== null && $now - $lastReadState->readAt <= $this->getStaleServingSeconds()) {
                 return $lastReadState;
             }
-            return new DriveTenantBreakerState($tenantId, true, 0, $now, 0, $now);
+            return DriveTenantBreakerState::createUnread($tenantId, $now, $unreadReason);
         }
         $this->rememberState($driveTenantBreakerState);
         return $driveTenantBreakerState;
+    }
+
+    /**
+     * A read failure for an operator's line: the error's short class name and its message without host names, IP
+     * addresses, quoted values and credentials (`host=`, `user=`, `password=`, `dbname=`), at most 300 characters
+     */
+    public static function describeReadFailure(Throwable $throwable): string
+    {
+        $message = preg_replace('/\s+/', ' ', trim($throwable->getMessage())) ?? '';
+        $message = preg_replace('/\b(host|hostaddr|user|password|dbname|port)\s*=\s*\S+/i', '$1=…', $message) ?? '';
+        $message = preg_replace('/"[^"]*"|\'[^\']*\'/', '"…"', $message) ?? '';
+        $message = preg_replace('/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/', '…', $message) ?? '';
+        $message = preg_replace('/\[?[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}\]?/i', '…', $message) ?? '';
+        $message = preg_replace('/\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.[a-z]{2,}\b/i', '…', $message) ?? '';
+        $shortClassName = substr((string)strrchr('\\' . $throwable::class, '\\'), 1);
+        return mb_substr($shortClassName . ($message !== '' ? ': ' . $message : ''), 0, 300);
     }
 
     /** Counts a failure of the tenant's own resources; the threshold opens the breaker */

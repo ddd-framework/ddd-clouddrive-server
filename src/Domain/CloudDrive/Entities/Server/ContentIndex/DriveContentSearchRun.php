@@ -62,14 +62,16 @@ class DriveContentSearchRun extends ValueObject
     }
 
     /**
-     * Whether a hit above the cut matched literally: by name, by all words or the phrase, or by a translation (not by
-     * meaning, some words or the description only). A search without one gets a spelling suggestion.
+     * Whether a hit above the cut matched the query as typed: by name, by all words or the phrase (not by a
+     * translation, meaning, some words or the description only). A search without one gets a spelling suggestion:
+     * translations of a misspelt word ("lernkraten") do not hide its correction.
      */
     public function hasLiteralHitsAboveCut(): bool
     {
         foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
-            if (!$driveContentSearchHit->isBelowCut && in_array($driveContentSearchHit->rankClass, DriveContentSearchHit::LITERAL_RANK_CLASSES, true)) {
+            if (!$driveContentSearchHit->isBelowCut && in_array($driveContentSearchHit->rankClass, DriveContentSearchHit::LITERAL_RANK_CLASSES, true)
+                && $driveContentSearchHit->rankClass !== DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS) {
                 return true;
             }
         }

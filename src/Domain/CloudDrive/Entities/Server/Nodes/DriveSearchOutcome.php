@@ -26,7 +26,7 @@ class DriveSearchOutcome extends ValueObject
         return $driveSearchOutcome;
     }
 
-    /** Whether a hit above the cut matched literally (by name, words or a translation); a name search: any hit */
+    /** Whether a hit above the cut matched the query as typed (by name or words, not by a translation); a name search: any hit */
     public function hasLiteralHits(): bool
     {
         return $this->contentSearchPage?->run !== null
