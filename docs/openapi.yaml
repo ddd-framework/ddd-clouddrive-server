@@ -555,7 +555,7 @@ paths:
       - name: autoCorrect
         in: query
         required: false
-        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits); only when the query and its translatedTerms found no file by a word (MEANING hits or none) and the corrected query finds a literal hit, else the word is offered as didYouMean only (docs/api.md 4.16.1)'
+        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits); only when the query and its translatedTerms found no file by a word (MEANING hits or none) and the corrected query finds a literal hit, else the word is offered as didYouMean only; a translatedTerms term that is the query spelt right (within two edits) is the correction instead (docs/api.md 4.16.1)'
         schema:
           type: boolean
       - name: literalQuery
@@ -699,7 +699,7 @@ paths:
       - name: autoCorrect
         in: query
         required: false
-        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits); only when the query and its translatedTerms found no file by a word (MEANING hits or none) and the corrected query finds a literal hit, else the word is offered as didYouMean only (docs/api.md 4.16.1)'
+        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits); only when the query and its translatedTerms found no file by a word (MEANING hits or none) and the corrected query finds a literal hit, else the word is offered as didYouMean only; a translatedTerms term that is the query spelt right (within two edits) is the correction instead (docs/api.md 4.16.1)'
         schema:
           type: boolean
       - name: literalQuery
@@ -7333,6 +7333,15 @@ components:
         unreadableFiles:
           type: ['object', 'null']
           description: 'The split of unreadableFileCount: {totalCount, scannedPdfCount, pictureWithoutDescriptionCount}'
+        skippedStages:
+          type: array
+          items:
+            type: string
+            enum: [MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
+          description: 'From the client release that declares it: what the answer left out (MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+        searchTimings:
+          type: [string, 'null']
+          description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'
     DriveFoldersGetResponseDto:
       type: object
       description: The folder tree
@@ -7402,6 +7411,15 @@ components:
         unreadableFiles:
           type: ['object', 'null']
           description: 'The split of unreadableFileCount: {totalCount, scannedPdfCount, pictureWithoutDescriptionCount}'
+        skippedStages:
+          type: array
+          items:
+            type: string
+            enum: [MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
+          description: 'From the client release that declares it: what the answer left out (MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+        searchTimings:
+          type: [string, 'null']
+          description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'
     DriveLocationResolveResponseDto:
       type: object
       description: Where a location points

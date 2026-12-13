@@ -1,87 +1,71 @@
-# Knowledge check 3.12.0
+# Knowledge check 3.13.0
 
-Version: 3.12.0
-Since: v3.11.0
+Version: 3.13.0
+Since: v3.12.0
 
 ## Changelog entries
 
-- **fix: a correction no longer replaces a real word whose translations hit.** `autoCorrect` searched "zahn" as "zahl" (dropping the eye-tooth file found by the translation "tooth") and "gewinnspiel preise" as "gewinnspiel reise" (0 hits). Now the correction replaces the query only when the query and its translations found no file by a word (only `MEANING` hits or none: `DriveSearchOutcome::isCorrectionAllowed()`, `DriveContentSearchRun::hasWordHits()`) AND the corrected query finds a literal hit; else it is offered as `didYouMean` only. — docs/api.md 4.16.1 (`autoCorrect` row: only without word hits and with a literal hit of the corrected query, else `didYouMean`); docs/openapi.yaml C3 / C4 `autoCorrect` (this pass); `references/code-map.md` › Search latency, correction (this pass); skill row "Content search" 3.12.0 (this pass)
-- **feat: `qualityCut.someWordsMaxHitsAboveCut` (5; 0 = no cap)**: beside a hit of any other class above the cut (meaning included), only the best five hits holding some of the words stay above it (`DriveContentSearchService::markSurplusSomeWordsHitsBelowCut()`); "e-bike leasing" over all spaces showed 47 of them. — docs/operations.md settings table (`qualityCut.someWordsMaxHitsAboveCut`); docs/api.md 4.16.1 (`translatedTerms` row); `config/app/CloudDrive/Server/settings.php` (comment); `references/code-map.md` (this pass); skill row "Content search" (this pass)
-- **feat: every search answers its stages as `Server-Timing`** (`understand`, `spaces`, `run`, `spelling`, `folders`, `placeCounts`, `facets`, `total` and the content phases `content-*`, new `content-rank`; `DriveSearchService::buildServerTiming()`, `DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING`); a search of `DriveSearchService::SLOW_SEARCH_MILLISECONDS` (1000) or more logs them as a warning. — docs/operations.md › Content index › Search latency (stages, warning line, how to read it); docs/openapi.yaml `components/headers/ServerTiming` on the C3 / C4 200 answers (this pass); docs/api.md 4.16.1 (further answer fields); skill troubleshooting row "content search slow (seconds)"; `references/code-map.md` (this pass)
-- **fix: `placeCounts` and `facets` no longer run the search again.** The page run ranks 400 candidates when either is asked and both reuse it (`DriveContentSearchRun::$candidateLimit`, `DriveSearchService::isRunComplete()`, `searchContentPage(..., $minCandidateLimit)`); before, each ran its own 400-candidate run. Measured on 12 spaces x 20 files: 545 ms -> 287 ms median (placeCounts 130 -> 3 ms, facets 198 -> 18 ms). — docs/operations.md › Search latency (`DriveContentSearchRun::$candidateLimit`, `DriveSearchService::isRunComplete()`); skill row "Content search" (this pass); `references/code-map.md` (this pass)
-- **perf: the words and the meaning ranking go to Qdrant at once** (two requests in flight). — docs/operations.md › Search latency ("the words and the meaning ranking are sent at once"); skill row "Content search" (this pass)
-- **feat: `search.enrichmentBudgetMilliseconds` (1500; 0 = no budget)**: past it the page comes without further matches, matched sentences, place counts and facets (`DriveContentSearchService::isEnrichmentBudgetSpent()`). — docs/operations.md Search settings and › Search latency; docs/api.md 4.16.1 (further answer fields); docs/openapi.yaml `furtherMatches`, `placeCounts`, `facets` (null past the budget, this pass); `config/app/CloudDrive/Server/settings.php`; skill troubleshooting row "content search slow"
-- **fix: a refusing query embedder (4xx, 5xx, no connection) answers by words at once and is paused for 15 s** (`DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS`): one attempt, no retry, no request meanwhile, the cause logged once. A timeout keeps the 30 s skip of that query. — docs/operations.md › Search latency (query embedder list); docs/api.md `meaningSkippedReason` row (15 s, this pass); skill row "Content search" and troubleshooting row "content search slow" (this pass); `references/code-map.md` (this pass)
-- **fix: no empty text reaches the embedder** (`DriveOpenAiCompatibleTextEmbedder` refuses it before the request). — docs/operations.md › Search latency ("no empty text is ever sent"); skill row "Content search" (this pass)
-- **fix: the matched-sentence step pauses for 300 s after a call past its deadline** (`DriveContentSearchService::MEANING_SENTENCES_PAUSE_SECONDS`, logged once): an aborted call of 32 sentences still occupied a single-slot CPU query embedder, and the next searches' query vectors queued behind it. — docs/operations.md › Search latency (pause 300 s, why; operator advice: a query embedder with at least one CPU core, or `search.meaningMatchDeadlineMilliseconds` 0); docs/api.md 4.16.1 (`meaningMatchText` paused); skill troubleshooting row (this pass); `references/code-map.md` (this pass)
-- **feat: query vectors on the index embedder are logged once an hour** (`PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` not set: searches wait behind index batches). — docs/operations.md › Search latency (`DriveContentIndexService::QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY`, once an hour); `references/code-map.md` (this pass)
+- **fix: a "translation" that is the query spelt right is the correction.** The host's model gave "lernkarten" for "lernkartne"; it was searched as a translation and the typo stayed uncorrected. A translated term within two edits of the query (one from five letters, none below; `DriveSearchService::findSpellingOfTranslatedTerms()`) leaves the translations and is searched as `correctedQuery` with every name class; the other translations are searched beside it. — docs/api.md 4.16.1 `autoCorrect` row (a translation within two edits is the correction, keeps the other translations, needs no word-hit condition) and `translatedTerms` row (this pass); docs/openapi.yaml C3 / C4 `autoCorrect` (this pass); docs/operations.md › Search latency; skill row "Content search" 3.13.0 and `references/code-map.md` (this pass)
+- **fix: a word recognised as a filter leaves the translations too** ("Auge Bild" with "eye image": "image" is no longer searched; `applyQueryUnderstanding()`). — docs/api.md 4.16.1 `translatedTerms` row (with `recognizeFilters`, "Auge Bild" / "eye image", this pass); docs/operations.md › Search latency (this pass); skill row "Content search" 3.13.0 and `references/code-map.md` (`DriveSearchService::applyQueryUnderstanding()`, this pass)
+- **feat: the answer says what it left out and how long it took**: `skippedStages` (`DriveSearchService::SKIPPED_STAGE_MEANING`, `SKIPPED_STAGE_FURTHER_MATCHES`, `SKIPPED_STAGE_MEANING_SENTENCES`, `SKIPPED_STAGE_PLACE_COUNTS`, `SKIPPED_STAGE_FACETS`; `DriveContentSearchPage::$skippedStages`) and `searchTimings` (the `Server-Timing` value). The ranking and the quality cut run on every path; a skipped meaning part (query vector past `meaningDeadlineMilliseconds`) leaves no meaning hits to cut, which explains `belowCutCount` 0 on the slow field searches. — docs/openapi.yaml C3 `DriveNodesGetResponseDto` and C4 `DriveCrossSpaceSearchGetResponseDto`: `skippedStages` (enum of the five values) and `searchTimings` (this pass); docs/api.md 4.16.1 further answer fields row; docs/operations.md › Search latency (all five constants, `DriveContentSearchPage::$skippedStages`); skill row "Content search" 3.13.0 and `references/code-map.md` (this pass)
+- **fix: inside a rank class a file found by its facts (name, caption, description, tags) comes before one found in a passage, and a passage of a code or markup file last** (`DriveContentSearchService::findMatchedPartOrder()`); the family of an index hit is read from the index again (`DriveIndexPointPayload::fromEnginePayload()` dropped it). — docs/api.md `rankClass` row (order inside a class, this pass); docs/operations.md › Search latency; skill row "Content search" 3.13.0; `references/code-map.md` (order and `DriveIndexPointPayload::fromEnginePayload()` reading `family`, `contentType`, `extension`, this pass)
+- **perf: one query embedding per request.** The spelling-correction run, the place counts and the facets reuse the page run's embedding (`DriveContentSearchRun::$queryEmbedding`, new optional last parameter of `searchContentPage()`, `countContentHits()`, `runCandidateSearch()`); the field's second content search embedded again (1.5 s). — docs/operations.md › Search latency (`DriveContentSearchRun::$queryEmbedding`, one embedder call per request); skill row "Content search" 3.13.0 and `references/code-map.md` (the parameter `$sharedQueryEmbedding`, this pass)
+- **perf: place counts over all spaces reuse the searched spaces and their system-node rights** (new optional parameters of `countSearchPlaces()`). — docs/operations.md › Search latency (this pass); `references/code-map.md` (`DriveSearchService::countSearchPlaces()` with `$searchedSpaces`, `$searchedIncludeSystemOfSpaceIds`, this pass)
+- **perf: passages**: `DriveDocumentText::getJoinedText()` joins the pages once per text (was once per passage and line lookup), `findLineOfOffset()` counts lines on the bytes. — docs/operations.md › Search latency (`DriveDocumentText::getJoinedText()`, `DriveDocumentText::findLineOfOffset()`, this pass); internal, no API change
 
 ## New symbols
 
 | Symbol | Declared in | Knowledge |
 |---|---|---|
-| `DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX` | src/Domain/CloudDrive/Services/Server/DriveContentIndexService.php | docs/operations.md |
-| `DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_SECONDS` | src/Domain/CloudDrive/Services/Server/DriveContentIndexService.php | docs/operations.md |
-| `DriveContentIndexService::QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY` | src/Domain/CloudDrive/Services/Server/DriveContentIndexService.php | docs/operations.md |
-| `DriveContentIndexSettings::$someWordsMaxHitsAboveCut` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
-| `DriveContentIndexSettings::DEFAULT_SOME_WORDS_MAX_HITS_ABOVE_CUT` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentIndexSettings.php | docs/operations.md |
-| `DriveContentSearchRun::$candidateLimit` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchRun.php | docs/operations.md |
-| `DriveContentSearchRun::hasWordHits()` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchRun.php | docs/api.md |
-| `DriveContentSearchService::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveContentSearchService::MEANING_SENTENCES_PAUSE_KEY_PREFIX` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveContentSearchService::MEANING_SENTENCES_PAUSE_SECONDS` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveContentSearchService::isEnrichmentBudgetSpent()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveContentSearchService::markSurplusSomeWordsHitsBelowCut()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
-| `DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING` | src/Presentation/Api/Server/CloudDrive/Security/DriveRequestSubscriber.php | docs/operations.md |
-| `DriveSearchOutcome::isCorrectionAllowed()` | src/Domain/CloudDrive/Entities/Server/Nodes/DriveSearchOutcome.php | docs/api.md |
-| `DriveSearchService::SLOW_SEARCH_MILLISECONDS` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
-| `DriveSearchService::buildServerTiming()` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
-| `DriveSearchService::isRunComplete()` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
+| `DriveContentSearchPage::$skippedStages` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchPage.php | docs/operations.md |
+| `DriveContentSearchRun::$queryEmbedding` | src/Domain/CloudDrive/Entities/Server/ContentIndex/DriveContentSearchRun.php | docs/operations.md |
+| `DriveContentSearchService::findMatchedPartOrder()` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | docs/operations.md |
+| `DriveSearchService::SKIPPED_STAGE_FACETS` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
+| `DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
+| `DriveSearchService::SKIPPED_STAGE_MEANING` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/api.md |
+| `DriveSearchService::SKIPPED_STAGE_MEANING_SENTENCES` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
+| `DriveSearchService::SKIPPED_STAGE_PLACE_COUNTS` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
+| `DriveSearchService::findSpellingOfTranslatedTerms()` | src/Domain/CloudDrive/Services/Server/DriveSearchService.php | docs/operations.md |
 
 ## Knowledge pass (a fresh session, not the one that built the change)
 
-Checked by a session that did not build the change, over `git diff v3.11.0..HEAD` (2e47f99), `## Unreleased`, the
-module skill and `references/code-map.md`, `docs/api.md` 4.16.1, `docs/openapi.yaml` (C3 / C4), `docs/operations.md`
-(Content index settings table, Search settings, Search latency) and `config/app/CloudDrive/Server/settings.php`, against
-`DriveSearchService`, `DriveContentSearchService`, `DriveContentIndexService`, `DriveContentSearchRun`,
-`DriveSearchOutcome`, `DriveContentIndexSettings`, `DriveOpenAiCompatibleTextEmbedder` and `DriveRequestSubscriber`.
+Checked by a session that did not build the change, over `git diff v3.12.0..HEAD` (b4dae9a), `## Unreleased`, the
+module skill and `references/code-map.md`, `docs/api.md` 4.16.1, `docs/openapi.yaml` (C3 / C4 parameters and answers)
+and `docs/operations.md` › Content index › Search latency, against `DriveSearchService`, `DriveContentSearchService`,
+`DriveContentSearchPage`, `DriveContentSearchRun`, `DriveIndexPointPayload`, `DriveDocumentText` and
+`DriveNodesController`.
 
-- **ddd-standards:** the two new settings are config, no env variable: `contentIndex.qualityCut.someWordsMaxHitsAboveCut`
-  read by `DriveContentIndexSettings` (typed default constant), `search.enrichmentBudgetMilliseconds` read through the
-  search settings (`DriveContentSearchService::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS`). The pauses (15 s, 300 s) and
-  the slow-search threshold (1000 ms) are constants. The only env name touched is the existing platform value
-  `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (a URL, not a setting). No token, link or secret in the diff; the embedder's
-  failure text is cut to 300 characters in the log line.
-- **Host / operator steps:** none required (defaults apply, no schema change, no reindex). Operator advice, in
-  `docs/operations.md` › Search latency and the skill's troubleshooting row: read `Server-Timing` in the browser's
-  network panel or the warning `[CloudDrive] search took … ms`; give the query embedder its own pod with a request of
-  at least one CPU core and set `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`; on a starved embedder set
-  `search.meaningMatchDeadlineMilliseconds` to 0; Ollama `400`s at ~1.5 s / ~300 ms are the service's own deadline aborts.
-- Skills new or updated, their `description` triggers: `ddd-module-clouddrive-server-specialist` — with the change the
-  troubleshooting row "content search slow (seconds)"; this pass: row "Content search" names the 3.12.0 behaviour
-  (correction rule, SOME_WORDS cap, reuse of the page run, concurrent Qdrant requests, `Server-Timing`, enrichment
-  budget) and the query embedder's failure pause and empty-text refusal; the troubleshooting row gains the starved-embedder
-  advice; description "weak search hits" became "weak/slow search" (1021 characters, within 1024).
-- References and READMEs updated: with the change `docs/operations.md` (settings row, Search settings, Search latency),
-  `docs/api.md` 4.16.1, settings file comments; this pass: `docs/openapi.yaml` (`ServerTiming` header on the C3 / C4
-  200 answers, `autoCorrect` rule, `furtherMatches` / `placeCounts` / `facets` null past the budget), `docs/api.md`
-  (`meaningSkippedReason` `EMBEDDER_UNAVAILABLE` pauses 15 s), `references/code-map.md` › Search latency, correction.
-- Stale knowledge removed: the OpenAPI `autoCorrect` text ("without a literal hit, search a close name word instead")
-  claimed an unconditional correction — now states the 3.12.0 condition; the skill row "Content search" taught query
-  vectors only as "one attempt within the deadline" — now with the failure pause. No text claims `placeCounts` or
-  `facets` run their own search, that a refused embedder is retried, or that the correction may replace a query whose
-  translations hit.
-- Code finding: none blocking (no code changed in this pass). Note: `DriveContentSearchService::SLOW_SEARCH_MILLISECONDS`
-  (older, the content run's own phase log) and `DriveSearchService::SLOW_SEARCH_MILLISECONDS` (new, the whole search)
-  share the value 1000; both are named in `references/code-map.md`.
+- **ddd-standards:** no setting, env variable, token, link or secret in the diff; the edit thresholds of the spelling
+  check (two edits from seven letters, one from five) and the skipped-stage values are constants. No standard concern
+  has an own variant.
+- **Host / operator steps:** none (no schema change, no reindex, no new setting). `skippedStages` and `searchTimings`
+  reach a host once the client package declares them on `DriveSearchResult` (set through `setPropertyWhenKnown()`);
+  until then the `Server-Timing` header carries the stages as in 3.12.0.
+- Skills new or updated, their `description` triggers: `ddd-module-clouddrive-server-specialist` — this pass: row
+  "Content search" names the 3.13.0 behaviour (`skippedStages` / `searchTimings`, translation spelt right as the
+  correction, filter words leaving translations, order inside a rank class, one query embedding per request). The
+  description already routes "weak/slow search"; no new trigger needed, left unchanged (within 1024 characters).
+- References and READMEs updated: with the change `docs/operations.md` › Search latency and `docs/api.md` (further answer
+  fields row); this pass: `docs/openapi.yaml` (`skippedStages`, `searchTimings` on the C3 and C4 answers; `autoCorrect`
+  names the translation spelt right), `docs/api.md` (`rankClass` order inside a class, `autoCorrect` and `translatedTerms`
+  rows), `docs/operations.md` (filter words leave translations, place counts reuse spaces, passage join and line count),
+  `references/code-map.md` › Skipped stages, order in a class, shared embedding (3.13.0).
+- Stale knowledge removed: the `autoCorrect` row said the corrected query is always searched without `translatedTerms`
+  and only when no word hit — now names the exception for a correction the translations gave; the `rankClass` row
+  ordered a class by `searchScore` only — now facts, passage, code passage first. No text claims place counts or the
+  correction embed the query again, or that `family` is missing on index hits. No package linking here names the
+  changed behaviour.
+- Code finding (not blocking, docs-only pass): in `DriveContentSearchService` the new docblock of
+  `findMatchedPartOrder()` was inserted below the one-line docblock of `findMatchedPart()` ("PASSAGE (a passage of the
+  text) or DESCRIPTION …"), which now stands orphaned above `findMatchedPartOrder()` and leaves `findMatchedPart()`
+  without its doc comment; move it back in a later commit.
 
 ## Trigger questions
 
 | Question | Skill picked |
 |---|---|
-| "Searching `zahn` with the host translation `tooth` came back as `zahl` and lost the tooth file: when does `autoCorrect` replace the query now?" | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.12.0; docs/api.md `autoCorrect` row: only without word hits and with a literal hit of the corrected query) |
-| "`e-bike leasing` over all spaces shows 47 partial-word hits above the cut; which setting caps them?" | `ddd-module-clouddrive-server-specialist` (`qualityCut.someWordsMaxHitsAboveCut` 5; operations settings table) |
-| "Drive search takes several seconds; how do I see which stage is slow?" | `ddd-module-clouddrive-server-specialist` (troubleshooting "content search slow": `Server-Timing` header, warning `[CloudDrive] search took … ms`; operations › Search latency) |
-| "Ollama logs `400` on `/v1/embeddings` after 300 ms and searches queue behind it; what should ops change?" | `ddd-module-clouddrive-server-specialist` (troubleshooting "content search slow": own query embedder with at least one CPU core, `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL`, or `search.meaningMatchDeadlineMilliseconds` 0; 300 s sentence pause) |
-| "Search pages come without facets and place counts when the search is slow: why?" | `ddd-module-clouddrive-server-specialist` (`search.enrichmentBudgetMilliseconds` 1500; operations Search settings) |
-| "The query embedder returned 503 and every search answered by words for a while: is that intended?" | `ddd-module-clouddrive-server-specialist` (row "Content search": failure pause 15 s, logged once; api.md `meaningSkippedReason`) |
+| "The host translated `lernkartne` as `lernkarten` and the search still showed the typo without a correction: what does the server do with such a translation now?" | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.13.0; docs/api.md `autoCorrect` row: `DriveSearchService::findSpellingOfTranslatedTerms()`) |
+| "`Auge Bild` with translations `eye image` finds files holding `image`: why, and is that still so?" | `ddd-module-clouddrive-server-specialist` (row "Content search" 3.13.0; docs/api.md `translatedTerms` row: filter words leave translations) |
+| "A slow drive search answered `belowCutCount` 0 and no facets: how does the client see which stages were skipped and the timings when the host route drops `Server-Timing`?" | `ddd-module-clouddrive-server-specialist` (answer fields `skippedStages` / `searchTimings`; docs/openapi.yaml C3 / C4; operations › Search latency) |
+| "Searching `fuß` lists a CSS file before the picture of a foot in the same rank class: what is the order inside a class?" | `ddd-module-clouddrive-server-specialist` (docs/api.md `rankClass` row; `DriveContentSearchService::findMatchedPartOrder()`) |
+| "Server-Timing shows `content-embed` twice per request with autoCorrect and placeCounts: is the query embedded more than once?" | `ddd-module-clouddrive-server-specialist` (operations › Search latency: one embedding per request, `DriveContentSearchRun::$queryEmbedding`) |

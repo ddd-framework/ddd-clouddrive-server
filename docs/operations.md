@@ -2376,7 +2376,10 @@ run, the place counts and the facets reuse the page run's query embedding (`Driv
 one embedder call per request. Inside a rank class a file found by its facts comes before one found in a passage, a
 code or markup file's passage last (`DriveContentSearchService::findMatchedPartOrder()`). A host translation that is
 the query spelt right ("lernkarten" for "lernkartne") is searched as the correction
-(`DriveSearchService::findSpellingOfTranslatedTerms()`). The query embedder:
+(`DriveSearchService::findSpellingOfTranslatedTerms()`); a word of a translation recognised as a filter leaves it.
+Place counts over all spaces reuse the searched spaces and their system-node rights (`DriveSearchService::countSearchPlaces()`,
+no second read); a passage's text is joined once per stored text (`DriveDocumentText::getJoinedText()`) and its line counted
+on the bytes (`DriveDocumentText::findLineOfOffset()`). The query embedder:
 - one attempt, never a retry, within `meaningDeadlineMilliseconds` (1500); past it the search answers by words and
   names (`meaningSkippedReason` `DEADLINE`) and the same query skips the embedder for 30 s;
 - a refusal or failure (4xx, 5xx, no connection) answers by words at once (`EMBEDDER_UNAVAILABLE`) and pauses the

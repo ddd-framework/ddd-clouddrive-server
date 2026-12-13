@@ -413,6 +413,19 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
   (`DriveContentIndexService::QUERY_EMBEDDER_FAILURE_PAUSE_KEY_PREFIX`), shared-lane note once an hour
   (`DriveContentIndexService::QUERY_EMBEDDER_SHARED_LANE_LOGGED_KEY`); matched-sentence pause
   `DriveContentSearchService::MEANING_SENTENCES_PAUSE_SECONDS` (`DriveContentSearchService::MEANING_SENTENCES_PAUSE_KEY_PREFIX`).
+- **Skipped stages, order in a class, shared embedding (3.13.0):** `DriveSearchService::noteSearchTimings()` sets the
+  answer's `skippedStages` (`DriveSearchService::SKIPPED_STAGE_MEANING` from the page's `meaningSkipped`,
+  `DriveSearchService::SKIPPED_STAGE_PLACE_COUNTS` / `DriveSearchService::SKIPPED_STAGE_FACETS` past the budget, the page's
+  own `DriveContentSearchPage::$skippedStages`: `DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES`,
+  `DriveSearchService::SKIPPED_STAGE_MEANING_SENTENCES`) and `searchTimings` through `setPropertyWhenKnown()`; the
+  controller maps both onto the C3 / C4 answer. Order inside a rank class: `DriveContentSearchService::findMatchedPartOrder()`
+  (facts 0, passage 1, a `DriveFileFamily::FAMILY_CODE` passage 2) over `DriveIndexPointPayload::fromEnginePayload()`,
+  which reads `family`, `contentType`, `extension` from the point again. The page run's `DriveContentSearchRun::$queryEmbedding`
+  is handed to the correction run (`runSearch()`), `countContentHits()` of the place counts and the facets
+  (`$sharedQueryEmbedding` of `searchContentPage()` / `runCandidateSearch()`). A translation that is the query spelt
+  right: `DriveSearchService::findSpellingOfTranslatedTerms()`; filter words leave the translations in
+  `DriveSearchService::applyQueryUnderstanding()`. `DriveSearchService::countSearchPlaces()` takes the searched spaces
+  and their system-node spaces (`$searchedSpaces`, `$searchedIncludeSystemOfSpaceIds`) for `ALL_SPACES`.
 - **Matched sentence:** `DriveContentSearchService::splitIntoSentences()` (sentences of at least
   `DriveContentSearchService::MIN_MEANING_SENTENCE_CHARACTERS`, at most `DriveContentSearchService::MAX_MEANING_SENTENCES`
   embedded), `DriveContentSearchService::findCosineSimilarity()`, `DriveContentSearchService::setMeaningMatchInPassage()`
