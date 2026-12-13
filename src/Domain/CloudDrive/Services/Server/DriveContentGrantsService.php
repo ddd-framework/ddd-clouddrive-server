@@ -424,7 +424,8 @@ class DriveContentGrantsService extends Service
             ) {
                 continue;
             }
-            $driveRestoreGrants->add($this->buildWorkspaceRestoreGrant($driveWorkingCopy, $driveBlob, ''));
+            $driveRestoreGrant = $this->buildWorkspaceRestoreGrant($driveWorkingCopy, $driveBlob, '');
+            $driveRestoreGrants->add($driveRestoreGrant);
         }
         return $driveRestoreGrants;
     }
