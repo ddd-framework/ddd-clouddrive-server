@@ -149,7 +149,8 @@ class DriveDocumentTextService extends Service
 
     /**
      * Extracts and stores the text of a released blob, then writes an index task for every file whose current version
-     * holds it. A blob that is gone or not released is skipped. Never throws for the document: a failure is stored.
+     * holds it. A blob that is gone or not released is skipped. Never throws for the document: a failure is stored,
+     * with the failures in a row counted ({@see DriveDocumentText::$failedExtractionCount}, the maintenance's retry).
      */
     public function deriveTextOfBlob(int $driveBlobId, string $fileName): ?DriveDocumentText
     {
@@ -160,6 +161,11 @@ class DriveDocumentTextService extends Service
                 return null;
             }
             $driveDocumentText = $this->extractTextOfBlob($driveBlob, $fileName);
+            if ($driveDocumentText->isFailedExtraction()) {
+                // failures in a row are counted: the maintenance retries a FAILED text a few times, then it is final
+                $driveDocumentText->failedExtractionCount = ($this->findTextOfBlob($driveBlob)?->countFailedExtractions() ?? 0) + 1;
+                $driveDocumentText->failedAt = time();
+            }
             if (DriveCallContextService::instance()->isDerivedObjectWriteAllowed()) {
                 $this->getDriveBlobsService()->getObjectStorage()->putObject(
                     static::buildTextStorageKey((string)$driveBlob->storageKey),

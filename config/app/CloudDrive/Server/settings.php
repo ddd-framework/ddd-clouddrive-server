@@ -489,4 +489,20 @@ return [
         // text, code, CSV and Markdown files: their first lines as plain text for the tile (no picture)
         'excerpt' => ['maxLines' => 8, 'maxCharacters' => 600],
     ],
+    // self-healing by app:drive:maintain after an outage (docs/operations.md › Content index › Self-healing), every
+    // amount per run (one run every 15 minutes):
+    // - vectorsRatePerMinute: files whose index points lack a meaning vector (embedder down, or added later) queued at
+    //   backfill priority, per minute of the interval (0 = off); nothing while no document embedder is configured
+    // - sweepRatePerMinute: files the slow sweep looks at per minute of the interval for a missing index text or no
+    //   point at all (0 = no sweep); textRequestsPerRun: text derivations it requests per run at most
+    // - retryPauseHours, maxRetries: FAILED index tasks (embedder or search service down), document texts whose
+    //   extraction FAILED and previews FAILED ATTEMPTS_EXHAUSTED are retried after the pause, at most maxRetries
+    //   times; then final (RETRIES_EXHAUSTED). Causes of the file itself are never retried
+    'heal' => [
+        'vectorsRatePerMinute' => 20,
+        'sweepRatePerMinute' => 20,
+        'textRequestsPerRun' => 10,
+        'retryPauseHours' => 6,
+        'maxRetries' => 3,
+    ],
 ];

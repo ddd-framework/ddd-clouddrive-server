@@ -75,6 +75,16 @@ class DriveDocumentText extends ValueObject
     /** @var string[] The tesseract languages OCR read with */
     public array $ocrLanguages = [];
 
+    /**
+     * @var int Extractions of this blob in a row that ended {@see STATE_FAILED}, this one included (0: not failed; a
+     *     FAILED text stored before the count existed counts as 1). `app:drive:maintain` derives a FAILED text again while it
+     *     failed at most `heal.maxRetries` + 1 times ({@see isExtractionRetriedByMaintenance()}); then it is final
+     */
+    public int $failedExtractionCount = 0;
+
+    /** @var int|null When the extraction failed (Unix seconds); null when it did not, or stored before the time was kept */
+    public ?int $failedAt = null;
+
     public static function forPages(array $pageTexts): static
     {
         $driveDocumentText = new static();
@@ -120,6 +130,34 @@ class DriveDocumentText extends ValueObject
     {
         return $this->reason === self::REASON_NO_TEXT_LAYER
             && ($this->ocrState === null || in_array($this->ocrState, self::OCR_STATES_WORTH_RETRYING, true));
+    }
+
+    /**
+     * Whether the extraction failed for a cause that need not be the file's (a tool or the sandbox failing, a timeout;
+     * `FAILED` `EXTRACTION_FAILED` or `SANDBOX_UNAVAILABLE`): the maintenance derives it again. A refusal of the file
+     * itself (NOT_APPLICABLE: too large, unsupported, an Office document Core could not read) is never retried.
+     */
+    public function isFailedExtraction(): bool
+    {
+        return $this->state === self::STATE_FAILED;
+    }
+
+    /** The extractions of this blob that failed in a row (at least 1 for a FAILED text, also one stored before the count existed) */
+    public function countFailedExtractions(): int
+    {
+        return $this->isFailedExtraction() ? max(1, $this->failedExtractionCount) : 0;
+    }
+
+    /**
+     * Whether the maintenance derives this FAILED text again now: retried fewer than `$maxRetries` times, and failed
+     * at least `$pauseSeconds` before `$now` (a text stored before the time was kept: retried at once)
+     */
+    public function isExtractionRetriedByMaintenance(int $maxRetries, int $pauseSeconds, int $now): bool
+    {
+        if (!$this->isFailedExtraction() || $this->countFailedExtractions() > $maxRetries) {
+            return false;
+        }
+        return $this->failedAt === null || $this->failedAt <= $now - $pauseSeconds;
     }
 
     /** The joined text of {@see $joinedTextPageTexts} (a search cuts many passages from one text: joined once) */
@@ -194,6 +232,7 @@ class DriveDocumentText extends ValueObject
             'state' => $this->state, 'reason' => $this->reason, 'generatorVersion' => $this->generatorVersion,
             'textSha256' => $this->textSha256, 'pageTexts' => $this->pageTexts,
             'ocrPageNumbers' => array_values($this->ocrPageNumbers), 'ocrState' => $this->ocrState, 'ocrLanguages' => array_values($this->ocrLanguages),
+            'failedExtractionCount' => $this->failedExtractionCount, 'failedAt' => $this->failedAt,
         ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
@@ -213,6 +252,9 @@ class DriveDocumentText extends ValueObject
         $driveDocumentText->ocrPageNumbers = array_values(array_map('intval', array_filter(is_array($decoded['ocrPageNumbers'] ?? null) ? $decoded['ocrPageNumbers'] : [], 'is_numeric')));
         $driveDocumentText->ocrState = isset($decoded['ocrState']) && is_string($decoded['ocrState']) ? $decoded['ocrState'] : null;
         $driveDocumentText->ocrLanguages = array_values(array_filter(is_array($decoded['ocrLanguages'] ?? null) ? $decoded['ocrLanguages'] : [], 'is_string'));
+        // stored before the count existed: no count, no time
+        $driveDocumentText->failedExtractionCount = max(0, (int)($decoded['failedExtractionCount'] ?? 0));
+        $driveDocumentText->failedAt = isset($decoded['failedAt']) && is_numeric($decoded['failedAt']) ? (int)$decoded['failedAt'] : null;
         return $driveDocumentText;
     }
 

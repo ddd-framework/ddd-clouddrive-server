@@ -7,7 +7,10 @@ namespace DDD\Presentation\Api\Server\CloudDrive;
 use DDD\Modules\CloudDriveServer\Tenants\DriveTenantRegistry;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
+use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
 use DDD\Domain\CloudDrive\Services\Server\DriveControlStoreService;
+use DDD\Domain\CloudDrive\Services\Server\DriveIndexHealingService;
+use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
@@ -74,7 +77,60 @@ class DriveMetricsController extends HttpController
         static::addGauge($lines, 'drive_transfers_stale', 'Transfers prepared longer than preparedTransferWarningMinutes.', [[[], count($status->staleTransferIds)]]);
         static::addGauge($lines, 'drive_ocr_problem', 'OCR is on but cannot read: tools or sandbox missing (the reason is in L1).', [[[], $status->ocrProblem !== null ? 1 : 0]]);
         static::addGauge($lines, 'drive_renditions_problem', 'Office renditions are enabled but not routed to a worker, or their converter sandbox cannot run (the reason is in L1).', [[[], $status->renditionRoutingProblem !== null || $status->converterSandboxProblem !== null ? 1 : 0]]);
-        return static::buildResponse($lines);
+        return static::buildResponse([...$lines, ...static::buildContentIndexHealingLines()]);
+    }
+
+    /**
+     * What the content index's self-healing still owes (docs/operations.md › Content index › Self-healing), only while
+     * the tenant's content index is on: the FAILED tasks by reason code (`final` 1: the maintenance no longer retries
+     * them), the points without a meaning vector the maintenance last counted, when its sweep last ran and last went
+     * through every file. Read from the tenant's database and store (no search service call); a part that cannot be
+     * read gives no sample.
+     *
+     * @return string[]
+     */
+    public static function buildContentIndexHealingLines(): array
+    {
+        $lines = [];
+        try {
+            /** @var DriveContentIndexService $driveContentIndexService */
+            $driveContentIndexService = DDDService::instance()->getService(DriveContentIndexService::class);
+            if (!$driveContentIndexService->getSettings()->isActive()) {
+                return [];
+            }
+        } catch (Throwable) {
+            return [];
+        }
+        $failedSamples = [];
+        try {
+            /** @var DriveIndexTasksService $driveIndexTasksService */
+            $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+            if ($driveIndexTasksService->isTaskTablePresent()) {
+                foreach ($driveIndexTasksService->countFailedTasksByReason()->getElements() as $driveIndexTaskFailureCount) {
+                    $failedSamples[] = [['reason_code' => $driveIndexTaskFailureCount->reasonCode, 'final' => $driveIndexTaskFailureCount->isFinal ? '1' : '0'], $driveIndexTaskFailureCount->taskCount];
+                }
+            }
+        } catch (Throwable) {
+            $failedSamples = [];
+        }
+        static::addGauge($lines, 'drive_index_tasks_failed', 'FAILED content index tasks by reason code; final="0": a cause outside the file, the maintenance retries them after heal.retryPauseHours.', $failedSamples);
+        try {
+            /** @var DriveIndexHealingService $driveIndexHealingService */
+            $driveIndexHealingService = DDDService::instance()->getService(DriveIndexHealingService::class);
+            $driveIndexHealingState = $driveIndexHealingService->findHealingState();
+        } catch (Throwable) {
+            return $lines;
+        }
+        if ($driveIndexHealingState->pointsWithoutVector !== null) {
+            static::addGauge($lines, 'drive_index_points_without_vector', 'Index points without a meaning vector at the maintenance\'s last count (passages left without one on purpose not counted); the maintenance queues their files.', [[[], $driveIndexHealingState->pointsWithoutVector]]);
+        }
+        if ($driveIndexHealingState->lastSweepAt !== null) {
+            static::addGauge($lines, 'drive_index_heal_last_sweep_timestamp_seconds', 'When the maintenance\'s sweep over the files for missing index points and texts last ran (Unix seconds).', [[[], $driveIndexHealingState->lastSweepAt]]);
+        }
+        if ($driveIndexHealingState->lastSweepPassCompletedAt !== null) {
+            static::addGauge($lines, 'drive_index_heal_last_pass_completed_timestamp_seconds', 'When the sweep last went through every file (Unix seconds).', [[[], $driveIndexHealingState->lastSweepPassCompletedAt]]);
+        }
+        return $lines;
     }
 
     /** @param string[] $lines */

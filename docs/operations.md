@@ -778,6 +778,15 @@ PREVIEW 2048 px on the long edge (`derivatives.kinds`), made once per content in
   deletes the previews of blobs that are gone or no longer released. FAILED previews (file-caused: `SOURCE_TOO_LARGE`,
   `TOO_MANY_PIXELS`, `UNDECODABLE`, `SVG_REFUSED`, `PDF_UNRENDERABLE`, `RENDER_PROCESS_DIED`, `OFFICE_UNCONVERTIBLE`)
   are never tried again.
+- **Retry after an outage:** a preview FAILED `ATTEMPTS_EXHAUSTED` (its jobs ended without a result: the store,
+  the worker or the queue failed, not the file) is made again by `app:drive:maintain` once it failed longer than
+  `heal.retryPauseHours` (6) ago: back to PENDING with attempts 0, at backfill priority, its job sent in the same run,
+  at most 500 rows per run; `failureDetail` counts the retries (`maintenance retry 2`, kept beside a later
+  `… jobs ended without a result (maintenance retry 2)` and the process deaths). After `heal.maxRetries` (3) retries it
+  is final: FAILED `RETRIES_EXHAUSTED`, never retried again (`app:drive:derivatives:retry-failed
+  --reason=RETRIES_EXHAUSTED` after a fix). The maintenance line names `retried after an outage` and `final after their
+  retries`. File-caused reasons stay final as before; `heal.maxRetries` 0 makes every `ATTEMPTS_EXHAUSTED` final at
+  once (settings: Content index › Self-healing).
 - **Settings** (`CloudDrive.Server.settings.derivatives`): `enabled` (true), `kinds`, `maxSourceBytes` (64 MiB,
   pictures), `maxPdfSourceBytes` (512 MiB, PDFs; never more than `ingest.localScratchBytes`),
   `pdfRenderTimeoutSeconds` (60), `maxSourcePixels` (50 M), `maxJpegSourcePixels` (200 M, 3.7.1), `urlWindowSeconds` (3600: the most a browser keeps a preview), `backfill.ratePerMinute`,
@@ -1639,7 +1648,10 @@ proxy and monitoring to port 8080; nothing else.
   `drive_ingest`, `drive_ingest_bulk`, `drive_render`, `drive_transfer`, `drive_failed` (waiting, 0 when empty),
   `drive_queue_oldest_age_seconds{queue_name}` for the same queues, `drive_scanner_up`,
   `drive_scanner_signature_age_hours` (absent without a date; alert above `maxSignatureAgeHours`),
-  `drive_scanner_problem`, `drive_transfers_stale`, `drive_renditions_problem`. Suggested alerts: `drive_failed` > 0,
+  `drive_scanner_problem`, `drive_transfers_stale`, `drive_renditions_problem`; with the content index on,
+  `drive_index_tasks_failed{reason_code,final}` (`final="0"`: an outage the maintenance retries),
+  `drive_index_points_without_vector` (the maintenance's last count), `drive_index_heal_last_sweep_timestamp_seconds`
+  and `drive_index_heal_last_pass_completed_timestamp_seconds` (Content index › Self-healing). Suggested alerts: `drive_failed` > 0,
   a queue whose oldest message waits too long, `drive_scanner_up == 0`, `drive_transfers_stale > 0`.
 - `drive_queue_oldest_age_seconds{queue_name}`: seconds since the oldest message **ready for a consumer** became
   available, per queue; 0 when the queue has none (and before `messenger_messages` exists, like the count). Ready means
@@ -2343,7 +2355,7 @@ vectors are owed).
 | `captions.enabled`, `captions.maxCandidatesPerPage` | true, 200 | machine captions of pictures (below; tenant overlay: switch); K19's page |
 | `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
 | `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
-| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts; a lost job is dispatched again by `app:drive:maintain` |
+| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts (an outside cause is retried by the maintenance, › Self-healing); a lost job is dispatched again by `app:drive:maintain` |
 
 **Search settings** (`CloudDrive.Server.settings.search`, 3.10.0, search release 2; `docs/api.md` 4.16.1): `queryLanguages`
 (de, en; English is always read; per tenant `search.queryLanguages`) — the languages whose type and time words
@@ -2447,7 +2459,54 @@ when it answers (a hit PostgreSQL does not accept any more is never shown meanwh
 **Without the search service, the embedder or the table** the drive works as before: uploads and changes never wait
 for the index; the search answers by name and names `inContent` unsupported (search service missing) or answers by
 words and names with `isMeaningSearchAvailable: false` (embedder missing); never an error. Tasks wait and are
-dispatched again; `app:drive:index:reconcile` fills in what is missing.
+dispatched again; the maintenance heals what an outage left (below); `app:drive:index:reconcile` fills in everything
+at once.
+
+**Self-healing.** After an outage of the embedder or the search service nothing needs an operator: every
+`app:drive:maintain` run (`DriveIndexHealingService::runHealing()`, after the stale tasks) does, per tenant:
+1. **FAILED tasks of a cause outside the file** (last error `EMBEDDER_UNAVAILABLE`, `ENGINE_UNAVAILABLE`,
+   `NOT_PROVISIONED`, `NOT_CONFIGURED`; also a timeout, which answers as the first two) go back to PENDING once they
+   failed longer than `heal.retryPauseHours` ago: attempts 0, at backfill priority (a person's change goes first),
+   their job sent; the last error counts the retries (`EMBEDDER_UNAVAILABLE (maintenance retry 1)`). After
+   `heal.maxRetries` retries a task is final: its last error starts with `RETRIES_EXHAUSTED: ` and the maintenance
+   leaves it (a change of its file revives it with its retries reset; `app:drive:index:reconcile` or `provision` take
+   it up). A task whose own work threw (`FAILED: <class>`) is final at once.
+2. **Points without a meaning vector** (passages written by their words while the embedder was down, or before a
+   vector existed; passages left without one on purpose, `isDenseSkipped`, are not counted): their files are queued at
+   backfill priority, `heal.vectorsRatePerMinute` × 15 files per run, a file with a task row left to its task; their
+   task embeds only what is missing (the stored vectors are reused). Nothing while no document embedder is configured
+   (or it leaves the cluster).
+3. **The sweep:** `heal.sweepRatePerMinute` × 15 files per run, by id after where the last run stopped, a pass after
+   another. A live file with a released version outside a system folder, an `externalDrive` space and a place of depth
+   `off`, without a task row, is checked: without its `FACTS` point (no point at all) it is queued at backfill
+   priority; at depth `content` with its facts indexed, a missing text is derived and a text whose extraction FAILED
+   (`EXTRACTION_FAILED`, `SANDBOX_UNAVAILABLE`: a tool, the sandbox or a timeout failing) is derived again once it
+   failed longer than `heal.retryPauseHours` ago, until it failed `heal.maxRetries` + 1 times: then it is final and
+   keeps its reason (a damaged file). A FAILED text stored before the count existed counts as one failure and is retried at once. At most
+   `heal.textRequestsPerRun` text derivations per run (`drive_derive` has no priority). A refusal of the file itself
+   (NOT_APPLICABLE: too large, unsupported type, a scan without a text layer) is never retried here; scans waiting for
+   OCR have their own backfill.
+
+Nothing runs while the content index is off, without the task table, under a READ_ONLY credential, or while the search
+service does not answer (the line `content index healing: stopped: …`; no retry is spent on a known outage). Where the
+sweep stands, when it last ran and finished a pass, and the last count of points without a vector are kept in the
+tenant's store (`_maintenance/content.index-healing.json`; deleted by `app:drive:index:drop`). `--dryRun` counts what
+a run would do. `app:drive:index:status` shows what is still owed: `pointsWithoutVector` (counted now),
+`failedTasksAwaitingRetry`, `failedTasksFinal`, `failedTasksByReason`, `healLastSweepAt`, `healLastSweepPassCompletedAt`
+and the current pass's counts; `/metrics` has `drive_index_tasks_failed{reason_code,final}`,
+`drive_index_points_without_vector`, `drive_index_heal_last_sweep_timestamp_seconds` and
+`drive_index_heal_last_pass_completed_timestamp_seconds` (Monitoring).
+
+| Setting (`CloudDrive.Server.settings.heal`) | Default | |
+|---|---|---|
+| `vectorsRatePerMinute` | 20 | files whose points lack a meaning vector queued per minute (× 15 per run; 0 = off) |
+| `sweepRatePerMinute` | 20 | files the sweep looks at per minute (× 15 per run; 0 = off). 300 per run, 28,800 a day: a pass over 100,000 files takes about three and a half days |
+| `textRequestsPerRun` | 10 | text derivations one run requests at most (missing or FAILED texts) |
+| `retryPauseHours` | 6 | how long after a failure the maintenance retries a task, a text or a preview |
+| `maxRetries` | 3 | retries per task, text or preview; then final (`RETRIES_EXHAUSTED`; a text keeps its reason). 0 = never retried |
+
+The same `heal.retryPauseHours` and `heal.maxRetries` govern the previews' retry (Previews › Retry after an outage).
+The block is platform-wide (not in the tenant allowlist).
 
 **OCR of scanned PDFs.** A PDF page whose text layer has fewer than `ocr.minTextLayerCharacters` characters is
 rendered by `pdftoppm` (`ocr.resolutionDpi`, grey) and read by `tesseract` (`-l deu+eng`, `ocr.languages`) in the
@@ -2535,7 +2594,7 @@ locks every larger upload until step 3.
 | Command | Purpose |
 |---|---|
 | `app:drive:schema:apply [--dryRun] [--allowDestructive]` | schema of a release: with the new image, before the deployments switch (Rollout / Upgrade) |
-| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans (of every SCAN_FAILED blob, a version's or an EXTERNAL space's blob without one; one waiting job per blob), released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0) |
+| `app:drive:maintain [--dryRun]` | the maintenance loop: system folders (unmarked nodes in a root folder of a `systemFolders` name marked, then files past THEIR folder's `expiryDays` trashed, null = never; `docs/api.md` 4.13), trash and expiry (trashed files and versions in the trash on their own after `trashRetentionDays`), retention (never a trashed version), rescans (of every SCAN_FAILED blob, a version's or an EXTERNAL space's blob without one; one waiting job per blob), released blobs without a scan record shown outside a system folder without `scan` back into the scan (at most 200 per run, skipped with the scanner `none`), blob sweep, abandoned PENDING blobs (a completed upload or server copy whose file was never written: no version, no working-copy entry, nothing touched for `unfinishedUploadExpiryHours`; at most 500 per run, object first, row last, quota given back, a row a write holds skipped; `--dryRun` lists `would sweep abandoned pending blob …`), upload attempts no blob points at (below `<space>/uploads/<blob>-` of finished blobs, `unfinishedUploadExpiryHours` after the last attempt), multipart aborts (below the store prefix), access events, operation keys (7 d), registered contexts, stale PREPARED transfers, expired ZIP downloads (`DriveArchives` rows past `archives.lifetimeSeconds`), the job queue's control store (leases of gone consumers reaped, closed leases without a message deleted at once, older records past `replayLedgerRetentionSeconds` pruned in batches; an unavailable store is a line with its reason code, exit 0), previews FAILED `ATTEMPTS_EXHAUSTED` made again after `heal.retryPauseHours` (Previews › Retry after an outage), the content index's self-healing (Content index › Self-healing: FAILED tasks of an outage retried, points without a meaning vector queued, the sweep for files without points or text) |
 | `app:drive:derivatives:retry-failed --reason=<code>[,<code>…] [--blob=<id>…] [--dryRun]` | FAILED previews of the named failure reason codes (also set by hand) back to PENDING with attempts 0; the next `app:drive:maintain` sends their jobs; `--dryRun` lists the blob ids per reason (Previews › Find and retry poison items). Multi-tenant: `--tenant=<id>` |
 | `app:drive:renditions:retry-failed [--reason=CONVERSION[,…]] [--blob=<id>…] [--limit=500] [--dryRun]` | Office documents whose rendition failure marker blocks them: marker deleted, FAILED `OFFICE_UNCONVERTIBLE` previews back to PENDING, `drive_render` job sent; blobs from those FAILED rows (or `--blob`), `--reason` filters by the marker's reason; `--dryRun` lists the blob ids per reason (Previews › Office documents a failure marker blocks). Multi-tenant: `--tenant=<id>` or `--all-tenants` |
 | `app:drive:derivatives:backfill [--family=PICTURE,PDF,TEXT,OFFICE] [--limit=N] [--dryRun]` | previews of released files without them requested now (low priority, newest first, Office last and only where renditions are on); `--dryRun` counts per family and lists blob ids (Previews › Backfill command). Multi-tenant: `--tenant=<id>` or `--all-tenants` |

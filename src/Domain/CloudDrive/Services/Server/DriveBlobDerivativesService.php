@@ -39,6 +39,7 @@ use DDD\Infrastructure\Untrusted\UnsafeNameCharacters;
 use DDD\Infrastructure\Untrusted\UntrustedContentHeaders;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveDerivativeSourceException;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
+use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveHealSettings;
 use Imagick;
 use InvalidArgumentException;
 use Symfony\Component\Process\Exception\ProcessExceptionInterface;
@@ -496,7 +497,8 @@ class DriveBlobDerivativesService extends EntitiesService
         if ($failureDetail === null || !str_starts_with($failureDetail, self::PROCESS_DEATHS_DETAIL_PREFIX)) {
             return 0;
         }
-        $deathsText = substr($failureDetail, strlen(self::PROCESS_DEATHS_DETAIL_PREFIX));
+        // the maintenance's retry count may follow the deaths (` (maintenance retry 2)`)
+        $deathsText = (string)preg_replace('/ \\(' . DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX . '[0-9]{1,4}\\)$/', '', substr($failureDetail, strlen(self::PROCESS_DEATHS_DETAIL_PREFIX)));
         return ctype_digit($deathsText) ? (int)$deathsText : 0;
     }
 
@@ -641,7 +643,9 @@ class DriveBlobDerivativesService extends EntitiesService
     {
         $tableName = DBDriveBlobDerivativeModel::getTableName();
         $maxProcessDeaths = $this->getMaxProcessDeaths();
-        $deathsExpression = 'COALESCE(CAST(substring(d."failureDetail" COLLATE "C" from \'^' . self::PROCESS_DEATHS_DETAIL_PREFIX . '([0-9]{1,9})$\') AS integer), 0) + 1';
+        $deathsExpression = 'COALESCE(CAST(substring(d."failureDetail" COLLATE "C" from \'^' . self::PROCESS_DEATHS_DETAIL_PREFIX . '([0-9]{1,9})( \\(' . DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX . '[0-9]{1,4}\\))?$\') AS integer), 0) + 1';
+        // the maintenance's retry count of the row ({@see retryExhaustedDerivatives()}) stays behind the deaths
+        $retryMarkerExpression = 'COALESCE(\' (\' || substring(t."failureDetail" COLLATE "C" from \'' . DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX . '[0-9]{1,4}\') || \')\', \'\')';
         $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
             'WITH "stale" AS (
                 SELECT d."id", ' . $deathsExpression . ' AS "deaths" FROM "' . $tableName . '" d
@@ -653,7 +657,7 @@ class DriveBlobDerivativesService extends EntitiesService
                 "failureReasonCode" = CASE WHEN "stale"."deaths" >= CAST(? AS integer) THEN CAST(? AS varchar) ELSE NULL END,
                 "failureDetail" = CASE WHEN "stale"."deaths" >= CAST(? AS integer)
                     THEN \'the render process died \' || "stale"."deaths" || \' times on this file (see the supervisor\'\'s death log line)\'
-                    ELSE CAST(? AS varchar) || "stale"."deaths" END,
+                    ELSE CAST(? AS varchar) || "stale"."deaths" || ' . $retryMarkerExpression . ' END,
                 "failedAt" = CASE WHEN "stale"."deaths" >= CAST(? AS integer) THEN NOW() ELSE NULL END,
                 "generatorVersion" = CASE WHEN "stale"."deaths" >= CAST(? AS integer) THEN CAST(? AS integer) ELSE t."generatorVersion" END,
                 "attempts" = t."attempts" + CASE WHEN "stale"."deaths" < CAST(? AS integer) AND CAST(? AS varchar) = CAST(? AS varchar) THEN 1 ELSE 0 END,
@@ -1472,8 +1476,10 @@ class DriveBlobDerivativesService extends EntitiesService
     /**
      * The maintenance's step (`app:drive:maintain`): derivatives of blobs that are gone or no longer released are
      * deleted; RUNNING rows whose job died go back to PENDING; PENDING rows waiting longer than `pendingResendSeconds`
-     * are sent again (FAILED after `maxAttempts` jobs); released pictures without derivatives get them, at most
-     * `backfill.ratePerMinute` × 15 blobs per run. FAILED rows are never touched. Nothing without the table or with
+     * are sent again (FAILED after `maxAttempts` jobs); rows FAILED `ATTEMPTS_EXHAUSTED` (not the file's fault) are made
+     * again after `heal.retryPauseHours`, at most `heal.maxRetries` times, then final `RETRIES_EXHAUSTED`
+     * ({@see retryExhaustedDerivatives()}); released pictures without derivatives get them, at most
+     * `backfill.ratePerMinute` × 15 blobs per run. FAILED rows of a cause of the file are never touched. Nothing without the table or with
      * derivatives off; nothing written where derived objects may not be written.
      */
     public function runMaintenance(): DriveBlobDerivativesMaintenance
@@ -1483,6 +1489,10 @@ class DriveBlobDerivativesService extends EntitiesService
             return $driveBlobDerivativesMaintenance;
         }
         $driveBlobDerivativesMaintenance->deletedBlobs = $this->sweepDerivativesOfUnreleasedBlobs();
+        $driveHealSettings = DriveHealSettings::fromConfig();
+        $driveBlobDerivativesMaintenance->finalRows = $this->markRetriedExhaustedDerivativesFinal($driveHealSettings->maxRetries);
+        // before the resend: the rows made PENDING here are sent in this run
+        $driveBlobDerivativesMaintenance->retriedRows = $this->retryExhaustedDerivatives($driveHealSettings->getRetryPauseMinutes(), $driveHealSettings->maxRetries);
         $driveBlobDerivativesMaintenance->resentBlobs = $this->resendPendingDerivatives($driveBlobDerivativesMaintenance);
         $driveBlobDerivativesMaintenance->backfilledBlobs = $this->backfillReleasedPictures();
         return $driveBlobDerivativesMaintenance;
@@ -1516,8 +1526,10 @@ class DriveBlobDerivativesService extends EntitiesService
             $processDiedRows += $driveBlobDerivative->state === DriveBlobDerivative::STATE_FAILED ? 1 : 0;
         }
         $maxAttempts = max(1, (int)(DriveServerSettings::get('settings.derivatives.maxAttempts') ?? self::DEFAULT_MAX_ATTEMPTS));
+        // the maintenance's retry count stays in the detail ({@see retryExhaustedDerivatives()})
         $driveBlobDerivativesMaintenance->exhaustedRows = (int)$connection->executeStatement(
-            'UPDATE "' . $tableName . '" SET "state" = ?, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW(), "updated" = NOW()
+            'UPDATE "' . $tableName . '" SET "state" = ?, "failureReasonCode" = ?, "failedAt" = NOW(), "updated" = NOW(),
+                "failureDetail" = CAST(? AS varchar) || COALESCE(\' (\' || substring("failureDetail" COLLATE "C" from \'' . DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX . '[0-9]{1,4}\') || \')\', \'\')
              WHERE "state" = ? AND "attempts" >= ?',
             [DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_ATTEMPTS_EXHAUSTED, sprintf('%d jobs ended without a result', $maxAttempts), DriveBlobDerivative::STATE_PENDING, $maxAttempts]
         ) + $processDiedRows;
@@ -1537,6 +1549,60 @@ class DriveBlobDerivativesService extends EntitiesService
             $this->dispatchDerivationOfBlob((int)$driveBlobId);
         }
         return count($driveBlobIds);
+    }
+
+    /**
+     * The maintenance's retry of derivatives FAILED `ATTEMPTS_EXHAUSTED` (their jobs ended without a result: the store,
+     * the worker or the queue failed, not the file) that failed more than `$pauseMinutes` ago and were retried fewer than
+     * `$maxRetries` times: back to PENDING with their attempts reset, at backfill priority at most, aged past
+     * `pendingResendSeconds` so the same run sends their jobs; the retry is counted in `failureDetail`
+     * ({@see DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX}). At most {@see MAINTENANCE_BATCH_ROWS} rows per
+     * run, the oldest failure first. Reasons of the file (`UNDECODABLE`, `RENDER_PROCESS_DIED`, …) are never touched.
+     * Answers the rows.
+     */
+    public function retryExhaustedDerivatives(int $pauseMinutes, int $maxRetries): int
+    {
+        if ($maxRetries < 1) {
+            return 0;
+        }
+        $tableName = DBDriveBlobDerivativeModel::getTableName();
+        $resendSeconds = max(60, (int)(DriveServerSettings::get('settings.derivatives.pendingResendSeconds') ?? self::DEFAULT_PENDING_RESEND_SECONDS));
+        return (int)EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . $tableName . '" t SET "state" = ?, "attempts" = 0, "failureReasonCode" = NULL, "failedAt" = NULL,
+                "priority" = LEAST(t."priority", CAST(? AS integer)),
+                "failureDetail" = CAST(? AS varchar) || ("retried"."retries" + 1),
+                "updated" = NOW() - make_interval(secs => CAST(? AS integer))
+             FROM (SELECT "id", ' . static::buildMaintenanceRetriesSql() . ' AS "retries" FROM "' . $tableName . '"
+                WHERE "state" = ? AND "failureReasonCode" = ? AND "variant" IN (' . static::buildPlaceholders(DriveBlobDerivative::JOB_VARIANTS) . ')
+                AND COALESCE("failedAt", "updated") < NOW() - make_interval(mins => CAST(? AS integer)) AND ' . static::buildMaintenanceRetriesSql() . ' < CAST(? AS integer)
+                ORDER BY COALESCE("failedAt", "updated"), "id" LIMIT ' . self::MAINTENANCE_BATCH_ROWS . ' FOR UPDATE SKIP LOCKED) "retried"
+             WHERE t."id" = "retried"."id" AND t."state" = ?',
+            [
+                DriveBlobDerivative::STATE_PENDING, self::PRIORITY_BACKFILL, DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX, $resendSeconds + 1,
+                DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_ATTEMPTS_EXHAUSTED, ...DriveBlobDerivative::JOB_VARIANTS,
+                max(0, $pauseMinutes), $maxRetries, DriveBlobDerivative::STATE_FAILED,
+            ]
+        );
+    }
+
+    /**
+     * Derivatives FAILED `ATTEMPTS_EXHAUSTED` that the maintenance retried `$maxRetries` times are final: their reason
+     * becomes {@see DriveBlobDerivative::FAILURE_RETRIES_EXHAUSTED} (never retried again; `failureDetail` keeps the
+     * count). With `$maxRetries` 0 every such row is final at once. Answers the rows.
+     */
+    public function markRetriedExhaustedDerivativesFinal(int $maxRetries): int
+    {
+        return (int)EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "failureReasonCode" = ?, "updated" = NOW()
+             WHERE "state" = ? AND "failureReasonCode" = ? AND ' . static::buildMaintenanceRetriesSql() . ' >= CAST(? AS integer)',
+            [DriveBlobDerivative::FAILURE_RETRIES_EXHAUSTED, DriveBlobDerivative::STATE_FAILED, DriveBlobDerivative::FAILURE_ATTEMPTS_EXHAUSTED, max(0, $maxRetries)]
+        );
+    }
+
+    /** SQL: the maintenance's retries a row's `failureDetail` counts (0 without the mark) */
+    protected static function buildMaintenanceRetriesSql(): string
+    {
+        return 'COALESCE(CAST(substring("failureDetail" COLLATE "C" from \'' . DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX . '([0-9]{1,4})\') AS integer), 0)';
     }
 
     /**

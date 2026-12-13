@@ -10,6 +10,7 @@ use DDD\Domain\Base\Entities\LazyLoad\LazyLoadRepo;
 use DDD\Domain\Base\Entities\QueryOptions\QueryOptionsTrait;
 use DDD\Domain\Base\Repo\DB\Database\DatabaseIndex;
 use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTask;
+use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndexUnavailableException;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
 use Symfony\Component\Validator\Constraints\Choice;
 use Symfony\Component\Validator\Constraints\Length;
@@ -71,6 +72,30 @@ class DriveIndexTask extends Entity
 
     public const array STATES = [self::STATE_PENDING, self::STATE_RUNNING, self::STATE_FAILED];
 
+    /**
+     * Reason codes of a FAILED task whose cause lay outside the file (the search service or the embedder did not
+     * answer, the collection was missing): `app:drive:maintain` puts such a task back after `heal.retryPauseHours`, at
+     * most `heal.maxRetries` times ({@see \DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService::retryFailedTasksOfOutsideCauses()})
+     */
+    public const array OUTSIDE_FAILURE_REASON_CODES = [
+        DriveContentIndexUnavailableException::REASON_ENGINE_UNAVAILABLE,
+        DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE,
+        DriveContentIndexUnavailableException::REASON_NOT_PROVISIONED,
+        DriveContentIndexUnavailableException::REASON_NOT_CONFIGURED,
+    ];
+
+    /** The final reason of a task the maintenance retried `heal.maxRetries` times without success (put before the last error) */
+    public const string REASON_RETRIES_EXHAUSTED = 'RETRIES_EXHAUSTED';
+
+    /** The reason of a task whose own work threw (`FAILED: <class>`): the file, or a fault of the service; final */
+    public const string REASON_FAILED = 'FAILED';
+
+    /** The code of a FAILED task without a recorded error */
+    public const string REASON_UNKNOWN = 'UNKNOWN';
+
+    /** Marks the retries of the maintenance in {@see $lastErrorCode} (`EMBEDDER_UNAVAILABLE (maintenance retry 2)`) */
+    public const string MAINTENANCE_RETRY_MARKER = 'maintenance retry ';
+
     #[NotNull]
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?int $driveSpaceId = null;
@@ -109,7 +134,10 @@ class DriveIndexTask extends Entity
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?int $priority = self::PRIORITY_BACKFILL;
 
-    /** @var string|null Why the last attempt failed (a short code and message) */
+    /**
+     * @var string|null Why the last attempt failed (a short code and message); a retry of the maintenance is kept as
+     *     ` (maintenance retry <n>)` behind it, a task it gave up on starts with {@see REASON_RETRIES_EXHAUSTED}
+     */
     #[Length(max: 255)]
     #[DatabaseIndex(indexType: DatabaseIndex::TYPE_NONE)]
     public ?string $lastErrorCode = null;

@@ -10,7 +10,10 @@ use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEvent as ClientDriveChange
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexFailedTaskRetries;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTaskCounts;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTaskFailureCount;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTaskFailureCounts;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTasks;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIndexTaskMessage;
 use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTask;
@@ -121,10 +124,12 @@ class DriveIndexTasksService extends EntitiesService
             'UPDATE "' . $tableName . '" AS "task" SET "changeCount" = "task"."changeCount" + 1, "updated" = now(), '
             . ($isPriorityColumnPresent ? '"priority" = GREATEST("task"."priority", ' . $priority . '), ' : '')
             . '"state" = CASE WHEN "task"."state" = ? THEN ? ELSE "task"."state" END, '
-            . '"attempts" = CASE WHEN "task"."state" = ? THEN 0 ELSE "task"."attempts" END '
+            . '"attempts" = CASE WHEN "task"."state" = ? THEN 0 ELSE "task"."attempts" END, '
+            // a change takes a FAILED task up again from the start: the maintenance's retries count anew
+            . '"lastErrorCode" = CASE WHEN "task"."state" = ? THEN NULL ELSE "task"."lastErrorCode" END '
             . 'FROM (SELECT "id", "state" AS "previousState" FROM "' . $tableName . '" WHERE "driveSpaceId" = ? AND "driveNodeId" = ? AND "scope" = ? FOR UPDATE) AS "previous" '
             . 'WHERE "task"."id" = "previous"."id" RETURNING "task"."id", "previous"."previousState"',
-            [DriveIndexTask::STATE_FAILED, DriveIndexTask::STATE_PENDING, DriveIndexTask::STATE_FAILED, $driveSpaceId, $driveNodeId, $scope]
+            [DriveIndexTask::STATE_FAILED, DriveIndexTask::STATE_PENDING, DriveIndexTask::STATE_FAILED, DriveIndexTask::STATE_FAILED, $driveSpaceId, $driveNodeId, $scope]
         );
         if (is_array($raisedTask) && $raisedTask['previousState'] === DriveIndexTask::STATE_FAILED) {
             $this->dispatchTask((int)$raisedTask['id']);
@@ -343,18 +348,125 @@ class DriveIndexTasksService extends EntitiesService
     }
 
     /**
-     * Records a failed attempt; FAILED after `taskMaxAttempts` (true: give up, the reconcile run takes it up again),
-     * else PENDING (false: the queue retries).
+     * Records a failed attempt; FAILED after `taskMaxAttempts` (true: give up; the maintenance takes a cause outside the
+     * file up again after `heal.retryPauseHours`, {@see retryFailedTasksOfOutsideCauses()}, and the reconcile run any),
+     * else PENDING (false: the queue retries). A retry count of the maintenance in the last error is kept behind the new
+     * one.
      */
     public function recordFailedAttempt(DriveIndexTask $driveIndexTask, string $errorCode, int $maxAttempts): bool
     {
         $attempts = (int)$driveIndexTask->attempts + 1;
         $isGivenUp = $attempts >= $maxAttempts;
         $this->getConnection()->executeStatement(
-            'UPDATE "' . DBDriveIndexTaskModel::getTableName() . '" SET "state" = ?, "attempts" = ?, "lastErrorCode" = ?, "updated" = now() WHERE "id" = ?',
-            [$isGivenUp ? DriveIndexTask::STATE_FAILED : DriveIndexTask::STATE_PENDING, $attempts, mb_substr($errorCode, 0, 255), (int)$driveIndexTask->id]
+            'UPDATE "' . DBDriveIndexTaskModel::getTableName() . '" SET "state" = ?, "attempts" = ?, "updated" = now(), '
+            . '"lastErrorCode" = left(CAST(? AS varchar) || COALESCE(\' (\' || substring("lastErrorCode" COLLATE "C" from CAST(? AS text)) || \')\', \'\'), 255) WHERE "id" = ?',
+            [
+                $isGivenUp ? DriveIndexTask::STATE_FAILED : DriveIndexTask::STATE_PENDING, $attempts,
+                mb_substr($errorCode, 0, 200), DriveIndexTask::MAINTENANCE_RETRY_MARKER . '[0-9]{1,4}', (int)$driveIndexTask->id,
+            ]
         );
         return $isGivenUp;
+    }
+
+    /**
+     * The maintenance's retry of FAILED tasks (`app:drive:maintain`, docs/operations.md › Content index › Self-healing):
+     * a task whose last error is a cause outside the file ({@see DriveIndexTask::OUTSIDE_FAILURE_REASON_CODES}: the
+     * search service or the embedder down, a timeout, the collection missing) and that failed more than `$pauseMinutes`
+     * ago goes back to PENDING with its attempts reset, at backfill priority at most (a person's change goes first),
+     * its job sent; the retry is counted in its last error (` (maintenance retry <n>)`). A task retried `$maxRetries`
+     * times is final: its last error starts with {@see DriveIndexTask::REASON_RETRIES_EXHAUSTED} and it is never
+     * retried again (a change of its file, `app:drive:index:reconcile` or `provision` take it up). A task whose own work
+     * threw (`FAILED: <class>`) is final at once. At most `$limit` tasks per call, oldest first; a dry run counts.
+     */
+    public function retryFailedTasksOfOutsideCauses(int $pauseMinutes, int $maxRetries, int $limit = 1000, bool $isDryRun = false): DriveIndexFailedTaskRetries
+    {
+        $driveIndexFailedTaskRetries = new DriveIndexFailedTaskRetries();
+        $driveIndexFailedTaskRetries->isDryRun = $isDryRun;
+        if (!$this->isTaskTablePresent()) {
+            return $driveIndexFailedTaskRetries;
+        }
+        $connection = $this->getConnection();
+        $tableName = DBDriveIndexTaskModel::getTableName();
+        $reasonSql = 'substring("lastErrorCode" COLLATE "C" from \'^[A-Z_]+\')';
+        $retriesSql = 'COALESCE(CAST(substring("lastErrorCode" COLLATE "C" from \'' . DriveIndexTask::MAINTENANCE_RETRY_MARKER . '([0-9]{1,4})\') AS integer), 0)';
+        $outsideReasonCodes = '{' . implode(',', DriveIndexTask::OUTSIDE_FAILURE_REASON_CODES) . '}';
+        $outsideCondition = '"state" = ? AND ' . $reasonSql . ' = ANY(CAST(? AS text[]))';
+        $outsideParameters = [DriveIndexTask::STATE_FAILED, $outsideReasonCodes];
+        $maxRetries = max(0, $maxRetries);
+        $limit = max(1, $limit);
+        if ($isDryRun) {
+            $driveIndexFailedTaskRetries->finalTaskCount = (int)$connection->fetchOne(
+                'SELECT count(*) FROM "' . $tableName . '" WHERE ' . $outsideCondition . ' AND ' . $retriesSql . ' >= ?',
+                [...$outsideParameters, $maxRetries]
+            );
+            $driveIndexFailedTaskRetries->retriedTaskCount = min($limit, (int)$connection->fetchOne(
+                'SELECT count(*) FROM "' . $tableName . '" WHERE ' . $outsideCondition . ' AND ' . $retriesSql . ' < ? AND "updated" < now() - make_interval(mins => ?)',
+                [...$outsideParameters, $maxRetries, max(0, $pauseMinutes)]
+            ));
+            return $driveIndexFailedTaskRetries;
+        }
+        // retried often enough: final, named
+        $driveIndexFailedTaskRetries->finalTaskCount = (int)$connection->executeStatement(
+            'UPDATE "' . $tableName . '" SET "lastErrorCode" = left(CAST(? AS varchar) || \': \' || "lastErrorCode", 255) '
+            . 'WHERE ' . $outsideCondition . ' AND ' . $retriesSql . ' >= ?',
+            [DriveIndexTask::REASON_RETRIES_EXHAUSTED, ...$outsideParameters, $maxRetries]
+        );
+        $prioritySql = $this->isPriorityColumnPresent() ? '"priority" = LEAST("task"."priority", ' . DriveIndexTask::PRIORITY_BACKFILL . '), ' : '';
+        $taskIds = $connection->fetchFirstColumn(
+            'UPDATE "' . $tableName . '" AS "task" SET "state" = ?, "attempts" = 0, "updated" = now(), ' . $prioritySql
+            . '"lastErrorCode" = left("retried"."reasonCode" || \' (' . DriveIndexTask::MAINTENANCE_RETRY_MARKER . '\' || ("retried"."retries" + 1) || \')\', 255) '
+            . 'FROM (SELECT "id", ' . $reasonSql . ' AS "reasonCode", ' . $retriesSql . ' AS "retries" FROM "' . $tableName . '" '
+            . 'WHERE ' . $outsideCondition . ' AND ' . $retriesSql . ' < ? AND "updated" < now() - make_interval(mins => ?) '
+            . 'ORDER BY "updated", "id" LIMIT ' . $limit . ' FOR UPDATE SKIP LOCKED) AS "retried" '
+            . 'WHERE "task"."id" = "retried"."id" AND "task"."state" = ? RETURNING "task"."id"',
+            [DriveIndexTask::STATE_PENDING, ...$outsideParameters, $maxRetries, max(0, $pauseMinutes), DriveIndexTask::STATE_FAILED]
+        );
+        foreach ($taskIds as $taskId) {
+            $this->dispatchTask((int)$taskId);
+        }
+        $driveIndexFailedTaskRetries->retriedTaskCount = count($taskIds);
+        return $driveIndexFailedTaskRetries;
+    }
+
+    /**
+     * The FAILED tasks by the reason code their last error starts with ({@see DriveIndexTaskFailureCount}): causes
+     * outside the file wait for the maintenance's retry, every other code is final. Empty without the table.
+     */
+    public function countFailedTasksByReason(): DriveIndexTaskFailureCounts
+    {
+        $driveIndexTaskFailureCounts = new DriveIndexTaskFailureCounts();
+        if (!$this->isTaskTablePresent()) {
+            return $driveIndexTaskFailureCounts;
+        }
+        $rows = $this->getConnection()->fetchAllAssociative(
+            'SELECT COALESCE(substring("lastErrorCode" COLLATE "C" from \'^[A-Z_]+\'), ?) AS "reasonCode", count(*) AS "taskCount" FROM "' . DBDriveIndexTaskModel::getTableName() . '" '
+            . 'WHERE "state" = ? GROUP BY 1 ORDER BY 1',
+            [DriveIndexTask::REASON_UNKNOWN, DriveIndexTask::STATE_FAILED]
+        );
+        foreach ($rows as $row) {
+            $driveIndexTaskFailureCount = DriveIndexTaskFailureCount::create((string)$row['reasonCode'], (int)$row['taskCount']);
+            $driveIndexTaskFailureCounts->add($driveIndexTaskFailureCount);
+        }
+        return $driveIndexTaskFailureCounts;
+    }
+
+    /**
+     * Of the given nodes, those that have a task row of any state (work owed, or FAILED and left to the maintenance's
+     * retry): the self-healing passes leave them alone
+     *
+     * @param int[] $driveNodeIds
+     * @return int[]
+     */
+    public function findNodeIdsWithTask(array $driveNodeIds): array
+    {
+        $driveNodeIds = array_values(array_unique(array_filter(array_map('intval', $driveNodeIds), static fn(int $id): bool => $id > 0)));
+        if ($driveNodeIds === [] || !$this->isTaskTablePresent()) {
+            return [];
+        }
+        return array_map('intval', $this->getConnection()->fetchFirstColumn(
+            'SELECT DISTINCT "driveNodeId" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "driveNodeId" = ANY(CAST(? AS bigint[]))',
+            ['{' . implode(',', $driveNodeIds) . '}']
+        ));
     }
 
     /**
@@ -415,6 +527,9 @@ class DriveIndexTasksService extends EntitiesService
             );
             $driveIndexTaskCounts->pendingChangeCount = (int)($freshRow['taskCount'] ?? 0);
             $driveIndexTaskCounts->oldestChangeAgeSeconds = (int)($freshRow['oldestAgeSeconds'] ?? 0);
+        }
+        if ($driveIndexTaskCounts->failedCount > 0) {
+            $driveIndexTaskCounts->failureCounts = $this->countFailedTasksByReason();
         }
         return $driveIndexTaskCounts;
     }

@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace DDD\Symfony\Commands\CloudDrive;
 
+use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndexUnavailableException;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
+use DDD\Domain\CloudDrive\Services\Server\DriveIndexHealingService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
 use DDD\Infrastructure\Services\DDDService;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -16,8 +18,10 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 
 /**
  * The content index of the tenant: switched on, the search service and the embedder answering, the collection
- * provisioned, the tasks by state and the age of the oldest. `--format=json` for scripts. Exit 1 when the index is on
- * but the search service or the collection is missing.
+ * provisioned, the tasks by state and the age of the oldest, and what the maintenance's self-healing still owes
+ * (docs/operations.md › Content index › Self-healing): points without a meaning vector (counted now), FAILED tasks by
+ * reason code (awaiting a retry or final), when the sweep last ran and last went through every file. `--format=json`
+ * for scripts. Exit 1 when the index is on but the search service or the collection is missing.
  */
 #[AsCommand(name: self::COMMAND_NAME, description: 'Shows the state of the tenant\'s content index')]
 class DriveIndexStatus extends Command
@@ -55,13 +59,46 @@ class DriveIndexStatus extends Command
             'oldestChangeTaskAgeSeconds' => $driveIndexTaskCounts->oldestChangeAgeSeconds,
             'pendingContentTasks' => $driveIndexTaskCounts->pendingContentCount,
         ];
+        $pointsWithoutVector = null;
+        if ($isEngineAvailable) {
+            try {
+                $pointsWithoutVector = $driveContentIndexService->createContentIndex($driveContentIndexSettings)->countPointsWithoutDenseVector();
+            } catch (DriveContentIndexUnavailableException) {
+                $pointsWithoutVector = null;
+            }
+        }
+        $driveIndexTaskFailureCounts = $driveIndexTaskCounts->getFailureCounts();
+        $failedTasksByReason = [];
+        foreach ($driveIndexTaskFailureCounts->getElements() as $driveIndexTaskFailureCount) {
+            $failedTasksByReason[$driveIndexTaskFailureCount->reasonCode] = $driveIndexTaskFailureCount->taskCount;
+        }
+        /** @var DriveIndexHealingService $driveIndexHealingService */
+        $driveIndexHealingService = DDDService::instance()->getService(DriveIndexHealingService::class);
+        $driveIndexHealingState = $isActive ? $driveIndexHealingService->findHealingState() : null;
+        $formatTime = static fn(?int $timestamp): ?string => $timestamp !== null ? gmdate('Y-m-d\\TH:i:s\\Z', $timestamp) : null;
+        $status += [
+            // passages left without a vector on purpose (isDenseSkipped) are not counted
+            'pointsWithoutVector' => $pointsWithoutVector,
+            'failedTasksAwaitingRetry' => $driveIndexTaskFailureCounts->countAwaitingRetry(),
+            'failedTasksFinal' => $driveIndexTaskFailureCounts->countFinal(),
+            'failedTasksByReason' => $failedTasksByReason,
+            'healLastSweepAt' => $formatTime($driveIndexHealingState?->lastSweepAt),
+            'healLastSweepPassCompletedAt' => $formatTime($driveIndexHealingState?->lastSweepPassCompletedAt),
+            'healSweepAfterNodeId' => $driveIndexHealingState?->sweepAfterNodeId,
+            'healPassQueuedFiles' => $driveIndexHealingState?->passQueuedFileCount,
+            'healPassRequestedTexts' => $driveIndexHealingState?->passRequestedTextCount,
+            'healPassFinalTexts' => $driveIndexHealingState?->passFinalTextCount,
+        ];
         if ($input->getOption('format') === 'json') {
             $output->writeln((string)json_encode($status, JSON_PRETTY_PRINT));
         } else {
             $symfonyStyle = new SymfonyStyle($input, $output);
             $rows = [];
             foreach ($status as $name => $value) {
-                $rows[] = [$name, is_bool($value) ? ($value ? 'yes' : 'no') : (string)$value];
+                if (is_array($value)) {
+                    $value = implode(', ', array_map(static fn(string|int $key, mixed $count): string => $key . ' ' . $count, array_keys($value), $value)) ?: '-';
+                }
+                $rows[] = [$name, is_bool($value) ? ($value ? 'yes' : 'no') : ($value === null ? '-' : (string)$value)];
             }
             $symfonyStyle->table(['', 'value'], $rows);
         }

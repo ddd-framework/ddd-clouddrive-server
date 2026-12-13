@@ -118,6 +118,7 @@ class DriveMaintenanceService extends Service
                 ...$this->reportStalePreparedTransfers(),
                 ...$this->reapQueueLeasesAndPruneControlStore($isDryRun),
                 ...$this->dispatchStaleIndexTasks($isDryRun),
+                ...$this->healContentIndex($isDryRun),
             ];
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
@@ -139,17 +140,19 @@ class DriveMaintenanceService extends Service
             return [];
         }
         if ($isDryRun) {
-            return ['previews: lost jobs sent again, released pictures, PDFs, text files and (with renditions on) Office documents backfilled, previews of unreleased blobs deleted on a real run'];
+            return ['previews: lost jobs sent again, previews FAILED ATTEMPTS_EXHAUSTED retried after heal.retryPauseHours, released pictures, PDFs, text files and (with renditions on) Office documents backfilled, previews of unreleased blobs deleted on a real run'];
         }
         $driveBlobDerivativesMaintenance = $driveBlobDerivativesService->runMaintenance();
         if (!$driveBlobDerivativesMaintenance->hasWork()) {
             return [];
         }
         return [sprintf(
-            'previews: %d blobs backfilled, %d sent again, %d failed after their last attempt, %d blobs\' previews deleted',
+            'previews: %d blobs backfilled, %d sent again, %d failed after their last attempt, %d retried after an outage, %d final after their retries (RETRIES_EXHAUSTED), %d blobs\' previews deleted',
             $driveBlobDerivativesMaintenance->backfilledBlobs,
             $driveBlobDerivativesMaintenance->resentBlobs,
             $driveBlobDerivativesMaintenance->exhaustedRows,
+            $driveBlobDerivativesMaintenance->retriedRows,
+            $driveBlobDerivativesMaintenance->finalRows,
             $driveBlobDerivativesMaintenance->deletedBlobs
         )];
     }
@@ -170,6 +173,48 @@ class DriveMaintenanceService extends Service
         $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
         $dispatchedCount = $driveIndexTasksService->dispatchStaleTasks($driveContentIndexSettings->stalePendingTaskMinutes);
         return $dispatchedCount > 0 ? [sprintf('content index: %d stale tasks dispatched again', $dispatchedCount)] : [];
+    }
+
+    /**
+     * The content index heals itself (docs/operations.md › Content index › Self-healing,
+     * {@see DriveIndexHealingService::runHealing()}): FAILED tasks of a cause outside the file retried, files whose
+     * points lack a meaning vector queued, the slow sweep over the files. Nothing while the content index is off; a
+     * dry run counts what a real run would do.
+     *
+     * @return string[]
+     */
+    public function healContentIndex(bool $isDryRun): array
+    {
+        /** @var DriveIndexHealingService $driveIndexHealingService */
+        $driveIndexHealingService = DDDService::instance()->getService(DriveIndexHealingService::class);
+        $driveIndexHealing = $driveIndexHealingService->runHealing($isDryRun);
+        if ($driveIndexHealing->skippedReason === DriveIndexHealingService::SKIPPED_INDEX_OFF) {
+            return [];
+        }
+        $prefix = $isDryRun ? 'content index healing (dry run, would): ' : 'content index healing: ';
+        $resultLines = [];
+        $failedTaskRetries = $driveIndexHealing->getFailedTaskRetries();
+        if ($failedTaskRetries->hasWork()) {
+            $resultLines[] = $prefix . sprintf('%d FAILED tasks of an outage put back, %d final after their retries (RETRIES_EXHAUSTED)', $failedTaskRetries->retriedTaskCount, $failedTaskRetries->finalTaskCount);
+        }
+        if ($driveIndexHealing->pointsWithoutVector !== null && $driveIndexHealing->pointsWithoutVector > 0) {
+            $resultLines[] = $prefix . sprintf('%d points without a meaning vector, %d files queued', $driveIndexHealing->pointsWithoutVector, $driveIndexHealing->vectorQueuedFileCount);
+        }
+        if ($driveIndexHealing->sweepQueuedFileCount + $driveIndexHealing->sweepRequestedTextCount + $driveIndexHealing->sweepRetriedTextCount + $driveIndexHealing->sweepFinalTextCount > 0 || $driveIndexHealing->isSweepPassCompleted) {
+            $resultLines[] = $prefix . sprintf(
+                'sweep looked at %d files: %d without any point queued, %d texts derived, %d failed texts derived again, %d failed texts final%s',
+                $driveIndexHealing->sweepCheckedFileCount,
+                $driveIndexHealing->sweepQueuedFileCount,
+                $driveIndexHealing->sweepRequestedTextCount,
+                $driveIndexHealing->sweepRetriedTextCount,
+                $driveIndexHealing->sweepFinalTextCount,
+                $driveIndexHealing->isSweepPassCompleted ? '; pass over every file complete' : ''
+            );
+        }
+        if ($driveIndexHealing->skippedReason !== null) {
+            $resultLines[] = $prefix . 'stopped: ' . $driveIndexHealing->skippedReason;
+        }
+        return $resultLines;
     }
 
     /**

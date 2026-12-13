@@ -31,6 +31,15 @@ class DriveIndexTaskCounts extends ValueObject
     /** @var int Waiting tasks of owed passage vectors (scope `CONTENT`) */
     public int $pendingContentCount = 0;
 
+    /** @var DriveIndexTaskFailureCounts|null The FAILED tasks by reason code (null without a FAILED task) */
+    public ?DriveIndexTaskFailureCounts $failureCounts = null;
+
+    /** The FAILED tasks by reason code; empty without one */
+    public function getFailureCounts(): DriveIndexTaskFailureCounts
+    {
+        return $this->failureCounts ?? new DriveIndexTaskFailureCounts();
+    }
+
     public function uniqueKey(): string
     {
         return self::uniqueKeyStatic('driveIndexTaskCounts');

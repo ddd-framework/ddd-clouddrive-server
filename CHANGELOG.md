@@ -35,6 +35,46 @@
 Host notes: after deploying, per tenant `app:drive:index:text-backfill --reason=EXTRACTION_FAILED --dryRun`, then
 without `--dryRun`. A screen may show "newest first" when an answer carries `orderedBy` `MODIFIED` (client 2.13.1).
 
+### The drive index heals itself
+
+`app:drive:maintain` now heals what an outage of the embedder or the search service left, the way it already resends
+previews; no operator command is needed (docs/operations.md › Content index › Self-healing,
+`DriveIndexHealingService::runHealing()`, `DriveMaintenanceService::healContentIndex()`).
+
+- **feat: FAILED index tasks of an outside cause come back.** A task FAILED `EMBEDDER_UNAVAILABLE`,
+  `ENGINE_UNAVAILABLE`, `NOT_PROVISIONED` or `NOT_CONFIGURED` (a timeout answers as one of the first two) goes back to
+  PENDING after `heal.retryPauseHours`, at backfill priority, at most `heal.maxRetries` times; then it is final, its last
+  error starting with `RETRIES_EXHAUSTED: ` (`DriveIndexTasksService::retryFailedTasksOfOutsideCauses()`). The retry
+  count is kept in `lastErrorCode` (` (maintenance retry 2)`): no schema change. A change of the file resets it. A task
+  whose own work threw (`FAILED: <class>`) stays final. Not while the search service does not answer.
+- **feat: points without a meaning vector are queued by the maintenance.** Their files (without a task row) at backfill
+  priority, `heal.vectorsRatePerMinute` × 15 per run; passages left without a vector on purpose (`isDenseSkipped`)
+  never count; nothing while no document embedder is configured. `app:drive:index:fill-missing-vectors` stays for
+  all at once.
+- **feat: a slow sweep over the files.** `heal.sweepRatePerMinute` × 15 files per run, a pass after another: a file
+  that should be indexed but has no point is queued; a missing text is derived; a text whose extraction FAILED
+  (`EXTRACTION_FAILED`, `SANDBOX_UNAVAILABLE`: a tool, the sandbox or a timeout) is derived again after
+  `heal.retryPauseHours` until it failed `heal.maxRetries` + 1 times, then it is final with its reason (a damaged
+  file). At most `heal.textRequestsPerRun` text derivations per run. The stored text counts the failures in a row
+  (`DriveDocumentText::$failedExtractionCount`, `DriveDocumentText::$failedAt`; a text stored before counts as one and
+  is retried at once).
+- **feat: previews FAILED `ATTEMPTS_EXHAUSTED` get the same retry** (`DriveBlobDerivativesService::retryExhaustedDerivatives()`):
+  after `heal.retryPauseHours`, at most `heal.maxRetries` times, then final with the new reason `RETRIES_EXHAUSTED`
+  (`DriveBlobDerivative::FAILURE_RETRIES_EXHAUSTED`). File-caused reasons stay final.
+- **feat: what the maintenance still owes is visible.** `app:drive:index:status` adds `pointsWithoutVector`,
+  `failedTasksAwaitingRetry`, `failedTasksFinal`, `failedTasksByReason`, `healLastSweepAt`,
+  `healLastSweepPassCompletedAt` and the pass counts; `/metrics` adds `drive_index_tasks_failed{reason_code,final}`,
+  `drive_index_points_without_vector`, `drive_index_heal_last_sweep_timestamp_seconds`,
+  `drive_index_heal_last_pass_completed_timestamp_seconds`. The sweep's place is kept in the tenant's store
+  (`_maintenance/content.index-healing.json`, deleted by `app:drive:index:drop`).
+
+Host / operator: no schema change, no new env. New settings `CloudDrive.Server.settings.heal` (defaults need no
+action): `heal.vectorsRatePerMinute` 20, `heal.sweepRatePerMinute` 20, `heal.textRequestsPerRun` 10,
+`heal.retryPauseHours` 6, `heal.maxRetries` 3 (0 = never retried). Tasks and previews that FAILED during an earlier
+outage are retried by the first maintenance runs after the update (FAILED longer than six hours ago: at once); to keep
+them as they are, set `heal.maxRetries` 0. New reason code `RETRIES_EXHAUSTED` for previews and index tasks: an alert
+on FAILED counts may name it. Subclasses: no signature changed.
+
 ### Web gateway
 
 - **fix: one tenant's page of preview tiles is no longer refused.** The preview lane's share of one tenant was 75 % of

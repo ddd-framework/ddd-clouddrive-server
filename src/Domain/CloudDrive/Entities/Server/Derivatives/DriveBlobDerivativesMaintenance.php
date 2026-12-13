@@ -21,8 +21,14 @@ class DriveBlobDerivativesMaintenance extends ValueObject
     /** @var int Released pictures, PDFs, text files and Office documents that got their derivatives requested */
     public int $backfilledBlobs = 0;
 
+    /** @var int Derivatives FAILED `ATTEMPTS_EXHAUSTED` made again after `heal.retryPauseHours` (the cause was not the file) */
+    public int $retriedRows = 0;
+
+    /** @var int Derivatives the maintenance retried `heal.maxRetries` times: final, `RETRIES_EXHAUSTED` */
+    public int $finalRows = 0;
+
     public function hasWork(): bool
     {
-        return $this->deletedBlobs + $this->resentBlobs + $this->exhaustedRows + $this->backfilledBlobs > 0;
+        return $this->deletedBlobs + $this->resentBlobs + $this->exhaustedRows + $this->backfilledBlobs + $this->retriedRows + $this->finalRows > 0;
     }
 }

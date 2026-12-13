@@ -1,0 +1,422 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Tests\CloudDriveServer\Integration\Search;
+
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHealing;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
+use DDD\Domain\CloudDrive\Entities\Server\Contexts\DriveCallClaims;
+use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTaskModel;
+use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndexUnavailableException;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
+use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
+use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
+use DDD\Domain\CloudDrive\Services\Server\DriveIndexHealingService;
+use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
+use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
+use DDD\Infrastructure\Libs\Config;
+use DDD\Infrastructure\Services\DDDService;
+use DDD\Symfony\Commands\CloudDrive\DriveIndexStatus;
+use DDD\Tests\CloudDriveServer\Support\OutageDriveContentIndexService;
+use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
+use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
+use Symfony\Component\Console\Tester\CommandTester;
+
+/**
+ * The content index heals itself in `app:drive:maintain` (Qdrant, `DDD_CLOUDDRIVE_SERVER_TEST_QDRANT_URL`, a fake
+ * embedder the test takes down): an embedder outage leaves passages without a vector and the CONTENT task FAILED
+ * `EMBEDDER_UNAVAILABLE`; the maintenance puts the task back after `heal.retryPauseHours` and the vectors are filled
+ * without any command; points without a vector and no task are found and queued; a file without any point is found by
+ * the sweep; the retries are capped (`RETRIES_EXHAUSTED`, final); a file whose text cannot be read is retried and then
+ * ends final with its reason. `app:drive:index:status` shows what is owed.
+ */
+class ContentIndexHealingTest extends ServerApiTestCase
+{
+    public const int PASSAGES = 12;
+
+    protected string $collectionPrefix = '';
+
+    protected ?OutageDriveContentIndexService $outageDriveContentIndexService = null;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $qdrantUrl = (string)getenv(ContentSearchTest::QDRANT_URL_TEST_ENV_NAME);
+        if ($qdrantUrl === '' || @file_get_contents(rtrim($qdrantUrl, '/') . '/collections') === false) {
+            $this->markTestSkipped('Needs a Qdrant (' . ContentSearchTest::QDRANT_URL_TEST_ENV_NAME . ').');
+        }
+        $this->collectionPrefix = 'test' . bin2hex(random_bytes(4));
+        static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, $qdrantUrl);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.enabled', true);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.engine', DriveContentIndexSettings::ENGINE_QDRANT);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.collectionPrefix', $this->collectionPrefix);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.adapter', DriveContentIndexSettings::EMBEDDER_FAKE);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.dimensions', 64);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.chunk.characters', 200);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.chunk.overlapPercent', 0);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.taskMaxAttempts', 2);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.retryPauseHours', 6);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.maxRetries', 1);
+        $this->outageDriveContentIndexService = new OutageDriveContentIndexService(64);
+        $this->getContentIndexService()->provisionTenant();
+        $this->deleteQueuedJobs();
+    }
+
+    protected function tearDown(): void
+    {
+        try {
+            if ($this->collectionPrefix !== '') {
+                static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, (string)getenv(ContentSearchTest::QDRANT_URL_TEST_ENV_NAME));
+                $this->getContentIndexService()->dropTenant();
+            }
+        } finally {
+            Config::resetSettingOverridesForTest();
+            ServerTestEnvironment::overrideSettings();
+            static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, null);
+            parent::tearDown();
+        }
+    }
+
+    public function testAnEmbedderOutageIsHealedByTheMaintenanceWithoutACommand(): void
+    {
+        $space = $this->createSpace('heal-outage', ['heal-outage']);
+        $claims = static::writerClaims('account:1', ['heal-outage']);
+        $driveNodeId = (int)$this->uploadFile((int)$space['id'], 'handbook.md', ContentIndexPriorityTest::buildPassagesText(self::PASSAGES, 'handbook', []), $claims, [], 'outage')['driveNode']['id'];
+
+        // facts first: the file is found by its words; then the embedder goes down while its CONTENT task runs
+        $this->runQueues(static fn (DriveIndexTask $driveIndexTask): bool => $driveIndexTask->scope === DriveIndexTask::SCOPE_CONTENT);
+        $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = true;
+        $this->runQueues();
+        $this->assertSame(1, $this->countPointsWithDenseVector($driveNodeId), 'only the facts have their vector');
+        $this->assertSame(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE, $this->findLastErrorCodeOfNode($driveNodeId));
+        $failureCounts = $this->getIndexTasksService()->countTasks()->getFailureCounts();
+        $this->assertSame(1, $failureCounts->countAwaitingRetry());
+        $this->assertSame(0, $failureCounts->countFinal());
+        $status = $this->runStatusCommand();
+        $this->assertSame(self::PASSAGES, $status['pointsWithoutVector']);
+        $this->assertSame([DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE => 1], $status['failedTasksByReason']);
+        $this->assertSame(1, $status['failedTasksAwaitingRetry']);
+
+        // within the pause nothing is retried; the files of the points are not queued twice (the task row owes them)
+        $driveIndexHealing = $this->runHealing();
+        $this->assertSame(0, $driveIndexHealing->getFailedTaskRetries()->retriedTaskCount);
+        $this->assertSame(self::PASSAGES, $driveIndexHealing->pointsWithoutVector);
+        $this->assertSame(0, $driveIndexHealing->vectorQueuedFileCount);
+
+        // the embedder is back; after the pause the maintenance's own run puts the task back and its job fills them
+        $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = false;
+        $this->ageTasks(7 * 3600);
+        $resultLines = $this->runMaintenance();
+        $this->assertStringContainsString('1 FAILED tasks of an outage put back', implode("\n", $resultLines));
+        $this->assertSame(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE . ' (' . DriveIndexTask::MAINTENANCE_RETRY_MARKER . '1)', $this->findLastErrorCodeOfNode($driveNodeId));
+        $this->runQueues();
+        $this->assertSame(1 + self::PASSAGES, $this->countPointsWithDenseVector($driveNodeId), 'every vector filled');
+        $this->assertSame(0, $this->countTasks());
+        $this->assertSame(0, $this->runHealing()->pointsWithoutVector);
+    }
+
+    public function testPointsWithoutAVectorAndNoTaskAreQueuedAndAFileWithoutPointsIsSwept(): void
+    {
+        $space = $this->createSpace('heal-lost', ['heal-lost']);
+        $claims = static::writerClaims('account:1', ['heal-lost']);
+        $vectorlessNodeId = (int)$this->uploadFile((int)$space['id'], 'notes.md', ContentIndexPriorityTest::buildPassagesText(self::PASSAGES, 'notes', []), $claims, [], 'lost')['driveNode']['id'];
+        $pointlessNodeId = (int)$this->uploadFile((int)$space['id'], 'minutes.md', ContentIndexPriorityTest::buildPassagesText(3, 'minutes', []), $claims, [], 'gone')['driveNode']['id'];
+        $this->runQueues();
+        $this->assertSame(1 + self::PASSAGES, $this->countPointsWithDenseVector($vectorlessNodeId));
+
+        // the vectors and the task were lost (an older release, an operator's delete), the other file's points too
+        $this->deleteDenseVectorsOfNode($vectorlessNodeId);
+        $this->getContentIndexService()->createContentIndex()->deletePointsOfNode($pointlessNodeId);
+        $this->assertSame(0, $this->countPointsWithDenseVector($vectorlessNodeId));
+        $driveIndexHealing = $this->runHealing();
+        $this->assertSame(1 + self::PASSAGES, $driveIndexHealing->pointsWithoutVector);
+        $this->assertSame(1, $driveIndexHealing->vectorQueuedFileCount, 'the file of the points without a vector');
+        $this->assertSame(1, $driveIndexHealing->sweepQueuedFileCount, 'the file without any point');
+        $this->assertTrue($driveIndexHealing->isSweepPassCompleted);
+        $this->assertSame(2, $this->countTasksOfPriority(DriveIndexTask::PRIORITY_BACKFILL), 'at backfill priority');
+        $this->runQueues();
+        $this->assertSame(1 + self::PASSAGES, $this->countPointsWithDenseVector($vectorlessNodeId));
+        $this->assertSame(1 + 3, $this->countPointsWithDenseVector($pointlessNodeId));
+        $healingState = $this->getHealingService()->findHealingState();
+        $this->assertNotNull($healingState->lastSweepAt);
+        $this->assertNotNull($healingState->lastSweepPassCompletedAt);
+        $this->assertSame(0, $this->runHealing()->pointsWithoutVector);
+    }
+
+    public function testRetriesAreCappedAndTheLastStateIsFinal(): void
+    {
+        $space = $this->createSpace('heal-capped', ['heal-capped']);
+        $claims = static::writerClaims('account:1', ['heal-capped']);
+        $driveNodeId = (int)$this->uploadFile((int)$space['id'], 'guide.md', ContentIndexPriorityTest::buildPassagesText(4, 'guide', []), $claims, [], 'capped')['driveNode']['id'];
+        $this->outageDriveContentIndexService->outageDriveTextEmbedder->isDown = true;
+        $this->runQueues();
+        $this->ageTasks(7 * 3600);
+        $this->assertSame(1, $this->runHealing()->getFailedTaskRetries()->retriedTaskCount, 'heal.maxRetries 1: one retry');
+        $this->runQueues();
+        $this->assertStringStartsWith(DriveContentIndexUnavailableException::REASON_EMBEDDER_UNAVAILABLE . ' (' . DriveIndexTask::MAINTENANCE_RETRY_MARKER . '1)', (string)$this->findLastErrorCodeOfNode($driveNodeId), 'the outage lasts');
+        $this->ageTasks(7 * 3600);
+        $driveIndexHealing = $this->runHealing();
+        $this->assertSame(0, $driveIndexHealing->getFailedTaskRetries()->retriedTaskCount);
+        $this->assertSame(1, $driveIndexHealing->getFailedTaskRetries()->finalTaskCount);
+        $this->assertStringStartsWith(DriveIndexTask::REASON_RETRIES_EXHAUSTED . ': ', (string)$this->findLastErrorCodeOfNode($driveNodeId));
+        $failureCounts = $this->getIndexTasksService()->countTasks()->getFailureCounts();
+        $this->assertSame(1, $failureCounts->countFinal());
+        $this->assertSame(1, $failureCounts->countOfReason(DriveIndexTask::REASON_RETRIES_EXHAUSTED));
+        $this->ageTasks(7 * 3600);
+        $this->assertFalse($this->runHealing()->getFailedTaskRetries()->hasWork(), 'final: never retried again');
+
+        // a change of the file revives the task: its retries start again
+        $this->getIndexTasksService()->writeTask((int)$space['id'], $driveNodeId);
+        $this->assertNull($this->findLastErrorCodeOfNode($driveNodeId));
+    }
+
+    public function testAFileWhoseTextCannotBeReadIsRetriedAndThenFinalWithItsReason(): void
+    {
+        $space = $this->createSpace('heal-unreadable', ['heal-unreadable']);
+        $claims = static::writerClaims('account:1', ['heal-unreadable']);
+        $file = $this->uploadFile((int)$space['id'], 'scan.pdf', "%PDF-1.4\n" . str_repeat('not a pdf body ', 40), $claims, [], 'unreadable');
+        $this->runQueues();
+        $driveDocumentText = $this->findTextOfNode((int)$file['driveNode']['id']);
+        if ($driveDocumentText === null || !$driveDocumentText->isFailedExtraction()) {
+            $this->markTestSkipped('The PDF text tool of this machine does not fail on the fixture (' . json_encode($driveDocumentText?->state) . ').');
+        }
+        $this->assertSame(1, $driveDocumentText->countFailedExtractions());
+        $this->assertSame(0, $this->countTasks());
+
+        // within the pause: no retry; after it: derived again once (heal.maxRetries 1), then final
+        $this->assertSame(0, $this->runHealing()->sweepRetriedTextCount);
+        $this->ageTextOfNode((int)$file['driveNode']['id'], 7 * 3600);
+        $driveIndexHealing = $this->runHealing();
+        $this->assertSame(1, $driveIndexHealing->sweepRetriedTextCount);
+        $this->runQueues();
+        $driveDocumentText = $this->findTextOfNode((int)$file['driveNode']['id']);
+        $this->assertSame(2, $driveDocumentText?->countFailedExtractions());
+        $this->ageTextOfNode((int)$file['driveNode']['id'], 7 * 3600);
+        $driveIndexHealing = $this->runHealing();
+        $this->assertSame(0, $driveIndexHealing->sweepRetriedTextCount);
+        $this->assertSame(1, $driveIndexHealing->sweepFinalTextCount, 'final');
+        $this->assertSame(DriveDocumentText::REASON_EXTRACTION_FAILED, $this->findTextOfNode((int)$file['driveNode']['id'])?->reason, 'its reason stays');
+    }
+
+    protected function runHealing(): DriveIndexHealing
+    {
+        return DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('maintain'), $this->getHealingService()->runHealing(...), false);
+    }
+
+    /** @return string[] the lines of the maintenance's self-healing step */
+    protected function runMaintenance(): array
+    {
+        /** @var DriveMaintenanceService $driveMaintenanceService */
+        $driveMaintenanceService = DDDService::instance()->getService(DriveMaintenanceService::class);
+        return DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('maintain'), $driveMaintenanceService->healContentIndex(...), false);
+    }
+
+    /** @return array<string, mixed> the JSON of `app:drive:index:status` (test-local) */
+    protected function runStatusCommand(): array
+    {
+        /** @var DriveIndexStatus $driveIndexStatus */
+        $driveIndexStatus = new DriveIndexStatus();
+        $commandTester = new CommandTester($driveIndexStatus);
+        $commandTester->execute(['--format' => 'json']);
+        return (array)json_decode($commandTester->getDisplay(), true);
+    }
+
+    /**
+     * Runs `drive_derive` and `drive_index` one job at a time on the outage service (a job whose embedder is down
+     * fails as the queue's attempt; the test sends it again as the queue's retry would); stops when the queues are
+     * empty or `$stopBeforeTask` answers true for the next task
+     */
+    protected function runQueues(?callable $stopBeforeTask = null): void
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        for ($jobNumber = 0; $jobNumber < 100; $jobNumber++) {
+            foreach ($connection->fetchAllAssociative('SELECT "id", "body" FROM "messenger_messages" WHERE "queue_name" = ? ORDER BY "available_at", "id"', ['drive_derive']) as $row) {
+                $connection->executeStatement('DELETE FROM "messenger_messages" WHERE "id" = ?', [$row['id']]);
+                $fields = static::decodeMessageFields((string)$row['body']);
+                if (isset($fields['driveBlobId'])) {
+                    DriveCallContextService::instance()->runWithClaims(DriveCallClaims::forSystem('derive'), $this->getDocumentTextService()->deriveTextOfBlob(...), (int)$fields['driveBlobId'], (string)($fields['fileName'] ?? ''));
+                }
+            }
+            $row = $connection->fetchAssociative('SELECT "id", "body" FROM "messenger_messages" WHERE "queue_name" = ? ORDER BY "available_at", "id" LIMIT 1', ['drive_index']);
+            if ($row === false) {
+                return;
+            }
+            $driveIndexTaskId = (int)(static::decodeMessageFields((string)$row['body'])['driveIndexTaskId'] ?? 0);
+            if ($stopBeforeTask !== null) {
+                $driveIndexTask = $this->findTask($driveIndexTaskId);
+                if ($driveIndexTask !== null && $stopBeforeTask($driveIndexTask)) {
+                    return;
+                }
+            }
+            try {
+                $this->outageDriveContentIndexService->runTaskById($driveIndexTaskId, true);
+                $connection->executeStatement('DELETE FROM "messenger_messages" WHERE "id" = ?', [$row['id']]);
+            } catch (DriveContentIndexUnavailableException) {
+                // the queue's retry: the same message again (until the task is FAILED)
+                if ($this->findTask($driveIndexTaskId)?->state !== DriveIndexTask::STATE_PENDING) {
+                    $connection->executeStatement('DELETE FROM "messenger_messages" WHERE "id" = ?', [$row['id']]);
+                }
+            }
+        }
+        $this->fail('the queues did not drain');
+    }
+
+    protected function findTask(int $driveIndexTaskId): ?DriveIndexTask
+    {
+        $row = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative('SELECT "id", "scope", "state" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "id" = ?', [$driveIndexTaskId]);
+        if ($row === false) {
+            return null;
+        }
+        $driveIndexTask = new DriveIndexTask();
+        $driveIndexTask->id = (int)$row['id'];
+        $driveIndexTask->scope = (string)$row['scope'];
+        $driveIndexTask->state = (string)$row['state'];
+        return $driveIndexTask;
+    }
+
+    protected function findLastErrorCodeOfNode(int $driveNodeId): ?string
+    {
+        $lastErrorCode = EntityManagerFactory::getInstance()->getConnection()->fetchOne('SELECT "lastErrorCode" FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "driveNodeId" = ? ORDER BY "id" DESC LIMIT 1', [$driveNodeId]);
+        return is_string($lastErrorCode) ? $lastErrorCode : null;
+    }
+
+    /** Ages every task's last change (the pause of the maintenance's retry has passed) */
+    protected function ageTasks(int $seconds): void
+    {
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "' . DBDriveIndexTaskModel::getTableName() . '" SET "updated" = now() - make_interval(secs => ?)', [$seconds]);
+    }
+
+    protected function countTasks(): int
+    {
+        return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne('SELECT count(*) FROM "' . DBDriveIndexTaskModel::getTableName() . '"');
+    }
+
+    protected function countTasksOfPriority(int $priority): int
+    {
+        return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne('SELECT count(*) FROM "' . DBDriveIndexTaskModel::getTableName() . '" WHERE "priority" = ?', [$priority]);
+    }
+
+    protected function findStorageKeyOfNode(int $driveNodeId): string
+    {
+        return (string)EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT "blob"."storageKey" FROM "DriveNodes" AS "node" JOIN "DriveFileVersions" AS "version" ON "version"."id" = "node"."currentVersionId" '
+            . 'JOIN "DriveBlobs" AS "blob" ON "blob"."id" = "version"."driveBlobId" WHERE "node"."id" = ?',
+            [$driveNodeId]
+        );
+    }
+
+    protected function findTextOfNode(int $driveNodeId): ?DriveDocumentText
+    {
+        $storedJson = $this->getBlobsService()->getObjectStorage()->getObjectContent(DriveDocumentTextService::buildTextStorageKey($this->findStorageKeyOfNode($driveNodeId)));
+        return is_string($storedJson) ? DriveDocumentText::fromStoredJson($storedJson) : null;
+    }
+
+    /** Moves the failure time of the node's stored text `$seconds` back (the pause of the maintenance's retry has passed) */
+    protected function ageTextOfNode(int $driveNodeId, int $seconds): void
+    {
+        $storageKey = DriveDocumentTextService::buildTextStorageKey($this->findStorageKeyOfNode($driveNodeId));
+        $driveDocumentText = DriveDocumentText::fromStoredJson((string)$this->getBlobsService()->getObjectStorage()->getObjectContent($storageKey));
+        $driveDocumentText->failedAt = time() - $seconds;
+        $this->getBlobsService()->getObjectStorage()->putObject($storageKey, $driveDocumentText->toStoredJson(), 'application/json');
+    }
+
+    /** The node's points with a dense vector, as Qdrant answers them */
+    protected function countPointsWithDenseVector(int $driveNodeId): int
+    {
+        $points = $this->scrollPointsOfNode($driveNodeId);
+        return count(array_filter($points, static fn (array $point): bool => is_array($point['vector']['dense'] ?? null) && $point['vector']['dense'] !== []));
+    }
+
+    /** Deletes the dense vectors of the node's points in Qdrant (what an outage on an older release left) */
+    protected function deleteDenseVectorsOfNode(int $driveNodeId): void
+    {
+        $pointIds = array_column($this->scrollPointsOfNode($driveNodeId), 'id');
+        file_get_contents($this->buildCollectionUrl() . '/points/vectors/delete?wait=true', false, stream_context_create(['http' => [
+            'method' => 'POST',
+            'header' => "Content-Type: application/json\r\n",
+            'content' => json_encode(['points' => $pointIds, 'vector' => ['dense']]),
+        ]]));
+    }
+
+    /** @return array<int, array<string, mixed>> the node's points with their dense vector, as Qdrant answers them (test-local) */
+    protected function scrollPointsOfNode(int $driveNodeId): array
+    {
+        $answer = file_get_contents($this->buildCollectionUrl() . '/points/scroll', false, stream_context_create(['http' => [
+            'method' => 'POST',
+            'header' => "Content-Type: application/json\r\n",
+            'content' => json_encode(['limit' => 1000, 'with_payload' => true, 'with_vector' => ['dense'], 'filter' => ['must' => [['key' => 'driveNodeId', 'match' => ['value' => $driveNodeId]]]]]),
+        ]]));
+        $decoded = json_decode((string)$answer, true);
+        return is_array($decoded['result']['points'] ?? null) ? $decoded['result']['points'] : [];
+    }
+
+    protected function buildCollectionUrl(): string
+    {
+        $tenantId = $this->getContentIndexService()->createContentIndex()->getTenantId();
+        return rtrim((string)getenv(ContentSearchTest::QDRANT_URL_TEST_ENV_NAME), '/') . '/collections/' . rawurlencode(DriveContentIndexSettings::fromConfig()->buildCollectionName($tenantId));
+    }
+
+    protected function deleteQueuedJobs(): void
+    {
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement('DELETE FROM "messenger_messages" WHERE "queue_name" IN (?, ?)', ['drive_derive', 'drive_index']);
+    }
+
+    /** @return array<string, mixed> the fields of a queued message (test-local) */
+    protected static function decodeMessageFields(string $body): array
+    {
+        $decoded = json_decode($body, true);
+        return is_array($decoded['fields'] ?? null) ? $decoded['fields'] : (is_array($decoded) ? $decoded : []);
+    }
+
+    protected static function setEnvironmentValue(string $name, ?string $value): void
+    {
+        if ($value === null) {
+            putenv($name);
+            unset($_ENV[$name], $_SERVER[$name]);
+            return;
+        }
+        putenv($name . '=' . $value);
+        $_ENV[$name] = $value;
+        $_SERVER[$name] = $value;
+    }
+
+    protected function getContentIndexService(): DriveContentIndexService
+    {
+        /** @var DriveContentIndexService $driveContentIndexService */
+        $driveContentIndexService = DDDService::instance()->getService(DriveContentIndexService::class);
+        return $driveContentIndexService;
+    }
+
+    protected function getIndexTasksService(): DriveIndexTasksService
+    {
+        /** @var DriveIndexTasksService $driveIndexTasksService */
+        $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
+        return $driveIndexTasksService;
+    }
+
+    protected function getHealingService(): DriveIndexHealingService
+    {
+        /** @var DriveIndexHealingService $driveIndexHealingService */
+        $driveIndexHealingService = DDDService::instance()->getService(DriveIndexHealingService::class);
+        return $driveIndexHealingService;
+    }
+
+    protected function getDocumentTextService(): DriveDocumentTextService
+    {
+        /** @var DriveDocumentTextService $driveDocumentTextService */
+        $driveDocumentTextService = DDDService::instance()->getService(DriveDocumentTextService::class);
+        return $driveDocumentTextService;
+    }
+
+    protected function getBlobsService(): DriveBlobsService
+    {
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        return $driveBlobsService;
+    }
+}

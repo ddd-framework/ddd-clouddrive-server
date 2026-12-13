@@ -238,6 +238,58 @@ class BlobDerivativesTest extends ServerApiTestCase
         $this->assertSame(['PREVIEW' => 'READY', 'THUMBNAIL' => 'READY', 'TILE' => 'READY'], $this->findDerivativeStates($onceBlobId));
     }
 
+    public function testPreviewsFailedByAnOutageAreMadeAgainAfterThePauseAndFinalAfterTheirRetries(): void
+    {
+        $space = $this->createSpace('outage', ['outage']);
+        $claims = static::writerClaims('account:3', ['outage']);
+        $outageBlobId = $this->findBlobIdOfVersion((int)$this->uploadFile((int)$space['id'], 'outage.png', DrivePictureFixtures::buildPng(60, 40), $claims)['driveNode']['currentVersionId']);
+        $recentBlobId = $this->findBlobIdOfVersion((int)$this->uploadFile((int)$space['id'], 'recent.png', DrivePictureFixtures::buildPng(61, 40), $claims)['driveNode']['currentVersionId']);
+        $damagedBlobId = $this->findBlobIdOfVersion((int)$this->uploadFile((int)$space['id'], 'damaged.png', DrivePictureFixtures::buildPng(62, 40), $claims)['driveNode']['currentVersionId']);
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('DELETE FROM ' . DriveDoctrineTransportFactory::TABLE_NAME);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.retryPauseHours', 6);
+        Config::overrideSettingForTest('CloudDrive.Server.settings.heal.maxRetries', 1);
+        try {
+            // the store failed through every attempt seven hours ago; another one an hour ago; a damaged picture
+            $this->leaveRowsFailed($outageBlobId, DriveBlobDerivative::FAILURE_ATTEMPTS_EXHAUSTED, 7 * 3600, '5 jobs ended without a result');
+            $this->leaveRowsFailed($recentBlobId, DriveBlobDerivative::FAILURE_ATTEMPTS_EXHAUSTED, 3600, '5 jobs ended without a result');
+            $this->leaveRowsFailed($damagedBlobId, DriveBlobDerivative::FAILURE_UNDECODABLE, 7 * 3600, 'not a picture');
+            $resultLines = $this->runDerivativesMaintenance();
+            $outageRows = $this->findDerivativeRows($outageBlobId);
+            $this->assertSame(['PENDING', 'PENDING', 'PENDING'], array_column($outageRows, 'state'), 'after the pause: made again');
+            $this->assertSame(DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX . '1', $outageRows['TILE']['failureDetail']);
+            $this->assertNull($outageRows['TILE']['failureReasonCode']);
+            $this->assertSame(1, $this->countQueuedMessages('drive_render'), 'its job is sent in the same run');
+            $this->assertStringContainsString('3 retried after an outage', implode("\n", $resultLines));
+            $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($this->findDerivativeRows($recentBlobId), 'state'), 'within the pause: waits');
+            $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($this->findDerivativeRows($damagedBlobId), 'state'), 'the file\'s own reason stays final');
+
+            // the outage lasts: its attempts run out again, the retry count stays beside the exhaustion
+            $connection->executeStatement(
+                'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "attempts" = 99, "updated" = NOW() - make_interval(secs => ?) WHERE "driveBlobId" = ?',
+                [DriveBlobDerivativesService::DEFAULT_PENDING_RESEND_SECONDS * 2, $outageBlobId]
+            );
+            $this->runDerivativesMaintenance();
+            $outageRows = $this->findDerivativeRows($outageBlobId);
+            $this->assertSame(DriveBlobDerivative::FAILURE_ATTEMPTS_EXHAUSTED, $outageRows['TILE']['failureReasonCode']);
+            $this->assertStringEndsWith('(' . DriveBlobDerivative::MAINTENANCE_RETRY_DETAIL_PREFIX . '1)', (string)$outageRows['TILE']['failureDetail']);
+
+            // heal.maxRetries 1 used up: final RETRIES_EXHAUSTED, never sent again
+            $connection->executeStatement('DELETE FROM ' . DriveDoctrineTransportFactory::TABLE_NAME);
+            $connection->executeStatement('UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "failedAt" = NOW() - INTERVAL \'7 hours\' WHERE "driveBlobId" = ?', [$outageBlobId]);
+            $this->runDerivativesMaintenance();
+            $outageRows = $this->findDerivativeRows($outageBlobId);
+            $this->assertSame(['FAILED', 'FAILED', 'FAILED'], array_column($outageRows, 'state'));
+            $this->assertSame(DriveBlobDerivative::FAILURE_RETRIES_EXHAUSTED, $outageRows['PREVIEW']['failureReasonCode']);
+            $this->assertSame(0, $this->countQueuedMessages('drive_render'));
+            $this->runDerivativesMaintenance();
+            $this->assertSame(DriveBlobDerivative::FAILURE_RETRIES_EXHAUSTED, $this->findDerivativeRows($outageBlobId)['PREVIEW']['failureReasonCode'], 'final');
+        } finally {
+            Config::resetSettingOverridesForTest();
+            ServerTestEnvironment::overrideSettings();
+        }
+    }
+
     public function testTheMaintenanceBackfillsOlderPicturesAndSweepsUnreleasedBlobs(): void
     {
         $space = $this->createSpace('older', ['older']);
@@ -636,6 +688,15 @@ class BlobDerivativesTest extends ServerApiTestCase
         EntityManagerFactory::getInstance()->getConnection()->executeStatement(
             'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "attempts" = ?, "failureDetail" = ?, "updated" = NOW() - make_interval(secs => ?) WHERE "driveBlobId" = ?',
             [DriveBlobDerivative::STATE_RUNNING, $attempts, $failureDetail, $secondsAgo, $driveBlobId]
+        );
+    }
+
+    /** The rows of a blob FAILED for `$failureReasonCode` `$secondsAgo` */
+    protected function leaveRowsFailed(int $driveBlobId, string $failureReasonCode, int $secondsAgo, string $failureDetail): void
+    {
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement(
+            'UPDATE "' . DBDriveBlobDerivativeModel::getTableName() . '" SET "state" = ?, "attempts" = 5, "failureReasonCode" = ?, "failureDetail" = ?, "failedAt" = NOW() - make_interval(secs => ?), "updated" = NOW() - make_interval(secs => ?) WHERE "driveBlobId" = ?',
+            [DriveBlobDerivative::STATE_FAILED, $failureReasonCode, $failureDetail, $secondsAgo, $secondsAgo, $driveBlobId]
         );
     }
 

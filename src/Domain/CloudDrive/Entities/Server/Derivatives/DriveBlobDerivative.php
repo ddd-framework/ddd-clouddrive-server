@@ -133,8 +133,20 @@ class DriveBlobDerivative extends Entity
     /** @var string NOT_APPLICABLE: a text file without a printable line (empty, only blank lines) */
     public const string FAILURE_NO_TEXT = 'NO_TEXT';
 
-    /** @var string The job ran out of attempts without an answer (the store kept failing) */
+    /**
+     * @var string The job ran out of attempts without an answer (the store kept failing): not the file's fault, so
+     * `app:drive:maintain` makes it again after `heal.retryPauseHours`, at most `heal.maxRetries` times
+     */
     public const string FAILURE_ATTEMPTS_EXHAUSTED = 'ATTEMPTS_EXHAUSTED';
+
+    /**
+     * @var string An {@see FAILURE_ATTEMPTS_EXHAUSTED} derivative the maintenance retried `heal.maxRetries` times
+     * without a result: final, never retried again (`app:drive:derivatives:retry-failed --reason=RETRIES_EXHAUSTED`)
+     */
+    public const string FAILURE_RETRIES_EXHAUSTED = 'RETRIES_EXHAUSTED';
+
+    /** @var string Marks the maintenance's retries in `failureDetail` (`maintenance retry 2`) */
+    public const string MAINTENANCE_RETRY_DETAIL_PREFIX = 'maintenance retry ';
 
     /**
      * @var string The process that made it died `derivatives.maxProcessDeaths` times on this file (a decoder crash, a
