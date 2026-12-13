@@ -7,7 +7,9 @@ namespace DDD\Presentation\Api\Server\CloudDrive;
 use DDD\Infrastructure\Base\DateTime\Date;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchRequest as ServerDriveSearchRequest;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
@@ -120,11 +122,14 @@ class DriveNodesController extends DriveServiceController
         $supportedSearchFilters = array_values(array_unique([...DriveNodeListQuery::SEARCH_FILTERS, ...DriveSearchRequest::OWN_SPACE_FILTERS]));
         if ($driveSearchRequest->inContent === true && trim((string)$requestDto->query) !== '' && DriveContentIndexSettings::fromConfig()->isActive()) {
             // the content search of this one space: the search over spaces, narrowed to it (same fusion and checks)
-            $driveSearchResult = $driveSearchService->searchReadableSpaces($driveSearchRequest, [(int)$driveSpace->id], $includeSystem);
+            // and to the folder's subtree when `inFolderId` names one
+            $spaceDriveSearchRequest = ServerDriveSearchRequest::fromClientRequest($driveSearchRequest);
+            $spaceDriveSearchRequest->belowFolderNodeId = $requestDto->inFolderId;
+            $driveSearchResult = $driveSearchService->searchReadableSpaces($spaceDriveSearchRequest, [(int)$driveSpace->id], $includeSystem);
             if (!in_array(DriveSearchRequest::FILTER_IN_CONTENT, $driveSearchResult->unsupportedFilters, true)) {
                 $responseDto = new DriveNodesGetResponseDto();
-                $responseDto->driveNodes = new DriveNodes();
                 $responseDto->items = $driveSearchResult->items;
+                $responseDto->driveNodes = static::findNodesOfItemsInItemOrder((int)$driveSpace->id, $driveSearchResult->items, $includeSystem !== false, $driveNodesService);
                 $responseDto->nextContinuation = $driveSearchResult->nextContinuation;
                 $responseDto->supportedSearchFilters = array_values(array_unique([...$supportedSearchFilters, DriveSearchRequest::FILTER_IN_CONTENT]));
                 $responseDto->unsupportedFilters = $driveSearchResult->unsupportedFilters;
@@ -525,6 +530,38 @@ class DriveNodesController extends DriveServiceController
             throw new BadRequestException(sprintf('%s is a day as Y-m-d.', $parameterName));
         }
         return $date;
+    }
+
+    /**
+     * The nodes of a content search's items, in the items' order (the space search answers `driveNodes` beside its
+     * items; a client that builds on nodes, the agent's findFiles, reads the hits there). One query by ids; an item
+     * whose node is no longer live is left out.
+     */
+    public static function findNodesOfItemsInItemOrder(int $driveSpaceId, DriveNodeListItems $driveNodeListItems, bool $includeSystem, DriveNodesService $driveNodesService): DriveNodes
+    {
+        $driveNodeIds = [];
+        foreach ($driveNodeListItems->getElements() as $driveNodeListItem) {
+            $driveNodeIds[] = (int)$driveNodeListItem->id;
+        }
+        $orderedNodes = new DriveNodes();
+        if ($driveNodeIds === []) {
+            return $orderedNodes;
+        }
+        $nodeListQuery = new DriveNodeListQuery();
+        $nodeListQuery->isRecursive = true;
+        $nodeListQuery->driveNodeIds = array_slice(array_values(array_unique($driveNodeIds)), 0, DriveNodeListQuery::MAX_NODE_IDS);
+        $nodeListQuery->limit = count($nodeListQuery->driveNodeIds);
+        $nodesById = [];
+        foreach ($driveNodesService->findNodesOfSpacesByListQuery([$driveSpaceId], $nodeListQuery, $includeSystem ? [$driveSpaceId] : [])->getElements() as $driveNode) {
+            $nodesById[(int)$driveNode->id] = $driveNode;
+        }
+        foreach ($driveNodeIds as $driveNodeId) {
+            if (isset($nodesById[$driveNodeId])) {
+                $driveNode = $nodesById[$driveNodeId];
+                $orderedNodes->add($driveNode);
+            }
+        }
+        return $orderedNodes;
     }
 
     /**

@@ -1577,8 +1577,9 @@ An entry enabled before its schema existed fails every request and job until ste
 breaker: after the schema apply, `app:drive:tenants:breaker-reset <id>` closes it at once (otherwise the prober closes
 it after its half-open probe).
 
-Removing a tenant: set `enabled: false` (requests 401, no polling), later remove the entry and add the id to
-`retiredTenantIds`.
+Removing a tenant: set `enabled: false` (requests 401, no polling); with the content index, run
+`app:drive:index:drop --tenant=<id> --confirm` (its collection and the index's objects in its store; it runs for the
+disabled entry); later remove the entry and add the id to `retiredTenantIds`.
 
 ### Moving a tenant's database
 
@@ -1910,6 +1911,26 @@ passage vectors per embedding profile (`<storageKey>.index-embeddings-<profile>.
 deleted with it: a rebuild buys no vector twice. Nothing is written under a READ_ONLY credential, without the table or
 while the switch is off.
 
+**Deletes.** Nothing of the index outlives what it was made of:
+
+| Delete | Points (vectors, passages) | Stored text and vectors (`<storageKey>.index-*`) |
+|---|---|---|
+| a file trashed | its points, by its task | stay while the version can be restored |
+| a file or version purged (trash emptied, retention, K-route purge) | its points, by its task | with the blob (`DriveBlobsService::deleteDerivedObjects()`) |
+| a space erased (K8) | every point of the space, by the SPACE task of SPACE_ERASED | after the commit, with each blob's other derived objects (`DriveMaintenanceService::deleteDerivedObjectsOfErasedSpace()`) |
+| a tenant removed | `app:drive:index:drop --tenant=<id> --confirm` drops its collection | the same command deletes every `.index-` object in its store (`DriveContentIndexService::deleteStoredIndexObjects()`) |
+
+**Code map.** Name search: `DriveFoldedName` (`DriveDqlFunctions::FUNCTION_FOLDED_NAME`),
+`DriveNodesService::applyFoldedNameContains()`. Content search: the server's `DriveSearchRequest` (origins,
+`belowFolderNodeId`; `DriveNodesService::findFolderSubtreeIdsOfSpaceId()`), `DriveContentSearchService` with
+`DriveContentSearchHits`, the adapter's `DriveIndexPoints` / `DriveIndexHits`, the passages `DriveTextChunks`, the
+place rules `DriveIndexDepthRules`; the space route's nodes beside the items
+`DriveNodesController::findNodesOfItemsInItemOrder()`; the answer's flags for an older client
+`DriveSearchService::setPropertyWhenKnown()`; lost jobs `DriveMaintenanceService::dispatchStaleIndexTasks()`.
+
+The points' delete runs on `drive_index` seconds after the change; while the search service is down it waits and runs
+when it answers (a hit PostgreSQL does not accept any more is never shown meanwhile).
+
 **Rollout** (per tenant; `--tenant=<id>` or `--all-tenants`):
 
 1. The search service and the embedder (manifests above); the image of this release (poppler-utils).
@@ -1926,7 +1947,8 @@ words and names with `isMeaningSearchAvailable: false` (embedder missing); never
 dispatched again; `app:drive:index:reconcile` fills in what is missing.
 
 **Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status
-[--format=json]`, `app:drive:index:drop --confirm` (a retired tenant).
+[--format=json]`, `app:drive:index:drop --confirm` (a retired tenant, or one whose content search is switched off for
+good: the collection and the stored text and vectors; runs for a disabled tenant entry too).
 
 ## Malware scan › Large files
 

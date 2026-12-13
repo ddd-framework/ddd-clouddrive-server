@@ -16,6 +16,9 @@ class DriveSearchRequest extends ClientDriveSearchRequest
     /** @var string[] Only files whose node origin is one of these ({@see DriveNodeListQuery::ORIGINS}); empty = every origin */
     public array $origins = [];
 
+    /** @var int|null The search of ONE space below this folder (its subtree); the search over spaces takes none */
+    public ?int $belowFolderNodeId = null;
+
     /** The server's request with every value of the client's */
     public static function fromClientRequest(ClientDriveSearchRequest $clientDriveSearchRequest): static
     {
@@ -28,6 +31,6 @@ class DriveSearchRequest extends ClientDriveSearchRequest
 
     public function hasFilters(): bool
     {
-        return parent::hasFilters() || $this->origins !== [];
+        return parent::hasFilters() || $this->origins !== [] || $this->belowFolderNodeId !== null;
     }
 }

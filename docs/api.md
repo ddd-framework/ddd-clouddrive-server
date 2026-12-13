@@ -886,6 +886,8 @@ Where the tenant has the content index (docs/operations.md › Content index), `
 the files' text too: the names (as without it), the words of the text and, with an embedder, its meaning, fused by
 reciprocal rank (names weigh 1.5, content 1.0). Every hit is accepted by PostgreSQL before it is shown: the caller's
 spaces, trash, system folders (4.13), the request's filters, and for a passage the file's current version and text.
+On C3, `inFolderId` keeps the content search below that folder, and the answer carries the hits' `driveNodes` in the
+order of the items (as every C3 answer).
 
 | Field | Where | Meaning |
 |---|---|---|

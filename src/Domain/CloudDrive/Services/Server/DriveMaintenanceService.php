@@ -1147,10 +1147,25 @@ class DriveMaintenanceService extends Service
             DriveOperationsService::extendLeaseOfCurrentOperation();
             // the objects after the outermost commit (values taken now): a rolled back transaction leaves every object
             $this->getDriveBlobsService()->getDriveAfterCommitService()->runAfterCommit(static::deleteObjectsOfErasedSpace(...), $objectStorage, $multipartUploads, $storageKeys, $driveSpaceId);
+            // and what lies next to each blob: previews, renditions, the content index's text and vectors
+            $this->getDriveBlobsService()->getDriveAfterCommitService()->runAfterCommit($this->deleteDerivedObjectsOfErasedSpace(...), $driveBlobs instanceof DriveBlobs ? $driveBlobs : new DriveBlobs());
         } finally {
             DDDService::instance()->restoreEntityRightsRestrictionsStateSnapshot();
         }
         return [sprintf('erased drive space %d (%d objects)', $driveSpaceId, count($storageKeys ?? []))];
+    }
+
+    /**
+     * After the commit of an erase: the objects next to each blob of the space ({@see DriveBlobsService::deleteDerivedObjects()}:
+     * previews, Office renditions, the sanitised SVG, the content index's stored text and passage vectors). The index's
+     * points go with the SPACE task the SPACE_ERASED event writes.
+     */
+    protected function deleteDerivedObjectsOfErasedSpace(DriveBlobs $driveBlobs): void
+    {
+        foreach ($driveBlobs->getElements() as $driveBlob) {
+            DriveOperationsService::extendLeaseOfCurrentOperation();
+            $this->getDriveBlobsService()->deleteDerivedObjects($driveBlob);
+        }
     }
 
     /**

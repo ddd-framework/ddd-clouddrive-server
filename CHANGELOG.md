@@ -81,12 +81,27 @@
   facts by default).
 - **Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId]`, `app:drive:index:status
   [--format=json]`, `app:drive:index:drop --confirm`; `app:drive:maintain` dispatches lost index jobs again.
+- **Deletes reach the index:** erasing a space (K8) deletes, after the commit, every object next to its blobs: the
+  content index's stored text and vectors, previews, renditions (`DriveMaintenanceService::deleteDerivedObjectsOfErasedSpace()`);
+  its points go with the SPACE task. A purged file's points go by its task, its stored text with the blob.
+  `app:drive:index:drop` drops the collection AND deletes every `.index-` object of the tenant's store
+  (`DriveContentIndexService::deleteStoredIndexObjects()`) and runs for a disabled tenant entry.
+- **Content search on C3 below a folder:** `inFolderId` keeps the content search inside that folder's subtree
+  (`DriveSearchRequest::$belowFolderNodeId` of the server, `DriveNodesService::findFolderSubtreeIdsOfSpaceId()`), and
+  the answer carries the hits' `driveNodes` in the items' order (`DriveNodesController::findNodesOfItemsInItemOrder()`):
+  the agent's findFiles builds on them.
+- **Fix: a content hit is accepted by its own node.** The acceptance by PostgreSQL ignored the candidates' ids
+  (`DriveNodesService::findNodesOfSpacesByListQuery()` did not apply `driveNodeIds`): a hit could be dropped or a
+  filter missed. The list query's ids are applied now.
 
 ### Host / operator
 
 - **Side-by-side writes:** nothing to configure. A host may now write into one folder from several workers at once
   (`ddd-clouddrive` `agentCopies.maxSideBySideCopies`, default 4 from the release that needs this server; against an
   older server it falls back to one copy at a time after a deadlock 500).
+- **Removing a tenant with the content index:** `app:drive:index:drop --tenant=<id> --confirm` before the entry goes
+  (its collection and the index's objects in its store; `docs/operations.md` › Tenants › Removing a tenant, › Content
+  index › Deletes).
 - **Malware scan of large files** (`docs/operations.md` › Malware scan › Large files): clamd.conf must take the
   largest accepted file (default 250 MB): `StreamMaxLength` and `MaxFileSize` a little above it, `MaxScanSize` about
   4×, `AlertExceedsMax yes`, `MaxScanTime` in ms. 100 MB: 110M / 110M / 400M, MaxScanTime 300000, MaxThreads 4, temp

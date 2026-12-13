@@ -286,10 +286,37 @@ class DriveContentIndexService extends Service
         return $this->getDriveIndexTasksService()->dispatchStaleTasks(0, true);
     }
 
-    /** Drops the active tenant's collection (a retired tenant) */
+    /**
+     * Drops the active tenant's collection (its points: vectors and passages) and deletes the index's objects in its
+     * store (`<storageKey>.index-text.json`, `<storageKey>.index-embeddings-<profile>.json`): a retired tenant, or one
+     * whose content search is switched off for good. Nothing of the index is left.
+     */
     public function dropTenant(): void
     {
         $this->createContentIndex()->dropCollection();
+        $this->deleteStoredIndexObjects();
+    }
+
+    /**
+     * Deletes every object of the content index in the active tenant's store (keys holding {@see INDEX_OBJECT_INFIX}),
+     * listed in pages of 1,000; the number deleted. The blobs and their other objects stay.
+     */
+    public function deleteStoredIndexObjects(): int
+    {
+        $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+        $deletedCount = 0;
+        $startAfterKey = null;
+        do {
+            $objectStorageObjects = $objectStorage->listObjects('', 1000, $startAfterKey);
+            $keys = $objectStorageObjects->getKeys();
+            $indexObjectKeys = array_values(array_filter($keys, static fn(string $key): bool => str_contains($key, self::INDEX_OBJECT_INFIX)));
+            if ($indexObjectKeys !== []) {
+                $objectStorage->deleteObjects($indexObjectKeys);
+                $deletedCount += count($indexObjectKeys);
+            }
+            $startAfterKey = $keys !== [] ? $keys[count($keys) - 1] : null;
+        } while (count($keys) >= 1000);
+        return $deletedCount;
     }
 
     /**

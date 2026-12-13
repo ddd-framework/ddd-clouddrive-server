@@ -1006,8 +1006,8 @@ class DriveNodesService extends EntitiesService
      * One page of a search over several spaces in ONE query (the caller passes only spaces the account reads): every
      * live node below the roots (system nodes only in the spaces of `$includeSystemOfSpaceIds`) whose folded name holds
      * every word of the query, narrowed by family,
-     * kinds, creation and change window, size range and tags of the list query (a folder of one space makes no sense
-     * here and is refused); files before folders, then by name; offset pages (`offset`, `limit`).
+     * kinds, creation and change window, size range and tags of the list query (a folder only with ONE space: its
+     * subtree; with several spaces it is refused); files before folders, then by name; offset pages (`offset`, `limit`).
      *
      * @param int[] $driveSpaceIds
      * @param int[] $includeSystemOfSpaceIds the spaces whose system nodes (`work/`, `.agent/`) are searched too
@@ -1018,8 +1018,13 @@ class DriveNodesService extends EntitiesService
         if ($driveSpaceIds === []) {
             return new DriveNodes();
         }
+        $belowFolderNodeIds = [];
         if ($driveNodeListQuery->belowFolderNodeId !== null) {
-            throw new BadRequestException('A search over several spaces takes no folder.');
+            // a folder narrows the search of ONE space (the content search of a space below a folder)
+            if (count(array_unique(array_map('intval', $driveSpaceIds))) !== 1) {
+                throw new BadRequestException('A search over several spaces takes no folder.');
+            }
+            $belowFolderNodeIds = $this->findFolderSubtreeIdsOfSpaceId((int)array_values($driveSpaceIds)[0], $driveNodeListQuery->belowFolderNodeId);
         }
         $unknownFamilies = array_values(array_diff($driveNodeListQuery->findFamilies(), static::FILTERABLE_FAMILIES));
         if ($unknownFamilies !== []) {
@@ -1051,7 +1056,11 @@ class DriveNodesService extends EntitiesService
         static::applyKindsFilter($queryBuilder, $alias, $driveNodeListQuery->kinds);
         static::applyOriginsFilter($queryBuilder, $alias, $driveNodeListQuery->origins, false);
         static::applyCreationFilters($queryBuilder, $alias, $driveNodeListQuery);
-        static::applySearchFilters($queryBuilder, $alias, $driveNodeListQuery);
+        static::applySearchFilters($queryBuilder, $alias, $driveNodeListQuery, $belowFolderNodeIds);
+        if ($driveNodeListQuery->driveNodeIds !== []) {
+            // only these nodes (the content search's acceptance of its candidates, the nodes of its hits)
+            $queryBuilder->andWhere("{$alias}.id IN (:listedDriveNodeIds)")->setParameter('listedDriveNodeIds', array_values(array_map('intval', $driveNodeListQuery->driveNodeIds)));
+        }
         $queryBuilder->addOrderBy("{$alias}.id", 'ASC')
             ->setFirstResult(max(0, $driveNodeListQuery->offset))
             ->setMaxResults(max(1, min(self::MAX_LIST_LIMIT, $driveNodeListQuery->limit)));
@@ -1252,6 +1261,19 @@ class DriveNodesService extends EntitiesService
             $queryBuilder->andWhere("{$alias}.tags LIKE :tagPattern{$tagIndex}")
                 ->setParameter('tagPattern' . $tagIndex, '%,' . addcslashes(mb_strtolower(trim($tag)), '%_\\') . ',%');
         }
+    }
+
+    /**
+     * {@see findFolderSubtreeIds()} of a space given by its id (the caller checked the read right on it)
+     *
+     * @return int[]
+     * @throws NotFoundException
+     */
+    public function findFolderSubtreeIdsOfSpaceId(int $driveSpaceId, int $folderNodeId): array
+    {
+        $driveSpace = DriveSpace::newInstance();
+        $driveSpace->id = $driveSpaceId;
+        return $this->findFolderSubtreeIds($driveSpace, $folderNodeId);
     }
 
     /**

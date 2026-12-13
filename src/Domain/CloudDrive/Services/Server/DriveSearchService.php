@@ -205,6 +205,7 @@ class DriveSearchService extends Service
         $driveNodeListQuery->maxSizeBytes = $driveSearchRequest->maxSizeBytes;
         if ($driveSearchRequest instanceof ServerDriveSearchRequest) {
             $driveNodeListQuery->origins = $driveSearchRequest->origins;
+            $driveNodeListQuery->belowFolderNodeId = $driveSearchRequest->belowFolderNodeId;
         }
         return $driveNodeListQuery;
     }

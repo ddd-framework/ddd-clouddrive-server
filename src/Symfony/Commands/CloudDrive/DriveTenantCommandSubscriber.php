@@ -84,7 +84,7 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
      * one: secrets, fingerprints, no shared database or bucket), so a new entry gets its schema and its store check
      * before a request or job can reach it (docs/operations.md › Onboarding a tenant). Never with `--all-tenants`.
      */
-    public const array DISABLED_TENANT_COMMANDS = ['app:drive:schema:apply', 'app:drive:store-probe'];
+    public const array DISABLED_TENANT_COMMANDS = ['app:drive:schema:apply', 'app:drive:store-probe', 'app:drive:index:drop'];
 
     public const int EXIT_REFUSED = 64;
 

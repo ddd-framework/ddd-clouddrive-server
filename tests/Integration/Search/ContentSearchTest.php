@@ -14,6 +14,7 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTaskModel;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveFakeTextEmbedder;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveQdrantContentIndex;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveSparseTextEncoder;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
 use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
@@ -26,7 +27,8 @@ use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
  * S1 on a real search service (Qdrant, `DDD_CLOUDDRIVE_SERVER_TEST_QDRANT_URL`) with the fake embedder: a sentence
  * inside a Markdown file and on page 2 of a PDF is found with its passage and page; a trashed file is gone from the
  * index; another tenant never sees a point; without the search service, the task table or the switch, the search
- * answers by name (inContent unsupported) and uploads work as before.
+ * answers by name (inContent unsupported) and uploads work as before. Erasing a space, purging a file and dropping the
+ * tenant's index leave no point and no stored text; a search in one space stays below the folder it names.
  */
 class ContentSearchTest extends ServerApiTestCase
 {
@@ -200,6 +202,140 @@ class ContentSearchTest extends ServerApiTestCase
         $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=off', null, $claims));
         $this->assertContains('inContent', $answer['unsupportedFilters']);
         $this->assertSame(['off.md'], array_column(static::elements($answer['items']), 'name'));
+    }
+
+    public function testErasingASpaceLeavesNoPointAndNoStoredText(): void
+    {
+        $space = $this->createSpace('erasing', ['erasing']);
+        $claims = static::writerClaims('account:1', ['erasing']);
+        $uploaded = $this->uploadFile((int)$space['id'], 'diary.md', 'The orchard behind the barn was planted with pear trees.', $claims, [], 'diary');
+        $this->runIndexJobs();
+        $driveNodeId = (int)$uploaded['driveNode']['id'];
+        $storageKey = static::findStorageKeyOfNode($driveNodeId);
+        $objectStorage = $this->getBlobsService()->getObjectStorage();
+        $driveContentIndex = $this->getContentIndexService()->createContentIndex();
+        $this->assertGreaterThan(0, $driveContentIndex->countPointsOfNode($driveNodeId));
+        $this->assertNotSame([], static::findIndexObjectKeys($storageKey), 'the text and vectors are stored next to the blob');
+
+        $erase = $this->callApi('POST', '/api/drive/system/spaces/' . $space['id'] . '/erase', null, static::systemClaims(), 'erase-index');
+        $this->assertSame(200, $erase->getStatusCode(), (string)$erase->getContent());
+        $this->runIndexJobs();
+
+        $this->assertSame(0, $driveContentIndex->countPointsOfNode($driveNodeId), 'no point of the erased space remains');
+        $this->assertSame([], static::findIndexObjectKeys($storageKey), 'no stored text or vectors remain');
+        $this->assertFalse($objectStorage->objectExists($storageKey));
+        $driveIndexQuery = new DriveIndexQuery();
+        $driveIndexQuery->tenantId = $driveContentIndex->getTenantId();
+        $driveIndexQuery->driveSpaceIds = [(int)$space['id']];
+        $driveIndexQuery->sparseVector = DriveSparseTextEncoder::encode('orchard pear trees');
+        $driveIndexQuery->denseVector = (new DriveFakeTextEmbedder(64))->embedTexts(['orchard pear trees'], 5)[0];
+        $this->assertSame(0, $driveContentIndex->query($driveIndexQuery)->count(), 'no hit of the erased space');
+    }
+
+    public function testPurgingAFileLeavesNoPointAndNoStoredText(): void
+    {
+        $space = $this->createSpace('purging', ['purging']);
+        $claims = static::writerClaims('account:1', ['purging']);
+        $uploaded = $this->uploadFile((int)$space['id'], 'minutes.md', 'The committee approved the new bicycle racks.', $claims, [], 'minutes');
+        $this->runIndexJobs();
+        $driveNodeId = (int)$uploaded['driveNode']['id'];
+        $storageKey = static::findStorageKeyOfNode($driveNodeId);
+        $this->assertNotSame([], static::findIndexObjectKeys($storageKey));
+
+        $this->assertSame(200, $this->callApi('POST', '/api/drive/nodes/' . $driveNodeId . '/trash', null, $claims, 'trash-minutes')->getStatusCode());
+        $purged = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/nodes/purge', ['driveNodeIds' => [$driveNodeId]], $claims, 'purge-minutes'));
+        $this->assertSame(1, $purged['result']['processedCount'], json_encode($purged));
+        $this->runIndexJobs();
+
+        $this->assertSame(0, $this->getContentIndexService()->createContentIndex()->countPointsOfNode($driveNodeId));
+        $this->assertSame([], static::findIndexObjectKeys($storageKey), 'the purge deletes the stored text and vectors with the blob');
+        $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('bicycle racks'), null, $claims));
+        $this->assertSame([], static::elements($answer['items']));
+    }
+
+    public function testDroppingTheTenantsIndexDropsTheCollectionAndTheStoredText(): void
+    {
+        $space = $this->createSpace('dropping', ['dropping']);
+        $claims = static::writerClaims('account:1', ['dropping']);
+        $uploaded = $this->uploadFile((int)$space['id'], 'recipe.md', 'Knead the dough for ten minutes, then let it rest.', $claims, [], 'recipe');
+        $this->runIndexJobs();
+        $storageKey = static::findStorageKeyOfNode((int)$uploaded['driveNode']['id']);
+        $this->assertNotSame([], static::findIndexObjectKeys($storageKey));
+        $driveContentIndex = $this->getContentIndexService()->createContentIndex();
+        $this->assertTrue($driveContentIndex->isAvailable());
+
+        $this->getContentIndexService()->dropTenant();
+
+        $this->assertFalse($driveContentIndex->isAvailable(), 'the collection is gone');
+        $collectionUrl = rtrim((string)getenv(self::QDRANT_URL_TEST_ENV_NAME), '/') . '/collections/' . rawurlencode(DriveContentIndexSettings::fromConfig()->buildCollectionName($driveContentIndex->getTenantId()));
+        $this->assertFalse(@file_get_contents($collectionUrl), 'Qdrant answers 404 for the collection');
+        $this->assertSame([], static::findIndexObjectKeys($storageKey), 'no stored text or vectors remain');
+        $this->assertTrue($this->getBlobsService()->getObjectStorage()->objectExists($storageKey), 'the file itself stays');
+        $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('knead dough'), null, $claims));
+        $this->assertContains('inContent', $answer['unsupportedFilters'], 'the search says the content is not searchable, never a 500');
+    }
+
+    public function testAContentSearchInOneSpaceStaysBelowTheFolderItNames(): void
+    {
+        $space = $this->createSpace('folders', ['folders']);
+        $claims = static::writerClaims('account:1', ['folders']);
+        $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Garden'], $claims, 'folder-garden'));
+        $folderId = (int)($folder['driveNode']['id'] ?? 0);
+        $this->assertGreaterThan(0, $folderId, json_encode($folder));
+        $this->uploadFile((int)$space['id'], 'tomatoes.md', 'Tomatoes need water every evening in July.', $claims, ['folderNodeId' => $folderId], 'tomatoes');
+        $this->uploadFile((int)$space['id'], 'cucumbers.md', 'Cucumbers need water every morning in July.', $claims, [], 'cucumbers');
+        $this->runIndexJobs();
+
+        $inFolder = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&inFolderId=' . $folderId . '&query=' . rawurlencode('water in July'), null, $claims));
+        $this->assertTrue($inFolder['isContentSearchAvailable'] ?? null, json_encode($inFolder));
+        $this->assertSame(['tomatoes.md'], array_column(static::elements($inFolder['items']), 'name'));
+        $this->assertSame(['tomatoes.md'], array_column(static::elements($inFolder['driveNodes']), 'name'), 'the nodes come beside the items');
+        $wholeSpace = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=' . rawurlencode('water in July'), null, $claims));
+        $names = array_column(static::elements($wholeSpace['items']), 'name');
+        sort($names);
+        $this->assertSame(['cucumbers.md', 'tomatoes.md'], $names);
+    }
+
+    public function testAHitIsCheckedByItsOwnNodeAndAStaleOneIsNotShown(): void
+    {
+        $space = $this->createSpace('accept', ['accept']);
+        $claims = static::writerClaims('account:1', ['accept']);
+        foreach (['alpha', 'beta', 'gamma', 'delta'] as $name) {
+            $this->uploadFile((int)$space['id'], $name . '.md', 'Minutes of the ' . $name . ' meeting about parking.', $claims, [], 'accept-' . $name);
+        }
+        $zebra = $this->uploadFile((int)$space['id'], 'zebra.md', 'The lighthouse keeper polished the brass lantern.', $claims, [], 'accept-zebra');
+        $stale = $this->uploadFile((int)$space['id'], 'yak.md', 'The lighthouse keeper wound the old clock.', $claims, [], 'accept-yak');
+        $this->runIndexJobs();
+        // the index still holds yak.md, PostgreSQL already has it in the trash (a task not yet run)
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "DriveNodes" SET "trashedAt" = NOW() WHERE "id" = ?', [(int)$stale['driveNode']['id']]);
+
+        $answer = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=' . rawurlencode('lighthouse keeper lantern'), null, $claims));
+        $names = array_column(static::elements($answer['items']), 'name');
+        $this->assertSame('zebra.md', $names[0] ?? null, 'the hit is accepted by its own node: ' . json_encode($names));
+        $this->assertNotContains('yak.md', $names, 'a hit PostgreSQL does not accept is never shown');
+        $this->assertSame((int)$zebra['driveNode']['id'], (int)(static::elements($answer['driveNodes'])[0]['id'] ?? 0));
+    }
+
+    /** @return string[] the content index's objects next to a blob */
+    protected static function findIndexObjectKeys(string $storageKey): array
+    {
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        return $driveBlobsService->getObjectStorage()->listObjects($storageKey . DriveContentIndexService::INDEX_OBJECT_INFIX)->getKeys();
+    }
+
+    protected static function findStorageKeyOfNode(int $driveNodeId): string
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $driveBlobId = (int)$connection->fetchOne('SELECT "driveBlobId" FROM "DriveFileVersions" WHERE "driveNodeId" = ? ORDER BY "id" DESC LIMIT 1', [$driveNodeId]);
+        return (string)$connection->fetchOne('SELECT "storageKey" FROM "DriveBlobs" WHERE "id" = ?', [$driveBlobId]);
+    }
+
+    protected function getBlobsService(): DriveBlobsService
+    {
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        return $driveBlobsService;
     }
 
     /** Runs the index jobs and the text jobs they ask for until no task is left (the consumers of drive_index, drive_derive) */
