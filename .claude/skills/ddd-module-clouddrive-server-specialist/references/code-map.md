@@ -28,6 +28,7 @@ Request and response DTOs are documented with their routes there and in `docs/op
 | `DriveFeedController` | J1 |
 | `DriveSystemSpacesController` | K1–K5, K8 (SYSTEM only) |
 | `DriveSystemBlobsController` | K6, K7, K9–K17 (SYSTEM only) |
+| `DriveCaptionsController` | K19 caption candidates, K20 a picture's machine caption (SYSTEM only; `docs/api.md` 4.17) |
 | `DriveServiceStatusController` | L1 status, L2 settings |
 | `DriveProbesController` | L3 `/healthz`, `/readyz` (no credential) |
 | `DriveMetricsController` | L4 `/metrics` (credential, no context); `countWaitingMessagesPerQueue()`, `DriveMetricsController::findOldestReadyMessageAgeSecondsPerQueue()` |
@@ -78,6 +79,8 @@ The list filters of C1, C3 and C19 are one DTO trait, `DriveListFiltersDtoTrait`
 | `DriveContentIndexService` | the content index: `createContentIndex()` / `createTextEmbedder()` (protected-overridable factories by setting), `runTaskById()` (the `drive_index` job: claim, `runTask()`, finish or `recordFailedAttempt()`), `indexFile()` (FACTS point, CONTENT points per passage, stale points deleted via kept ids), `embedQuery()` (cached 600 s per tenant and profile), `provisionTenant()`, `dropTenant()`, `reconcile()`; text and passage vectors lie next to the blob (`INDEX_OBJECT_INFIX`, `buildEmbeddingsStorageKey()`); CPU-safe batches: `embedTextsInBatches()` (batches of `batchSize` cut to `embedder.maxBatchSeconds` by the measured seconds per passage, `findBatchSizeForTime()`, rate kept per embedder URL and profile across files from 3.6.0: `DriveContentIndexService::buildEmbedderRateKey()`, `DriveContentIndexService::findKnownSecondsPerPassage()` (the worker's own figure, else the cache's), `DriveContentIndexService::rememberSecondsPerPassage()` (cache `DriveContentIndexService::EMBEDDER_URL_RATE_CACHE_KEY_PREFIX`, `DriveContentIndexService::EMBEDDER_URL_RATE_CACHE_SECONDS` 600), no figure: `DriveContentIndexService::FIRST_BATCH_SIZE_WITHOUT_MEASUREMENT` (4); the per-tenant `EMBEDDER_RATE_CACHE_KEY_PREFIX` of 3.5.1 is no longer written), `embedBatchRetryingInHalvesOnTimeout()` (a timed-out batch once more in two halves); slices: at most `maxPassagesPerTaskRun` vectors per job, progress in the embeddings object, `DriveContentIndexService::runTaskSlice()` / `DriveContentIndexService::indexFileSlice()` (protected `addContentPointsOfSlice()`, `findOrMakeChunkVectorsOfSlice()`) answer false while slices are owed and `runTaskById()` queues the task again; `runTask()` / `indexFile()` / `addContentPoints()` / `findOrMakeChunkVectors()` keep their 3.5.0 signatures and index a file whole; the query lane: `embedQueryWithinDeadline()` → `DriveQueryEmbedding` (one attempt on `DriveContentIndexService::createQueryTextEmbedder()` (over `createTextEmbedderForUrl()`), i.e. `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` when set, bounded by `meaningDeadlineMilliseconds`; a miss skips the same query for `QUERY_SKIP_CACHE_SECONDS`) |
 | `DriveIndexTasksService` | the tasks (`DriveIndexTasks`): `writeTaskForChangeEvent()` from `DriveChangesService::storeSequencedEventInTransaction()` (`NODE_TASK_EVENT_TYPES`; SPACE_ERASED = a SPACE task), `writeTask()` (insert or raise `changeCount`, a new or FAILED row dispatches), fan-outs (`writeTasksForFilesBelowFolder()`, `writeTasksForFilesOfSpace()`, `writeTasksForFilesOfBlob()`), `claimTask()` / `finishTask()` (deleted only when no change came in meanwhile), `dispatchStaleTasks()`, `countTasks()`; nothing while `isTaskWritingAllowed()` is false (switch off, READ_ONLY, no table: `isTaskTablePresent()`); `requeueTask()` (a sliced file's next job: PENDING, attempts 0, a new job at the end of `drive_index`, only from RUNNING) |
 | `DriveDocumentTextService` | the `TEXT` of a blob (`<storageKey>.index-text.json`, `DriveDocumentText`): PDF by `pdftotext` (multi-tenant: only in a sandbox, else `SANDBOX_UNAVAILABLE`; its stdout read as it comes up to `contentIndex.maxExtractedTextBytes`, then stopped, `-l contentIndex.maxExtractedPages`, stderr discarded, a timeout or failed start = `EXTRACTION_FAILED`), text files directly (first `MAX_TEXT_FILE_BYTES`), Office through Core's `DocumentTextExtractionService` when installed (`CORE_DOCUMENT_TEXT_EXTRACTION_SERVICE`, mgamadeus/ddd 4.5 on; Core gets `contentIndex.maxSourceBytes` as its cap and caches nothing); `deriveTextOfBlob()` (the `drive_derive` job), `findTextOfBlob()` |
+| `DriveOcrService` | OCR of PDF pages without text layer (`contentIndex.ocr`, `DriveOcrSettings`): `readPagesByOcr()` renders each page by `pdftoppm` and reads it by `tesseract` (each an `IsolatedProcess`, sandboxed in multi-tenant mode), caps pages and time, answers `DriveOcrResult`; `findOcrProblem()` (L1 `ocrProblem`, L4 `drive_ocr_problem`), `findInstalledLanguages()`. Called by `DriveDocumentTextService::addOcrTextOfPagesWithoutTextLayer()` (pages below `minTextLayerCharacters`, `findPagesWithoutTextLayer()`); the stored `DriveDocumentText` records `ocrPageNumbers`, `ocrState`, `ocrLanguages` (`DriveDocumentText::isReadByOcr()`, `DriveDocumentText::isPageReadByOcr()`, `DriveDocumentText::isWaitingForOcr()`); `DriveDocumentTextService::backfillTexts()` → `DriveDocumentTextBackfill` behind `DriveIndexTextBackfill`; `DriveDocumentTextService::recordTextStateOfBlob()` keeps the row `DriveBlobDerivative::KIND_TEXT_STATE` of a PDF without text (counted by `DriveContentSearchService::countUnreadableFiles()`); tests: `FakeToolsDriveOcrService`, `OcrTestDriveDocumentTextService` |
+| `DriveBlobCaptionsService` | machine captions of pictures (K19, K20; `contentIndex.captions`, `DriveCaptionSettings`): `findCaptionsOffReason()`, `findCaptionCandidates()` → `DriveCaptionCandidates`, `writeCaptionOfNode()` (a `DriveBlobDerivative::KIND_CAPTION` row with the cleaned `DriveBlobCaption` as JSON in `placeholder`, then the index tasks of the blob's files), `findCaptionsOfBlobIds()` → `DriveBlobCaptions`, `findCaptionOfBlob()`; the caption joins the FACTS text (`DriveBlobCaption::buildFactsText()`), the search answers `meaningMatchText` (`DriveBlobCaption::findMatchText()`) and the caption as match line |
 | `DriveTrashAcrossSpacesService` | C20: the trash over every space the caller reads, nodes and versions in one keyset page; `findCoveredSpaces()` answers `DriveTrashCoveredSpaces`, `findEntries()` a `DriveTrashEntriesPage`, cursors from / to `DriveTrashPagePosition`; areas `canEmpty` from EMPTY_TRASH; `withFileOrigins()` turns the client's entries into the server's `DriveTrashEntry` with a file's origins |
 | `DriveCopyOriginsService` | where a copy came from (internal audience only) |
 | `DriveActivityEventsService` | accesses (`VIEWED`, `DOWNLOADED`), host events, change contexts |
@@ -245,7 +248,7 @@ Content index (`ContentIndex/`): `DriveContentIndexSettings` (`contentIndex` set
 `DriveIndexTask` / `DriveIndexTasks` (entity, table `DriveIndexTasks`), `DriveIndexTaskCounts`, `DriveIndexPoint` /
 `DriveIndexPoints`, `DriveIndexPointPayload`, `DriveSparseVector`, `DriveIndexQuery`, `DriveIndexHit` / `DriveIndexHits`
 (the adapter's points and hits), `DriveTextChunk` / `DriveTextChunks` (the passages), `DriveDocumentText`,
-`DriveContentSearchHit` / `DriveContentSearchHits`, `DriveContentSearchPage`, `DriveQueryEmbedding` (a query vector or
+`DriveContentSearchHit` / `DriveContentSearchHits`, `DriveContentSearchPage`, OCR: `DriveOcrSettings`, `DriveOcrResult`, `DriveDocumentTextBackfill`; captions (`Captions/`): `DriveBlobCaption` (`DriveBlobCaption::sanitize()`, `DriveBlobCaption::toStoredJson()`, `DriveBlobCaption::fromStoredJson()`), `DriveBlobCaptions`, `DriveCaptionCandidate` / `DriveCaptionCandidates`, `DriveCaptionSettings`; `DriveQueryEmbedding` (a query vector or
 why the meaning was skipped). Engine and embedder
 (`Services/Server/ContentIndex/`): `DriveContentIndex` (contract), `DriveQdrantContentIndex` (tenant must-condition
 first in every filter, `fuseRankings()` drops foreign hits), `DriveNoContentIndex`, `DriveContentIndexUnavailableException` (`isTimeout`, `isTimeoutThrowable()`, `withTimeoutReason()`),
@@ -344,6 +347,18 @@ persisted class of its table. `config/services.yaml` maps the client class to it
 DQL functions of the list orders (`src/Domain/CloudDrive/Repo/DB/Server/Query/`): `DriveDqlFunctions` registers
 `DriveNaturalOrder` (`DRIVE_NATURAL`) and `DriveFileExtension` (`DRIVE_EXTENSION`).
 
+OCR and captions in detail: the setting `DriveContentIndexSettings::$ocr`; the stored text's `DriveDocumentText::$ocrPageNumbers`,
+`DriveDocumentText::$ocrState` (`DriveDocumentText::OCR_STATE_READ`, `DriveDocumentText::OCR_STATE_EMPTY`,
+`DriveDocumentText::OCR_STATE_OFF`, `DriveDocumentText::OCR_STATE_UNAVAILABLE`, `DriveDocumentText::OCR_STATE_FAILED`;
+a backfill reads again the states of `DriveDocumentText::OCR_STATES_WORTH_RETRYING`), `DriveDocumentText::$ocrLanguages`;
+the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `DriveDocumentTextService::BACKFILL_FAMILIES`,
+`DriveDocumentTextService::BACKFILL_PAGE_SIZE`, `DriveDocumentTextService::BACKFILL_MAX_EXAMINED_BLOBS`;
+`DriveDocumentTextService::findPagesWithoutTextLayer()`; the rows `DriveBlobDerivative::VARIANT_CAPTION`,
+`DriveBlobDerivative::VARIANT_TEXT_STATE`; a search hit's `DriveContentSearchHit::$isReadByOcr`,
+`DriveContentSearchHit::$meaningMatchText`, `DriveContentSearchHit::$captionText` (set by
+`DriveContentSearchService::addCaptionMatch()`); L1's `DriveServiceStatusController::addOcrStatus()`; the reason codes
+`DriveReasonCodes::CAPTIONS_OFF`, `DriveReasonCodes::CAPTION_BLOB_CHANGED` (409).
+
 ## Exceptions (`src/Modules/CloudDriveServer/Exceptions/`)
 
 `DriveReasonCodes` holds every `reasonCode` of `docs/api.md`. The answer is Core's exception body plus `reasonCode`:
@@ -369,7 +384,9 @@ control store: `DriveControlStoreUnavailableException::REASON_AUTH_FAILED`, `REA
 Content index: `DriveIndexProvision` (`app:drive:index:provision`), `DriveIndexReconcile` (`app:drive:index:reconcile
 [--spaceId]`), `DriveIndexStatus` (`app:drive:index:status [--format=json]`), `DriveIndexDrop`
 (`app:drive:index:drop --confirm`); the first three also with `--all-tenants`; `DriveIndexFillMissingVectors`
-(`app:drive:index:fill-missing-vectors [--dryRun] [--limit]`, also with `--all-tenants`).
+(`app:drive:index:fill-missing-vectors [--dryRun] [--limit]`, also with `--all-tenants`); `DriveIndexTextBackfill`
+(`app:drive:index:text-backfill --reason=NO_TEXT_LAYER [--family=PDF] [--limit] [--dryRun]`,
+`DriveIndexTextBackfill::COMMAND_NAME`, also with `--all-tenants`).
 
 
 `DriveSchemaApply` (`app:drive:schema:apply`; drops `WITHDRAWN_DEVELOPMENT_COLUMNS` of unreleased builds where they exist, `buildWithdrawnColumnDropStatements()`, `executeWithdrawnColumnDrop()` under `WITHDRAWN_COLUMN_DROP_LOCK_TIMEOUT`; inside the dry run's transaction behind the savepoint `WITHDRAWN_COLUMN_DROP_SAVEPOINT`, so a lock timeout is reported as itself), `DriveImportLegacy` (`app:drive:import-0.9`), `DriveImportObjects`

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaption;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveFileFamily;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
@@ -300,7 +301,9 @@ class DriveContentIndexService extends Service
         // a file's text never leaves the cluster: an embedder marked as outside it makes no document vectors
         $isDenseAllowed = $driveTextEmbedder !== null && !$driveTextEmbedder->isLeavingCluster();
         $tenantId = $driveContentIndex->getTenantId();
-        $basePayload = $this->buildBasePayload($driveNode, $driveBlob, $ancestorNodes, $tenantId);
+        // a picture's machine caption (the host's vision model, K20) joins its facts beside the description people write
+        $driveBlobCaption = DriveBlobDerivativesService::isPictureSourceContentType($driveBlob->contentType) ? $this->findCaptionOfBlob((int)$driveBlob->id) : null;
+        $basePayload = $this->buildBasePayload($driveNode, $driveBlob, $ancestorNodes, $tenantId, $driveBlobCaption);
         // the passages first: while slices are owed nothing else is embedded or written
         $contentPoints = new DriveIndexPoints();
         if ($driveIndexDepthRule->depth === DriveContentIndexSettings::DEPTH_CONTENT
@@ -309,6 +312,9 @@ class DriveContentIndexService extends Service
         }
         $driveIndexPoints = new DriveIndexPoints();
         $factsText = trim(implode(' / ', [...$pathSegments, (string)$driveNode->name]) . "\n" . (string)$driveNode->description . "\n" . str_replace(',', ' ', (string)$driveNode->tags));
+        if ($driveBlobCaption !== null) {
+            $factsText .= "\n" . $driveBlobCaption->buildFactsText();
+        }
         $factsPoint = new DriveIndexPoint();
         $factsPoint->pointId = DriveIndexPoint::buildPointId($tenantId, (int)$driveNode->id, DriveIndexPointPayload::KIND_FACTS, 0);
         $factsPoint->payload = clone $basePayload;
@@ -749,7 +755,7 @@ class DriveContentIndexService extends Service
     }
 
     /** @param DriveNode[] $ancestorNodes */
-    protected function buildBasePayload(DriveNode $driveNode, DriveBlob $driveBlob, array $ancestorNodes, string $tenantId): DriveIndexPointPayload
+    protected function buildBasePayload(DriveNode $driveNode, DriveBlob $driveBlob, array $ancestorNodes, string $tenantId, ?DriveBlobCaption $driveBlobCaption = null): DriveIndexPointPayload
     {
         $payload = new DriveIndexPointPayload();
         $payload->tenantId = $tenantId;
@@ -764,8 +770,25 @@ class DriveContentIndexService extends Service
         $payload->origin = $driveNode->origin;
         $payload->modifiedAt = $driveNode->getLastEditTime()?->getTimestamp();
         $payload->isSystem = (bool)$driveNode->isSystem;
-        $payload->factsHash = hash('sha256', implode('|', [(string)$driveNode->name, (string)$driveNode->parentNodeId, (string)$driveNode->description, (string)$driveNode->tags]));
+        $factsParts = [(string)$driveNode->name, (string)$driveNode->parentNodeId, (string)$driveNode->description, (string)$driveNode->tags];
+        if ($driveBlobCaption !== null) {
+            // only with a caption: the hash of a file without one stays as it was (no reindex of every file)
+            $factsParts[] = $driveBlobCaption->buildFactsText();
+        }
+        $payload->factsHash = hash('sha256', implode('|', $factsParts));
         return $payload;
+    }
+
+    /** A picture's machine caption, null when it has none or captions are off; never throws (the facts index without it) */
+    protected function findCaptionOfBlob(int $driveBlobId): ?DriveBlobCaption
+    {
+        try {
+            /** @var DriveBlobCaptionsService $driveBlobCaptionsService */
+            $driveBlobCaptionsService = DDDService::instance()->getService(DriveBlobCaptionsService::class);
+            return $driveBlobCaptionsService->findCaptionOfBlob($driveBlobId);
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     protected function findQdrantApiKey(): ?string

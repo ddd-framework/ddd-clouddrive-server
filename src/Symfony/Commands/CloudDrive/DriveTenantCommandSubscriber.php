@@ -75,7 +75,7 @@ class DriveTenantCommandSubscriber implements EventSubscriberInterface
     /** The exit code reported for a tenant skipped because its breaker is open (EX_TEMPFAIL) */
     public const int EXIT_TENANT_UNAVAILABLE = 75;
 
-    public const array ALL_TENANTS_COMMANDS = ['app:drive:maintain', 'app:drive:schema:apply', 'app:drive:store-probe', 'app:drive:reconcile', DriveIndexProvision::COMMAND_NAME, DriveIndexReconcile::COMMAND_NAME, DriveIndexStatus::COMMAND_NAME, DriveIndexFillMissingVectors::COMMAND_NAME, DriveScanRescanBlockedByScanLimit::COMMAND_NAME, DriveDerivativesBackfill::COMMAND_NAME];
+    public const array ALL_TENANTS_COMMANDS = ['app:drive:maintain', 'app:drive:schema:apply', 'app:drive:store-probe', 'app:drive:reconcile', DriveIndexProvision::COMMAND_NAME, DriveIndexReconcile::COMMAND_NAME, DriveIndexStatus::COMMAND_NAME, DriveIndexFillMissingVectors::COMMAND_NAME, DriveScanRescanBlockedByScanLimit::COMMAND_NAME, DriveDerivativesBackfill::COMMAND_NAME, DriveIndexTextBackfill::COMMAND_NAME];
 
     public const array ALLOWED_MESSENGER_COMMANDS = ['messenger:consume', 'messenger:stop-workers'];
 

@@ -10,6 +10,14 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentTexts;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentTextBackfill;
+use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
+use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
 use DDD\Infrastructure\ObjectStorage\ParallelReadableObjectStorage;
 use DDD\Infrastructure\Services\DDDService;
@@ -24,8 +32,10 @@ use Throwable;
  * (`<storageKey>.index-text.json`, deleted with the blob by {@see DriveBlobsService::deleteDerivedObjects()}): PDF from
  * its text layer by `pdftotext` (poppler-utils, an isolated process; in multi-tenant mode always in a sandbox of its
  * own, never without one), plain text, Markdown, code and CSV directly (the first 4 MB), Office and OpenDocument
- * through Core's `DocumentTextExtractionService` when the installed Core has it. A PDF without a text layer gives no
- * passages (no OCR yet). Runs on `drive_derive` only, never in a web process.
+ * through Core's `DocumentTextExtractionService` when the installed Core has it. The pages of a PDF without a text
+ * layer (a scan) are read by OCR where `contentIndex.ocr` is on ({@see DriveOcrService}: pdftoppm and tesseract, in the
+ * same sandbox rule), marked in {@see DriveDocumentText::$ocrPageNumbers}. Runs on `drive_derive` only, never in a web
+ * process.
  */
 class DriveDocumentTextService extends Service
 {
@@ -40,6 +50,18 @@ class DriveDocumentTextService extends Service
 
     /** Bytes of a text file read for the index (the passages of a file are capped anyway: `chunk.maxPerFile`) */
     public const int MAX_TEXT_FILE_BYTES = 4 * 1024 * 1024;
+
+    /** The reason the text backfill takes: a PDF without a text layer that OCR has not read */
+    public const string BACKFILL_REASON_NO_TEXT_LAYER = DriveDocumentText::REASON_NO_TEXT_LAYER;
+
+    /** The families the text backfill takes (OCR reads PDFs only) */
+    public const array BACKFILL_FAMILIES = [DriveFileFamily::FAMILY_PDF];
+
+    /** Released PDFs one backfill run looks at most (one read of the stored text each) */
+    public const int BACKFILL_MAX_EXAMINED_BLOBS = 50000;
+
+    /** Blobs read per page of the backfill */
+    public const int BACKFILL_PAGE_SIZE = 500;
 
     /** Families whose text Core's extraction reads (when installed) */
     public const array OFFICE_FAMILIES = [DriveFileFamily::FAMILY_DOCUMENT, DriveFileFamily::FAMILY_SPREADSHEET, DriveFileFamily::FAMILY_PRESENTATION];
@@ -134,6 +156,7 @@ class DriveDocumentTextService extends Service
                     $driveDocumentText->toStoredJson(),
                     'application/json'
                 );
+                $this->recordTextStateOfBlob($driveBlob, $driveDocumentText);
                 $this->getDriveIndexTasksService()->writeTasksForFilesOfBlob($driveBlobId);
             }
             return $driveDocumentText;
@@ -168,6 +191,125 @@ class DriveDocumentTextService extends Service
             return DriveDocumentText::withoutText(DriveDocumentText::STATE_FAILED, DriveDocumentText::REASON_EXTRACTION_FAILED);
         }
         return DriveDocumentText::withoutText(DriveDocumentText::STATE_NOT_APPLICABLE, DriveDocumentText::REASON_UNSUPPORTED_TYPE);
+    }
+
+    /**
+     * Marks a PDF whose text is unreadable (no text layer, OCR read nothing or did not run) in a derivative row (kind
+     * TEXT_STATE, NOT_APPLICABLE, `failureReasonCode` NO_TEXT_LAYER, the OCR state in `failureDetail`), so the search
+     * counts it among the unreadable files in its scope; a readable text removes the row. Nothing without the derivatives
+     * table; never throws (the count is a hint).
+     */
+    public function recordTextStateOfBlob(DriveBlob $driveBlob, DriveDocumentText $driveDocumentText): void
+    {
+        try {
+            /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+            $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+            if (!$driveBlobDerivativesService->isDerivativesTablePresent()) {
+                return;
+            }
+            $connection = EntityManagerFactory::getInstance()->getConnection();
+            $tableName = DBDriveBlobDerivativeModel::getTableName();
+            if ($driveDocumentText->reason === DriveDocumentText::REASON_NO_TEXT_LAYER && !$driveDocumentText->isReady()) {
+                $connection->executeStatement(
+                    'INSERT INTO "' . $tableName . '" ("driveSpaceId", "driveBlobId", "kind", "variant", "state", "failureReasonCode", "failureDetail", "priority", "attempts", "created", "updated")
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, NOW(), NOW())
+                     ON CONFLICT ("driveBlobId", "kind", "variant") DO UPDATE SET "state" = EXCLUDED."state", "failureReasonCode" = EXCLUDED."failureReasonCode",
+                         "failureDetail" = EXCLUDED."failureDetail", "updated" = NOW()',
+                    [
+                        (int)$driveBlob->driveSpaceId, (int)$driveBlob->id, DriveBlobDerivative::KIND_TEXT_STATE, DriveBlobDerivative::VARIANT_TEXT_STATE,
+                        DriveBlobDerivative::STATE_NOT_APPLICABLE, DriveDocumentText::REASON_NO_TEXT_LAYER, $driveDocumentText->ocrState,
+                    ]
+                );
+                return;
+            }
+            $connection->executeStatement(
+                'DELETE FROM "' . $tableName . '" WHERE "driveBlobId" = ? AND "kind" = ? AND "variant" = ?',
+                [(int)$driveBlob->id, DriveBlobDerivative::KIND_TEXT_STATE, DriveBlobDerivative::VARIANT_TEXT_STATE]
+            );
+        } catch (Throwable $throwable) {
+            DDDService::instance()->getLogger()->warning("[CloudDrive] text state of drive blob {$driveBlob->id} not recorded: " . substr($throwable->getMessage(), 0, 300));
+        }
+    }
+
+    /**
+     * Released PDFs that are the current version of a file and whose stored text has no text layer and was never read
+     * by OCR (or OCR was off or unavailable then: {@see DriveDocumentText::isWaitingForOcr()}) get their text derived
+     * again, newest first, at most `$limit`; the job reads them by OCR and writes the index tasks of their files. A
+     * PDF without a stored text is left to the index's own run. A dry run sends nothing. Nothing where the content
+     * index or OCR is off for the tenant, or derived objects may not be written. `app:drive:index:text-backfill`.
+     *
+     * @param string[] $families {@see BACKFILL_FAMILIES}
+     * @throws BadRequestException another reason or family
+     */
+    public function backfillTexts(string $reason, array $families, int $limit, bool $isDryRun = false): DriveDocumentTextBackfill
+    {
+        if (strtoupper(trim($reason)) !== self::BACKFILL_REASON_NO_TEXT_LAYER) {
+            throw new BadRequestException(sprintf('"%s" is no reason of the text backfill: %s', $reason, self::BACKFILL_REASON_NO_TEXT_LAYER));
+        }
+        foreach ($families as $family) {
+            if (!in_array(strtoupper(trim($family)), self::BACKFILL_FAMILIES, true)) {
+                throw new BadRequestException(sprintf('"%s" is no family of the text backfill: %s (OCR reads PDFs)', $family, implode(', ', self::BACKFILL_FAMILIES)));
+            }
+        }
+        $driveDocumentTextBackfill = new DriveDocumentTextBackfill();
+        $driveDocumentTextBackfill->isDryRun = $isDryRun;
+        $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
+        if (!$driveContentIndexSettings->isActive()) {
+            $driveDocumentTextBackfill->skippedReason = 'the content index is off for this tenant (contentIndex.enabled, contentIndex.engine)';
+            return $driveDocumentTextBackfill;
+        }
+        if (!$driveContentIndexSettings->ocr->isActive()) {
+            $driveDocumentTextBackfill->skippedReason = 'OCR is off for this tenant (contentIndex.ocr.enabled, contentIndex.ocr.maxPages)';
+            return $driveDocumentTextBackfill;
+        }
+        if (!$isDryRun && !DriveCallContextService::instance()->isDerivedObjectWriteAllowed()) {
+            $driveDocumentTextBackfill->skippedReason = 'derived objects may not be written here (a READ_ONLY credential)';
+            return $driveDocumentTextBackfill;
+        }
+        $beforeBlobId = PHP_INT_MAX;
+        while ($driveDocumentTextBackfill->requestedBlobCount < $limit && $driveDocumentTextBackfill->examinedBlobCount < self::BACKFILL_MAX_EXAMINED_BLOBS) {
+            $rows = $this->findReleasedPdfBlobsOfFiles($beforeBlobId, self::BACKFILL_PAGE_SIZE);
+            if ($rows === []) {
+                break;
+            }
+            foreach ($rows as $row) {
+                $beforeBlobId = (int)$row['id'];
+                $driveDocumentTextBackfill->examinedBlobCount++;
+                $driveBlob = new DriveBlob();
+                $driveBlob->id = (int)$row['id'];
+                $driveBlob->storageKey = (string)$row['storageKey'];
+                $driveDocumentText = $this->findTextOfBlob($driveBlob);
+                if (!$driveDocumentText instanceof DriveDocumentText || !$driveDocumentText->isWaitingForOcr()) {
+                    continue;
+                }
+                if (!$isDryRun) {
+                    $this->dispatchTextDerivation($driveBlob, (string)$row['fileName']);
+                }
+                $driveDocumentTextBackfill->addRequestedBlob((int)$row['id']);
+                if ($driveDocumentTextBackfill->requestedBlobCount >= $limit) {
+                    break 2;
+                }
+            }
+        }
+        return $driveDocumentTextBackfill;
+    }
+
+    /**
+     * Released PDF blobs below an id that are the current version of a file not in the trash, newest first, with the
+     * name of one such file
+     *
+     * @return array<int, array<string, mixed>> rows `id`, `storageKey`, `fileName`
+     */
+    protected function findReleasedPdfBlobsOfFiles(int $beforeBlobId, int $limit): array
+    {
+        return EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
+            'SELECT "blob"."id", "blob"."storageKey", MIN("node"."name") AS "fileName" FROM "' . DBDriveBlobModel::getTableName() . '" AS "blob" '
+            . 'JOIN "' . DBDriveFileVersionModel::getTableName() . '" AS "version" ON "version"."driveBlobId" = "blob"."id" '
+            . 'JOIN "' . DBDriveNodeModel::getTableName() . '" AS "node" ON "node"."currentVersionId" = "version"."id" AND "node"."trashedAt" IS NULL '
+            . 'WHERE "blob"."state" = ? AND lower(split_part("blob"."contentType", \';\', 1)) = ? AND "blob"."id" < ? '
+            . 'GROUP BY "blob"."id", "blob"."storageKey" ORDER BY "blob"."id" DESC LIMIT ' . max(1, $limit),
+            [DriveBlob::STATE_RELEASED, self::PDF_CONTENT_TYPE, $beforeBlobId]
+        );
     }
 
     /** `<storageKey>.index-text.json`: next to the blob, deleted with it */
@@ -223,7 +365,8 @@ class DriveDocumentTextService extends Service
         $workingDirectory = $driveConverterIsolationService->createJobWorkingDirectory('index-text');
         try {
             $this->getDriveBlobsService()->getObjectStorage()->saveObjectToFile((string)$driveBlob->storageKey, $workingDirectory . '/source.pdf');
-            return $this->readPdfTextOfWorkingDirectory($workingDirectory, $driveContentIndexSettings, $isMultiTenantMode);
+            $driveDocumentText = $this->readPdfTextOfWorkingDirectory($workingDirectory, $driveContentIndexSettings, $isMultiTenantMode);
+            return $this->addOcrTextOfPagesWithoutTextLayer($driveDocumentText, $workingDirectory, $driveContentIndexSettings, $isMultiTenantMode);
         } finally {
             IsolatedProcess::removeWorkingDirectory($workingDirectory);
         }
@@ -284,6 +427,57 @@ class DriveDocumentTextService extends Service
             array_pop($pageTexts);
         }
         return DriveDocumentText::forPages($pageTexts);
+    }
+
+    /**
+     * The text of a PDF with its pages without a text layer (fewer than `contentIndex.ocr.minTextLayerCharacters`
+     * non-blank characters) read by OCR: the read pages replace their empty text and are listed in
+     * {@see DriveDocumentText::$ocrPageNumbers}; `ocrState` says what OCR did (OFF, UNAVAILABLE: the backfill reads the
+     * document again later). A text whose extraction failed, or without such a page, is returned unchanged.
+     */
+    public function addOcrTextOfPagesWithoutTextLayer(DriveDocumentText $driveDocumentText, string $workingDirectory, DriveContentIndexSettings $driveContentIndexSettings, bool $isMultiTenantMode): DriveDocumentText
+    {
+        if ($driveDocumentText->state === DriveDocumentText::STATE_FAILED || $driveDocumentText->pageTexts === []) {
+            return $driveDocumentText;
+        }
+        $driveOcrSettings = $driveContentIndexSettings->ocr;
+        $pagesWithoutTextLayer = static::findPagesWithoutTextLayer($driveDocumentText->pageTexts, $driveOcrSettings->minTextLayerCharacters);
+        if ($pagesWithoutTextLayer === []) {
+            return $driveDocumentText;
+        }
+        $driveOcrResult = $this->getDriveOcrService()->readPagesByOcr($workingDirectory, $pagesWithoutTextLayer, $driveOcrSettings, $isMultiTenantMode);
+        $pageTexts = $driveDocumentText->pageTexts;
+        $ocrPageNumbers = [];
+        foreach ($driveOcrResult->pageNumbers as $position => $pageNumber) {
+            $ocrPageText = (string)($driveOcrResult->pageTexts[$position] ?? '');
+            if (trim($ocrPageText) === '' || !array_key_exists($pageNumber - 1, $pageTexts)) {
+                continue;
+            }
+            $pageTexts[$pageNumber - 1] = $ocrPageText;
+            $ocrPageNumbers[] = $pageNumber;
+        }
+        $driveDocumentTextWithOcr = $ocrPageNumbers !== [] ? DriveDocumentText::forPages($pageTexts) : clone $driveDocumentText;
+        $driveDocumentTextWithOcr->ocrPageNumbers = $ocrPageNumbers;
+        $driveDocumentTextWithOcr->ocrState = $driveOcrResult->state;
+        $driveDocumentTextWithOcr->ocrLanguages = $driveOcrResult->languages;
+        return $driveDocumentTextWithOcr;
+    }
+
+    /**
+     * The 1-based pages whose text layer has fewer than `$minCharacters` non-blank characters
+     *
+     * @param string[] $pageTexts
+     * @return int[]
+     */
+    public static function findPagesWithoutTextLayer(array $pageTexts, int $minCharacters): array
+    {
+        $pageNumbers = [];
+        foreach (array_values($pageTexts) as $pageIndex => $pageText) {
+            if (mb_strlen((string)preg_replace('/\s+/u', '', (string)$pageText)) < $minCharacters) {
+                $pageNumbers[] = $pageIndex + 1;
+            }
+        }
+        return $pageNumbers;
     }
 
     /** The `pdftotext` process (in multi-tenant mode in a sandbox of its own), not started */
@@ -348,6 +542,13 @@ class DriveDocumentTextService extends Service
         /** @var DriveIndexTasksService $driveIndexTasksService */
         $driveIndexTasksService = DDDService::instance()->getService(DriveIndexTasksService::class);
         return $driveIndexTasksService;
+    }
+
+    protected function getDriveOcrService(): DriveOcrService
+    {
+        /** @var DriveOcrService $driveOcrService */
+        $driveOcrService = DDDService::instance()->getService(DriveOcrService::class);
+        return $driveOcrService;
     }
 
     protected function getDriveConverterIsolationService(): DriveConverterIsolationService

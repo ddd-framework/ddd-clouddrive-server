@@ -184,7 +184,7 @@ class DriveNodesController extends DriveServiceController
      */
     protected static function copyContentSearchFlags(DriveSearchResult $driveSearchResult, object $responseDto): void
     {
-        $answerNamesByResultName = ['isContentSearchAvailable' => 'isContentSearchAvailable', 'isMeaningSearchAvailable' => 'isMeaningSearchAvailable', 'isMeaningSkipped' => 'meaningSkipped', 'meaningSkippedReason' => 'meaningSkippedReason', 'isQualityCutApplied' => 'isQualityCutApplied', 'belowCutCount' => 'belowCutCount'];
+        $answerNamesByResultName = ['isContentSearchAvailable' => 'isContentSearchAvailable', 'isMeaningSearchAvailable' => 'isMeaningSearchAvailable', 'isMeaningSkipped' => 'meaningSkipped', 'meaningSkippedReason' => 'meaningSkippedReason', 'isQualityCutApplied' => 'isQualityCutApplied', 'belowCutCount' => 'belowCutCount', 'unreadableFileCount' => 'unreadableFileCount'];
         foreach ($answerNamesByResultName as $resultName => $answerName) {
             if (property_exists($driveSearchResult, $resultName)) {
                 DriveSearchService::setPropertyWhenKnown($responseDto, $answerName, $driveSearchResult->{$resultName});

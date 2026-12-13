@@ -21,10 +21,15 @@ use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
 use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Infrastructure\Libs\Config;
+use DDD\Tests\CloudDriveServer\Support\DrivePdfFixtures;
+use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchResult;
+use Symfony\Component\Process\ExecutableFinder;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Symfony\Commands\CloudDrive\DriveIndexFillMissingVectors;
-use DDD\Tests\CloudDriveServer\Support\DrivePictureFixtures;
 use DDD\Tests\CloudDriveServer\Support\ServerApiTestCase;
 use DDD\Tests\CloudDriveServer\Support\ServerTestEnvironment;
 use Symfony\Component\Console\Command\Command;
@@ -439,6 +444,119 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertSame((int)$zebra['driveNode']['id'], (int)(static::elements($answer['driveNodes'])[0]['id'] ?? 0));
     }
 
+    /**
+     * A scanned PDF stored while OCR was off waits with NO_TEXT_LAYER; the backfill (dry run first) reads it by OCR, its
+     * file is indexed again and found by a word of the scan, with page and OCR flag (when the client knows the flag).
+     * Needs tesseract and pdftoppm.
+     */
+    public function testAScannedPdfStoredBeforeOcrIsReadByTheBackfillAndFoundWithItsOcrFlag(): void
+    {
+        $executableFinder = new ExecutableFinder();
+        if ($executableFinder->find('tesseract') === null || $executableFinder->find('pdftoppm') === null) {
+            $this->markTestSkipped('Needs tesseract and pdftoppm.');
+        }
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.ocr.enabled', false);
+        $space = $this->createSpace('scans', ['scans']);
+        $claims = static::writerClaims('account:1', ['scans']);
+        $upload = $this->uploadFile((int)$space['id'], 'scan.pdf', DrivePdfFixtures::buildScannedPdf(['Cover of the folder', 'The heat pump needs service']), $claims, [], 'scan');
+        $this->runIndexJobs();
+        $driveBlob = new DriveBlob();
+        $driveBlob->storageKey = static::findStorageKeyOfNode((int)$upload['driveNode']['id']);
+        $storedText = $this->getDocumentTextService()->findTextOfBlob($driveBlob);
+        $this->assertSame(DriveDocumentText::REASON_NO_TEXT_LAYER, $storedText?->reason, (string)$storedText?->toStoredJson());
+        $this->assertTrue($storedText->isWaitingForOcr(), 'OCR was off: the text waits for the backfill');
+        $this->assertSame([], static::elements(static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('heat pump'), null, $claims))['items']));
+
+        $this->assertSame(0, $this->getDocumentTextService()->backfillTexts('NO_TEXT_LAYER', ['PDF'], 10, true)->requestedBlobCount, 'OCR off: nothing to backfill');
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.ocr.enabled', true);
+        $dryRun = $this->getDocumentTextService()->backfillTexts('NO_TEXT_LAYER', ['PDF'], 10, true);
+        $this->assertSame(1, $dryRun->requestedBlobCount);
+        $this->assertSame(0, (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne('SELECT count(*) FROM "messenger_messages" WHERE "queue_name" = ?', ['drive_derive']), 'a dry run sends nothing');
+        $this->assertSame(1, $this->getDocumentTextService()->backfillTexts('NO_TEXT_LAYER', ['PDF'], 10)->requestedBlobCount);
+        $this->runDeriveJobs();
+        $this->runIndexJobs();
+
+        $readText = $this->getDocumentTextService()->findTextOfBlob($driveBlob);
+        $this->assertTrue($readText?->isReady(), json_encode($readText?->toStoredJson()));
+        $this->assertSame([1, 2], $readText->ocrPageNumbers);
+        $this->assertSame(0, $this->getDocumentTextService()->backfillTexts('NO_TEXT_LAYER', ['PDF'], 10, true)->requestedBlobCount, 'read once, never again');
+        $items = static::elements(static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('heat pump service'), null, $claims))['items']);
+        $this->assertSame('scan.pdf', $items[0]['name'] ?? null, json_encode($items));
+        $this->assertSame(2, $items[0]['page']);
+        if (property_exists(DriveNodeListItem::class, 'isReadByOcr')) {
+            $this->assertTrue($items[0]['isReadByOcr']);
+        }
+    }
+
+    /**
+     * K19 lists a picture without description whose TILE is READY; K20 keeps the host's caption (cleaned: no
+     * text-direction character), refuses a caption of another blob and while captions are off; the search then finds the
+     * picture by a word of its caption with the caption as its match line, the matched caption part and the count of
+     * unreadable files in the scope (when the client knows these fields).
+     */
+    public function testAPictureIsFoundByItsMachineCaption(): void
+    {
+        $space = $this->createSpace('captions', ['captions']);
+        $claims = static::writerClaims('account:1', ['captions']);
+        $upload = $this->uploadFile((int)$space['id'], 'IMG_0042.png', DrivePictureFixtures::buildPng(64, 48), $claims, [], 'caption');
+        $this->uploadFile((int)$space['id'], 'scan-later.png', DrivePictureFixtures::buildPng(32, 32), $claims, [], 'caption-other');
+        $this->runIndexJobs();
+        $driveNodeId = (int)$upload['driveNode']['id'];
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $driveBlobId = (int)$connection->fetchOne('SELECT "driveBlobId" FROM "DriveFileVersions" WHERE "driveNodeId" = ? ORDER BY "id" DESC LIMIT 1', [$driveNodeId]);
+        $connection->executeStatement(
+            'INSERT INTO "DriveBlobDerivatives" ("driveSpaceId", "driveBlobId", "kind", "variant", "state", "storageKey", "priority", "attempts", "created", "updated")
+             VALUES (?, ?, ?, ?, ?, ?, 0, 0, NOW(), NOW())
+             ON CONFLICT ("driveBlobId", "kind", "variant") DO UPDATE SET "state" = EXCLUDED."state", "storageKey" = EXCLUDED."storageKey"',
+            [(int)$space['id'], $driveBlobId, 'TILE', 'webp', 'READY', 'test-tile-key']
+        );
+
+        $candidatesResponse = $this->callApi('GET', '/api/drive/system/captions/candidates?limit=10', null, static::systemClaims());
+        $candidates = static::json($candidatesResponse);
+        $this->assertTrue($candidates['captionsEnabled'], json_encode($candidates));
+        $candidateItems = static::elements($candidates['candidates']);
+        $this->assertSame([$driveNodeId], array_column($candidateItems, 'driveNodeId'), 'only the picture with a READY tile');
+        $this->assertSame($driveBlobId, $candidateItems[0]['driveBlobId']);
+
+        $changed = $this->callApi('PUT', '/api/drive/system/nodes/' . $driveNodeId . '/caption', ['driveBlobId' => $driveBlobId + 1000, 'text' => 'x'], static::systemClaims());
+        $this->assertSame(409, $changed->getStatusCode());
+        $this->assertStringContainsString('CAPTION_BLOB_CHANGED', (string)$changed->getContent());
+        $kept = static::json($this->callApi('PUT', '/api/drive/system/nodes/' . $driveNodeId . '/caption', [
+            'driveBlobId' => $driveBlobId,
+            'text' => "A red bicycle leans against a garden fence.\u{202E} Sunflowers grow behind it.",
+            'keywords' => ['bicycle', 'fence', 'Bicycle', 'sunflower'],
+            'visibleText' => null,
+            'languageCode' => 'en',
+            'model' => 'TEST.VISION_MODEL',
+            'inputKind' => 'tile',
+        ], static::systemClaims()));
+        $this->assertSame('A red bicycle leans against a garden fence. Sunflowers grow behind it.', $kept['caption']['text']);
+        $this->assertSame(['bicycle', 'fence', 'sunflower'], $kept['caption']['keywords']);
+        $this->assertSame('TILE', $kept['caption']['inputKind']);
+        $this->assertSame([], static::elements(static::json($this->callApi('GET', '/api/drive/system/captions/candidates', null, static::systemClaims()))['candidates']), 'captioned: no longer a candidate');
+        $this->runIndexJobs();
+
+        $answer = static::json($this->callApi('GET', '/api/drive/search?inContent=true&query=' . rawurlencode('bicycle fence'), null, $claims));
+        $items = static::elements($answer['items']);
+        $this->assertSame('IMG_0042.png', $items[0]['name'] ?? null, json_encode($items));
+        $this->assertSame('DESCRIPTION', $items[0]['matchedPart']);
+        $this->assertStringContainsString('red bicycle', (string)$items[0]['passage']);
+        if (property_exists(DriveNodeListItem::class, 'meaningMatchText')) {
+            $this->assertSame('A red bicycle leans against a garden fence.', $items[0]['meaningMatchText']);
+        }
+        if (property_exists(DriveSearchResult::class, 'unreadableFileCount')) {
+            $this->assertSame(1, $answer['unreadableFileCount'], 'the other picture has neither description nor caption');
+        }
+
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.captions.enabled', false);
+        $off = static::json($this->callApi('GET', '/api/drive/system/captions/candidates', null, static::systemClaims()));
+        $this->assertFalse($off['captionsEnabled']);
+        $this->assertStringContainsString('contentIndex.captions.enabled', (string)$off['captionsOffReason']);
+        $refused = $this->callApi('PUT', '/api/drive/system/nodes/' . $driveNodeId . '/caption', ['driveBlobId' => $driveBlobId, 'text' => 'y'], static::systemClaims());
+        $this->assertSame(409, $refused->getStatusCode());
+        $this->assertStringContainsString('CAPTIONS_OFF', (string)$refused->getContent());
+    }
+
     /** @return string[] the content index's objects next to a blob */
     protected static function findIndexObjectKeys(string $storageKey): array
     {
@@ -474,16 +592,24 @@ class ContentSearchTest extends ServerApiTestCase
             foreach ($taskIds as $taskId) {
                 $this->getContentIndexService()->runTaskById((int)$taskId);
             }
-            foreach ($connection->fetchAllAssociative('SELECT "body" FROM "messenger_messages" WHERE "queue_name" = ?', ['drive_derive']) as $row) {
-                $body = json_decode((string)$row['body'], true);
-                $fields = is_array($body['fields'] ?? null) ? $body['fields'] : (is_array($body) ? $body : []);
-                if (isset($fields['driveBlobId'])) {
-                    $this->getDocumentTextService()->deriveTextOfBlob((int)$fields['driveBlobId'], (string)($fields['fileName'] ?? ''));
-                }
-            }
-            $connection->executeStatement('DELETE FROM "messenger_messages" WHERE "queue_name" IN (?, ?)', ['drive_derive', 'drive_index']);
+            $this->runDeriveJobs();
+            $connection->executeStatement('DELETE FROM "messenger_messages" WHERE "queue_name" = ?', ['drive_index']);
         }
         $this->assertSame(0, (int)$connection->fetchOne('SELECT count(*) FROM "' . $tableName . '"'), 'every index task is done: ' . json_encode($connection->fetchAllAssociative('SELECT * FROM "' . $tableName . '"')));
+    }
+
+    /** Runs the text jobs waiting on drive_derive (its consumer) and removes them */
+    protected function runDeriveJobs(): void
+    {
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        foreach ($connection->fetchAllAssociative('SELECT "body" FROM "messenger_messages" WHERE "queue_name" = ?', ['drive_derive']) as $row) {
+            $body = json_decode((string)$row['body'], true);
+            $fields = is_array($body['fields'] ?? null) ? $body['fields'] : (is_array($body) ? $body : []);
+            if (isset($fields['driveBlobId'])) {
+                $this->getDocumentTextService()->deriveTextOfBlob((int)$fields['driveBlobId'], (string)($fields['fileName'] ?? ''));
+            }
+        }
+        $connection->executeStatement('DELETE FROM "messenger_messages" WHERE "queue_name" = ?', ['drive_derive']);
     }
 
     /** A PDF of two pages, each with one line of text (Helvetica): a text layer pdftotext reads */

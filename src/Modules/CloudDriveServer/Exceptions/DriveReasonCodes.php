@@ -84,4 +84,10 @@ class DriveReasonCodes
      * character (`DriveNode::UNSAFE_NAME_CHARACTERS_PATTERN`). 400; a stored name keeps working
      */
     public const string NAME_UNSAFE_CHARACTERS = 'NAME_UNSAFE_CHARACTERS';
+
+    /** K19, K20: machine captions are off for this tenant (`contentIndex.captions.enabled`) or previews are off. 409 */
+    public const string CAPTIONS_OFF = 'CAPTIONS_OFF';
+
+    /** K20: the file's current version holds another blob than the caption was made from (a new version came). 409 */
+    public const string CAPTION_BLOB_CHANGED = 'CAPTION_BLOB_CHANGED';
 }

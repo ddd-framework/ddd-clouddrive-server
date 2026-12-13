@@ -70,6 +70,11 @@ class ImageConfigTest extends TestCase
         // poppler-utils: pdftotext (the content index) and pdftoppm (the previews of PDFs); bubblewrap for their sandbox
         $this->assertContains('poppler-utils', $installedPackages);
         $this->assertContains('bubblewrap', $installedPackages);
+        // tesseract with the data of the default OCR languages (contentIndex.ocr.languages deu, eng), checked in the build
+        foreach (['tesseract-ocr', 'tesseract-ocr-deu', 'tesseract-ocr-eng'] as $ocrPackage) {
+            $this->assertContains($ocrPackage, $installedPackages);
+        }
+        $this->assertStringContainsString('tesseract --list-langs 2>&1 | grep -qx deu', $dockerfile);
     }
 
     /**

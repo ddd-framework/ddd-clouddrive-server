@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+### Host / operator
+
+- **Machine captions are ON by default.** From this version every picture without a description is offered to the
+  host for captioning (K19) wherever the content index and previews run; a host with `mgamadeus/ddd-clouddrive` and a
+  vision model in `mgamadeus/ddd-ai` then sends the picture's TILE (960 px) to its configured vision provider. To keep
+  a tenant's pictures away from any model, set `contentIndex.captions.enabled: false` in that tenant's file (no
+  release, no restart of the consumers): K19 lists nothing, K20 answers 409 `CAPTIONS_OFF`, and files indexed again
+  leave existing captions out. The host has its own switch too (`CloudDrive.settings.captions.enabled`).
+- **Image (OCR):** the image now carries `tesseract-ocr` with `tesseract-ocr-deu` and `tesseract-ocr-eng`; the build
+  checks both languages. An own image installs them (another language: its `tesseract-ocr-<lang>` package and
+  `contentIndex.ocr.languages`). L1 `ocrProblem` names what is missing.
+- **CPU (OCR):** about 2 to 6 s of one core per scanned A4 page at 200 dpi in `drive_derive`; with the defaults at most
+  20 pages and 300 s per document. Plan `drive_derive`'s CPU for the scans a tenant brings; lower
+  `contentIndex.ocr.maxPages` or switch OCR off per tenant (`contentIndex.ocr.enabled: false`).
+- **Backfill (OCR) per tenant:** `app:drive:index:text-backfill --tenant=<id> --reason=NO_TEXT_LAYER --dryRun` counts
+  the scans stored before, then the same without `--dryRun`, in steps with `--limit`.
+- No schema step: captions and the unreadable marks are rows of `DriveBlobDerivatives` (kinds CAPTION and TEXT_STATE);
+  without that table both are off and `unreadableFileCount` is null.
+
+### Added
+
+- **OCR of scanned PDFs.** A PDF page whose text layer has fewer than `contentIndex.ocr.minTextLayerCharacters` (20)
+  characters is rendered by `pdftoppm` and read by `tesseract` in the `drive_derive` job (never on web; each step an
+  isolated process, in the converter sandbox in multi-tenant mode), at most `ocr.maxPages` (20) pages and
+  `ocr.maxDocumentSeconds` (300) per document, languages `ocr.languages` (`deu`, `eng`). The text feeds CONTENT points
+  with their page numbers; a search hit on such a page answers `isReadByOcr`. The stored text records `ocrPageNumbers`,
+  `ocrState` and `ocrLanguages` (`DriveOcrService`, `DriveOcrSettings`). L1 answers `ocrEnabled` and `ocrProblem`
+  (tools, sandbox, language data missing), `/metrics` `drive_ocr_problem`.
+- **`app:drive:index:text-backfill`** `--reason=NO_TEXT_LAYER [--family=PDF] [--limit=1000] [--dryRun]`: PDFs stored
+  before OCR (or while it was off or unavailable) are read again on `drive_derive`, newest first; `--dryRun` counts and
+  lists the blobs. `--tenant=<id>` or `--all-tenants`.
+- **Machine captions of pictures (K19, K20).** The host lists pictures without description whose TILE is READY (K19
+  `GET /api/drive/system/captions/candidates`), captions them with its own vision model and writes the caption back
+  (K20 `PUT /api/drive/system/nodes/{driveNodeId}/caption`). The service keeps it per blob, apart from the description
+  people write (`DriveBlobCaption`: text, English keywords, visible text, language, model, input kind, date; foreign
+  text, cleaned and capped), as a derivative row CAPTION (no object, no schema step), and indexes it with the file's
+  facts; a second K20 replaces it (another model, another input kind). The service itself never calls a model.
+- **Search answers.** A picture found by its caption answers `meaningMatchText` (the matched sentence, visible text or
+  keyword) and its caption as match line when it has no description or tags; the C3 / C4 answer carries
+  `unreadableFileCount` (pictures without description, tags or caption and PDFs without text that OCR did not read, in
+  the searched scope). The fields reach a host from the client release that declares them.
+- Settings `contentIndex.ocr` (`enabled` true, `languages`, `maxPages`, `resolutionDpi` 200, `pageTimeoutSeconds` 60,
+  `maxDocumentSeconds`, `minTextLayerCharacters`; tenant overlay: `enabled`, `languages`, `maxPages` lower only) and
+  `contentIndex.captions` (`enabled` true, `maxCandidatesPerPage` 200; tenant overlay: `enabled`).
+
 ## 3.8.0 (2026-12-13)
 
 ### Added

@@ -188,6 +188,9 @@ class DriveContentIndexSettings extends ValueObject
 
     public DriveIndexDepthRules $depthRules;
 
+    /** @var DriveOcrSettings `contentIndex.ocr`: the pages of a scanned PDF read by tesseract */
+    public DriveOcrSettings $ocr;
+
     public string $defaultDepth = self::DEPTH_CONTENT;
 
     public float $nameWeight = 1.5;
@@ -201,6 +204,7 @@ class DriveContentIndexSettings extends ValueObject
     public function __construct()
     {
         $this->depthRules = new DriveIndexDepthRules();
+        $this->ocr = new DriveOcrSettings();
         parent::__construct();
     }
 
@@ -252,6 +256,7 @@ class DriveContentIndexSettings extends ValueObject
         $settings->extractionTimeoutSeconds = max(1, (int)($contentIndexConfig['extractionTimeoutSeconds'] ?? 60));
         $settings->maxExtractedTextBytes = max(1024, (int)($contentIndexConfig['maxExtractedTextBytes'] ?? 16 * 1024 * 1024));
         $settings->maxExtractedPages = max(1, (int)($contentIndexConfig['maxExtractedPages'] ?? 1000));
+        $settings->ocr = DriveOcrSettings::fromArray(is_array($contentIndexConfig['ocr'] ?? null) ? $contentIndexConfig['ocr'] : []);
         foreach (is_array($contentIndexConfig['depthRules'] ?? null) ? $contentIndexConfig['depthRules'] : [] as $ruleConfig) {
             if (is_array($ruleConfig)) {
                 $driveIndexDepthRule = DriveIndexDepthRule::fromArray($ruleConfig);

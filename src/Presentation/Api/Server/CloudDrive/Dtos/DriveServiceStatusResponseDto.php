@@ -57,6 +57,17 @@ class DriveServiceStatusResponseDto extends RestResponseDto
     #[Parameter(in: Parameter::RESPONSE, required: false)]
     public ?string $converterSandboxProblem = null;
 
+    /** @var bool OCR reads scanned PDFs without a text layer here (`contentIndex.ocr`, content index on) */
+    #[Parameter(in: Parameter::RESPONSE, required: false)]
+    public bool $ocrEnabled = false;
+
+    /**
+     * @var string|null Why OCR cannot read although it is on: tesseract or pdftoppm missing, no sandbox in multi-tenant
+     *     mode, a configured language without its data (L1 only; `/metrics` checks the tools); null otherwise
+     */
+    #[Parameter(in: Parameter::RESPONSE, required: false)]
+    public ?string $ocrProblem = null;
+
     /** @var int[] Transfers PREPARED for longer than `preparedTransferWarningMinutes` */
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public array $staleTransferIds = [];

@@ -2234,6 +2234,10 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
 | `chunk.characters` / `overlapPercent` / `maxPerFile` | 1200 / 15 / 400 | passages |
 | `maxSourceBytes`, `extractionTimeoutSeconds` | 50 MB, 60 | larger files get no text |
 | `maxExtractedTextBytes`, `maxExtractedPages` | 16 MB, 1000 | a PDF's text is read from `pdftotext` up to these (the process is stopped at the byte cap, its error output discarded); the text read so far is kept |
+| `ocr.enabled`, `ocr.languages` | true, `deu`, `eng` | OCR of PDF pages without a text layer (below; tenant overlay: switch, languages) |
+| `ocr.maxPages`, `ocr.maxDocumentSeconds`, `ocr.pageTimeoutSeconds` | 20, 300, 60 | pages OCR reads per document (tenant overlay: lower only), the time of one document and of one page; the pages read before a cap are kept |
+| `ocr.resolutionDpi`, `ocr.minTextLayerCharacters` | 200, 20 | the page pictures tesseract reads; a page with fewer characters of text layer is read by OCR |
+| `captions.enabled`, `captions.maxCandidatesPerPage` | true, 200 | machine captions of pictures (below; tenant overlay: switch); K19's page |
 | `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
 | `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
 | `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts; a lost job is dispatched again by `app:drive:maintain` |
@@ -2272,7 +2276,8 @@ when it answers (a hit PostgreSQL does not accept any more is never shown meanwh
 
 **Rollout** (per tenant; `--tenant=<id>` or `--all-tenants`):
 
-1. The search service and the embedder (manifests above); the image of this release (poppler-utils).
+1. The search service and the embedder (manifests above); the image of this release (poppler-utils, tesseract-ocr
+   with its German and English data).
 2. `app:drive:schema:apply`: the table `DriveIndexTasks` (additive).
 3. Consumers `drive_derive` and `drive_index` (one each; multi-tenant: `platform.consumers` in the tenant file).
 4. The env of the URLs and keys; the settings `contentIndex.enabled: true`, `engine: qdrant`,
@@ -2284,6 +2289,31 @@ when it answers (a hit PostgreSQL does not accept any more is never shown meanwh
 for the index; the search answers by name and names `inContent` unsupported (search service missing) or answers by
 words and names with `isMeaningSearchAvailable: false` (embedder missing); never an error. Tasks wait and are
 dispatched again; `app:drive:index:reconcile` fills in what is missing.
+
+**OCR of scanned PDFs.** A PDF page whose text layer has fewer than `ocr.minTextLayerCharacters` characters is
+rendered by `pdftoppm` (`ocr.resolutionDpi`, grey) and read by `tesseract` (`-l deu+eng`, `ocr.languages`) in the
+`drive_derive` job (never on web), each step an isolated process (multi-tenant: in the converter sandbox), at most
+`ocr.maxPages` pages and `ocr.maxDocumentSeconds` per document. The text then feeds CONTENT points with their page
+numbers; a hit on such a page answers `isReadByOcr` (docs/api.md 4.16). The stored text records which pages OCR read
+(`ocrPageNumbers`) and what it did (`ocrState`: READ, EMPTY, OFF, UNAVAILABLE, FAILED). **CPU:** about 2 to 6 s per A4
+page at 200 dpi on one core; with the defaults one document costs at most 20 pages and 300 s of one `drive_derive`
+consumer (its handle deadline is 900 s). Plan the consumer's CPU for the scans a tenant brings; lower `ocr.maxPages`
+or switch OCR off per tenant (`contentIndex.ocr.enabled` false) where that is too much. L1 names what keeps OCR from
+reading (`ocrProblem`); `/metrics` has `drive_ocr_problem`. The image ships `tesseract-ocr` with `-deu` and `-eng`;
+another language needs its `tesseract-ocr-<lang>` package in a derived image.
+
+**Scans stored before OCR** (or while it was off or unavailable) keep their text without pages until they are read
+again: `app:drive:index:text-backfill --reason=NO_TEXT_LAYER [--family=PDF] [--limit=1000] [--dryRun]` (per tenant,
+`--tenant=<id>` or `--all-tenants`) reads every released PDF's stored text, newest first, and sends the derivation of
+those still without text and never read by OCR to `drive_derive`; the job reads them by OCR and indexes their files
+again. `--dryRun` counts and lists the blobs. A PDF without text after the backfill is marked unreadable
+(`unreadableFileCount`, docs/api.md 4.16).
+
+**Machine captions of pictures** (docs/api.md 4.17): the host's vision model captions pictures without description
+through K19 / K20; the service keeps the caption per blob (a derivative row CAPTION, no object, no schema step) and
+indexes it with the file's facts. On by default; switch it off per tenant with `contentIndex.captions.enabled: false`
+in the tenant file (no release). The service never sends a picture anywhere: the host decides whether and which
+vision provider it uses (ddd-clouddrive: `CloudDrive.settings.captions`).
 
 **Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status
 [--format=json]`, `app:drive:index:drop --confirm` (a retired tenant, or one whose content search is switched off for

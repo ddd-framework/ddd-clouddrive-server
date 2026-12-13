@@ -42,6 +42,87 @@ class DrivePdfFixtures
         return $pdf . "trailer\n<< /Size " . (count($objects) + 1) . " /Root 1 0 R >>\nstartxref\n" . $xrefOffset . "\n%%EOF\n";
     }
 
+    /**
+     * A scanned PDF: every page is one grey picture of its line of text (GD's built-in font, scaled up), without a
+     * text layer (pdftotext reads nothing); an empty line gives a blank page. Pages of `$textPageLines` with a key
+     * in `$textLayerPageIndexes` get a real text layer (Helvetica) instead.
+     *
+     * @param string[] $pageLines one line per page
+     * @param int[] $textLayerPageIndexes 0-based pages drawn as text
+     */
+    public static function buildScannedPdf(array $pageLines, array $textLayerPageIndexes = []): string
+    {
+        $objects = [];
+        $objects[1] = '<< /Type /Catalog /Pages 2 0 R >>';
+        $objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+        $pageObjectNumbers = [];
+        $nextObjectNumber = 4;
+        foreach (array_values($pageLines) as $pageIndex => $pageLine) {
+            $pageObjectNumber = $nextObjectNumber;
+            $contentObjectNumber = $nextObjectNumber + 1;
+            $imageObjectNumber = $nextObjectNumber + 2;
+            $nextObjectNumber += 3;
+            $pageObjectNumbers[] = $pageObjectNumber;
+            if (in_array($pageIndex, $textLayerPageIndexes, true)) {
+                $content = 'BT /F1 18 Tf 72 700 Td (' . addcslashes($pageLine, '()\\') . ") Tj ET\n";
+                $objects[$pageObjectNumber] = sprintf('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>', $contentObjectNumber);
+                $objects[$contentObjectNumber] = '<< /Length ' . strlen($content) . " >>\nstream\n" . $content . 'endstream';
+                $objects[$imageObjectNumber] = '<< >>';
+                continue;
+            }
+            [$imageWidth, $imageHeight, $greyPixels] = static::buildGreyTextPicture($pageLine);
+            $compressedPixels = (string)gzcompress($greyPixels);
+            $content = sprintf("q 540 0 0 %.2F 36 600 cm /Im1 Do Q\n", 540 * $imageHeight / $imageWidth);
+            $objects[$pageObjectNumber] = sprintf('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 %d 0 R >> >> /Contents %d 0 R >>', $imageObjectNumber, $contentObjectNumber);
+            $objects[$contentObjectNumber] = '<< /Length ' . strlen($content) . " >>\nstream\n" . $content . 'endstream';
+            $objects[$imageObjectNumber] = sprintf('<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length %d >>', $imageWidth, $imageHeight, strlen($compressedPixels))
+                . "\nstream\n" . $compressedPixels . "\nendstream";
+        }
+        $objects[2] = '<< /Type /Pages /Kids [' . implode(' ', array_map(static fn(int $number): string => $number . ' 0 R', $pageObjectNumbers)) . '] /Count ' . count($pageObjectNumbers) . ' >>';
+        ksort($objects);
+        $pdf = "%PDF-1.4\n";
+        $offsets = [];
+        foreach ($objects as $number => $body) {
+            $offsets[$number] = strlen($pdf);
+            $pdf .= $number . " 0 obj\n" . $body . "\nendobj\n";
+        }
+        $xrefOffset = strlen($pdf);
+        $pdf .= "xref\n0 " . (count($objects) + 1) . "\n0000000000 65535 f \n";
+        foreach ($offsets as $offset) {
+            $pdf .= sprintf("%010d 00000 n \n", $offset);
+        }
+        return $pdf . "trailer\n<< /Size " . (count($objects) + 1) . " /Root 1 0 R >>\nstartxref\n" . $xrefOffset . "\n%%EOF\n";
+    }
+
+    /**
+     * One line of black text on white as 8-bit grey pixels (GD's font 5, scaled up four times)
+     *
+     * @return array{0: int, 1: int, 2: string} width, height, pixels (test fixture tuple)
+     */
+    protected static function buildGreyTextPicture(string $line): array
+    {
+        $scale = 4;
+        $padding = 8;
+        $smallWidth = max(1, imagefontwidth(5) * strlen($line)) + 2 * $padding;
+        $smallHeight = imagefontheight(5) + 2 * $padding;
+        $smallImage = imagecreatetruecolor($smallWidth, $smallHeight);
+        imagefill($smallImage, 0, 0, imagecolorallocate($smallImage, 255, 255, 255));
+        if ($line !== '') {
+            imagestring($smallImage, 5, $padding, $padding, $line, imagecolorallocate($smallImage, 0, 0, 0));
+        }
+        $width = $smallWidth * $scale;
+        $height = $smallHeight * $scale;
+        $image = imagecreatetruecolor($width, $height);
+        imagecopyresized($image, $smallImage, 0, 0, 0, 0, $width, $height, $smallWidth, $smallHeight);
+        $greyPixels = '';
+        for ($y = 0; $y < $height; $y++) {
+            for ($x = 0; $x < $width; $x++) {
+                $greyPixels .= chr(imagecolorat($image, $x, $y) & 0xFF);
+            }
+        }
+        return [$width, $height, $greyPixels];
+    }
+
     /** A PDF whose pages need the user password: pdftoppm refuses it without one */
     public static function buildEncryptedPdf(): string
     {

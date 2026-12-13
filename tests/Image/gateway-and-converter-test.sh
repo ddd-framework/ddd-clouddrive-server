@@ -236,6 +236,11 @@ docker exec -w "$scratchJob" -e HOME="$scratchJob" -e TMPDIR="$scratchJob" "$con
 check "LibreOffice converts there as the converter uid" yes "$(docker exec "$container" sh -c "test -s $scratchJob/in.pdf && echo yes || echo no")"
 check "the runner refuses a bad limit" 2 "$(docker exec "$container" sh -c "$runner run --max-file-bytes abc -- /bin/true >/dev/null 2>&1; echo \$?")"
 
+echo "== OCR: tesseract reads a scanned line with the default languages (contentIndex.ocr)"
+docker exec "$container" php -r '$picture = imagecreatetruecolor(400, 40); imagefill($picture, 0, 0, imagecolorallocate($picture, 255, 255, 255)); imagestring($picture, 5, 10, 12, "Invoice number 4711 paid", imagecolorallocate($picture, 0, 0, 0)); $scaled = imagescale($picture, 1600, 160); imagepng($scaled, "/tmp/ocr-probe.png");'
+check "tesseract reads the line (deu+eng)" yes "$(docker exec "$container" sh -c 'tesseract /tmp/ocr-probe.png stdout -l deu+eng --psm 6 2>/dev/null | grep -q 4711 && echo yes || echo no')"
+check "the German and English data are installed" "deu eng" "$(docker exec "$container" sh -c 'tesseract --list-langs 2>&1 | grep -x -e deu -e eng | sort | tr "\n" " " | sed "s/ $//"')"
+
 echo "== H-D6 / S-D2: a restart after a crash empties the spool before it frees a slot; a spool it cannot empty stops the start"
 # a crashed container: its spool (a volume that outlives the container) keeps orphans, its slot file occupied records
 docker exec "$container" sh -c 'for name in phpORPHAN1 phpORPHAN2 phpORPHAN3; do head -c 100000 /dev/zero > /var/lib/clouddrive/spool/$name; done'

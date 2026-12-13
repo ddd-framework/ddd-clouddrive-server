@@ -284,6 +284,30 @@ return [
         // and the pages of a PDF it reads (`-l`): a hostile PDF cannot run the drive_derive worker out of memory
         'maxExtractedTextBytes' => 16 * 1024 * 1024,
         'maxExtractedPages' => 1000,
+        // OCR of scanned PDFs: a page whose text layer has fewer than minTextLayerCharacters non-blank characters is
+        // drawn by pdftoppm (resolutionDpi, grey) and read by tesseract in `languages` (traineddata of the image:
+        // deu, eng; another language needs its tesseract-ocr-<lang> package), each page within pageTimeoutSeconds, at
+        // most maxPages pages and maxDocumentSeconds seconds per document (the pages read so far are kept). In the
+        // drive_derive consumer only, in the converter sandbox in multi-tenant mode. CPU: about 2-6 s per A4 page at
+        // 200 dpi on one core; the defaults cap one document at 20 pages and 300 s. A tenant may switch it
+        // (contentIndex.ocr.enabled), choose its languages and lower maxPages.
+        'ocr' => [
+            'enabled' => true,
+            'languages' => ['deu', 'eng'],
+            'maxPages' => 20,
+            'resolutionDpi' => 200,
+            'pageTimeoutSeconds' => 60,
+            'maxDocumentSeconds' => 300,
+            'minTextLayerCharacters' => 20,
+        ],
+        // machine captions of pictures without description (K19, K20): the host's vision model writes them, the
+        // service keeps them per blob and indexes them with the file's facts. On by default; a tenant switches them
+        // off with enabled false (K19 lists nothing, K20 answers 409 CAPTIONS_OFF). Needs previews (the host reads the
+        // TILE or the PREVIEW).
+        'captions' => [
+            'enabled' => true,
+            'maxCandidatesPerPage' => 200,
+        ],
         // the depth of a place, first matching rule wins (keys spaceKind, audience INTERNAL / SHARED, rootFolder =
         // the name of a root folder of the space; a missing key matches every value); depth off | facts | content.
         // System folders (`work/`, `.agent/`) are never indexed (the name search still finds them).

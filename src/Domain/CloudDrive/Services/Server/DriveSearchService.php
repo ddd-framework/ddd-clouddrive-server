@@ -136,6 +136,13 @@ class DriveSearchService extends Service
         static::setPropertyWhenKnown($driveSearchResult, 'meaningSkippedReason', $driveContentSearchPage->meaningSkippedReason);
         static::setPropertyWhenKnown($driveSearchResult, 'isQualityCutApplied', $driveContentSearchPage->isQualityCutApplied);
         static::setPropertyWhenKnown($driveSearchResult, 'belowCutCount', $driveContentSearchPage->belowCutCount);
+        if (property_exists($driveSearchResult, 'unreadableFileCount')) {
+            $searchedSpaceIdsOfCount = [];
+            foreach ($searchedSpaces->getElements() as $driveSpace) {
+                $searchedSpaceIdsOfCount[] = (int)$driveSpace->id;
+            }
+            $driveSearchResult->unreadableFileCount = $this->getDriveContentSearchService()->countUnreadableFiles($searchedSpaceIdsOfCount, $driveNodeListQuery, $includeSystemOfSpaceIds);
+        }
         $hitNodeIds = [];
         foreach ($driveContentSearchPage->hits->getElements() as $driveContentSearchHit) {
             $hitNodeIds[] = $driveContentSearchHit->driveNodeId;
@@ -181,6 +188,10 @@ class DriveSearchService extends Service
                 $driveNodeListItem->nameHighlights = DriveTextRanges::findWordRanges((string)$driveNodeListItem->name, $driveContentSearchPage->queryTokens, true);
                 $driveNodeListItem->passageHighlights = $passage !== null ? DriveTextRanges::findWordRanges($passage, $driveContentSearchPage->queryTokens) : null;
             }
+            static::setPropertyWhenKnown($driveNodeListItem, 'isReadByOcr', $driveContentSearchHit->isReadByOcr);
+            if ($driveContentSearchHit->meaningMatchText !== null) {
+                static::setPropertyWhenKnown($driveNodeListItem, 'meaningMatchText', $driveContentSearchHit->meaningMatchText);
+            }
         }
         $driveSearchResult->items = $driveNodeListItems;
         if ($driveContentSearchPage->hasMore) {
@@ -222,6 +233,10 @@ class DriveSearchService extends Service
         $description = trim((string)($driveNodeListItem->description ?? ''));
         if ($description === '') {
             $description = trim(implode(', ', array_map('strval', is_array($driveNodeListItem->tags ?? null) ? $driveNodeListItem->tags : [])));
+        }
+        if ($description === '') {
+            // a picture without description or tags: its machine caption
+            $description = trim((string)$driveContentSearchHit->captionText);
         }
         return $description !== '' ? mb_substr($description, 0, DriveContentSearchService::PASSAGE_CHARACTERS) : null;
     }

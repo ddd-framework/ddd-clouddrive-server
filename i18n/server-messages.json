@@ -590,6 +590,14 @@
             ]
         },
         {
+            "key": "machine captions are off for this tenant (contentIndex.captions.enabled)",
+            "text": "machine captions are off for this tenant (contentIndex.captions.enabled)",
+            "hint": "K19 answer (captionsOffReason) for the host: the tenant switched machine captions of pictures off; keep the setting name",
+            "origins": [
+                "DriveBlobCaptionsService::findCaptionsOffReason"
+            ]
+        },
+        {
             "key": "no converter sandbox (bubblewrap) in multi-tenant mode: PDFs get no preview here",
             "text": "no converter sandbox (bubblewrap) in multi-tenant mode: PDFs get no preview here",
             "hint": "Install bubblewrap in the image and allow user namespaces for the drive_render container (docs/operations.md › Converter isolation); until then PDFs stay without previews.",
@@ -598,11 +606,27 @@
             ]
         },
         {
+            "key": "no process sandbox (bubblewrap) in multi-tenant mode",
+            "text": "no process sandbox (bubblewrap) in multi-tenant mode",
+            "hint": "status L1 (ocrProblem) for operators: OCR of scanned PDFs needs the bubblewrap sandbox in multi-tenant mode",
+            "origins": [
+                "DriveOcrService::findUnavailabilityReason"
+            ]
+        },
+        {
             "key": "orderDirection is asc or desc.",
             "text": "orderDirection is asc or desc.",
             "hint": "Send orderDirection as asc for ascending or desc for descending order, or leave it out.",
             "origins": [
                 "DriveNodesController::buildDriveNodeListQuery"
+            ]
+        },
+        {
+            "key": "previews are off here (derivatives.enabled): no tile to caption",
+            "text": "previews are off here (derivatives.enabled): no tile to caption",
+            "hint": "K19 answer (captionsOffReason): previews are switched off, so there is no picture tile the host could caption; keep the setting name",
+            "origins": [
+                "DriveBlobCaptionsService::findCaptionsOffReason"
             ]
         },
         {
@@ -643,6 +667,14 @@
             "hint": "Writes are refused while the database is a read-only standby; point the service at the primary database.",
             "origins": [
                 "DriveControlStoreService::findNotWritableReason"
+            ]
+        },
+        {
+            "key": "the table DriveBlobDerivatives is missing (app:drive:schema:apply)",
+            "text": "the table DriveBlobDerivatives is missing (app:drive:schema:apply)",
+            "hint": "K19 answer (captionsOffReason) for operators: the schema step has not created the previews table yet; keep table and command names",
+            "origins": [
+                "DriveBlobCaptionsService::findCaptionsOffReason"
             ]
         }
     ]

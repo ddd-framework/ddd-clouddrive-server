@@ -7,8 +7,8 @@ prose here wins on any difference. Operation of the image: [`operations.md`](ope
 
 ## Summary
 
-- **101 routes in 12 groups** (see "Routes"): contexts 1, spaces 4, nodes/lists/search 20, versions 9, content 7,
-  upload 8, bulk 6, transfer 4, working copies 19, change feed 1, system API 18, status, settings, probes and metrics 4.
+- **103 routes in 12 groups** (see "Routes"): contexts 1, spaces 4, nodes/lists/search 20, versions 9, content 7,
+  upload 8, bulk 6, transfer 4, working copies 19, change feed 1, system API 20, status, settings, probes and metrics 4.
 - **Two credentials on every JSON call:** the host's service credential (`Authorization: Bearer`, normal or read-only)
   and a call context the host signs (`X-Drive-Context`, EdDSA JWS, at most 60 s, bound to the call, modes USER and
   SYSTEM). Three token kinds of the service carry bytes: delivery (60 s, in the query of the internal path), upload and
@@ -420,7 +420,7 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 |---|---|---|---|---|---|
 | J1 | `GET /changes` | S | `?after=<txid>:<id>&epoch&limit` (≤ 5000) → `DriveFeedGetResponseDto` (`driveChangeEvents`, `nextCursor`, `epoch`) | – | every space; only events with `txid < pg_snapshot_xmin(pg_current_snapshot())`, read on the primary; 409 `CURSOR_FROM_OTHER_EPOCH` (3.4) |
 
-### K. System API (18)
+### K. System API (20)
 
 | # | Route | Request → Response | Op | Notes |
 |---|---|---|---|---|
@@ -442,15 +442,17 @@ right; I16/I17 400 `CONTENT_MD5_MISMATCH`.
 | K16 | `DELETE /system/blobs/{driveBlobId}` | — → `DriveBlobGetResponseDto` | yes | purge; 409 `BLOB_IN_USE` while a version or a working-copy entry (staged or base blob) refers to it, checked with the purge mark in one locked step; the object is deleted after the commit |
 | K17 | `POST /system/blobs/{driveBlobId}/parts` | `DriveUploadPartsRequestDto` → `DriveUploadReservationResponseDto` | – | the SYSTEM counterpart of F2 for an UPLOADING blob of an EXTERNAL space: the reservation again with a fresh upload token and the parts held; 400 not EXTERNAL |
 | K18 | `POST /system/spaces/{driveSpaceId}/archives` | `DriveBlobArchiveCreateRequestDto` → `DriveArchiveResponseDto` | – | a ZIP of released blobs of the space with the host's paths (`entries`: `driveBlobId`, `path`) and the host's own `skippedItems` (a connected drive's selection the host fetched and checked); same limits, paths and answer as E5; a blob not released or of another space is left out; delivered by E6 to the same SYSTEM principal |
+| K19 | `GET /system/captions/candidates` | `DriveCaptionCandidatesGetRequestDto` → `DriveCaptionCandidatesGetResponseDto` | – | pictures the host may caption (4.17): live, not system, the current version a released picture with a READY TILE, no description; without `includeCaptioned` only those without a caption (with it: with their caption, for a re-run); `nodeIds` narrows (at most 500), `afterNodeId` pages by node id (`nextAfterNodeId`); `captionsEnabled` false with `captionsOffReason` and no candidate while captions are off |
+| K20 | `PUT /system/nodes/{driveNodeId}/caption` | `DriveCaptionPutRequestDto` → `DriveCaptionResponseDto` | – | keeps a picture's machine caption for its blob (replacing the blob's caption), cleaned and capped, and queues the index of every file showing the blob (4.17); 404 no live picture file; 409 `CAPTION_BLOB_CHANGED` (the file shows another blob now: caption the current version), `CAPTIONS_OFF` |
 
 ### L. Status, settings, probes and metrics (4)
 
 | # | Route | Mode | Response | Notes |
 |---|---|---|---|---|
-| L1 | `GET /system/status` | S | `DriveServiceStatusResponseDto` | scanner name and reachability, signature age, ingest backlog per transport, renditions enabled and routed, `converterSandboxProblem` (why renditions and merges are off although configured on: the converter sandbox cannot run), the scan limit (`scanLimitBytes`, `largestAcceptedFileBytes`, `scanLimitProblem`: why the scan does not check every file the drive accepts, clamd asked whether it takes that size; never makes the service unready), transfers PREPARED for longer than one hour |
+| L1 | `GET /system/status` | S | `DriveServiceStatusResponseDto` | scanner name and reachability, signature age, ingest backlog per transport, renditions enabled and routed, `converterSandboxProblem` (why renditions and merges are off although configured on: the converter sandbox cannot run), the scan limit (`scanLimitBytes`, `largestAcceptedFileBytes`, `scanLimitProblem`: why the scan does not check every file the drive accepts, clamd asked whether it takes that size; never makes the service unready), transfers PREPARED for longer than one hour, `ocrEnabled` and `ocrProblem` (OCR on but tesseract or pdftoppm missing, no sandbox in multi-tenant mode, a configured language without its data) |
 | L2 | `GET /settings` | U/S | `DriveServiceSettingsResponseDto` | what a client must know: `partBytes`, `singlePartMaxBytes`, `multipartThresholdBytes`, `workingCopyExcludedNames`, `systemFolders`, Office rendition switch and source limit, the space-kind defaults, `versionTrashEnabled` (D6–D9 exist), `trashAcrossSpacesEnabled` (C20 exists), `originFilterEnabled` (list items carry origins, C1 / C3 take `origin`, 4.11), `emptyTrashGrantEnabled` (scope grants take `canEmptyTrash`, 4.12), `maxScannableFileBytes` (the largest file the malware scan checks; a version above it stays locked with `SCAN_TOO_LARGE` until the limit is raised and is scanned then by itself; null = no limit known, warn only with a value) |
 | L3 | `GET /healthz`, `GET /readyz` (outside `/api/drive`) | none | 200 / 503 (JSON) | probes without a credential: alive = the process answers; ready = the database is reachable. No data in the answer |
-| L4 | `GET /metrics` (outside `/api/drive`) | credential, no context | Prometheus text 0.0.4 | the monitoring's scrape (READ_ONLY suffices): `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` (waiting messages of every queue, `drive_failed` included, 0 when empty), `drive_queue_oldest_age_seconds{queue_name}` (seconds since the oldest message ready for a consumer — not delivered, `available_at` reached — became available; same queues, 0 when none), `drive_scanner_up`, `drive_scanner_signature_age_hours` (absent without a date), `drive_scanner_problem`, `drive_transfers_stale` (PREPARED longer than `preparedTransferWarningMinutes`), `drive_renditions_problem` (not routed to a worker, or the converter sandbox cannot run) |
+| L4 | `GET /metrics` (outside `/api/drive`) | credential, no context | Prometheus text 0.0.4 | the monitoring's scrape (READ_ONLY suffices): `drive_up`, `drive_release_info{release}`, `drive_messenger_messages{queue_name}` (waiting messages of every queue, `drive_failed` included, 0 when empty), `drive_queue_oldest_age_seconds{queue_name}` (seconds since the oldest message ready for a consumer — not delivered, `available_at` reached — became available; same queues, 0 when none), `drive_scanner_up`, `drive_scanner_signature_age_hours` (absent without a date), `drive_scanner_problem`, `drive_transfers_stale` (PREPARED longer than `preparedTransferWarningMinutes`), `drive_renditions_problem` (not routed to a worker, or the converter sandbox cannot run), `drive_ocr_problem` (OCR on but its tools or sandbox missing) |
 
 ## 3. Data shapes
 
@@ -937,9 +939,12 @@ order of the items (as every C3 answer).
 | `isBelowCut` | list item (3.8.0) | the hit is below the quality cut (answered only with `includeBelowCut=true`, after every other hit) |
 | `isQualityCutApplied`, `belowCutCount` | C3, C4 answer (3.8.0) | the quality cut ran; the hits it left out. Name hits and hits holding all words (or the phrase) always pass; a meaning-only hit needs `qualityCut.meaningMinScore` (0.32) and at most `qualityCut.meaningRelativeMargin` (0.05) below the best meaning similarity of the search; a hit holding some of the words needs `qualityCut.minWordCoverage` (0.5) of them and at most `qualityCut.maxWordCoverageGap` (0.25) below the best coverage |
 | `scope` | C3, C4 answer (3.8.0) | where the search looked: `kind` `FOLDER` (`inFolderId`, subfolders included), `SPACE`, `ALL_SPACES` (`spaceCount` when `spaceIds` named them), `CONNECTED_DRIVE`; `driveSpaceId`, `folderNodeId`, `includesSubfolders` |
-| `facets`, `recognizedFilters`, `didYouMean`, `unreadableFileCount`; per item `meaningMatchText`, `furtherMatches` | reserved (3.8.0) | declared by the client, always null in this release |
+| `facets`, `recognizedFilters`, `didYouMean`; per item `furtherMatches` | reserved (3.8.0) | declared by the client, always null (`unreadableFileCount` and `meaningMatchText` are answered since OCR and captions, below) |
 | `isContentSearchAvailable` | C3, C4 answer | the content was searched; `inContent` is then in `supportedSearchFilters`, not in `unsupportedFilters` |
 | `isMeaningSearchAvailable` | C3, C4 answer | the meaning part answered; false = words and names only (no embedder, or it did not answer in time) |
+| `isReadByOcr` | list item (from the client release that declares it) | the passage's page was read by OCR (a scanned page without text layer, docs/operations.md › OCR): its words may hold reading errors |
+| `meaningMatchText` | list item (from the client release that declares it) | for a picture found by its facts: the part of its machine caption (4.17) the query matched (a sentence, the visible text or a keyword; else the caption's first sentence); foreign text. The passage of such a hit is its description, else its tags, else its caption |
+| `unreadableFileCount` | C3, C4 answer (from the client release that declares it) | files in the searched scope whose content the index cannot read yet: pictures without description, tags or caption, PDFs without text that OCR did not read (marked by their text job; a PDF stored before counts once `app:drive:index:text-backfill` or a new version read it); null without the previews table |
 | `meaningSkipped`, `meaningSkippedReason` | C3, C4 answer (from the client release that declares them) | the meaning part was skipped, the answer is by words and name: `DEADLINE` (the query vector did not come within `contentIndex.meaningDeadlineMilliseconds`, 1500 from 3.8.0; also for the same query within 30 s after such a miss) or `EMBEDDER_UNAVAILABLE`; false / null when it answered or there is no embedder |
 
 Request: `includeBelowCut=true` (C3, C4) answers the hits below the quality cut too, marked `isBelowCut`, after the
@@ -955,3 +960,24 @@ spaces, with one attempt (never a retry) and cached for 600 s per tenant, query 
 never takes longer than its deadline. A file's text reaches the index a few seconds to minutes after its
 upload (its jobs on `drive_derive` and `drive_index`). The service ranks and cuts; the client's file manager keeps that
 order, the agent's search reranks its page (ddd-clouddrive, ddd-ai).
+
+### 4.17 Machine captions of pictures (K19, K20)
+
+A picture without description is found by what it shows once the host has captioned it: the host lists the pictures
+(K19), reads each one's TILE (960 px) or PREVIEW (2048 px) through E3, asks its own vision model and writes the caption
+back (K20). The service never calls a model. A caption belongs to the blob, like its previews: every file showing the
+content shows it, it goes with the blob, a new version is a new blob without caption (K19 lists it again). It is kept
+apart from the description people write: `text` (the caption, in the tenant's language), `keywords` (English, at most
+24), `visibleText` (text the model read in the picture), `containsText`, `languageCode`, `model` (as the host names it),
+`inputKind` (`TILE` or `PREVIEW`), `generatedAt`. Model output is foreign text: the service keeps valid UTF-8 only,
+replaces control, text-direction and invisible characters by a space, collapses white space and caps every field
+(`DriveBlobCaption::sanitize()`); readers show it as text. A second K20 of the same blob replaces the caption (another
+model, another input kind): K19 with `includeCaptioned=true` and `nodeIds` gives the same pictures again for a
+comparison.
+
+The caption joins the file's FACTS point (sparse and dense, with name, path, description and tags); a hit by it answers
+`matchedPart` `DESCRIPTION`, `meaningMatchText` (4.16) and the caption as passage when the file has no description or
+tags. On by default; a tenant switches captions off with `contentIndex.captions.enabled` false (tenant overlay): K19
+then lists nothing (`captionsOffReason`), K20 answers 409 `CAPTIONS_OFF`, and files indexed again leave their caption
+out (the rows stay and count again when captions are switched back on). Without previews or their table there is no
+tile and so no caption.

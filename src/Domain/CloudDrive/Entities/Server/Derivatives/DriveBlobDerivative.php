@@ -11,6 +11,7 @@ use DDD\Domain\Base\Entities\QueryOptions\QueryOptionsTrait;
 use DDD\Domain\Base\Repo\DB\Database\DatabaseColumn;
 use DDD\Domain\Base\Repo\DB\Database\DatabaseIndex;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivative;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobCaptionsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobDerivativesService;
 use DDD\Infrastructure\Base\DateTime\DateTime;
 use Symfony\Component\Validator\Constraints\Length;
@@ -70,6 +71,25 @@ class DriveBlobDerivative extends Entity
 
     /** @var string[] Every kind the job of a blob makes ({@see DriveBlobDerivativesService::deriveBlob()}) */
     public const array JOB_KINDS = [...self::PICTURE_KINDS, self::KIND_EXCERPT];
+
+    /**
+     * @var string A picture's machine caption from the host's vision model ({@see DriveBlobCaptionsService}), its JSON
+     *     in {@see $placeholder} (no object); written by the host (K20), never by a job of this service
+     */
+    public const string KIND_CAPTION = 'CAPTION';
+
+    /** @var string The variant of {@see KIND_CAPTION} */
+    public const string VARIANT_CAPTION = 'caption';
+
+    /**
+     * @var string Whether a document's stored text is readable: a row NOT_APPLICABLE with `failureReasonCode`
+     *     `NO_TEXT_LAYER` marks a PDF without text that OCR did not read (counted as unreadable by the search); written by
+     *     the text job, never by a job of this service
+     */
+    public const string KIND_TEXT_STATE = 'TEXT_STATE';
+
+    /** @var string The variant of {@see KIND_TEXT_STATE} */
+    public const string VARIANT_TEXT_STATE = 'state';
 
     /** @var string The variant of the picture kinds */
     public const string VARIANT_WEBP = 'webp';
@@ -214,7 +234,12 @@ class DriveBlobDerivative extends Entity
     /** The variant of a kind of the job: {@see VARIANT_TEXT} for the excerpt, {@see VARIANT_WEBP} for a picture */
     public static function findVariantOfKind(string $kind): string
     {
-        return $kind === self::KIND_EXCERPT ? self::VARIANT_TEXT : self::VARIANT_WEBP;
+        return match ($kind) {
+            self::KIND_EXCERPT => self::VARIANT_TEXT,
+            self::KIND_CAPTION => self::VARIANT_CAPTION,
+            self::KIND_TEXT_STATE => self::VARIANT_TEXT_STATE,
+            default => self::VARIANT_WEBP,
+        };
     }
 
     /** Whether a stored picture is READY (an excerpt has no object: {@see isExcerptReady()}) */

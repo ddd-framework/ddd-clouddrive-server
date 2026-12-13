@@ -51,10 +51,13 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 # 2.36.1 or later: Core creates the sandbox's network namespace with `unshare --map-user`, checked here); file/libmagic
 # for content sniffing; bash for the `web` entrypoint (and the descriptor closing of isolated processes); rsvg-convert
 # (librsvg2-bin) draws the previews of SVG pictures (Core's SvgRasterizer, capped by prlimit); poppler-utils: pdftotext
-# (content index) and pdftoppm (page 1 of a PDF for its previews)
+# (content index) and pdftoppm (page 1 of a PDF for its previews, the pages OCR reads); tesseract-ocr with the German and
+# English data: OCR of scanned PDF pages without a text layer (`contentIndex.ocr`, languages deu+eng by default; another
+# language needs its tesseract-ocr-<lang> package here)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         nginx ca-certificates curl unzip git util-linux procps file bash libcap2-bin bubblewrap librsvg2-bin poppler-utils \
+        tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng \
         libpq-dev libicu-dev libzip-dev libpng-dev libjpeg62-turbo-dev libfreetype6-dev libmagickwand-dev libmagickwand-6.q16-6 libheif1 \
         libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
         fonts-dejavu fonts-liberation2 fonts-noto-core fonts-crosextra-carlito fonts-crosextra-caladea \
@@ -128,6 +131,7 @@ RUN composer dump-autoload --no-dev --classmap-authoritative \
     && php -d memory_limit=1G app/bin/console app:generate-doctrine-models-for-entities --no-interaction \
     && php app/bin/console cache:warmup --no-interaction \
     && php app/bin/console app:untrusted-input:check-runtime --no-interaction \
+    && tesseract --list-langs 2>&1 | grep -qx deu && tesseract --list-langs 2>&1 | grep -qx eng \
     && chmod +x /usr/local/bin/clouddrive-entrypoint \
     && CLOUDDRIVE_SERVER_TOKEN_SIGNING_KEYS=build-probe-only-not-a-secret-0123456789 docker/probe-check.sh \
     && rm -rf /tmp/clouddrive-gateway /tmp/nginx-* /var/lib/clouddrive/spool/* \

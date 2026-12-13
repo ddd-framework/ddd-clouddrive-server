@@ -74,6 +74,18 @@ class DriveContentSearchHit extends ValueObject
     /** @var int|null The 1-based line of the passage's start in its page (text files); null when unknown */
     public ?int $line = null;
 
+    /** @var bool The passage's page was read by OCR (a scanned page without text layer): its words may hold reading errors */
+    public bool $isReadByOcr = false;
+
+    /**
+     * @var string|null The part of a picture's machine caption the query matched (a sentence of the caption, its visible
+     *     text or a keyword); null for any other hit
+     */
+    public ?string $meaningMatchText = null;
+
+    /** @var string|null The machine caption of a picture found by its facts (the match line when it has no description) */
+    public ?string $captionText = null;
+
     public function uniqueKey(): string
     {
         return self::uniqueKeyStatic((string)$this->driveNodeId);

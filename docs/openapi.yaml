@@ -7,7 +7,7 @@ info:
     /api/drive are reached server to server by the host with its service credential and a signed call context; byte routes below /drive-content are internal too (bytes always pass the host''s backend) and take the service credential plus the token of their purpose: the delivery token in the query
     parameter `token`, the upload and working-copy tokens in the header X-Drive-Token; callers are the host''s PHP, the host''s nginx (X-Accel-Redirect) and the sandbox
     runner''s transfer proxy. x-drive-mode names the allowed context modes (USER, SYSTEM, token, none); x-drive-operation-key says whether X-Drive-Operation-Key is
-    required. 101 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (103 operations).'
+    required. 103 routes; E4 is listed for GET and HEAD and L3 as /healthz and /readyz (105 operations).'
 servers:
 - url: http://{serviceHost}:8080
   variables:
@@ -3970,6 +3970,91 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
       security: *id001
+  /api/drive/system/captions/candidates:
+    get:
+      operationId: listDriveCaptionCandidates
+      summary: K19 DriveCaption Candidates List
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      description: 'Pictures the host may caption: live, not system, the current version a released picture with a READY TILE and no description; without includeCaptioned only those without a caption. captionsEnabled false with captionsOffReason and no candidate while captions are off (docs/api.md 4.17)'
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+      - name: afterNodeId
+        in: query
+        required: false
+        schema:
+          type: integer
+      - name: nodeIds
+        in: query
+        required: false
+        description: Node ids, comma separated (at most 500)
+        schema:
+          type: string
+      - name: includeCaptioned
+        in: query
+        required: false
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveCaptionCandidatesGetResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
+  /api/drive/system/nodes/{driveNodeId}/caption:
+    put:
+      operationId: putDriveCaption
+      summary: K20 DriveCaption Put
+      tags:
+      - System
+      x-drive-mode: SYSTEM
+      x-drive-operation-key: false
+      description: 'Keeps a picture''s machine caption for its blob (replacing the blob''s caption), cleaned and capped, and queues the index of every file showing the blob; 409 CAPTION_BLOB_CHANGED (the file shows another blob now), CAPTIONS_OFF'
+      parameters:
+      - $ref: '#/components/parameters/driveNodeId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DriveCaptionPutRequestDto'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriveCaptionResponseDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security: *id001
   /api/drive/system/status:
     get:
       operationId: getDriveServiceStatus
@@ -4933,9 +5018,12 @@ components:
         isBelowCut:
           type: boolean
           description: 'Content search: the hit is below the quality cut (only with includeBelowCut=true)'
+        isReadByOcr:
+          type: boolean
+          description: 'Content search: the passage''s page was read by OCR (a scanned page without text layer); its words may hold reading errors'
         meaningMatchText:
           type: [string, 'null']
-          description: 'Reserved: the sentence or description word the meaning matched; null in this release'
+          description: 'For a picture found by its facts: the part of its machine caption the query matched (a sentence, the visible text or a keyword); foreign text; null for any other hit'
         furtherMatches:
           type: ['object', 'null']
           description: 'Reserved: further passages of the same file; null in this release'
@@ -7100,7 +7188,7 @@ components:
           description: 'Reserved: a typo suggestion; null in this release'
         unreadableFileCount:
           type: [integer, 'null']
-          description: 'Reserved: files of the scope the index cannot read; null in this release'
+          description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
     DriveFoldersGetResponseDto:
       type: object
       description: The folder tree
@@ -7154,7 +7242,7 @@ components:
           description: 'Reserved: a typo suggestion; null in this release'
         unreadableFileCount:
           type: [integer, 'null']
-          description: 'Reserved: files of the scope the index cannot read; null in this release'
+          description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
     DriveLocationResolveResponseDto:
       type: object
       description: Where a location points
@@ -7575,6 +7663,124 @@ components:
         releasedBytes:
           type: integer
           description: Reserved bytes given back at once
+    DriveBlobCaption:
+      type: object
+      description: A picture's machine caption (foreign text from the host's vision model, cleaned and capped)
+      properties:
+        driveBlobId:
+          type: integer
+        text:
+          type: string
+        keywords:
+          type: array
+          items:
+            type: string
+        visibleText:
+          type:
+          - string
+          - 'null'
+        containsText:
+          type: boolean
+        languageCode:
+          type:
+          - string
+          - 'null'
+        model:
+          type:
+          - string
+          - 'null'
+        inputKind:
+          type:
+          - string
+          - 'null'
+          enum:
+          - TILE
+          - PREVIEW
+          - null
+        generatedAt:
+          type:
+          - string
+          - 'null'
+    DriveCaptionCandidate:
+      type: object
+      properties:
+        driveNodeId:
+          type: integer
+        driveSpaceId:
+          type: integer
+        driveFileVersionId:
+          type: integer
+        driveBlobId:
+          type: integer
+        name:
+          type: string
+        contentType:
+          type: string
+        hasPreview:
+          type: boolean
+        caption:
+          oneOf:
+          - $ref: '#/components/schemas/DriveBlobCaption'
+          - type: 'null'
+    DriveCaptionCandidatesGetResponseDto:
+      type: object
+      properties:
+        captionsEnabled:
+          type: boolean
+        captionsOffReason:
+          type:
+          - string
+          - 'null'
+        candidates:
+          type: object
+          properties:
+            elements:
+              type: array
+              items:
+                $ref: '#/components/schemas/DriveCaptionCandidate'
+        nextAfterNodeId:
+          type:
+          - integer
+          - 'null'
+    DriveCaptionPutRequestDto:
+      type: object
+      required:
+      - driveBlobId
+      - text
+      properties:
+        driveBlobId:
+          type: integer
+        text:
+          type: string
+          description: At most 1000 characters are kept
+        keywords:
+          type: array
+          items:
+            type: string
+          description: English keywords, at most 24 of 48 characters
+        visibleText:
+          type:
+          - string
+          - 'null'
+        containsText:
+          type: boolean
+        languageCode:
+          type:
+          - string
+          - 'null'
+        model:
+          type:
+          - string
+          - 'null'
+        inputKind:
+          type:
+          - string
+          - 'null'
+    DriveCaptionResponseDto:
+      type: object
+      properties:
+        caption:
+          $ref: '#/components/schemas/DriveBlobCaption'
     DriveServiceStatusResponseDto:
       type: object
       description: Service status
@@ -7623,6 +7829,15 @@ components:
           - 'null'
           description: Why renditions and text merges are off although renditions are configured on (the converter
             sandbox cannot run in this process); null otherwise
+        ocrEnabled:
+          type: boolean
+          description: OCR of PDF pages without a text layer is switched on for this tenant
+        ocrProblem:
+          type:
+          - string
+          - 'null'
+          description: Why OCR cannot read although it is on (tesseract or pdftoppm missing, no sandbox in multi-tenant
+            mode, a configured language without its data); null otherwise
         staleTransferIds:
           type: array
           items:

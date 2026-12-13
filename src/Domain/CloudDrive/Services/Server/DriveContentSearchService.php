@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaption;
+use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaptions;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
@@ -18,6 +20,8 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexQuery;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
+use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndexUnavailableException;
@@ -172,6 +176,7 @@ class DriveContentSearchService extends Service
         $pageCandidates = DriveContentSearchCandidates::fromCandidates(array_slice($shownCandidates, $offset, $limit));
         $phaseStartedAt = hrtime(true);
         $this->addPassagesOfPage($pageCandidates, $currentBlobsByNodeId);
+        $this->addCaptionMatchesOfPage($pageCandidates, $query);
         $phaseMilliseconds['passages'] = static::findElapsedMilliseconds($phaseStartedAt);
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
@@ -426,6 +431,120 @@ class DriveContentSearchService extends Service
     }
 
     /**
+     * The caption matches of a page's hits found by their facts ({@see addCaptionMatch()})
+     */
+    protected function addCaptionMatchesOfPage(DriveContentSearchCandidates $pageCandidates, string $query): void
+    {
+        $driveBlobCaptions = $this->findCaptionsOfFactsHits($pageCandidates);
+        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveIndexHit = $driveContentSearchCandidate->indexHit;
+            if ($driveIndexHit instanceof DriveIndexHit && $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_FACTS && $driveIndexHit->payload->driveBlobId !== null) {
+                static::addCaptionMatch($driveContentSearchCandidate->hit, $driveBlobCaptions->findCaptionOfBlob((int)$driveIndexHit->payload->driveBlobId), $query);
+            }
+        }
+    }
+
+    /**
+     * The captions of the files among a page's hits found by their facts (one query)
+     */
+    protected function findCaptionsOfFactsHits(DriveContentSearchCandidates $pageCandidates): DriveBlobCaptions
+    {
+        $driveBlobIds = [];
+        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveIndexHit = $driveContentSearchCandidate->indexHit;
+            // every facts hit with a blob (the engine's payload carries no type; only pictures have captions)
+            if ($driveIndexHit instanceof DriveIndexHit && $driveIndexHit->payload->kind === DriveIndexPointPayload::KIND_FACTS && $driveIndexHit->payload->driveBlobId !== null) {
+                $driveBlobIds[] = (int)$driveIndexHit->payload->driveBlobId;
+            }
+        }
+        if ($driveBlobIds === []) {
+            return new DriveBlobCaptions();
+        }
+        try {
+            /** @var DriveBlobCaptionsService $driveBlobCaptionsService */
+            $driveBlobCaptionsService = DDDService::instance()->getService(DriveBlobCaptionsService::class);
+            return $driveBlobCaptionsService->findCaptionsOfBlobIds($driveBlobIds);
+        } catch (Throwable) {
+            return new DriveBlobCaptions();
+        }
+    }
+
+    /**
+     * A facts hit of a captioned picture: the caption's part the query matched ({@see DriveBlobCaption::findMatchText()})
+     * as `meaningMatchText`, and the caption as the passage (the match line shows the description first, when there is one)
+     */
+    public static function addCaptionMatch(DriveContentSearchHit $driveContentSearchHit, ?DriveBlobCaption $driveBlobCaption, string $query): void
+    {
+        if ($driveBlobCaption === null) {
+            return;
+        }
+        $driveContentSearchHit->meaningMatchText = $driveBlobCaption->findMatchText($query);
+        $driveContentSearchHit->captionText = $driveBlobCaption->text !== '' ? mb_substr($driveBlobCaption->text, 0, self::PASSAGE_CHARACTERS) : null;
+    }
+
+    /**
+     * Files in the search's scope whose content the index cannot read yet: pictures without description, tags or
+     * machine caption, and PDFs without text that OCR did not read (marked by the text job, {@see DriveDocumentTextService::recordTextStateOfBlob()};
+     * a PDF stored before that mark counts once the backfill or a new version read it). Live files of the given spaces
+     * (system files only in `$includeSystemOfSpaceIds`), below the list query's folder when it names one. Null without the
+     * derivatives table or on a failure (the field stays unknown).
+     *
+     * @param int[] $driveSpaceIds
+     * @param int[] $includeSystemOfSpaceIds
+     */
+    public function countUnreadableFiles(array $driveSpaceIds, DriveNodeListQuery $driveNodeListQuery, array $includeSystemOfSpaceIds = []): ?int
+    {
+        $driveSpaceIds = array_values(array_unique(array_map('intval', $driveSpaceIds)));
+        if ($driveSpaceIds === []) {
+            return 0;
+        }
+        try {
+            /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+            $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+            if (!$driveBlobDerivativesService->isDerivativesTablePresent()) {
+                return null;
+            }
+            $derivativesTable = DBDriveBlobDerivativeModel::getTableName();
+            $pictureTypes = DriveBlobDerivativesService::PICTURE_SOURCE_CONTENT_TYPES;
+            $parameters = [...$driveSpaceIds];
+            $sql = 'SELECT count(*) FROM "' . DBDriveNodeModel::getTableName() . '" "node"
+                 JOIN "' . DBDriveFileVersionModel::getTableName() . '" "version" ON "version"."id" = "node"."currentVersionId"
+                 JOIN "' . DBDriveBlobModel::getTableName() . '" "blob" ON "blob"."id" = "version"."driveBlobId"
+                 WHERE "node"."driveSpaceId" IN (' . implode(', ', array_fill(0, count($driveSpaceIds), '?')) . ') AND "node"."trashedAt" IS NULL';
+            $includeSystemOfSpaceIds = array_values(array_intersect(array_map('intval', $includeSystemOfSpaceIds), $driveSpaceIds));
+            if ($includeSystemOfSpaceIds === []) {
+                $sql .= ' AND "node"."isSystem" = FALSE';
+            } else {
+                $sql .= ' AND ("node"."isSystem" = FALSE OR "node"."driveSpaceId" IN (' . implode(', ', array_fill(0, count($includeSystemOfSpaceIds), '?')) . '))';
+                $parameters = [...$parameters, ...$includeSystemOfSpaceIds];
+            }
+            if ($driveNodeListQuery->belowFolderNodeId !== null && count($driveSpaceIds) === 1) {
+                $belowFolderNodeIds = $this->getDriveNodesService()->findFolderSubtreeIdsOfSpaceId($driveSpaceIds[0], $driveNodeListQuery->belowFolderNodeId);
+                if ($belowFolderNodeIds === []) {
+                    return 0;
+                }
+                $sql .= ' AND "node"."parentNodeId" IN (' . implode(', ', array_fill(0, count($belowFolderNodeIds), '?')) . ')';
+                array_push($parameters, ...array_map('intval', $belowFolderNodeIds));
+            }
+            $sql .= ' AND "blob"."state" = ? AND (
+                    (lower(split_part("blob"."contentType", \';\', 1)) IN (' . implode(', ', array_fill(0, count($pictureTypes), '?')) . ')
+                        AND ("node"."description" IS NULL OR btrim("node"."description") = \'\')
+                        AND ("node"."tags" IS NULL OR btrim("node"."tags") = \'\')
+                        AND NOT EXISTS (SELECT 1 FROM "' . $derivativesTable . '" "caption" WHERE "caption"."driveBlobId" = "blob"."id" AND "caption"."kind" = ? AND "caption"."variant" = ? AND "caption"."state" = ?))
+                    OR EXISTS (SELECT 1 FROM "' . $derivativesTable . '" "textState" WHERE "textState"."driveBlobId" = "blob"."id" AND "textState"."kind" = ? AND "textState"."variant" = ? AND "textState"."failureReasonCode" = ?))';
+            $parameters = [
+                ...$parameters, DriveBlob::STATE_RELEASED, ...$pictureTypes,
+                DriveBlobDerivative::KIND_CAPTION, DriveBlobDerivative::VARIANT_CAPTION, DriveBlobDerivative::STATE_READY,
+                DriveBlobDerivative::KIND_TEXT_STATE, DriveBlobDerivative::VARIANT_TEXT_STATE, DriveDocumentText::REASON_NO_TEXT_LAYER,
+            ];
+            return (int)EntityManagerFactory::getInstance()->getConnection()->fetchOne($sql, $parameters);
+        } catch (Throwable $throwable) {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] count of unreadable files failed: ' . substr($throwable->getMessage(), 0, 300));
+            return null;
+        }
+    }
+
+    /**
      * The passages of a page's content hits from the stored texts, read together (one parallel round on a store that
      * reads several objects at once, {@see DriveDocumentTextService::findTextsOfBlobs()}); a passage only when the stored
      * text is the one the point was made from. Page, its kind (PAGE, SLIDE, SHEET) and the line where known.
@@ -463,6 +582,7 @@ class DriveContentSearchService extends Service
             $driveContentSearchHit->page = $hasPages ? $driveIndexHit->payload->page : null;
             $driveContentSearchHit->pageKind = $driveContentSearchHit->page !== null ? static::findPageKind($driveIndexHit->payload->family) : null;
             $driveContentSearchHit->line = !$hasPages ? $driveDocumentText->findLineOfOffset((int)$driveIndexHit->payload->textStart) : null;
+            $driveContentSearchHit->isReadByOcr = $driveDocumentText->isPageReadByOcr($driveIndexHit->payload->page);
         }
     }
 

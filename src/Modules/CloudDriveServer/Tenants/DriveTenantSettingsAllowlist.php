@@ -70,6 +70,10 @@ class DriveTenantSettingsAllowlist
         'contentIndex.enabled' => self::TYPE_BOOL,
         'contentIndex.depthRules' => self::TYPE_DATA,
         'contentIndex.defaultDepth' => self::TYPE_STRING,
+        'contentIndex.ocr.enabled' => self::TYPE_BOOL,
+        'contentIndex.ocr.languages' => self::TYPE_STRING_LIST,
+        'contentIndex.ocr.maxPages' => self::TYPE_NON_NEGATIVE_INT,
+        'contentIndex.captions.enabled' => self::TYPE_BOOL,
     ];
 
     /** Paths whose override is capped at the platform's value (a tenant can only lower them) */
@@ -79,6 +83,7 @@ class DriveTenantSettingsAllowlist
         'archives.maxSelection',
         'archives.lifetimeSeconds',
         'maxBytesRead',
+        'contentIndex.ocr.maxPages',
     ];
 
     /** Paths whose override can only switch a platform feature off (true only where the platform has it on) */

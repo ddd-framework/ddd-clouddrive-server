@@ -13,6 +13,8 @@ use DDD\Domain\CloudDrive\Entities\Server\Uploads\DriveTransferSettings;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveIngestVersionHandler;
 use DDD\Domain\CloudDrive\Services\Server\ClamdDriveMalwareScannerService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Services\Server\DriveOcrService;
 use DDD\Domain\CloudDrive\Services\Server\DriveOfficeRenditionsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveScanLimitsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService;
@@ -99,11 +101,35 @@ class DriveServiceStatusController extends DriveServiceController
         $responseDto->renditionsEnabled = $driveOfficeRenditionSettings->enabled;
         $responseDto->converterSandboxProblem = $driveOfficeRenditionSettings->converterSandboxProblem;
         $responseDto->renditionRoutingProblem = $responseDto->renditionsEnabled ? $driveOfficeRenditionsService->findRenditionRoutingProblem() : null;
+        static::addOcrStatus($responseDto, $probesScanLimit);
         $warningMinutes = (int)(DriveServerSettings::get('settings.preparedTransferWarningMinutes') ?? 60);
         foreach ($driveTransfersService->findTransfersPreparedLongerThan($warningMinutes)->getElements() as $driveTransfer) {
             $responseDto->staleTransferIds[] = (int)$driveTransfer->id;
         }
         return $responseDto;
+    }
+
+    /**
+     * OCR on (content index and `contentIndex.ocr` on) and what keeps it from reading; the language data is asked from
+     * tesseract only with `$checksLanguages` (L1), `/metrics` checks the tools. Never throws.
+     */
+    public static function addOcrStatus(DriveServiceStatusResponseDto $responseDto, bool $checksLanguages): void
+    {
+        try {
+            $driveContentIndexSettings = DriveContentIndexSettings::fromConfig();
+            $responseDto->ocrEnabled = $driveContentIndexSettings->isActive() && $driveContentIndexSettings->ocr->isActive();
+            if (!$responseDto->ocrEnabled) {
+                return;
+            }
+            /** @var DriveOcrService $driveOcrService */
+            $driveOcrService = DDDService::instance()->getService(DriveOcrService::class);
+            $isMultiTenantMode = DriveTenantContextService::instance()->isMultiTenantMode();
+            $responseDto->ocrProblem = $checksLanguages
+                ? $driveOcrService->findOcrProblem($driveContentIndexSettings->ocr, $isMultiTenantMode)
+                : (($unavailabilityReason = $driveOcrService->findUnavailabilityReason($isMultiTenantMode)) !== null ? 'OCR is on but cannot run: ' . $unavailabilityReason : null);
+        } catch (Throwable $throwable) {
+            $responseDto->ocrProblem = 'OCR status unknown: ' . $throwable->getMessage();
+        }
     }
 
     /** L2: what a client must know: part sizes, excluded names, system folders, renditions, space kinds */
