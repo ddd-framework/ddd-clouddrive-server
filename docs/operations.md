@@ -2480,7 +2480,8 @@ at once.
    another. A live file with a released version outside a system folder, an `externalDrive` space and a place of depth
    `off`, without a task row, is checked: without its `FACTS` point (no point at all) it is queued at backfill
    priority; at depth `content` with its facts indexed, a missing text is derived and a text whose extraction FAILED
-   (`EXTRACTION_FAILED`, `SANDBOX_UNAVAILABLE`: a tool, the sandbox or a timeout failing) is derived again once it
+   (`EXTRACTION_FAILED`, `SANDBOX_UNAVAILABLE`: a tool, the sandbox or a timeout failing; the PDFs
+   `app:drive:index:text-backfill --reason=EXTRACTION_FAILED` reads all at once) is derived again once it
    failed longer than `heal.retryPauseHours` ago, until it failed `heal.maxRetries` + 1 times: then it is final and
    keeps its reason (a damaged file). A FAILED text stored before the count existed counts as one failure and is retried at once. At most
    `heal.textRequestsPerRun` text derivations per run (`drive_derive` has no priority). A refusal of the file itself

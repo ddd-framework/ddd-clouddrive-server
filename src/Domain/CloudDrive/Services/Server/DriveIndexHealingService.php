@@ -40,7 +40,8 @@ use Throwable;
  *    purpose (`isDenseSkipped`) never count; nothing while no document embedder is configured.
  * 3. A slow sweep over the files, `heal.sweepRatePerMinute` × 15 per run ({@see sweepFiles()}): a file that should be
  *    indexed but has no point at all is queued at backfill priority; a file without a stored text gets its text
- *    derived; a text whose extraction FAILED (a tool or the sandbox failing, a timeout) is derived again after
+ *    derived; a text whose extraction FAILED (a tool or the sandbox failing, a timeout; the selection of
+ *    {@see DriveDocumentTextService::isBackfillCandidate()} for `EXTRACTION_FAILED`) is derived again after
  *    `heal.retryPauseHours`, until it failed `heal.maxRetries` + 1 times — then it is final (a damaged file keeps its
  *    reason). At most `heal.textRequestsPerRun` text derivations per run (`drive_derive` has no priority).
  *
@@ -225,7 +226,9 @@ class DriveIndexHealingService extends Service
                 } elseif (array_key_exists((int)$candidateRow['driveBlobId'], $storedTextsByBlobId)) {
                     $driveDocumentText = $storedTextsByBlobId[(int)$candidateRow['driveBlobId']];
                     $isMissing = $driveDocumentText === null || $driveDocumentText->generatorVersion < DriveDocumentText::GENERATOR_VERSION;
-                    $isRetried = !$isMissing && $driveDocumentText->isExtractionRetriedByMaintenance($driveHealSettings->maxRetries, $driveHealSettings->retryPauseHours * 3600, $now);
+                    // the selection of `app:drive:index:text-backfill --reason=EXTRACTION_FAILED`, paced and capped here
+                    $isFailedExtraction = !$isMissing && DriveDocumentTextService::isBackfillCandidate($driveDocumentText, DriveDocumentTextService::BACKFILL_REASON_EXTRACTION_FAILED);
+                    $isRetried = $isFailedExtraction && $driveDocumentText->isExtractionRetriedByMaintenance($driveHealSettings->maxRetries, $driveHealSettings->retryPauseHours * 3600, $now);
                     if ($isMissing || $isRetried) {
                         if ($requestedTextCount >= $driveHealSettings->textRequestsPerRun) {
                             // the budget of text derivations is spent: this file is the next run's first
@@ -240,7 +243,7 @@ class DriveIndexHealingService extends Service
                         }
                         $requestedTextCount++;
                         $isMissing ? $driveIndexHealing->sweepRequestedTextCount++ : $driveIndexHealing->sweepRetriedTextCount++;
-                    } elseif ($driveDocumentText->countFailedExtractions() > $driveHealSettings->maxRetries) {
+                    } elseif ($isFailedExtraction && $driveDocumentText->countFailedExtractions() > $driveHealSettings->maxRetries) {
                         $driveIndexHealing->sweepFinalTextCount++;
                     }
                 }
