@@ -109,7 +109,48 @@ class DriveNodesController extends DriveServiceController
     {
         $driveSpace = $driveSpacesService->requireSpaceWithRight($requestDto->driveSpaceId);
         $driveSearchRequest = $requestDto->buildSearchRequest();
+        // the filters recognised in the words apply to every path below (their words leave the query)
+        $recognizedFilters = $driveSearchService->applyQueryUnderstanding($driveSearchRequest);
         $includeSystem = static::resolveIncludeSystem($requestDto->includeSystem, $driveSpacesService, $driveSpace);
+        $responseDto = static::buildSpaceSearchAnswer($requestDto, $driveSearchRequest, $driveSpace, $includeSystem, $driveNodesService, $driveSearchService);
+        $isContentAnswer = in_array(DriveSearchRequest::FILTER_IN_CONTENT, $responseDto->supportedSearchFilters, true);
+        if (!$isContentAnswer) {
+            // a search by name: spelling, breadcrumbs and counters here (the content search brings its own)
+            $searchedRequest = $driveSearchRequest;
+            if ($responseDto->items->count() === 0 && ($driveSearchRequest->continuation ?? '') === '') {
+                $correctedQuery = $driveSearchService->findSpellingCorrection($driveSearchRequest, [(int)$driveSpace->id]);
+                if ($correctedQuery !== null && $driveSearchRequest->autoCorrect) {
+                    $searchedRequest = clone $driveSearchRequest;
+                    $searchedRequest->query = $correctedQuery;
+                    $responseDto = static::buildSpaceSearchAnswer($requestDto, $searchedRequest, $driveSpace, $includeSystem, $driveNodesService, $driveSearchService);
+                    DriveSearchService::setPropertyWhenKnown($responseDto, 'correctedQuery', $correctedQuery);
+                    DriveSearchService::setPropertyWhenKnown($responseDto, 'originalQueryHadNoHits', true);
+                } elseif ($correctedQuery !== null) {
+                    DriveSearchService::setPropertyWhenKnown($responseDto, 'didYouMean', $correctedQuery);
+                }
+            }
+            $driveNodesService->applyFolderNamesToListItems($responseDto->items);
+            $driveNodeListQuery = static::buildSpaceSearchListQuery($requestDto, $searchedRequest, $includeSystem);
+            if ($searchedRequest->placeCounts) {
+                DriveSearchService::setPropertyWhenKnown($responseDto, 'placeCounts', $driveSearchService->countSearchPlaces($searchedRequest, $driveNodeListQuery, $driveSpace, $requestDto->inFolderId, $includeSystem));
+            }
+            if ($searchedRequest->facets) {
+                $facetListQuery = clone $driveNodeListQuery;
+                $facetListQuery->nameQuery = trim($searchedRequest->query) !== '' ? trim($searchedRequest->query) : null;
+                $facetListQuery->belowFolderNodeId = $requestDto->inFolderId;
+                DriveSearchService::setPropertyWhenKnown($responseDto, 'facets', $driveSearchService->findSearchFacets($searchedRequest, $facetListQuery, [(int)$driveSpace->id], $includeSystem !== false ? [(int)$driveSpace->id] : [], null));
+            }
+        }
+        DriveSearchService::setPropertyWhenKnown($responseDto, 'recognizedFilters', $recognizedFilters);
+        return $responseDto;
+    }
+
+    /**
+     * The list query of a space search: the request's list parameters with the search's (understood) kinds, change
+     * window and unreadable kinds
+     */
+    protected static function buildSpaceSearchListQuery(DriveListSearchGetRequestDto $requestDto, DriveSearchRequest $driveSearchRequest, bool $includeSystem): DriveNodeListQuery
+    {
         $driveNodeListQuery = static::buildDriveNodeListQuery($requestDto, max(1, min(200, $requestDto->limit ?? 50)));
         $driveNodeListQuery->includeSystem = $includeSystem;
         $driveNodeListQuery->modifiedFrom = $driveSearchRequest->changedSince ?? $driveNodeListQuery->modifiedFrom;
@@ -119,13 +160,24 @@ class DriveNodesController extends DriveServiceController
             $driveNodeListQuery->family = null;
             $driveNodeListQuery->families = [];
         }
+        if (property_exists($driveSearchRequest, 'unreadable')) {
+            $driveNodeListQuery->unreadableKinds = array_values(array_intersect($driveSearchRequest->unreadable, DriveNodeListQuery::UNREADABLE_KINDS));
+        }
+        return $driveNodeListQuery;
+    }
+
+    /** One answer of a space search (C3) for a search request whose filters were recognised already */
+    protected static function buildSpaceSearchAnswer(DriveListSearchGetRequestDto $requestDto, DriveSearchRequest $driveSearchRequest, DriveSpace $driveSpace, bool $includeSystem, DriveNodesService $driveNodesService, DriveSearchService $driveSearchService): DriveNodesGetResponseDto
+    {
+        $query = $driveSearchRequest->query;
+        $driveNodeListQuery = static::buildSpaceSearchListQuery($requestDto, $driveSearchRequest, $includeSystem);
         $supportedSearchFilters = array_values(array_unique([...DriveNodeListQuery::SEARCH_FILTERS, ...DriveSearchRequest::OWN_SPACE_FILTERS]));
-        if ($driveSearchRequest->inContent === true && trim((string)$requestDto->query) !== '' && DriveContentIndexSettings::fromConfig()->isActive()) {
+        if ($driveSearchRequest->inContent === true && trim($query) !== '' && DriveContentIndexSettings::fromConfig()->isActive()) {
             // the content search of this one space: the search over spaces, narrowed to it (same fusion and checks)
             // and to the folder's subtree when `inFolderId` names one
             $spaceDriveSearchRequest = ServerDriveSearchRequest::fromClientRequest($driveSearchRequest);
             $spaceDriveSearchRequest->belowFolderNodeId = $requestDto->inFolderId;
-            $driveSearchResult = $driveSearchService->searchReadableSpaces($spaceDriveSearchRequest, [(int)$driveSpace->id], $includeSystem);
+            $driveSearchResult = $driveSearchService->searchReadableSpaces($spaceDriveSearchRequest, [(int)$driveSpace->id], $includeSystem, $driveSpace);
             if (!in_array(DriveSearchRequest::FILTER_IN_CONTENT, $driveSearchResult->unsupportedFilters, true)) {
                 $responseDto = new DriveNodesGetResponseDto();
                 $responseDto->items = $driveSearchResult->items;
@@ -140,7 +192,7 @@ class DriveNodesController extends DriveServiceController
         }
         if ($driveNodeListQuery->isPlainFolderListing()) {
             $responseDto = new DriveNodesGetResponseDto();
-            $responseDto->driveNodes = $driveNodesService->searchNodesByName([(int)$driveSpace->id], $requestDto->query, $requestDto->limit ?? 50, $includeSystem);
+            $responseDto->driveNodes = $driveNodesService->searchNodesByName([(int)$driveSpace->id], $query, $requestDto->limit ?? 50, $includeSystem);
             $responseDto->items = $driveNodesService->buildListItems($responseDto->driveNodes, $driveSpace);
             $responseDto->supportedSearchFilters = $supportedSearchFilters;
             $responseDto->unsupportedFilters = $driveSearchService->findUnsupportedFilters($driveSearchRequest);
@@ -148,7 +200,7 @@ class DriveNodesController extends DriveServiceController
             return $responseDto;
         }
         $driveNodeListQuery->isRecursive = true;
-        $driveNodeListQuery->nameQuery = $requestDto->query !== '' ? $requestDto->query : null;
+        $driveNodeListQuery->nameQuery = $query !== '' ? $query : null;
         $responseDto = static::buildDriveNodesListResponse($driveSpace, $driveNodeListQuery, $driveSearchRequest->continuation, $driveNodesService);
         $responseDto->nextContinuation = $responseDto->nextCursor;
         $responseDto->supportedSearchFilters = $supportedSearchFilters;
@@ -184,7 +236,9 @@ class DriveNodesController extends DriveServiceController
      */
     protected static function copyContentSearchFlags(DriveSearchResult $driveSearchResult, object $responseDto): void
     {
-        $answerNamesByResultName = ['isContentSearchAvailable' => 'isContentSearchAvailable', 'isMeaningSearchAvailable' => 'isMeaningSearchAvailable', 'isMeaningSkipped' => 'meaningSkipped', 'meaningSkippedReason' => 'meaningSkippedReason', 'isQualityCutApplied' => 'isQualityCutApplied', 'belowCutCount' => 'belowCutCount', 'unreadableFileCount' => 'unreadableFileCount'];
+        $answerNamesByResultName = ['isContentSearchAvailable' => 'isContentSearchAvailable', 'isMeaningSearchAvailable' => 'isMeaningSearchAvailable', 'isMeaningSkipped' => 'meaningSkipped', 'meaningSkippedReason' => 'meaningSkippedReason', 'isQualityCutApplied' => 'isQualityCutApplied', 'belowCutCount' => 'belowCutCount', 'unreadableFileCount' => 'unreadableFileCount',
+            'unreadableFiles' => 'unreadableFiles', 'isMeaningUncertain' => 'isMeaningUncertain', 'didYouMean' => 'didYouMean', 'correctedQuery' => 'correctedQuery', 'originalQueryHadNoHits' => 'originalQueryHadNoHits',
+            'recognizedFilters' => 'recognizedFilters', 'placeCounts' => 'placeCounts', 'facets' => 'facets'];
         foreach ($answerNamesByResultName as $resultName => $answerName) {
             if (property_exists($driveSearchResult, $resultName)) {
                 DriveSearchService::setPropertyWhenKnown($responseDto, $answerName, $driveSearchResult->{$resultName});

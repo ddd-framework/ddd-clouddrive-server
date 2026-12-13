@@ -359,6 +359,48 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
 `DriveContentSearchService::addCaptionMatch()`); L1's `DriveServiceStatusController::addOcrStatus()`; the reason codes
 `DriveReasonCodes::CAPTIONS_OFF`, `DriveReasonCodes::CAPTION_BLOB_CHANGED` (409).
 
+## Search release 2 (`docs/api.md` 4.16.1)
+
+- **Query understanding:** `DriveSearchQueryUnderstandingService` reads type words, patterns and time words into a
+  `DriveSearchQueryUnderstanding` (remaining words, kinds, changed window, recognised filters); time windows are
+  `DriveSearchDayWindow` / `DriveSearchDayWindows` (days from local midnight of the reader's zone).
+  `DriveSearchService::applyQueryUnderstanding()`, `DriveSearchService::findTimeZoneOfRequest()`.
+- **Spelling:** `DriveSearchSpellingService` (pg_trgm word similarity on the names, then the closest word by edit
+  distance); `DriveSearchService::findSpellingCorrection()` (only without a literal hit: `DriveSearchOutcome::hasLiteralHits()`,
+  `DriveContentSearchRun::hasLiteralHitsAboveCut()`).
+- **Places and facets:** `DriveSearchService::countSearchPlaces()`, `DriveSearchService::findSpaceIds()`,
+  `DriveSearchService::findSearchFacets()`, `DriveContentSearchService::countContentHits()`,
+  `DriveNodesService::countNodesOfSpacesByListQuery()`, `DriveNodesService::findSearchFacetsOfSpaces()`,
+  `DriveNodesService::buildKindsCondition()`.
+- **Unreadable files:** `DriveNodeListQuery::$unreadableKinds` (`DriveNodeListQuery::UNREADABLE_KINDS`:
+  `DriveNodeListQuery::UNREADABLE_SCANNED_PDF`, `DriveNodeListQuery::UNREADABLE_PICTURE_WITHOUT_DESCRIPTION`),
+  `DriveNodesService::applyUnreadableFilter()`, `DriveContentSearchService::countUnreadableFilesByKind()` →
+  `DriveUnreadableFileCounts`.
+- **Folders of a hit:** `DriveNodesService::applyFolderNamesToListItems()` (one recursive query per page).
+- **Translations:** `DriveSearchService::findTranslatedTermsOfRequest()`, `DriveContentSearchService::normalizeTranslatedTerms()`
+  (at most `DriveContentSearchService::MAX_TRANSLATED_TERMS` of `DriveContentSearchService::MAX_TRANSLATED_TERM_CHARACTERS`),
+  `DriveContentSearchService::findTranslatedTermOfNode()`, names matched among `DriveContentSearchService::TRANSLATED_NAME_CANDIDATES`;
+  hits `DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS`, `DriveContentSearchHit::MATCHED_BY_TRANSLATION`,
+  `DriveContentSearchHit::$translatedTerm`.
+- **Description words:** `DriveContentSearchHit::RANK_CLASS_DESCRIPTION_WORDS`, `DriveContentSearchHit::$isPartialWordMatch`,
+  `DriveContentSearchHit::LITERAL_RANK_CLASSES` (the classes that put a description-only hit below the cut);
+  `DriveContentSearchService::isFactsOnlyWordsHit()`, `DriveContentSearchService::holdsTokensAsParts()`,
+  `DriveContentSearchService::holdsWholeWords()`, score divided by `1 + ln(1 + length / DriveContentSearchService::DESCRIPTION_LENGTH_NORM_CHARACTERS)`.
+- **Uncertain meaning:** `DriveContentSearchService::markUncertainMeaningHitsBelowCut()`,
+  `DriveContentSearchService::isMeaningSeparationWeak()` (best against the candidate at
+  `DriveContentSearchService::MEANING_SPREAD_RANK`), settings `DriveContentIndexSettings::$meaningUncertainMinSpread`
+  (`DriveContentIndexSettings::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD`), `DriveContentIndexSettings::$meaningUncertainBestScoreFloor`
+  (`DriveContentIndexSettings::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR`); `DriveContentSearchPage::$isMeaningUncertain`.
+- **Matched sentence:** `DriveContentSearchService::splitIntoSentences()` (sentences of at least
+  `DriveContentSearchService::MIN_MEANING_SENTENCE_CHARACTERS`, at most `DriveContentSearchService::MAX_MEANING_SENTENCES`
+  embedded), `DriveContentSearchService::findCosineSimilarity()`, `DriveContentSearchService::setMeaningMatchInPassage()`
+  → `DriveContentSearchHit::$meaningMatchStart`, `DriveContentSearchHit::$meaningMatchLength`.
+- **Further matches:** `DriveContentIndex::findFurtherPassagesOfNodes()` (excluding `DriveContentSearchHit::$passagePointId`)
+  → `DriveContentSearchHit::$furtherMatches`.
+- **The run:** `DriveContentSearchRun` (candidates, fused and cut once, paged and counted from it;
+  `DriveContentSearchPage::$run`), the answer `DriveSearchOutcome`; settings of the `search` block through
+  `DriveContentSearchService::readSearchSetting()`.
+
 ## Exceptions (`src/Modules/CloudDriveServer/Exceptions/`)
 
 `DriveReasonCodes` holds every `reasonCode` of `docs/api.md`. The answer is Core's exception body plus `reasonCode`:

@@ -27,6 +27,9 @@ class DriveContentSearchPage extends ValueObject
     /** @var bool The quality cut ran for this search */
     public bool $isQualityCutApplied = false;
 
+    /** Only meaning hits, too close together or too weak: none above the cut (`isMeaningUncertain` of the answer) */
+    public bool $isMeaningUncertain = false;
+
     /** @var int Hits below the quality cut (left out unless asked for) */
     public int $belowCutCount = 0;
 
@@ -35,6 +38,9 @@ class DriveContentSearchPage extends ValueObject
 
     /** @var string The milliseconds of the search's phases, for the log (`embed=… index=… names=… …`) */
     public string $phaseTimings = '';
+
+    /** The run the page was cut from (its candidates count the search's hits and facets); never serialised */
+    public ?DriveContentSearchRun $run = null;
 
     public function __construct()
     {

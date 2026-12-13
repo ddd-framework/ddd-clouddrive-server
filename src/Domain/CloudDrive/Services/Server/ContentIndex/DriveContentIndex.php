@@ -42,6 +42,17 @@ interface DriveContentIndex
     public function query(DriveIndexQuery $driveIndexQuery): DriveIndexHits;
 
     /**
+     * Further passages (CONTENT points) of the given nodes for a query, best first, at most `$perNode` per node and
+     * none of `$excludedPointIds` (the passages a page already shows): the `furtherMatches` of a search's hits. Ranked
+     * by the query's words when it has any, else by its meaning; the query's filters other than spaces do not apply
+     * (the nodes were accepted already).
+     *
+     * @param int[] $driveNodeIds
+     * @param string[] $excludedPointIds
+     */
+    public function findFurtherPassagesOfNodes(DriveIndexQuery $driveIndexQuery, array $driveNodeIds, int $perNode, array $excludedPointIds = []): DriveIndexHits;
+
+    /**
      * How many of the given words each node holds (one sparse query per word under the query's filters, at most
      * `$candidateLimit` points per word): node id => number of words found in its points (name, path, description,
      * tags, text). For the word coverage of a search's rank classes and quality cut; nodes without any word are absent.

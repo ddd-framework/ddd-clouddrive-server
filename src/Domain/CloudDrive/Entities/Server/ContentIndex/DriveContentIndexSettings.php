@@ -101,6 +101,15 @@ class DriveContentIndexSettings extends ValueObject
     /** Quality cut: a hit found by meaning only is at most this far below the best meaning hit of the search */
     public const float DEFAULT_MEANING_RELATIVE_MARGIN = 0.05;
 
+    /**
+     * `qualityCut.meaningUncertainMinSpread`: a search with only meaning hits keeps them above the cut only when the
+     * best similarity stands at least this share above the fifth best (0 = the guard is off)
+     */
+    public const float DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD = 0.1;
+
+    /** `qualityCut.meaningUncertainBestScoreFloor`: ... and the best similarity reaches this (0 = no floor) */
+    public const float DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR = 0.0;
+
     /** Quality cut: a hit holding some, not all, of the query's words holds at least this share of them */
     public const float DEFAULT_MIN_WORD_COVERAGE = 0.5;
 
@@ -162,6 +171,12 @@ class DriveContentIndexSettings extends ValueObject
 
     /** @var float `qualityCut.meaningRelativeMargin` */
     public float $meaningRelativeMargin = self::DEFAULT_MEANING_RELATIVE_MARGIN;
+
+    /** @var float `qualityCut.meaningUncertainMinSpread` */
+    public float $meaningUncertainMinSpread = self::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD;
+
+    /** @var float `qualityCut.meaningUncertainBestScoreFloor` */
+    public float $meaningUncertainBestScoreFloor = self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR;
 
     /** @var float `qualityCut.minWordCoverage` */
     public float $minWordCoverage = self::DEFAULT_MIN_WORD_COVERAGE;
@@ -297,6 +312,8 @@ class DriveContentIndexSettings extends ValueObject
         $settings->isQualityCutEnabled = ($qualityCutConfig['enabled'] ?? true) !== false;
         $settings->meaningMinScore = (float)($qualityCutConfig['meaningMinScore'] ?? self::DEFAULT_MEANING_MIN_SCORE);
         $settings->meaningRelativeMargin = max(0.0, (float)($qualityCutConfig['meaningRelativeMargin'] ?? self::DEFAULT_MEANING_RELATIVE_MARGIN));
+        $settings->meaningUncertainMinSpread = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainMinSpread'] ?? self::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD)));
+        $settings->meaningUncertainBestScoreFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainBestScoreFloor'] ?? self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR)));
         $settings->minWordCoverage = max(0.0, min(1.0, (float)($qualityCutConfig['minWordCoverage'] ?? self::DEFAULT_MIN_WORD_COVERAGE)));
         $settings->maxWordCoverageGap = max(0.0, min(1.0, (float)($qualityCutConfig['maxWordCoverageGap'] ?? self::DEFAULT_MAX_WORD_COVERAGE_GAP)));
         $chunkConfig = is_array($contentIndexConfig['chunk'] ?? null) ? $contentIndexConfig['chunk'] : [];

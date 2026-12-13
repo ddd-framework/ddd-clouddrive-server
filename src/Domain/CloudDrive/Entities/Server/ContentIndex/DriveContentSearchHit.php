@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Entities\Server\ContentIndex;
 
 use DDD\Domain\Base\Entities\ValueObject;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPassages;
 
 /**
  * One file or folder a content search found, accepted by PostgreSQL: its node, how it matched and, for a passage of its
@@ -17,6 +18,9 @@ class DriveContentSearchHit extends ValueObject
     public const string MATCHED_BY_WORDS = 'WORDS';
 
     public const string MATCHED_BY_NAME = 'NAME';
+
+    /** Found by a translation of the query (the host's `translatedTerms`): {@see $translatedTerm} names it */
+    public const string MATCHED_BY_TRANSLATION = 'TRANSLATION';
 
     /** Found in a passage of the file's text */
     public const string MATCHED_PART_PASSAGE = 'PASSAGE';
@@ -33,6 +37,15 @@ class DriveContentSearchHit extends ValueObject
 
     public const string RANK_CLASS_ALL_WORDS = 'ALL_WORDS';
 
+    /** Holds a translation of the query (the host's `translatedTerms`) in its name or words; below the literal classes */
+    public const string RANK_CLASS_TRANSLATED_WORDS = 'TRANSLATED_WORDS';
+
+    /**
+     * Holds the query's words only in its facts beside the name (description, tags, path), not in its name or text:
+     * below the name and content classes, under the cut when the search has name or content hits
+     */
+    public const string RANK_CLASS_DESCRIPTION_WORDS = 'DESCRIPTION_WORDS';
+
     public const string RANK_CLASS_MEANING = 'MEANING';
 
     public const string RANK_CLASS_SOME_WORDS = 'SOME_WORDS';
@@ -40,7 +53,13 @@ class DriveContentSearchHit extends ValueObject
     /** @var string[] */
     public const array RANK_CLASSES = [
         self::RANK_CLASS_EXACT_NAME, self::RANK_CLASS_NAME_PREFIX, self::RANK_CLASS_PHRASE, self::RANK_CLASS_ALL_WORDS,
-        self::RANK_CLASS_MEANING, self::RANK_CLASS_SOME_WORDS,
+        self::RANK_CLASS_TRANSLATED_WORDS, self::RANK_CLASS_DESCRIPTION_WORDS, self::RANK_CLASS_MEANING, self::RANK_CLASS_SOME_WORDS,
+    ];
+
+    /** @var string[] The classes of a match in the name or the text (a description-only hit is under the cut beside them) */
+    public const array LITERAL_RANK_CLASSES = [
+        self::RANK_CLASS_EXACT_NAME, self::RANK_CLASS_NAME_PREFIX, self::RANK_CLASS_PHRASE, self::RANK_CLASS_ALL_WORDS,
+        self::RANK_CLASS_TRANSLATED_WORDS,
     ];
 
     public const string PAGE_KIND_PAGE = 'PAGE';
@@ -85,6 +104,24 @@ class DriveContentSearchHit extends ValueObject
 
     /** @var string|null The machine caption of a picture found by its facts (the match line when it has no description) */
     public ?string $captionText = null;
+
+    /** Start of {@see $meaningMatchText} in {@see $passage} in UTF-16 code units; null when it is not in the passage */
+    public ?int $meaningMatchStart = null;
+
+    /** Length of {@see $meaningMatchText} in UTF-16 code units */
+    public ?int $meaningMatchLength = null;
+
+    /** @var DriveSearchPassages|null Further passages of the same file (best first), the shown one left out */
+    public ?DriveSearchPassages $furtherMatches = null;
+
+    /** A DESCRIPTION_WORDS hit whose words stand only inside compounds there ("hand" in "hand-drawn"): under the cut */
+    public bool $isPartialWordMatch = false;
+
+    /** The translated term that found it (`matchedBy` TRANSLATION), e.g. "eye" for the query "auge" */
+    public ?string $translatedTerm = null;
+
+    /** The index point of the shown passage (left out of the further passages) */
+    public ?string $passagePointId = null;
 
     public function uniqueKey(): string
     {

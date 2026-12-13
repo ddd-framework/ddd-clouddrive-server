@@ -286,6 +286,13 @@ return [
             'enabled' => true,
             'meaningMinScore' => 0.32,
             'meaningRelativeMargin' => 0.05,
+            // the weak-separation guard: when a search finds only meaning hits, they stay above the cut only when the
+            // best similarity stands at least meaningUncertainMinSpread (a share of the best) above the fifth best
+            // meaning candidate (below the cut too) and reaches meaningUncertainBestScoreFloor; else every one goes below
+            // the cut and the answer says isMeaningUncertain. 0 switches a check off; the floor is off by default (the
+            // embedder's similarity scale differs: raise it for yours, above meaningMinScore)
+            'meaningUncertainMinSpread' => 0.1,
+            'meaningUncertainBestScoreFloor' => 0.0,
             'minWordCoverage' => 0.5,
             'maxWordCoverageGap' => 0.25,
         ],
@@ -344,6 +351,27 @@ return [
     // system folders of an agent workspace (root folders of a space): hidden from people's lists; `scan` whether their
     // files go through the malware scan (missing: not scanned, except `.agent`); their files expire after `expiryDays`
     // (null = never)
+    // the file search beyond words and meaning (docs/api.md 4.16): query understanding, spelling, extra fields of a hit
+    'search' => [
+        // the languages whose type and time words a query is read for (`recognizeFilters`); English is always read.
+        // Built in: de, en, fr, es, it, nl (per tenant: the tenant entry's `search.queryLanguages`)
+        'queryLanguages' => ['de', 'en'],
+        'spelling' => [
+            // a search without hits asks the names of the searched spaces for a close spelling (pg_trgm
+            // word_similarity, the trigram index of the name search); false = no `didYouMean`, no `autoCorrect`
+            'enabled' => true,
+            // the least word similarity of a name word to a query word (0..1; pg_trgm's own default is 0.6)
+            'minWordSimilarity' => 0.5,
+            // query words shorter than this are never corrected
+            'minWordLength' => 4,
+        ],
+        // milliseconds a page's meaning hits may spend finding the sentence that matched (one embedder call for the
+        // sentences of the page's passages; `meaningMatchText`, `meaningMatchRange`); 0 = off. Past it the hits come
+        // without the sentence, never an error
+        'meaningMatchDeadlineMilliseconds' => 300,
+        // further passages of a content hit in the same file (`furtherMatches`; one index query per page); 0 = off
+        'furtherMatchesPerHit' => 3,
+    ],
     'systemFolders' => [
         // the sandbox's scratch: not scanned (released at once), 7 days
         'work' => ['expiryDays' => 7, 'scan' => false],

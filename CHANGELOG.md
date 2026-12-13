@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Search release 2: places, facets, understood words, spelling, translations, rank fixes
+
+- **feat: new request parameters on C3 and C4** (all optional, every new answer field nullable or false by default;
+  `docs/api.md` 4.16.1, `docs/openapi.yaml`): `recognizeFilters` (type words, `*.pdf` / `.pdf` patterns and time
+  words become filters: `recognizedFilters` with `recognizedAs`; a pattern alone lists the type newest first),
+  `declinedRecognizedFilters`, `autoCorrect` / `literalQuery` (`didYouMean` from pg_trgm on the names when nothing is
+  found literally, `correctedQuery`, `originalQueryHadNoHits`; `lernkraten` finds `lernkarten.typ`), `placeCounts`
+  (hits above the cut of folder, space and all spaces without their hits, `isAtLeast` at the candidate limit),
+  `facets` + `timeZone` (`families`, `recentPeriods` TODAY / LAST_7_DAYS / LAST_30_DAYS / THIS_YEAR in the reader's
+  zone), `unreadable` (SCANNED_PDF, PICTURE_WITHOUT_DESCRIPTION: lists those files; `unreadableFiles` splits
+  `unreadableFileCount`), `translatedTerms` (the host's translations of a short query: rank class
+  `TRANSLATED_WORDS` below the literal classes, `matchedBy` `TRANSLATION`, `translatedTerm`).
+- **feat: further answer fields**: per item `folderNames`, `furtherMatches` (more passages of the same file),
+  `meaningMatchRange` with `meaningMatchText` (the passage sentence closest to the query); per answer
+  `isMeaningUncertain`.
+- **fix: description words no longer outrank names and text.** A hit whose words stand only in the description or
+  tags (an AI picture's stored generation prompt) is the new class `DESCRIPTION_WORDS`, below `TRANSLATED_WORDS`,
+  scored down by the description's length, below the cut when the search has name or text hits, and always below it
+  when the words stand there only inside compounds (`hand` in `hand-drawn`; the index splits words at hyphens, so the
+  check reads the description). Holds for files already indexed (decided at query time).
+- **fix: meaning-only answers that do not stand apart are cut.** When every hit above the cut is a `MEANING` hit and
+  the best similarity is less than `qualityCut.meaningUncertainMinSpread` (0.1, a share of the best) above the fifth
+  best meaning candidate, or below `qualityCut.meaningUncertainBestScoreFloor` (0 = off), all go below the cut and
+  the answer says `isMeaningUncertain`.
+- **fix: a search without words** (filters only) lists folders first, then the newest change.
+- **Cost:** 91 ms plain, 116 ms with `placeCounts` and `facets`, 133 ms with every parameter (reference server, 40
+  files, fake embedder, median of 7).
+
+### Host / operator (search release 2)
+
+- No schema step: pg_trgm is already required; the new counts and facets read the existing tables.
+- New settings with defaults (`config/app/CloudDrive/Server/settings.php`, tenant files may override):
+  `search.queryLanguages` (de, en), `search.spelling.minWordSimilarity` (0.5), `search.furtherMatchesPerHit` (3),
+  `search.meaningMatchDeadlineMilliseconds` (300), `contentIndex.qualityCut.meaningUncertainMinSpread` (0.1),
+  `contentIndex.qualityCut.meaningUncertainBestScoreFloor` (0.0; raise it for your embedder above `meaningMinScore`).
+- An own `DriveContentIndex` implementation adds `findFurtherPassagesOfNodes()` (an empty set is a valid answer).
+- The screen needs the client release that declares the parameters (mgamadeus/ddd-clouddrive 2.10.0 or later); an older
+  client sends none and sees the answers as before. Query translation runs in the host (ddd-clouddrive's
+  `CloudDrive.settings.search.queryTranslation.model`).
+
 ### Host / operator (content index throughput)
 
 - **Schema:** `app:drive:schema:apply` per tenant adds `DriveIndexTasks.priority` and its index. Until then everything

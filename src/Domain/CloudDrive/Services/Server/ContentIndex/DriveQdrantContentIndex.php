@@ -140,6 +140,54 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
         return static::fuseRankings($denseRanking, $sparseRanking, $driveIndexQuery->limit, $this->tenantId);
     }
 
+    public function findFurtherPassagesOfNodes(DriveIndexQuery $driveIndexQuery, array $driveNodeIds, int $perNode, array $excludedPointIds = []): DriveIndexHits
+    {
+        $driveIndexHits = new DriveIndexHits();
+        $driveNodeIds = array_values(array_unique(array_map('intval', $driveNodeIds)));
+        if ($driveNodeIds === [] || $perNode < 1) {
+            return $driveIndexHits;
+        }
+        $hasWords = !$driveIndexQuery->sparseVector->isEmpty();
+        if (!$hasWords && $driveIndexQuery->denseVector === null) {
+            return $driveIndexHits;
+        }
+        $filter = $this->buildTenantFilter([
+            ['key' => 'driveSpaceId', 'match' => ['any' => array_values(array_map('intval', $driveIndexQuery->driveSpaceIds ?: [0]))]],
+            ['key' => 'driveNodeId', 'match' => ['any' => $driveNodeIds]],
+            ['key' => 'kind', 'match' => ['value' => DriveIndexPointPayload::KIND_CONTENT]],
+        ]);
+        if ($excludedPointIds !== []) {
+            $filter['must_not'] = [['has_id' => array_values($excludedPointIds)]];
+        }
+        $body = [
+            'query' => $hasWords ? ['indices' => $driveIndexQuery->sparseVector->indices, 'values' => $driveIndexQuery->sparseVector->values] : array_values($driveIndexQuery->denseVector),
+            'using' => $hasWords ? self::SPARSE_VECTOR_NAME : self::DENSE_VECTOR_NAME, 'filter' => $filter, 'group_by' => 'driveNodeId',
+            'group_size' => $perNode, 'limit' => count($driveNodeIds), 'with_payload' => true,
+        ];
+        if (!$hasWords) {
+            $body['score_threshold'] = $driveIndexQuery->denseScoreThreshold;
+        }
+        $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/query/groups', $body);
+        foreach (is_array($answer['result']['groups'] ?? null) ? $answer['result']['groups'] : [] as $group) {
+            foreach (is_array($group['hits'] ?? null) ? $group['hits'] : [] as $engineHit) {
+                $payload = DriveIndexPointPayload::fromEnginePayload(is_array($engineHit['payload'] ?? null) ? $engineHit['payload'] : []);
+                // the second fence: a point of another tenant or another node never counts
+                if ($payload->tenantId !== $this->tenantId || !in_array($payload->driveNodeId, $driveNodeIds, true)) {
+                    continue;
+                }
+                $driveIndexHit = new DriveIndexHit();
+                $driveIndexHit->pointId = (string)($engineHit['id'] ?? '');
+                $driveIndexHit->score = (float)($engineHit['score'] ?? 0.0);
+                $driveIndexHit->isSparseMatch = $hasWords;
+                $driveIndexHit->isDenseMatch = !$hasWords;
+                $driveIndexHit->denseScore = $hasWords ? 0.0 : $driveIndexHit->score;
+                $driveIndexHit->payload = $payload;
+                $driveIndexHits->add($driveIndexHit);
+            }
+        }
+        return $driveIndexHits;
+    }
+
     public function findTermCountsOfNodes(DriveIndexQuery $driveIndexQuery, array $termIds, int $candidateLimit): array
     {
         $termIds = array_values(array_unique(array_map('intval', $termIds)));

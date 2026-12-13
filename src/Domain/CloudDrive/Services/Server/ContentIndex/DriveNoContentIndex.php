@@ -59,6 +59,11 @@ class DriveNoContentIndex implements DriveContentIndex
         return new DriveIndexHits();
     }
 
+    public function findFurtherPassagesOfNodes(DriveIndexQuery $driveIndexQuery, array $driveNodeIds, int $perNode, array $excludedPointIds = []): DriveIndexHits
+    {
+        return new DriveIndexHits();
+    }
+
     public function findTermCountsOfNodes(DriveIndexQuery $driveIndexQuery, array $termIds, int $candidateLimit): array
     {
         return [];

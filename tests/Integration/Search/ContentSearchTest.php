@@ -572,6 +572,137 @@ class ContentSearchTest extends ServerApiTestCase
         return (string)$connection->fetchOne('SELECT "storageKey" FROM "DriveBlobs" WHERE "id" = ?', [$driveBlobId]);
     }
 
+    public function testReleaseTwoAnswersPlacesFacetsFiltersSpellingAndFurtherMatches(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'placeCounts')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.queryPrefix', '');
+        $space = $this->createSpace('release2', ['release2']);
+        $claims = static::writerClaims('account:1', ['release2']);
+        $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Garden'], $claims, 'folder-garden'));
+        $folderId = (int)$folder['driveNode']['id'];
+        $this->uploadFile((int)$space['id'], 'tomatoes.md', 'Tomatoes need water every evening in July.', $claims, ['folderNodeId' => $folderId], 'tomatoes');
+        $this->uploadFile((int)$space['id'], 'cucumbers.md', 'Cucumbers need water every morning in July.', $claims, [], 'cucumbers');
+        $this->uploadFile((int)$space['id'], 'irrigation.pdf', static::buildTwoPagePdf('The water pump of the garden', 'Water the beds before noon'), $claims, [], 'irrigation');
+        $this->runIndexJobs();
+        $base = '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&recognizeFilters=true&timeZone=Europe%2FBerlin';
+
+        // place counts and facets beside the folder's hits; the hit's folders
+        $inFolder = static::json($this->callApi('GET', $base . '&placeCounts=true&facets=true&inFolderId=' . $folderId . '&query=water', null, $claims));
+        $this->assertSame(['tomatoes.md'], array_column(static::elements($inFolder['items']), 'name'), json_encode($inFolder));
+        $this->assertSame(['Garden'], static::elements($inFolder['items'])[0]['folderNames']);
+        $countsByKind = array_column(static::elements($inFolder['placeCounts']), 'count', 'kind');
+        $this->assertSame(['FOLDER' => 1, 'SPACE' => 3, 'ALL_SPACES' => 3], $countsByKind);
+        $periodsByValue = array_column(static::elements($inFolder['facets']['recentPeriods']), 'count', 'value');
+        $this->assertSame(1, $periodsByValue['TODAY'] ?? null, json_encode($inFolder['facets']));
+        $this->assertNotSame([], static::elements($inFolder['facets']['families']));
+
+        // a type word becomes the type filter; declined, it searches as a word again
+        $typed = static::json($this->callApi('GET', $base . '&query=' . rawurlencode('water pdf'), null, $claims));
+        $this->assertSame(['irrigation.pdf'], array_column(static::elements($typed['items']), 'name'), json_encode($typed));
+        $this->assertSame([['kinds', 'PDF']], array_map(static fn (array $filter): array => [$filter['filterName'], $filter['value']], static::elements($typed['recognizedFilters'])));
+        $declined = static::json($this->callApi('GET', $base . '&declinedRecognizedFilters=' . rawurlencode('kinds:PDF') . '&query=' . rawurlencode('water pdf'), null, $claims));
+        $this->assertNull($declined['recognizedFilters'] ?? null);
+        // a pattern alone lists the type, newest first
+        $pattern = static::json($this->callApi('GET', $base . '&query=' . rawurlencode('*.pdf'), null, $claims));
+        $this->assertSame(['irrigation.pdf'], array_column(static::elements($pattern['items']), 'name'), json_encode($pattern));
+
+        // both pages hold the word: the second is a further match of the same file
+        $pages = static::elements(static::json($this->callApi('GET', $base . '&query=' . rawurlencode('water pdf'), null, $claims))['items']);
+        $further = static::elements($pages[0]['furtherMatches'] ?? null);
+        $this->assertCount(1, $further, json_encode($pages[0]));
+        $this->assertNotSame($pages[0]['page'], $further[0]['page']);
+
+        // a typo: suggested, or searched corrected
+        $typo = static::json($this->callApi('GET', $base . '&query=tomatos', null, $claims));
+        $this->assertSame('tomatoes', $typo['didYouMean'] ?? null, json_encode($typo));
+        $corrected = static::json($this->callApi('GET', $base . '&autoCorrect=true&query=tomatos', null, $claims));
+        $this->assertSame('tomatoes', $corrected['correctedQuery'] ?? null);
+        $this->assertTrue($corrected['originalQueryHadNoHits']);
+        $this->assertSame('tomatoes.md', static::elements($corrected['items'])[0]['name'] ?? null);
+        $literal = static::json($this->callApi('GET', $base . '&autoCorrect=true&literalQuery=true&query=tomatos', null, $claims));
+        $this->assertNull($literal['correctedQuery'] ?? null);
+
+        // the same over every space (one ranked list)
+        $across = static::json($this->callApi('GET', '/api/drive/search?inContent=true&recognizeFilters=true&placeCounts=true&query=water', null, $claims));
+        $this->assertSame('ALL_SPACES', $across['scope']['kind']);
+        $this->assertSame(3, array_column(static::elements($across['placeCounts']), 'count', 'kind')['ALL_SPACES'] ?? null, json_encode($across['placeCounts'] ?? null));
+    }
+
+    public function testTranslatedTermsDescriptionWordsAndUnreadablePictures(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'translatedTerms')) {
+            $this->markTestSkipped('Needs a client that declares translatedTerms.');
+        }
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.queryPrefix', '');
+        $space = $this->createSpace('release2b', ['release2b']);
+        $claims = static::writerClaims('account:1', ['release2b']);
+        $eye = $this->uploadFile((int)$space['id'], 'body-eye-2.png', DrivePictureFixtures::buildPng(8, 8), $claims, [], 'eye');
+        $ear = $this->uploadFile((int)$space['id'], 'body-ear.png', DrivePictureFixtures::buildPng(9, 9), $claims, [], 'ear');
+        $knee = $this->uploadFile((int)$space['id'], 'body-knee.png', DrivePictureFixtures::buildPng(10, 10), $claims, [], 'knee');
+        $this->uploadFile((int)$space['id'], 'hand.md', 'Wash your hand before dinner.', $claims, [], 'hand');
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $connection->executeStatement('UPDATE "DriveNodes" SET "description" = ? WHERE "id" = ?', ['A hand-drawn vocabulary card of a knee, soft colours, white background', (int)$knee['driveNode']['id']]);
+        $connection->executeStatement('UPDATE "DriveNodes" SET "description" = ? WHERE "id" = ?', ['an ear', (int)$ear['driveNode']['id']]);
+        foreach ([$ear, $knee] as $picture) {
+            $this->getIndexTasksService()->writeTask((int)$space['id'], (int)$picture['driveNode']['id']);
+        }
+        $this->runIndexJobs();
+        $base = '/api/drive/spaces/' . $space['id'] . '/search?inContent=true';
+
+        // "auge" with the host's translation "eye": the eye picture, marked as found by the translation
+        $translated = static::json($this->callApi('GET', $base . '&translatedTerms=' . rawurlencode('eye|eyes') . '&query=auge', null, $claims));
+        $items = static::elements($translated['items']);
+        $this->assertSame('body-eye-2.png', $items[0]['name'] ?? null, json_encode($translated));
+        $this->assertSame(DriveContentSearchHit::RANK_CLASS_TRANSLATED_WORDS, $items[0]['rankClass']);
+        $this->assertSame(DriveContentSearchHit::MATCHED_BY_TRANSLATION, $items[0]['matchedBy']);
+        $this->assertSame('eye', $items[0]['translatedTerm']);
+
+        // "hand": the file holding the word ranks; the picture whose prompt says "hand-drawn" lies below the cut
+        $hand = static::json($this->callApi('GET', $base . '&includeBelowCut=true&query=hand', null, $claims));
+        $belowCutByName = array_column(static::elements($hand['items']), 'isBelowCut', 'name');
+        $this->assertFalse($belowCutByName['hand.md'] ?? null, json_encode($hand));
+        $this->assertTrue($belowCutByName['body-knee.png'] ?? true, 'a compound in the description is no hit: ' . json_encode($belowCutByName));
+
+        // the pictures nobody described: counted by kind and listed
+        $counted = static::json($this->callApi('GET', $base . '&placeCounts=true&query=body', null, $claims));
+        $this->assertSame(1, $counted['unreadableFiles']['pictureWithoutDescriptionCount'] ?? null, json_encode($counted['unreadableFiles'] ?? null));
+        $listed = static::json($this->callApi('GET', '/api/drive/spaces/' . $space['id'] . '/search?unreadable=PICTURE_WITHOUT_DESCRIPTION&query=', null, $claims));
+        $this->assertSame(['body-eye-2.png'], array_column(static::elements($listed['items']), 'name'), json_encode($listed));
+        $this->assertSame((int)$eye['driveNode']['id'], static::elements($listed['items'])[0]['id']);
+    }
+
+    public function testReleaseTwoLatencyIsMeasured(): void
+    {
+        if (!property_exists(DriveSearchRequest::class, 'placeCounts')) {
+            $this->markTestSkipped('Needs a client that declares the release 2 search fields.');
+        }
+        $space = $this->createSpace('latency', ['latency']);
+        $claims = static::writerClaims('account:1', ['latency']);
+        for ($fileNumber = 1; $fileNumber <= 40; ++$fileNumber) {
+            $this->uploadFile((int)$space['id'], 'note-' . $fileNumber . '.md', 'Note ' . $fileNumber . ': the water pump in the garden needs a check every ' . ($fileNumber % 7 + 1) . ' weeks.', $claims, [], 'note' . $fileNumber);
+        }
+        $this->runIndexJobs();
+        $base = '/api/drive/spaces/' . $space['id'] . '/search?inContent=true&query=' . rawurlencode('water pump');
+        $variants = ['plain' => '', 'placeCounts+facets' => '&placeCounts=true&facets=true', 'all of release 2' => '&placeCounts=true&facets=true&recognizeFilters=true&autoCorrect=true&timeZone=Europe%2FBerlin'];
+        $medianMillisecondsByVariant = [];
+        foreach ($variants as $variantName => $parameters) {
+            $this->callApi('GET', $base . $parameters, null, $claims);
+            $durations = [];
+            for ($run = 0; $run < 7; ++$run) {
+                $startedAt = hrtime(true);
+                $response = $this->callApi('GET', $base . $parameters, null, $claims);
+                $durations[] = (hrtime(true) - $startedAt) / 1_000_000;
+                $this->assertSame(200, $response->getStatusCode());
+            }
+            sort($durations);
+            $medianMillisecondsByVariant[$variantName] = round($durations[3], 1);
+        }
+        fwrite(STDERR, "\n[search latency, 40 files, median of 7] " . json_encode($medianMillisecondsByVariant) . "\n");
+        $this->assertLessThan(3 * max(50.0, $medianMillisecondsByVariant['plain']), $medianMillisecondsByVariant['all of release 2']);
+    }
+
     protected function getBlobsService(): DriveBlobsService
     {
         /** @var DriveBlobsService $driveBlobsService */

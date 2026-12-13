@@ -1,0 +1,112 @@
+<?php
+
+declare(strict_types=1);
+
+namespace DDD\Domain\CloudDrive\Entities\Server\ContentIndex;
+
+use DDD\Domain\Base\Entities\ValueObject;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
+
+/**
+ * One pass of a content search over its candidates, before a page is cut: every candidate in its final order (above
+ * the cut first, then rank class, then fused score) with the cut marked, and what the page and the counts need of it.
+ * Built and read inside {@see \DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService} only; never serialised.
+ */
+class DriveContentSearchRun extends ValueObject
+{
+    public DriveContentSearchCandidates $candidates;
+
+    /** @var DriveNodes The accepted nodes of the candidates (any order) */
+    public DriveNodes $acceptedNodes;
+
+    /** The query of the index (vectors and filters), for further passages of the page */
+    public ?DriveIndexQuery $indexQuery = null;
+
+    /** @var string[] The query's folded content words */
+    public array $queryTokens = [];
+
+    public bool $isMeaningSearchAvailable = false;
+
+    public bool $meaningSkipped = false;
+
+    public ?string $meaningSkippedReason = null;
+
+    public bool $isQualityCutApplied = false;
+
+    /**
+     * Whether the search found only meaning hits whose similarities lie too close together (or too low) to tell a
+     * match from noise: none of them is above the cut ({@see \DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService::isMeaningSeparationWeak()})
+     */
+    public bool $isMeaningUncertain = false;
+
+    /** @var string[] The folded words of the host's translations of the query (highlighted beside the query's own) */
+    public array $translatedTokens = [];
+
+    /** Whether a ranking stopped at its candidate limit: more hits may exist than the run holds (a count is "at least") */
+    public bool $isCandidateLimitReached = false;
+
+    /** @var string `phase=milliseconds` pairs of the run */
+    public string $phaseTimings = '';
+
+    /**
+     * @var array<int, \DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob> The released blob of each index hit's node by node
+     *     id (an implementation-detail cache of the run, never serialised)
+     */
+    public array $currentBlobsByNodeId = [];
+
+    public function __construct()
+    {
+        $this->candidates = new DriveContentSearchCandidates();
+        $this->acceptedNodes = new DriveNodes();
+        parent::__construct();
+    }
+
+    /**
+     * Whether a hit above the cut matched literally: by name, by all words or the phrase, or by a translation (not by
+     * meaning, some words or the description only). A search without one gets a spelling suggestion.
+     */
+    public function hasLiteralHitsAboveCut(): bool
+    {
+        foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            if (!$driveContentSearchHit->isBelowCut && in_array($driveContentSearchHit->rankClass, DriveContentSearchHit::LITERAL_RANK_CLASSES, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The candidates above the quality cut */
+    public function countHitsAboveCut(): int
+    {
+        $count = 0;
+        foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
+            if (!$driveContentSearchCandidate->hit->isBelowCut) {
+                $count++;
+            }
+        }
+        return $count;
+    }
+
+    /** The accepted nodes of the candidates above the quality cut (the hits a facet counts) */
+    public function findNodesAboveCut(): DriveNodes
+    {
+        $nodesById = [];
+        foreach ($this->acceptedNodes->getElements() as $driveNode) {
+            $nodesById[(int)$driveNode->id] = $driveNode;
+        }
+        $nodesAboveCut = new DriveNodes();
+        foreach ($this->candidates->getElements() as $driveContentSearchCandidate) {
+            $driveNode = $nodesById[$driveContentSearchCandidate->hit->driveNodeId] ?? null;
+            if ($driveNode !== null && !$driveContentSearchCandidate->hit->isBelowCut) {
+                $nodesAboveCut->add($driveNode);
+            }
+        }
+        return $nodesAboveCut;
+    }
+
+    public function uniqueKey(): string
+    {
+        return self::uniqueKeyStatic((string)spl_object_id($this));
+    }
+}

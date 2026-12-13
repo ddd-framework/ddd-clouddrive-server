@@ -6,6 +6,8 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivative;
 use DDD\Domain\CloudDrive\Entities\Server\Derivatives\DriveBlobDerivatives;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
+use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
@@ -37,6 +39,10 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodes;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRequest;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchFacets;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchFacetValue;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchFacetValues;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchDayWindows;
 use DDD\Domain\CloudDrive\Entities\Spaces\DriveSpace;
 use DDD\Domain\CloudDrive\Exceptions\DriveLocationNotFoundException;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNode;
@@ -1052,8 +1058,48 @@ class DriveNodesService extends EntitiesService
      */
     public function findNodesOfSpacesByListQuery(array $driveSpaceIds, DriveNodeListQuery $driveNodeListQuery, array $includeSystemOfSpaceIds = []): DriveNodes
     {
-        if ($driveSpaceIds === []) {
+        $queryBuilder = $this->buildSpacesListQueryBuilder($driveSpaceIds, $driveNodeListQuery, $includeSystemOfSpaceIds);
+        if ($queryBuilder === null) {
             return new DriveNodes();
+        }
+        $alias = $this->getEntitySetRepoClassInstance()::getBaseModelAlias();
+        $queryBuilder->addOrderBy("{$alias}.id", 'ASC')
+            ->setFirstResult(max(0, $driveNodeListQuery->offset))
+            ->setMaxResults(max(1, min(self::MAX_LIST_LIMIT, $driveNodeListQuery->limit)));
+        $driveNodes = $this->getEntitySetRepoClassInstance()->find($queryBuilder, false);
+        return $driveNodes instanceof DriveNodes ? $driveNodes : new DriveNodes();
+    }
+
+    /**
+     * How many nodes {@see findNodesOfSpacesByListQuery()} finds over all its pages (one COUNT query on the same
+     * conditions; offset and limit ignored): the counter of a place
+     *
+     * @param int[] $driveSpaceIds
+     * @param int[] $includeSystemOfSpaceIds
+     * @throws BadRequestException
+     */
+    public function countNodesOfSpacesByListQuery(array $driveSpaceIds, DriveNodeListQuery $driveNodeListQuery, array $includeSystemOfSpaceIds = []): int
+    {
+        $queryBuilder = $this->buildSpacesListQueryBuilder($driveSpaceIds, $driveNodeListQuery, $includeSystemOfSpaceIds);
+        if ($queryBuilder === null) {
+            return 0;
+        }
+        $alias = $this->getEntitySetRepoClassInstance()::getBaseModelAlias();
+        $queryBuilder->select("COUNT({$alias}.id)")->resetDQLPart('orderBy');
+        return (int)$queryBuilder->getQuery()->getSingleScalarResult();
+    }
+
+    /**
+     * The query of {@see findNodesOfSpacesByListQuery()} without order tail and page; null without spaces
+     *
+     * @param int[] $driveSpaceIds
+     * @param int[] $includeSystemOfSpaceIds
+     * @throws BadRequestException
+     */
+    protected function buildSpacesListQueryBuilder(array $driveSpaceIds, DriveNodeListQuery $driveNodeListQuery, array $includeSystemOfSpaceIds): ?DoctrineQueryBuilder
+    {
+        if ($driveSpaceIds === []) {
+            return null;
         }
         $belowFolderNodeIds = [];
         if ($driveNodeListQuery->belowFolderNodeId !== null) {
@@ -1086,8 +1132,11 @@ class DriveNodesService extends EntitiesService
         if ($foldedQuery !== '') {
             static::applyNameSearch($queryBuilder, $alias, $foldedQuery);
         } else {
-            // the order of the name search: files, folders, links, then by name
-            $queryBuilder->orderBy("{$alias}.nodeType", 'ASC')->addOrderBy("{$alias}.nameSlot", 'ASC');
+            // a search without words (filters only, e.g. "*.pdf"): files, folders, links, newest change first, then by name
+            $queryBuilder->orderBy("{$alias}.nodeType", 'ASC')
+                ->addOrderBy("{$alias}.updated", 'DESC')
+                ->addOrderBy("{$alias}.created", 'DESC')
+                ->addOrderBy("{$alias}.nameSlot", 'ASC');
         }
         static::applyFamiliesFilter($queryBuilder, $alias, $driveNodeListQuery->findFamilies());
         static::applyKindsFilter($queryBuilder, $alias, $driveNodeListQuery->kinds);
@@ -1098,11 +1147,7 @@ class DriveNodesService extends EntitiesService
             // only these nodes (the content search's acceptance of its candidates, the nodes of its hits)
             $queryBuilder->andWhere("{$alias}.id IN (:listedDriveNodeIds)")->setParameter('listedDriveNodeIds', array_values(array_map('intval', $driveNodeListQuery->driveNodeIds)));
         }
-        $queryBuilder->addOrderBy("{$alias}.id", 'ASC')
-            ->setFirstResult(max(0, $driveNodeListQuery->offset))
-            ->setMaxResults(max(1, min(self::MAX_LIST_LIMIT, $driveNodeListQuery->limit)));
-        $driveNodes = $repoClass->find($queryBuilder, false);
-        return $driveNodes instanceof DriveNodes ? $driveNodes : new DriveNodes();
+        return $queryBuilder;
     }
 
     /**
@@ -1114,21 +1159,132 @@ class DriveNodesService extends EntitiesService
      */
     public static function applyKindsFilter(DoctrineQueryBuilder $queryBuilder, string $alias, array $kinds): void
     {
+        $kindsCondition = static::buildKindsCondition($queryBuilder, $alias, $kinds, 'kind');
+        if ($kindsCondition !== null) {
+            $queryBuilder->andWhere($kindsCondition);
+        }
+    }
+
+    /**
+     * The condition of {@see applyKindsFilter()} on its own (for a count beside the filter); null without kinds, a
+     * condition that matches nothing for provider-only kinds
+     *
+     * @param string[] $kinds
+     */
+    public static function buildKindsCondition(DoctrineQueryBuilder $queryBuilder, string $alias, array $kinds, string $parameterPrefix): ?string
+    {
         if ($kinds === []) {
-            return;
+            return null;
         }
         $kindConditions = [];
         foreach (array_values(array_unique($kinds)) as $kindIndex => $kind) {
             if ($kind === DriveSearchRequest::KIND_FOLDER || $kind === DriveSearchRequest::KIND_FILE) {
-                $kindConditions[] = "{$alias}.nodeType = :kindNodeType{$kindIndex}";
-                $queryBuilder->setParameter('kindNodeType' . $kindIndex, $kind === DriveSearchRequest::KIND_FOLDER ? DriveNode::NODE_TYPE_FOLDER : DriveNode::NODE_TYPE_FILE);
+                $kindConditions[] = "{$alias}.nodeType = :{$parameterPrefix}NodeType{$kindIndex}";
+                $queryBuilder->setParameter($parameterPrefix . 'NodeType' . $kindIndex, $kind === DriveSearchRequest::KIND_FOLDER ? DriveNode::NODE_TYPE_FOLDER : DriveNode::NODE_TYPE_FILE);
                 continue;
             }
             foreach (static::FAMILIES_BY_KIND[$kind] ?? [] as $familyIndex => $family) {
-                $kindConditions[] = static::buildFamilyCondition($queryBuilder, $alias, $family, 'kind' . $kindIndex . 'f' . $familyIndex);
+                $kindConditions[] = static::buildFamilyCondition($queryBuilder, $alias, $family, $parameterPrefix . $kindIndex . 'f' . $familyIndex);
             }
         }
-        $queryBuilder->andWhere($kindConditions !== [] ? '(' . implode(' OR ', $kindConditions) . ')' : "{$alias}.id IS NULL");
+        return $kindConditions !== [] ? '(' . implode(' OR ', $kindConditions) . ')' : "{$alias}.id IS NULL";
+    }
+
+    /**
+     * The facets of a search in some spaces: hits per file family without the type filter (kinds, families), per
+     * fixed period (`$recentPeriodWindows`) without the time filter, per space with every filter (only for several
+     * spaces). One aggregate query for families and periods, one grouped query for the spaces. `$driveNodeListQuery`
+     * is the search's list query; a content search passes its hits above the cut as `driveNodeIds` and no
+     * `nameQuery`. The answer is the client's `DriveSearchFacets` (null when the installed client lacks it).
+     *
+     * @param int[] $driveSpaceIds
+     * @param int[] $includeSystemOfSpaceIds
+     * @throws BadRequestException
+     */
+    public function findSearchFacetsOfSpaces(array $driveSpaceIds, DriveNodeListQuery $driveNodeListQuery, array $includeSystemOfSpaceIds, DriveSearchDayWindows $recentPeriodWindows): ?DriveSearchFacets
+    {
+        if (!class_exists(DriveSearchFacets::class) || !class_exists(DriveSearchFacetValues::class)) {
+            return null;
+        }
+        $driveSearchFacets = new DriveSearchFacets();
+        $facetListQuery = clone $driveNodeListQuery;
+        $facetListQuery->kinds = [];
+        $facetListQuery->family = null;
+        $facetListQuery->families = [];
+        $facetListQuery->modifiedFrom = null;
+        $facetListQuery->modifiedTo = null;
+        $queryBuilder = $this->buildSpacesListQueryBuilder($driveSpaceIds, $facetListQuery, $includeSystemOfSpaceIds);
+        if ($queryBuilder === null) {
+            return $driveSearchFacets;
+        }
+        $alias = $this->getEntitySetRepoClassInstance()::getBaseModelAlias();
+        $queryBuilder->resetDQLPart('orderBy');
+        $changedExpression = "COALESCE({$alias}.updated, {$alias}.created)";
+        $timeConditions = [];
+        if ($driveNodeListQuery->modifiedFrom !== null) {
+            $timeConditions[] = "{$changedExpression} >= :facetModifiedFrom";
+            $queryBuilder->setParameter('facetModifiedFrom', $driveNodeListQuery->modifiedFrom->format('Y-m-d') . ' 00:00:00');
+        }
+        if ($driveNodeListQuery->modifiedTo !== null) {
+            $timeConditions[] = "{$changedExpression} <= :facetModifiedTo";
+            $queryBuilder->setParameter('facetModifiedTo', $driveNodeListQuery->modifiedTo->format('Y-m-d') . ' 23:59:59');
+        }
+        $typeConditions = [];
+        $kindsCondition = static::buildKindsCondition($queryBuilder, $alias, $driveNodeListQuery->kinds, 'facetKind');
+        if ($kindsCondition !== null) {
+            $typeConditions[] = $kindsCondition;
+        }
+        $requestedFamilyConditions = [];
+        foreach ($driveNodeListQuery->findFamilies() as $familyIndex => $family) {
+            $requestedFamilyConditions[] = static::buildFamilyCondition($queryBuilder, $alias, $family, 'facetFamilyFilter' . $familyIndex);
+        }
+        if ($requestedFamilyConditions !== []) {
+            $typeConditions[] = '(' . implode(' OR ', $requestedFamilyConditions) . ')';
+        }
+        $selects = [];
+        foreach (DriveFileFamily::FAMILIES as $familyIndex => $family) {
+            $selects[] = 'SUM(CASE WHEN ' . implode(' AND ', [static::buildFamilyCondition($queryBuilder, $alias, $family, 'facetFamily' . $familyIndex), ...$timeConditions]) . " THEN 1 ELSE 0 END) AS family{$familyIndex}";
+        }
+        $periodWindows = array_values($recentPeriodWindows->getElements());
+        foreach ($periodWindows as $periodIndex => $driveSearchDayWindow) {
+            $queryBuilder->setParameter('facetPeriodFrom' . $periodIndex, $driveSearchDayWindow->firstDay?->format('Y-m-d') . ' 00:00:00')
+                ->setParameter('facetPeriodTo' . $periodIndex, $driveSearchDayWindow->lastDay?->format('Y-m-d') . ' 23:59:59');
+            $periodConditions = ["{$changedExpression} >= :facetPeriodFrom{$periodIndex}", "{$changedExpression} <= :facetPeriodTo{$periodIndex}", ...$typeConditions];
+            $selects[] = 'SUM(CASE WHEN ' . implode(' AND ', $periodConditions) . " THEN 1 ELSE 0 END) AS period{$periodIndex}";
+        }
+        $queryBuilder->select(array_shift($selects));
+        foreach ($selects as $select) {
+            $queryBuilder->addSelect($select);
+        }
+        $row = $queryBuilder->getQuery()->getArrayResult()[0] ?? [];
+        $driveSearchFacets->families = new DriveSearchFacetValues();
+        foreach (DriveFileFamily::FAMILIES as $familyIndex => $family) {
+            $count = (int)($row['family' . $familyIndex] ?? 0);
+            if ($count > 0) {
+                $driveSearchFacetValue = DriveSearchFacetValue::create($family, $count);
+                $driveSearchFacets->families->add($driveSearchFacetValue);
+            }
+        }
+        if (property_exists($driveSearchFacets, 'recentPeriods')) {
+            $driveSearchFacets->recentPeriods = new DriveSearchFacetValues();
+            foreach ($periodWindows as $periodIndex => $driveSearchDayWindow) {
+                $driveSearchFacetValue = DriveSearchFacetValue::create((string)$driveSearchDayWindow->period, (int)($row['period' . $periodIndex] ?? 0));
+                $driveSearchFacets->recentPeriods->add($driveSearchFacetValue);
+            }
+        }
+        if (count(array_unique(array_map('intval', $driveSpaceIds))) > 1) {
+            $spacesQueryBuilder = $this->buildSpacesListQueryBuilder($driveSpaceIds, $driveNodeListQuery, $includeSystemOfSpaceIds);
+            $spacesQueryBuilder->resetDQLPart('orderBy')
+                ->select("{$alias}.driveSpaceId AS facetDriveSpaceId, COUNT({$alias}.id) AS facetCount")
+                ->groupBy("{$alias}.driveSpaceId")
+                ->orderBy('facetCount', 'DESC');
+            $driveSearchFacets->spaces = new DriveSearchFacetValues();
+            foreach ($spacesQueryBuilder->getQuery()->getArrayResult() as $spaceRow) {
+                $driveSearchFacetValue = DriveSearchFacetValue::create((string)(int)$spaceRow['facetDriveSpaceId'], (int)$spaceRow['facetCount']);
+                $driveSearchFacets->spaces->add($driveSearchFacetValue);
+            }
+        }
+        return $driveSearchFacets;
     }
 
     /**
@@ -1293,10 +1449,102 @@ class DriveNodesService extends EntitiesService
             $queryBuilder->andWhere("{$alias}.parentNodeId IN (:belowFolderNodeIds)")
                 ->setParameter('belowFolderNodeIds', $belowFolderNodeIds);
         }
+        if ($driveNodeListQuery->unreadableKinds !== []) {
+            static::applyUnreadableFilter($queryBuilder, $alias, $driveNodeListQuery->unreadableKinds);
+        }
         // tags are stored as `,tag1,tag2,` (lower case): each named tag must be among them
         foreach (array_values($driveNodeListQuery->tags) as $tagIndex => $tag) {
             $queryBuilder->andWhere("{$alias}.tags LIKE :tagPattern{$tagIndex}")
                 ->setParameter('tagPattern' . $tagIndex, '%,' . addcslashes(mb_strtolower(trim($tag)), '%_\\') . ',%');
+        }
+    }
+
+    /**
+     * Only the files whose content the index cannot read, of the given kinds (one OR condition): SCANNED_PDF, a PDF of
+     * the current version whose text job found no text layer and OCR did not read (`TEXT_STATE` derivative with
+     * `NO_TEXT_LAYER`); PICTURE_WITHOUT_DESCRIPTION, a picture (a type the previews take) without description, tags
+     * or ready machine caption. Released versions only. Without the derivatives table (a schema before previews) no
+     * file is known as unreadable: the condition matches nothing.
+     *
+     * @param string[] $unreadableKinds {@see DriveNodeListQuery::UNREADABLE_KINDS}
+     */
+    public static function applyUnreadableFilter(DoctrineQueryBuilder $queryBuilder, string $alias, array $unreadableKinds): void
+    {
+        $unreadableConditions = [];
+        $isDerivativesTablePresent = false;
+        try {
+            /** @var DriveBlobDerivativesService $driveBlobDerivativesService */
+            $driveBlobDerivativesService = DDDService::instance()->getService(DriveBlobDerivativesService::class);
+            $isDerivativesTablePresent = $driveBlobDerivativesService->isDerivativesTablePresent();
+        } catch (Throwable) {
+        }
+        if ($isDerivativesTablePresent) {
+            $versionModel = DBDriveFileVersionModel::class;
+            $blobModel = DBDriveBlobModel::class;
+            $derivativeModel = DBDriveBlobDerivativeModel::class;
+            $queryBuilder->setParameter('unreadableNodeType', DriveNode::NODE_TYPE_FILE)
+                ->setParameter('unreadableReleased', DriveBlob::STATE_RELEASED);
+            if (in_array(DriveNodeListQuery::UNREADABLE_SCANNED_PDF, $unreadableKinds, true)) {
+                $unreadableConditions[] = "EXISTS (SELECT 1 FROM {$versionModel} unreadablePdfVersion, {$blobModel} unreadablePdfBlob, {$derivativeModel} unreadableTextState"
+                    . " WHERE unreadablePdfVersion.id = {$alias}.currentVersionId AND unreadablePdfBlob.id = unreadablePdfVersion.driveBlobId AND unreadablePdfBlob.state = :unreadableReleased"
+                    . ' AND unreadableTextState.driveBlobId = unreadablePdfBlob.id AND unreadableTextState.kind = :unreadableTextStateKind'
+                    . ' AND unreadableTextState.variant = :unreadableTextStateVariant AND unreadableTextState.failureReasonCode = :unreadableNoTextLayer)';
+                $queryBuilder->setParameter('unreadableTextStateKind', DriveBlobDerivative::KIND_TEXT_STATE)
+                    ->setParameter('unreadableTextStateVariant', DriveBlobDerivative::VARIANT_TEXT_STATE)
+                    ->setParameter('unreadableNoTextLayer', DriveDocumentText::REASON_NO_TEXT_LAYER);
+            }
+            if (in_array(DriveNodeListQuery::UNREADABLE_PICTURE_WITHOUT_DESCRIPTION, $unreadableKinds, true)) {
+                $unreadableConditions[] = "(({$alias}.description IS NULL OR TRIM({$alias}.description) = '') AND ({$alias}.tags IS NULL OR TRIM({$alias}.tags) = '' OR {$alias}.tags = ',')"
+                    . " AND EXISTS (SELECT 1 FROM {$versionModel} unreadablePictureVersion, {$blobModel} unreadablePictureBlob"
+                    . " WHERE unreadablePictureVersion.id = {$alias}.currentVersionId AND unreadablePictureBlob.id = unreadablePictureVersion.driveBlobId"
+                    . ' AND unreadablePictureBlob.state = :unreadableReleased AND LOWER(unreadablePictureBlob.contentType) IN (:unreadablePictureTypes))'
+                    . " AND NOT EXISTS (SELECT 1 FROM {$versionModel} captionVersion, {$derivativeModel} unreadableCaption"
+                    . " WHERE captionVersion.id = {$alias}.currentVersionId AND unreadableCaption.driveBlobId = captionVersion.driveBlobId"
+                    . ' AND unreadableCaption.kind = :unreadableCaptionKind AND unreadableCaption.variant = :unreadableCaptionVariant AND unreadableCaption.state = :unreadableCaptionReady))';
+                $queryBuilder->setParameter('unreadablePictureTypes', DriveBlobDerivativesService::PICTURE_SOURCE_CONTENT_TYPES)
+                    ->setParameter('unreadableCaptionKind', DriveBlobDerivative::KIND_CAPTION)
+                    ->setParameter('unreadableCaptionVariant', DriveBlobDerivative::VARIANT_CAPTION)
+                    ->setParameter('unreadableCaptionReady', DriveBlobDerivative::STATE_READY);
+            }
+        }
+        $queryBuilder->andWhere($unreadableConditions !== []
+            ? "{$alias}.nodeType = :unreadableNodeType AND (" . implode(' OR ', $unreadableConditions) . ')'
+            : "{$alias}.id IS NULL");
+    }
+
+    /**
+     * The folder names of search hits ({@see DriveNodeListItem::$folderNames}): from below each hit's space root down
+     * to the folder that holds it, read for the whole page in one recursive query over the parents (at most
+     * {@see MAX_PATH_DEPTH} levels). A hit whose chain cannot be read keeps an empty list.
+     */
+    public function applyFolderNamesToListItems(DriveNodeListItems $driveNodeListItems): void
+    {
+        $parentNodeIds = [];
+        foreach ($driveNodeListItems->getElements() as $driveNodeListItem) {
+            if (property_exists($driveNodeListItem, 'folderNames') && $driveNodeListItem->parentNodeId !== null) {
+                $parentNodeIds[(int)$driveNodeListItem->parentNodeId] = true;
+            }
+        }
+        if ($parentNodeIds === []) {
+            return;
+        }
+        $nodesTable = DBDriveNodeModel::getTableName();
+        $rows = EntityManagerFactory::getInstance()->getConnection()->fetchAllAssociative(
+            'WITH RECURSIVE "chain" AS ('
+            . ' SELECT "node"."id" AS "startId", "node"."id", "node"."parentNodeId", "node"."name", 0 AS "depth" FROM "' . $nodesTable . '" AS "node" WHERE "node"."id" = ANY(CAST(? AS bigint[]))'
+            . ' UNION ALL SELECT "chain"."startId", "parent"."id", "parent"."parentNodeId", "parent"."name", "chain"."depth" + 1 FROM "' . $nodesTable . '" AS "parent"'
+            . ' JOIN "chain" ON "parent"."id" = "chain"."parentNodeId" WHERE "chain"."depth" < ?)'
+            . ' SELECT "startId", "name", "depth" FROM "chain" WHERE "parentNodeId" IS NOT NULL ORDER BY "startId", "depth" DESC',
+            ['{' . implode(',', array_keys($parentNodeIds)) . '}', self::MAX_PATH_DEPTH]
+        );
+        $folderNamesByParentId = [];
+        foreach ($rows as $row) {
+            $folderNamesByParentId[(int)$row['startId']][] = (string)$row['name'];
+        }
+        foreach ($driveNodeListItems->getElements() as $driveNodeListItem) {
+            if (property_exists($driveNodeListItem, 'folderNames') && $driveNodeListItem->parentNodeId !== null) {
+                $driveNodeListItem->folderNames = $folderNamesByParentId[(int)$driveNodeListItem->parentNodeId] ?? [];
+            }
         }
     }
 

@@ -5,6 +5,15 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItems;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchFacets;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPlaceCount;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPlaceCounts;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchRecognizedFilters;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveTextRange;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchRun;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchDayWindow;
+use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveSearchOutcome;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchPage;
 use DDD\Domain\CloudDrive\Entities\Server\Nodes\DriveNodeListQuery;
@@ -20,6 +29,8 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
+use DateTimeZone;
+use Throwable;
 
 /**
  * A person's search over our own spaces at once (the file manager's "search in every place"): every space the caller
@@ -45,34 +56,79 @@ class DriveSearchService extends Service
      * `$includeSystem` as the lists take it: true everywhere, false nowhere, null only in the spaces the caller manages
      * ({@see findSpaceIdsShowingSystemNodes()}).
      *
+     * Around the search, on request: filters recognised in the words ({@see applyQueryUnderstanding()}), a spelling
+     * suggestion or correction when nothing was found ({@see DriveSearchSpellingService}), the counts of the places
+     * and the facets; always the breadcrumb of each hit (`folderNames`). `$scopeSpace` names the space of a space
+     * search (C3): its places are the folder, the space and every space; else every space only.
+     *
      * @param int[] $onlySpaceIds
      * @throws BadRequestException no words and no filter, a bad continuation or size
      */
-    public function searchReadableSpaces(DriveSearchRequest $driveSearchRequest, array $onlySpaceIds = [], ?bool $includeSystem = null): DriveSearchResult
+    public function searchReadableSpaces(DriveSearchRequest $driveSearchRequest, array $onlySpaceIds = [], ?bool $includeSystem = null, ?DriveSpace $scopeSpace = null): DriveSearchResult
     {
         $driveSearchRequest->requireValidSizes();
+        $recognizedFilters = $this->applyQueryUnderstanding($driveSearchRequest);
         if (trim($driveSearchRequest->query) === '' && !$driveSearchRequest->hasFilters()) {
             throw new BadRequestException('A search needs words or a filter.');
         }
         $offset = static::parseContinuation($driveSearchRequest->continuation);
         $limit = max(1, min(static::MAX_LIMIT, $driveSearchRequest->limit ?? static::DEFAULT_LIMIT));
+        $readableSpaces = $this->findReadableSpaces();
+        $searchedSpaces = $this->selectSearchedSpaces($readableSpaces, $onlySpaceIds);
+        $includeSystemOfSpaceIds = $this->findSpaceIdsShowingSystemNodes($searchedSpaces, $includeSystem);
+        $driveSearchOutcome = $this->runSearch($driveSearchRequest, $readableSpaces, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
+        $driveSearchResult = $driveSearchOutcome->driveSearchResult;
+        static::setPropertyWhenKnown($driveSearchResult, 'recognizedFilters', $recognizedFilters);
+        $searchedRequest = $driveSearchRequest;
+        // nothing found literally (no hit, or only meaning, some-words or description hits): a spelling suggestion
+        if ($offset === 0 && !$driveSearchOutcome->hasLiteralHits() && $searchedSpaces->count() > 0) {
+            $correctedQuery = $this->findSpellingCorrection($driveSearchRequest, static::findSpaceIds($searchedSpaces));
+            if ($correctedQuery !== null && (bool)($driveSearchRequest->autoCorrect ?? false)) {
+                $searchedRequest = clone $driveSearchRequest;
+                $searchedRequest->query = $correctedQuery;
+                $driveSearchOutcome = $this->runSearch($searchedRequest, $readableSpaces, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
+                $driveSearchResult = $driveSearchOutcome->driveSearchResult;
+                static::setPropertyWhenKnown($driveSearchResult, 'recognizedFilters', $recognizedFilters);
+                static::setPropertyWhenKnown($driveSearchResult, 'correctedQuery', $correctedQuery);
+                static::setPropertyWhenKnown($driveSearchResult, 'originalQueryHadNoHits', true);
+            } elseif ($correctedQuery !== null) {
+                static::setPropertyWhenKnown($driveSearchResult, 'didYouMean', $correctedQuery);
+            }
+        }
+        if ($searchedSpaces->count() === 0) {
+            return $driveSearchResult;
+        }
+        $this->getDriveNodesService()->applyFolderNamesToListItems($driveSearchResult->items);
+        $driveNodeListQuery = $this->buildListQuery($searchedRequest);
+        $contentSearchPage = $driveSearchOutcome->contentSearchPage;
+        if ((bool)($searchedRequest->placeCounts ?? false)) {
+            static::setPropertyWhenKnown($driveSearchResult, 'placeCounts', $this->countSearchPlaces($searchedRequest, $driveNodeListQuery, $scopeSpace, $scopeSpace !== null ? $driveNodeListQuery->belowFolderNodeId : null, $includeSystem, $onlySpaceIds, $contentSearchPage?->run));
+        }
+        if ((bool)($searchedRequest->facets ?? false)) {
+            static::setPropertyWhenKnown($driveSearchResult, 'facets', $this->findSearchFacets($searchedRequest, $driveNodeListQuery, static::findSpaceIds($searchedSpaces), $includeSystemOfSpaceIds, $contentSearchPage));
+        }
+        return $driveSearchResult;
+    }
+
+    /**
+     * One search over the searched spaces: by content when asked and available, else by name
+     *
+     * @param int[] $includeSystemOfSpaceIds
+     * @throws BadRequestException
+     */
+    protected function runSearch(DriveSearchRequest $driveSearchRequest, DriveSpaces $readableSpaces, DriveSpaces $searchedSpaces, array $includeSystemOfSpaceIds, int $offset, int $limit): DriveSearchOutcome
+    {
         $driveSearchResult = new DriveSearchResult();
         $driveSearchResult->supportedSearchFilters = DriveSearchRequest::OWN_SPACE_FILTERS;
         $driveSearchResult->unsupportedFilters = $this->findUnsupportedFilters($driveSearchRequest);
-        $readableSpaces = $this->findReadableSpaces();
         $driveSearchResult->isCut = $readableSpaces->count() > static::MAX_SPACES;
-        $searchedSpaces = $this->selectSearchedSpaces($readableSpaces, $onlySpaceIds);
         if ($searchedSpaces->count() === 0 || $driveSearchRequest->asksOnlyProviderKinds()) {
-            return $driveSearchResult;
+            return DriveSearchOutcome::create($driveSearchResult);
         }
         $driveNodeListQuery = $this->buildListQuery($driveSearchRequest);
         $driveNodeListQuery->offset = $offset;
         $driveNodeListQuery->limit = $limit;
-        $searchedSpaceIds = [];
-        foreach ($searchedSpaces->getElements() as $driveSpace) {
-            $searchedSpaceIds[] = (int)$driveSpace->id;
-        }
-        $includeSystemOfSpaceIds = $this->findSpaceIdsShowingSystemNodes($searchedSpaces, $includeSystem);
+        $searchedSpaceIds = static::findSpaceIds($searchedSpaces);
         if ($driveSearchRequest->inContent === true && trim($driveSearchRequest->query) !== '') {
             $driveContentSearchPage = $this->getDriveContentSearchService()->searchContentPage(
                 trim($driveSearchRequest->query),
@@ -81,10 +137,11 @@ class DriveSearchService extends Service
                 $includeSystemOfSpaceIds,
                 $offset,
                 $limit,
-                (bool)($driveSearchRequest->includeBelowCut ?? false)
+                (bool)($driveSearchRequest->includeBelowCut ?? false),
+                static::findTranslatedTermsOfRequest($driveSearchRequest)
             );
             if ($driveContentSearchPage !== null) {
-                return $this->buildContentSearchResult($driveSearchResult, $driveContentSearchPage, $driveNodeListQuery, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit);
+                return DriveSearchOutcome::create($this->buildContentSearchResult($driveSearchResult, $driveContentSearchPage, $driveNodeListQuery, $searchedSpaces, $includeSystemOfSpaceIds, $offset, $limit), $driveContentSearchPage);
             }
         }
         $foundNodes = $this->getDriveNodesService()->findNodesOfSpacesByListQuery(
@@ -96,7 +153,197 @@ class DriveSearchService extends Service
         if ($foundNodes->count() >= $limit) {
             $driveSearchResult->nextContinuation = (string)($offset + $limit);
         }
-        return $driveSearchResult;
+        return DriveSearchOutcome::create($driveSearchResult);
+    }
+
+    /**
+     * The filters recognised in a request's words (`recognizeFilters`), applied to it: their words leave the query,
+     * type words set `kinds` (only when the request names no kind), time words the change window (only when it names
+     * none). A declined filter (`declinedRecognizedFilters`) keeps its words as text. Once per request (the flag is
+     * cleared); null when nothing was recognised or the installed client does not know the fields.
+     */
+    public function applyQueryUnderstanding(DriveSearchRequest $driveSearchRequest): ?DriveSearchRecognizedFilters
+    {
+        if (!property_exists($driveSearchRequest, 'recognizeFilters') || !$driveSearchRequest->recognizeFilters || trim($driveSearchRequest->query) === '') {
+            return null;
+        }
+        $driveSearchRequest->recognizeFilters = false;
+        /** @var DriveSearchQueryUnderstandingService $driveSearchQueryUnderstandingService */
+        $driveSearchQueryUnderstandingService = DDDService::instance()->getService(DriveSearchQueryUnderstandingService::class);
+        $driveSearchQueryUnderstanding = $driveSearchQueryUnderstandingService->understandQuery(
+            trim($driveSearchRequest->query),
+            (array)($driveSearchRequest->declinedRecognizedFilters ?? []),
+            DriveSearchQueryUnderstandingService::findConfiguredLanguages(),
+            static::findTimeZoneOfRequest($driveSearchRequest),
+            time(),
+            $driveSearchRequest->kinds === [],
+            $driveSearchRequest->changedSince === null && $driveSearchRequest->changedUntil === null
+        );
+        if (!$driveSearchQueryUnderstanding->hasRecognizedFilters()) {
+            if (trim($driveSearchQueryUnderstanding->remainingQuery) !== '') {
+                $driveSearchRequest->query = $driveSearchQueryUnderstanding->remainingQuery;
+            }
+            return null;
+        }
+        $driveSearchRequest->query = $driveSearchQueryUnderstanding->remainingQuery;
+        if ($driveSearchQueryUnderstanding->kinds !== []) {
+            $driveSearchRequest->kinds = $driveSearchQueryUnderstanding->kinds;
+        }
+        if ($driveSearchQueryUnderstanding->changedSince !== null) {
+            $driveSearchRequest->changedSince = $driveSearchQueryUnderstanding->changedSince;
+            $driveSearchRequest->changedUntil = $driveSearchQueryUnderstanding->changedUntil;
+        }
+        return $driveSearchQueryUnderstanding->recognizedFilters;
+    }
+
+    /**
+     * The query with its spelling corrected by the names of the searched spaces, for a query that found nothing; null
+     * with `literalQuery`, without words or when nothing is close
+     *
+     * @param int[] $driveSpaceIds
+     */
+    public function findSpellingCorrection(DriveSearchRequest $driveSearchRequest, array $driveSpaceIds): ?string
+    {
+        if (!property_exists($driveSearchRequest, 'literalQuery') || $driveSearchRequest->literalQuery || trim($driveSearchRequest->query) === '') {
+            return null;
+        }
+        /** @var DriveSearchSpellingService $driveSearchSpellingService */
+        $driveSearchSpellingService = DDDService::instance()->getService(DriveSearchSpellingService::class);
+        return $driveSearchSpellingService->findCorrectedQuery(trim($driveSearchRequest->query), $driveSpaceIds);
+    }
+
+    /**
+     * The hit counts of a search's places without their hits: the folder with its subfolders (a space search below a
+     * folder), the space (a space search), every readable space of ours (or those of `$onlySpaceIds`). A content
+     * search counts the hits above the quality cut of one candidate run per place (`isAtLeast` when a ranking stopped
+     * at its candidate limit; the page's own run serves its place when it was complete); a search by name counts
+     * exactly. Connected drives are not counted here (each answers through its own route). A place whose count fails
+     * answers count null.
+     *
+     * @param int[] $onlySpaceIds
+     */
+    public function countSearchPlaces(DriveSearchRequest $driveSearchRequest, DriveNodeListQuery $driveNodeListQuery, ?DriveSpace $scopeSpace, ?int $folderNodeId, ?bool $includeSystem, array $onlySpaceIds = [], ?DriveContentSearchRun $scopeRun = null): ?DriveSearchPlaceCounts
+    {
+        if (!class_exists(DriveSearchPlaceCounts::class) || !class_exists(DriveSearchPlaceCount::class)) {
+            return null;
+        }
+        $everySearchedSpace = $this->selectSearchedSpaces($this->findReadableSpaces(), $scopeSpace !== null ? [] : $onlySpaceIds);
+        $places = [];
+        if ($scopeSpace !== null && $folderNodeId !== null) {
+            $places[] = ['kind' => DriveSearchScope::KIND_FOLDER, 'spaces' => $this->selectSearchedSpaces($everySearchedSpace, [(int)$scopeSpace->id]), 'folderNodeId' => $folderNodeId, 'driveSpaceId' => (int)$scopeSpace->id];
+        }
+        if ($scopeSpace !== null) {
+            $places[] = ['kind' => DriveSearchScope::KIND_SPACE, 'spaces' => $this->selectSearchedSpaces($everySearchedSpace, [(int)$scopeSpace->id]), 'folderNodeId' => null, 'driveSpaceId' => (int)$scopeSpace->id];
+        }
+        $places[] = ['kind' => DriveSearchScope::KIND_ALL_SPACES, 'spaces' => $everySearchedSpace, 'folderNodeId' => null, 'driveSpaceId' => null];
+        $isContentSearch = $driveSearchRequest->inContent === true && trim($driveSearchRequest->query) !== '' && DriveContentIndexSettings::fromConfig()->isActive();
+        $driveSearchPlaceCounts = new DriveSearchPlaceCounts();
+        foreach ($places as $placeIndex => $place) {
+            $placeListQuery = clone $driveNodeListQuery;
+            $placeListQuery->belowFolderNodeId = $place['folderNodeId'];
+            $placeListQuery->offset = 0;
+            $placeSpaceIds = static::findSpaceIds($place['spaces']);
+            $count = null;
+            $isAtLeast = false;
+            try {
+                $placeIncludeSystemOfSpaceIds = $this->findSpaceIdsShowingSystemNodes($place['spaces'], $includeSystem);
+                if ($placeSpaceIds === []) {
+                    $count = 0;
+                } elseif ($isContentSearch) {
+                    // the page's run serves the narrowest place (the scope) when it was complete
+                    $driveContentSearchRun = $placeIndex === 0 && $scopeRun !== null && !$scopeRun->isCandidateLimitReached
+                        ? $scopeRun
+                        : $this->getDriveContentSearchService()->countContentHits(trim($driveSearchRequest->query), $placeListQuery, $placeSpaceIds, $placeIncludeSystemOfSpaceIds, static::findTranslatedTermsOfRequest($driveSearchRequest));
+                    if ($driveContentSearchRun !== null) {
+                        $count = $driveContentSearchRun->countHitsAboveCut();
+                        $isAtLeast = $driveContentSearchRun->isCandidateLimitReached;
+                    }
+                }
+                if ($count === null && $placeSpaceIds !== []) {
+                    $nameListQuery = clone $placeListQuery;
+                    $nameListQuery->nameQuery = trim($driveSearchRequest->query) !== '' ? trim($driveSearchRequest->query) : null;
+                    $count = $this->getDriveNodesService()->countNodesOfSpacesByListQuery($placeSpaceIds, $nameListQuery, $placeIncludeSystemOfSpaceIds);
+                }
+            } catch (Throwable $throwable) {
+                DDDService::instance()->getLogger()->warning('[CloudDrive] place count failed: ' . substr($throwable->getMessage(), 0, 300));
+                $count = null;
+            }
+            $driveSearchPlaceCount = DriveSearchPlaceCount::create($place['kind'], $place['driveSpaceId'], $place['folderNodeId'], $count, $isAtLeast);
+            $driveSearchPlaceCounts->add($driveSearchPlaceCount);
+        }
+        return $driveSearchPlaceCounts;
+    }
+
+    /**
+     * The facets of a search ({@see DriveNodesService::findSearchFacetsOfSpaces()}): by name, one aggregate over the
+     * search's conditions; by content, over its hits above the cut of a run without the type and time filters (the
+     * page's own run when the request has neither). Periods end today in the request's time zone. Null on a failure.
+     *
+     * @param int[] $driveSpaceIds
+     * @param int[] $includeSystemOfSpaceIds
+     */
+    public function findSearchFacets(DriveSearchRequest $driveSearchRequest, DriveNodeListQuery $driveNodeListQuery, array $driveSpaceIds, array $includeSystemOfSpaceIds, ?DriveContentSearchPage $driveContentSearchPage): ?DriveSearchFacets
+    {
+        $recentPeriodWindows = DriveSearchDayWindow::createRecentPeriodWindows(static::findTimeZoneOfRequest($driveSearchRequest), time());
+        $facetListQuery = clone $driveNodeListQuery;
+        $facetListQuery->offset = 0;
+        try {
+            if ($driveContentSearchPage?->run !== null) {
+                $hasTypeOrTimeFilter = $driveNodeListQuery->kinds !== [] || $driveNodeListQuery->findFamilies() !== [] || $driveNodeListQuery->modifiedFrom !== null || $driveNodeListQuery->modifiedTo !== null;
+                $driveContentSearchRun = $driveContentSearchPage->run;
+                if ($hasTypeOrTimeFilter || $driveContentSearchRun->isCandidateLimitReached) {
+                    $unfilteredListQuery = clone $facetListQuery;
+                    $unfilteredListQuery->kinds = [];
+                    $unfilteredListQuery->family = null;
+                    $unfilteredListQuery->families = [];
+                    $unfilteredListQuery->modifiedFrom = null;
+                    $unfilteredListQuery->modifiedTo = null;
+                    $driveContentSearchRun = $this->getDriveContentSearchService()->countContentHits(trim($driveSearchRequest->query), $unfilteredListQuery, $driveSpaceIds, $includeSystemOfSpaceIds, static::findTranslatedTermsOfRequest($driveSearchRequest));
+                }
+                $hitNodeIds = [];
+                foreach ($driveContentSearchRun?->findNodesAboveCut()->getElements() ?? [] as $driveNode) {
+                    $hitNodeIds[] = (int)$driveNode->id;
+                }
+                // no hit: an impossible id keeps the aggregate at zero (an empty id list would not restrict it)
+                $facetListQuery->driveNodeIds = $hitNodeIds !== [] ? $hitNodeIds : [0];
+                $facetListQuery->nameQuery = null;
+            }
+            return $this->getDriveNodesService()->findSearchFacetsOfSpaces($driveSpaceIds, $facetListQuery, $includeSystemOfSpaceIds, $recentPeriodWindows);
+        } catch (Throwable $throwable) {
+            DDDService::instance()->getLogger()->warning('[CloudDrive] search facets failed: ' . substr($throwable->getMessage(), 0, 300));
+            return null;
+        }
+    }
+
+    /** The time zone of a request's time words and periods (`timeZone`), UTC when none or unknown */
+    public static function findTimeZoneOfRequest(DriveSearchRequest $driveSearchRequest): DateTimeZone
+    {
+        $timeZoneName = property_exists($driveSearchRequest, 'timeZone') ? $driveSearchRequest->timeZone : null;
+        try {
+            return new DateTimeZone(is_string($timeZoneName) && $timeZoneName !== '' ? $timeZoneName : 'UTC');
+        } catch (Throwable) {
+            return new DateTimeZone('UTC');
+        }
+    }
+
+    /**
+     * The host's translations of the query (`translatedTerms`; empty from an older client)
+     *
+     * @return string[]
+     */
+    public static function findTranslatedTermsOfRequest(DriveSearchRequest $driveSearchRequest): array
+    {
+        return property_exists($driveSearchRequest, 'translatedTerms') ? array_values(array_map('strval', (array)$driveSearchRequest->translatedTerms)) : [];
+    }
+
+    /** @return int[] */
+    public static function findSpaceIds(DriveSpaces $driveSpaces): array
+    {
+        $driveSpaceIds = [];
+        foreach ($driveSpaces->getElements() as $driveSpace) {
+            $driveSpaceIds[] = (int)$driveSpace->id;
+        }
+        return $driveSpaceIds;
     }
 
     /**
@@ -136,12 +383,11 @@ class DriveSearchService extends Service
         static::setPropertyWhenKnown($driveSearchResult, 'meaningSkippedReason', $driveContentSearchPage->meaningSkippedReason);
         static::setPropertyWhenKnown($driveSearchResult, 'isQualityCutApplied', $driveContentSearchPage->isQualityCutApplied);
         static::setPropertyWhenKnown($driveSearchResult, 'belowCutCount', $driveContentSearchPage->belowCutCount);
+        static::setPropertyWhenKnown($driveSearchResult, 'isMeaningUncertain', $driveContentSearchPage->isMeaningUncertain);
         if (property_exists($driveSearchResult, 'unreadableFileCount')) {
-            $searchedSpaceIdsOfCount = [];
-            foreach ($searchedSpaces->getElements() as $driveSpace) {
-                $searchedSpaceIdsOfCount[] = (int)$driveSpace->id;
-            }
-            $driveSearchResult->unreadableFileCount = $this->getDriveContentSearchService()->countUnreadableFiles($searchedSpaceIdsOfCount, $driveNodeListQuery, $includeSystemOfSpaceIds);
+            $driveUnreadableFileCounts = $this->getDriveContentSearchService()->countUnreadableFilesByKind(static::findSpaceIds($searchedSpaces), $driveNodeListQuery, $includeSystemOfSpaceIds);
+            $driveSearchResult->unreadableFileCount = $driveUnreadableFileCounts?->getTotalCount();
+            static::setPropertyWhenKnown($driveSearchResult, 'unreadableFiles', $driveUnreadableFileCounts?->toAnswerObject());
         }
         $hitNodeIds = [];
         foreach ($driveContentSearchPage->hits->getElements() as $driveContentSearchHit) {
@@ -191,7 +437,12 @@ class DriveSearchService extends Service
             static::setPropertyWhenKnown($driveNodeListItem, 'isReadByOcr', $driveContentSearchHit->isReadByOcr);
             if ($driveContentSearchHit->meaningMatchText !== null) {
                 static::setPropertyWhenKnown($driveNodeListItem, 'meaningMatchText', $driveContentSearchHit->meaningMatchText);
+                if ($driveContentSearchHit->meaningMatchStart !== null && class_exists(DriveTextRange::class) && property_exists($driveNodeListItem, 'meaningMatchRange')) {
+                    $driveNodeListItem->meaningMatchRange = DriveTextRange::create($driveContentSearchHit->meaningMatchStart, (int)$driveContentSearchHit->meaningMatchLength);
+                }
             }
+            static::setPropertyWhenKnown($driveNodeListItem, 'furtherMatches', $driveContentSearchHit->furtherMatches);
+            static::setPropertyWhenKnown($driveNodeListItem, 'translatedTerm', $driveContentSearchHit->translatedTerm);
         }
         $driveSearchResult->items = $driveNodeListItems;
         if ($driveContentSearchPage->hasMore) {
@@ -274,6 +525,9 @@ class DriveSearchService extends Service
         $driveNodeListQuery->modifiedTo = $driveSearchRequest->changedUntil;
         $driveNodeListQuery->minSizeBytes = $driveSearchRequest->minSizeBytes;
         $driveNodeListQuery->maxSizeBytes = $driveSearchRequest->maxSizeBytes;
+        if (property_exists($driveSearchRequest, 'unreadable')) {
+            $driveNodeListQuery->unreadableKinds = array_values(array_intersect((array)$driveSearchRequest->unreadable, DriveNodeListQuery::UNREADABLE_KINDS));
+        }
         if ($driveSearchRequest instanceof ServerDriveSearchRequest) {
             $driveNodeListQuery->origins = $driveSearchRequest->origins;
             $driveNodeListQuery->belowFolderNodeId = $driveSearchRequest->belowFolderNodeId;

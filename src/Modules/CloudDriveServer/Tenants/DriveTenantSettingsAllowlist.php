@@ -68,6 +68,8 @@ class DriveTenantSettingsAllowlist
         'maxBytesRead' => self::TYPE_POSITIVE_INT,
         'asyncTransfer' => self::TYPE_BOOL,
         'contentIndex.enabled' => self::TYPE_BOOL,
+        'search.queryLanguages' => self::TYPE_STRING_LIST,
+        'search.spelling.enabled' => self::TYPE_BOOL,
         'contentIndex.depthRules' => self::TYPE_DATA,
         'contentIndex.defaultDepth' => self::TYPE_STRING,
         'contentIndex.ocr.enabled' => self::TYPE_BOOL,

@@ -66,6 +66,21 @@ class DriveNodeListQuery extends ClientDriveNodeListQuery
         ClientDriveNode::ORIGIN_IMPORT, ClientDriveNode::ORIGIN_MIGRATED,
     ];
 
+    /** PDFs without a text layer that OCR did not read (the client's `DriveSearchUnreadableFiles::KIND_SCANNED_PDF`) */
+    public const string UNREADABLE_SCANNED_PDF = 'SCANNED_PDF';
+
+    /** Pictures without description, tags or machine caption (`DriveSearchUnreadableFiles::KIND_PICTURE_WITHOUT_DESCRIPTION`) */
+    public const string UNREADABLE_PICTURE_WITHOUT_DESCRIPTION = 'PICTURE_WITHOUT_DESCRIPTION';
+
+    /** @var string[] Every kind of {@see $unreadableKinds} */
+    public const array UNREADABLE_KINDS = [self::UNREADABLE_SCANNED_PDF, self::UNREADABLE_PICTURE_WITHOUT_DESCRIPTION];
+
+    /**
+     * @var string[] Only the files whose content the index cannot read, of these kinds (`DriveSearchUnreadableFiles::KINDS`
+     *     of the client: SCANNED_PDF, PICTURE_WITHOUT_DESCRIPTION); empty = every node. Folders drop out
+     */
+    public array $unreadableKinds = [];
+
     /** @return string[] `families` and `family` together, upper case, without repeats */
     public function findFamilies(): array
     {
@@ -78,11 +93,11 @@ class DriveNodeListQuery extends ClientDriveNodeListQuery
 
     public function isUnfiltered(): bool
     {
-        return parent::isUnfiltered() && $this->families === [] && $this->uploadedByPrincipalKey === null && $this->origins === [];
+        return parent::isUnfiltered() && $this->families === [] && $this->uploadedByPrincipalKey === null && $this->origins === [] && $this->unreadableKinds === [];
     }
 
     public function isPlainFolderListing(): bool
     {
-        return parent::isPlainFolderListing() && $this->families === [] && $this->uploadedByPrincipalKey === null && $this->origins === [];
+        return parent::isPlainFolderListing() && $this->families === [] && $this->uploadedByPrincipalKey === null && $this->origins === [] && $this->unreadableKinds === [];
     }
 }

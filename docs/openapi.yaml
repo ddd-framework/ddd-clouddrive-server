@@ -540,6 +540,60 @@ paths:
         description: 'Content search: answer the hits below the quality cut too, marked isBelowCut, after the others (docs/api.md 4.16)'
         schema:
           type: boolean
+      - name: recognizeFilters
+        in: query
+        required: false
+        description: 'Type, pattern and time words of the query become filters (recognizedFilters; docs/api.md 4.16.1)'
+        schema:
+          type: boolean
+      - name: declinedRecognizedFilters
+        in: query
+        required: false
+        description: 'Recognised filters not to apply (filterName:value, comma list): their words search as text'
+        schema:
+          type: string
+      - name: autoCorrect
+        in: query
+        required: false
+        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits)'
+        schema:
+          type: boolean
+      - name: literalQuery
+        in: query
+        required: false
+        description: 'Search the words as typed: no recognition, spelling or translation'
+        schema:
+          type: boolean
+      - name: placeCounts
+        in: query
+        required: false
+        description: 'Count the hits above the cut of the folder, the space and all spaces (placeCounts) and split the unreadable files'
+        schema:
+          type: boolean
+      - name: facets
+        in: query
+        required: false
+        description: 'Hits per family and fixed period (facets.families, facets.recentPeriods)'
+        schema:
+          type: boolean
+      - name: timeZone
+        in: query
+        required: false
+        description: 'IANA time zone of the reader for the periods and time words (default UTC)'
+        schema:
+          type: string
+      - name: unreadable
+        in: query
+        required: false
+        description: 'Only files the content search cannot read: SCANNED_PDF, PICTURE_WITHOUT_DESCRIPTION (comma list)'
+        schema:
+          type: string
+      - name: translatedTerms
+        in: query
+        required: false
+        description: 'The host''s translations of the query (|-separated, at most 6 of 60 characters): rank class TRANSLATED_WORDS'
+        schema:
+          type: string
       - name: continuation
         in: query
         required: false
@@ -627,6 +681,60 @@ paths:
         description: 'Content search: answer the hits below the quality cut too, marked isBelowCut, after the others (docs/api.md 4.16)'
         schema:
           type: boolean
+      - name: recognizeFilters
+        in: query
+        required: false
+        description: 'Type, pattern and time words of the query become filters (recognizedFilters; docs/api.md 4.16.1)'
+        schema:
+          type: boolean
+      - name: declinedRecognizedFilters
+        in: query
+        required: false
+        description: 'Recognised filters not to apply (filterName:value, comma list): their words search as text'
+        schema:
+          type: string
+      - name: autoCorrect
+        in: query
+        required: false
+        description: 'Without a literal hit, search a close name word instead (correctedQuery, originalQueryHadNoHits)'
+        schema:
+          type: boolean
+      - name: literalQuery
+        in: query
+        required: false
+        description: 'Search the words as typed: no recognition, spelling or translation'
+        schema:
+          type: boolean
+      - name: placeCounts
+        in: query
+        required: false
+        description: 'Count the hits above the cut of the folder, the space and all spaces (placeCounts) and split the unreadable files'
+        schema:
+          type: boolean
+      - name: facets
+        in: query
+        required: false
+        description: 'Hits per family and fixed period (facets.families, facets.recentPeriods)'
+        schema:
+          type: boolean
+      - name: timeZone
+        in: query
+        required: false
+        description: 'IANA time zone of the reader for the periods and time words (default UTC)'
+        schema:
+          type: string
+      - name: unreadable
+        in: query
+        required: false
+        description: 'Only files the content search cannot read: SCANNED_PDF, PICTURE_WITHOUT_DESCRIPTION (comma list)'
+        schema:
+          type: string
+      - name: translatedTerms
+        in: query
+        required: false
+        description: 'The host''s translations of the query (|-separated, at most 6 of 60 characters): rank class TRANSLATED_WORDS'
+        schema:
+          type: string
       - name: continuation
         in: query
         required: false
@@ -4995,11 +5103,11 @@ components:
           description: 'Content search: the 1-based page of the passage in a document with pages'
         matchedBy:
           type: [string, 'null']
-          enum: [WORDS, MEANING, NAME, null]
-          description: 'Content search: what found the item'
+          enum: [WORDS, MEANING, NAME, TRANSLATION, null]
+          description: 'Content search: what found the item (TRANSLATION: a term of translatedTerms)'
         rankClass:
           type: [string, 'null']
-          enum: [EXACT_NAME, NAME_PREFIX, PHRASE, ALL_WORDS, MEANING, SOME_WORDS, null]
+          enum: [EXACT_NAME, NAME_PREFIX, PHRASE, ALL_WORDS, TRANSLATED_WORDS, DESCRIPTION_WORDS, MEANING, SOME_WORDS, null]
           description: 'Content search: the class of the hit, best first; the answer is ordered by class, then searchScore'
         searchScore:
           type: [number, 'null']
@@ -5026,7 +5134,18 @@ components:
           description: 'For a picture found by its facts: the part of its machine caption the query matched (a sentence, the visible text or a keyword); foreign text; null for any other hit'
         furtherMatches:
           type: ['object', 'null']
-          description: 'Reserved: further passages of the same file; null in this release'
+          description: 'Content search: further passages of the same file ({elements: [{passage, page, pageKind, line, highlights}]})'
+        meaningMatchRange:
+          type: ['object', 'null']
+          description: 'Where meaningMatchText stands in passage ({start, length}, UTF-16 code units)'
+        folderNames:
+          type: ['array', 'null']
+          items:
+            type: string
+          description: 'Search hit: the folders from the space''s root down to the file''s folder'
+        translatedTerm:
+          type: [string, 'null']
+          description: 'Content search: the term of translatedTerms that found the file'
     DriveTextRanges:
       type: ['object', 'null']
       description: 'Highlight ranges in UTF-16 code units (JavaScript string indices): whole words holding a query word'
@@ -7179,16 +7298,31 @@ components:
           $ref: '#/components/schemas/DriveSearchScope'
         facets:
           type: ['object', 'null']
-          description: 'Reserved: counts per family, space and period; null in this release'
+          description: 'With facets=true: families and recentPeriods (TODAY, LAST_7_DAYS, LAST_30_DAYS, THIS_YEAR) as {elements: [{value, count}]}; spaces and periods reserved'
         recognizedFilters:
           type: ['object', 'null']
-          description: 'Reserved: filters recognised in the query text; null in this release'
+          description: 'With recognizeFilters=true: {elements: [{filterName, value, queryText, recognizedAs}]}'
         didYouMean:
           type: [string, 'null']
-          description: 'Reserved: a typo suggestion; null in this release'
+          description: 'A close name word when the words found nothing literally'
+        correctedQuery:
+          type: [string, 'null']
+          description: 'With autoCorrect=true: the query the answer was searched with'
+        originalQueryHadNoHits:
+          type: boolean
+          description: 'The words as typed found nothing literally; the answer is the one of correctedQuery'
+        placeCounts:
+          type: ['object', 'null']
+          description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES'
+        isMeaningUncertain:
+          type: boolean
+          description: 'Only meaning hits that do not stand apart from the noise: all lie below the cut (belowCutCount)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
+        unreadableFiles:
+          type: ['object', 'null']
+          description: 'The split of unreadableFileCount: {totalCount, scannedPdfCount, pictureWithoutDescriptionCount}'
     DriveFoldersGetResponseDto:
       type: object
       description: The folder tree
@@ -7233,16 +7367,31 @@ components:
           $ref: '#/components/schemas/DriveSearchScope'
         facets:
           type: ['object', 'null']
-          description: 'Reserved: counts per family, space and period; null in this release'
+          description: 'With facets=true: families and recentPeriods (TODAY, LAST_7_DAYS, LAST_30_DAYS, THIS_YEAR) as {elements: [{value, count}]}; spaces and periods reserved'
         recognizedFilters:
           type: ['object', 'null']
-          description: 'Reserved: filters recognised in the query text; null in this release'
+          description: 'With recognizeFilters=true: {elements: [{filterName, value, queryText, recognizedAs}]}'
         didYouMean:
           type: [string, 'null']
-          description: 'Reserved: a typo suggestion; null in this release'
+          description: 'A close name word when the words found nothing literally'
+        correctedQuery:
+          type: [string, 'null']
+          description: 'With autoCorrect=true: the query the answer was searched with'
+        originalQueryHadNoHits:
+          type: boolean
+          description: 'The words as typed found nothing literally; the answer is the one of correctedQuery'
+        placeCounts:
+          type: ['object', 'null']
+          description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES'
+        isMeaningUncertain:
+          type: boolean
+          description: 'Only meaning hits that do not stand apart from the noise: all lie below the cut (belowCutCount)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
+        unreadableFiles:
+          type: ['object', 'null']
+          description: 'The split of unreadableFileCount: {totalCount, scannedPdfCount, pictureWithoutDescriptionCount}'
     DriveLocationResolveResponseDto:
       type: object
       description: Where a location points

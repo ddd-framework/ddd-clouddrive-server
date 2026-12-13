@@ -932,14 +932,14 @@ order of the items (as every C3 answer).
 | `page` | list item | the 1-based page of the passage in a document with pages (PDF); null otherwise |
 | `matchedBy` | list item | `WORDS` (a content word of the query in the text or the facts; function words such as `die`, `und`, `the`, `of` never count), `MEANING` (found only by the vectors: no shared content word), `NAME` |
 | `matchedPart` | list item (from the client release that declares it) | `PASSAGE` (a passage of the text), `DESCRIPTION` (the facts: name, path, description, tags); null for a name hit. An extra floor for a file found only by the meaning of its facts: `contentIndex.factsMeaningScoreFloor` (0 from 3.8.0: the quality cut decides) |
-| `rankClass` | list item (from 3.8.0 and a client that declares it) | `EXACT_NAME` (the name, with or without extension, is the query), `NAME_PREFIX`, `PHRASE` (the query of two words or more as one phrase in the name, description or tags), `ALL_WORDS` (every content word of the query in the name or the file), `MEANING` (found by the meaning, not by all words), `SOME_WORDS`; the answer is ordered by class in this order, then by `searchScore` |
+| `rankClass` | list item (from 3.8.0 and a client that declares it) | `EXACT_NAME` (the name, with or without extension, is the query), `NAME_PREFIX`, `PHRASE` (the query of two words or more as one phrase in the name, description or tags), `ALL_WORDS` (every content word of the query in the name or the file), `TRANSLATED_WORDS` (a translation the host sent in `translatedTerms`, 4.16.1), `DESCRIPTION_WORDS` (the words only in the description or tags, 4.16.1), `MEANING` (found by the meaning, not by all words), `SOME_WORDS`; the answer is ordered by class in this order, then by `searchScore` |
 | `searchScore` | list item (3.8.0) | the fused score (reciprocal rank of names, words and meaning); comparable within one answer |
 | `nameHighlights`, `passageHighlights` | list item (3.8.0) | `{elements: [{start, length}]}` in UTF-16 code units (JavaScript string indices): the whole words of the name / passage that hold a query word (a name also inside a word, from 3 characters); empty when none, null without passage |
 | `pageKind`, `line` | list item (3.8.0) | what `page` counts: `PAGE`, `SLIDE` (presentations), `SHEET` (spreadsheets); the 1-based line where the passage starts in a text without pages |
 | `isBelowCut` | list item (3.8.0) | the hit is below the quality cut (answered only with `includeBelowCut=true`, after every other hit) |
 | `isQualityCutApplied`, `belowCutCount` | C3, C4 answer (3.8.0) | the quality cut ran; the hits it left out. Name hits and hits holding all words (or the phrase) always pass; a meaning-only hit needs `qualityCut.meaningMinScore` (0.32) and at most `qualityCut.meaningRelativeMargin` (0.05) below the best meaning similarity of the search; a hit holding some of the words needs `qualityCut.minWordCoverage` (0.5) of them and at most `qualityCut.maxWordCoverageGap` (0.25) below the best coverage |
 | `scope` | C3, C4 answer (3.8.0) | where the search looked: `kind` `FOLDER` (`inFolderId`, subfolders included), `SPACE`, `ALL_SPACES` (`spaceCount` when `spaceIds` named them), `CONNECTED_DRIVE`; `driveSpaceId`, `folderNodeId`, `includesSubfolders` |
-| `facets`, `recognizedFilters`, `didYouMean`; per item `furtherMatches` | reserved (3.8.0) | declared by the client, always null (`unreadableFileCount` and `meaningMatchText` are answered since OCR and captions, below) |
+| `facets`, `recognizedFilters`, `didYouMean`; per item `furtherMatches` | release 2 (4.16.1) | answered when asked; `facets.spaces` and `facets.periods` stay reserved (null) |
 | `isContentSearchAvailable` | C3, C4 answer | the content was searched; `inContent` is then in `supportedSearchFilters`, not in `unsupportedFilters` |
 | `isMeaningSearchAvailable` | C3, C4 answer | the meaning part answered; false = words and names only (no embedder, or it did not answer in time) |
 | `isReadByOcr` | list item (from the client release that declares it) | the passage's page was read by OCR (a scanned page without text layer, docs/operations.md › OCR): its words may hold reading errors |
@@ -952,6 +952,41 @@ others. On C3 the folder of `inFolderId` narrows the index query itself (the poi
 files are never lost among the best points of the whole space. The names are searched first and never wait for the
 index; passages of a page are read from the store in one parallel round and cut at word boundaries. A search slower
 than 1 s logs its phases (`[CloudDrive] content search took … ms: names=… embed=… index=… accept=… passages=…`).
+
+#### 4.16.1 Release 2: places, facets, understood words, spelling, translations
+
+New request parameters of C3 and C4 (all optional; a client release that does not declare them sends none and the
+answer is as before). Every new answer field is nullable or false by default.
+
+| Parameter | Answer |
+|---|---|
+| `recognizeFilters=true` | type words in the tenant languages (`search.queryLanguages`, default de, en) and English (`pdf`, `bild`, `tabellen`), patterns (`*.pdf`, `.pdf`) and time words (`heute`, `gestern`, `letzte Woche`, `this month`, `2025`) become filters (`kinds`, the changed window; never over a filter the request names itself) and leave the words: `recognizedFilters` `{elements: [{filterName, value, queryText, recognizedAs}]}` (`kinds` / `changed`; `TYPE_WORD`, `WILDCARD`, `TIME_WORD`). Without words left the request lists the filters' files, newest change first: `*.pdf` lists the PDFs, `lernkarten pdf` searches `lernkarten` in PDFs. Wildcards inside a word (`rech*`) stay words (the names match by prefix anyway) |
+| `declinedRecognizedFilters=kinds:PDF,changed:…` | those filters are not applied, their words search as text |
+| `autoCorrect=true`, `literalQuery=true` | without a literal hit (no hit, or only `MEANING`, `SOME_WORDS` or `DESCRIPTION_WORDS`) the service looks for a close word among the names of the searched spaces (pg_trgm word similarity on the folded names, `search.spelling.minWordSimilarity` 0.5, then at most one edit per four characters): `didYouMean`; with `autoCorrect` the answer is searched corrected and says so: `correctedQuery`, `originalQueryHadNoHits` true. `literalQuery` searches exactly as typed (no recognition, no spelling, no translation) |
+| `placeCounts=true` | `placeCounts` `{elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]}`: the hits above the cut of the folder (C3 with `inFolderId`), the space and all readable spaces, without their hits; a content search counts with up to 400 candidates (`isAtLeast` when reached), a name search exactly. Also `unreadableFiles` |
+| `facets=true`, `timeZone=Europe/Berlin` | `facets.families` (the families of `FILE_FAMILIES`, counts above 0) and `facets.recentPeriods` (`TODAY`, `LAST_7_DAYS`, `LAST_30_DAYS`, `THIS_YEAR` from local midnight of `timeZone`, default UTC): one aggregate query over the search's files without its type and time filters; a family count keeps the time filter, a period count the type filter |
+| `unreadable=SCANNED_PDF,PICTURE_WITHOUT_DESCRIPTION` | only those files (a PDF whose text job found no text and OCR did not read, a picture without description, tags and caption): the list of what the content search cannot read. `unreadableFiles` `{totalCount, scannedPdfCount, pictureWithoutDescriptionCount}` splits `unreadableFileCount` |
+| `translatedTerms=eye\|eyes` (`|`-separated, at most 6 of 60 characters) | the host's translations of a short query (the service has no language model): searched as words and names of a lower class, `rankClass` `TRANSLATED_WORDS` (below the literal classes, above `MEANING`), `matchedBy` `TRANSLATION`, `translatedTerm` the term that found the file |
+
+Further answer fields: per item `folderNames` (the folders from the space's root down to the file's folder, one
+recursive query per page), `furtherMatches` (`{elements: [{passage, page, pageKind, line, highlights}]}`: up to
+`search.furtherMatchesPerHit` (3) further passages of the same file, one index query per page), `meaningMatchText`
+with `meaningMatchRange` `{start, length}` (the sentence of the passage closest to the query by meaning: the page's
+sentences embedded in one call, at most 32, within `search.meaningMatchDeadlineMilliseconds` (300) or left out);
+`isMeaningUncertain` (C3, C4): every hit above the cut was a `MEANING` hit and their similarities do not stand apart
+from the other meaning candidates (the best less than `qualityCut.meaningUncertainMinSpread` (0.1, a share of the
+best) above the fifth best, or below `qualityCut.meaningUncertainBestScoreFloor`, 0 = off): all of them go below the
+cut, `belowCutCount` names them ("nothing certain found, N weak hits").
+
+`DESCRIPTION_WORDS`: a hit whose words stand only in the description or the tags (not in the name, a passage or a
+machine caption) — an AI picture whose description holds its whole generation prompt — ranks below the literal and
+translated classes, by its score divided by `1 + ln(1 + description length / 200)`; it lies below the cut when the
+search has name or text hits, and always when the words stand there only inside compounds (`hand` in `hand-drawn`:
+the index splits words at hyphens and underscores, the check reads the description itself).
+
+Cost (reference server, 40 files, fake embedder, median of 7): 91 ms plain, 116 ms with `placeCounts` and `facets`,
+133 ms with every release 2 parameter. A screen that wants the list first asks without `placeCounts` / `facets` and
+asks them in a second call with `limit=1`; the list itself never waits for them.
 
 Without the content index, or when it does not answer, the search answers by name and names `inContent` in
 `unsupportedFilters` (never an error). Paging: `nextContinuation` (offset) over the fused list; deep pages cost more
