@@ -5169,7 +5169,7 @@ components:
         rankClass:
           type: [string, 'null']
           enum: [EXACT_NAME, NAME_PREFIX, PHRASE, ALL_WORDS, TRANSLATED_WORDS, DESCRIPTION_WORDS, MEANING, SOME_WORDS, null]
-          description: 'Content search: the class of the hit, best first; the answer is ordered by class, then searchScore'
+          description: 'Content search: the class of the hit, best first; the answer is ordered by class, then searchScore; from 3.15.2 MEANING hits by meaningSimilarity, highest first (docs/api.md 4.16)'
         searchScore:
           type: [number, 'null']
           description: 'Content search: the fused score; comparable within one answer'
@@ -5191,14 +5191,17 @@ components:
           type: boolean
           description: 'Content search: the hit is below the quality cut (only with includeBelowCut=true)'
         isReadByOcr:
+          type: [boolean, 'null']
+          description: 'Content search: the passage''s page was read by OCR (a scanned page without text layer); its words may hold reading errors. From 3.15.2 and a client that types it nullable (2.15.0): null when not known (a hit past search.passageHitsPerPage, a name hit); false with an older client'
+        isMeaningPending:
           type: boolean
-          description: 'Content search: the passage''s page was read by OCR (a scanned page without text layer); its words may hold reading errors'
+          description: 'Content search (3.15.2, a client that declares it): the file''s text passages still wait for their meaning vectors (a backlog after an upload); it is found by meaning through its name and facts only (docs/api.md 4.16.1)'
         meaningMatchText:
           type: [string, 'null']
           description: 'For a picture found by its facts: the part of its machine caption the query matched (a sentence, the visible text or a keyword); foreign text; null for any other hit'
         furtherMatches:
           type: ['object', 'null']
-          description: 'Content search: further passages of the same file ({elements: [{passage, page, pageKind, line, highlights}]}); null past search.enrichmentBudgetMilliseconds (1500) of ranking'
+          description: 'Content search: further places of the query''s words in the same file ({elements: [{passage, page, pageKind, line, highlights}]}), other pages first; from 3.15.2 cut from the stored text, none for a hit found by meaning only; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         meaningMatchRange:
           type: ['object', 'null']
           description: 'Where meaningMatchText stands in passage ({start, length}, UTF-16 code units)'
@@ -7391,8 +7394,18 @@ components:
           type: array
           items:
             type: string
-            enum: [MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
-          description: 'From the client release that declares it: what the answer left out (MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+            enum: [CONTENT, MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
+          description: 'From the client release that declares it: what the answer left out (CONTENT, from 3.15.2: the content index failed or passed its time, the answer is by name, with MEANING and meaningSkippedReason INDEX_UNAVAILABLE; MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+        meaningSkipped:
+          type: boolean
+          description: 'From the client release that declares it: the meaning part was skipped, the answer is by words and name (or by name only for INDEX_UNAVAILABLE)'
+        meaningSkippedReason:
+          type: [string, 'null']
+          enum: [DEADLINE, EMBEDDER_UNAVAILABLE, INDEX_UNAVAILABLE, null]
+          description: 'From the client release that declares it: why the meaning part was skipped; INDEX_UNAVAILABLE from 3.15.2 (the content index failed or passed its time); null when it answered or there is no embedder (docs/api.md 4.16.1)'
+        meaningPendingFileCount:
+          type: [integer, 'null']
+          description: 'From 3.15.2 and the client release that declares it: hits of the page whose text passages still wait for their meaning vectors (isMeaningPending per item); null when the index cannot tell (docs/api.md 4.16.1)'
         searchTimings:
           type: [string, 'null']
           description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'
@@ -7479,8 +7492,18 @@ components:
           type: array
           items:
             type: string
-            enum: [MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
-          description: 'From the client release that declares it: what the answer left out (MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+            enum: [CONTENT, MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
+          description: 'From the client release that declares it: what the answer left out (CONTENT, from 3.15.2: the content index failed or passed its time, the answer is by name, with MEANING and meaningSkippedReason INDEX_UNAVAILABLE; MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+        meaningSkipped:
+          type: boolean
+          description: 'From the client release that declares it: the meaning part was skipped, the answer is by words and name (or by name only for INDEX_UNAVAILABLE)'
+        meaningSkippedReason:
+          type: [string, 'null']
+          enum: [DEADLINE, EMBEDDER_UNAVAILABLE, INDEX_UNAVAILABLE, null]
+          description: 'From the client release that declares it: why the meaning part was skipped; INDEX_UNAVAILABLE from 3.15.2 (the content index failed or passed its time); null when it answered or there is no embedder (docs/api.md 4.16.1)'
+        meaningPendingFileCount:
+          type: [integer, 'null']
+          description: 'From 3.15.2 and the client release that declares it: hits of the page whose text passages still wait for their meaning vectors (isMeaningPending per item); null when the index cannot tell (docs/api.md 4.16.1)'
         searchTimings:
           type: [string, 'null']
           description: 'From the client release that declares it: the Server-Timing value of the search (its stages in milliseconds, docs/operations.md › Content index › Search latency), for a host route that does not pass the header on'

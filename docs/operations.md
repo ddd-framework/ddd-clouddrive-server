@@ -79,6 +79,31 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.15.2** (no schema change, `app:drive:schema:apply` is a no-op; no new env; no re-embedding): the `drive_index`
+queue is compacted and lost jobs are counted per task (› Content index › Throughput under a backlog › Queue compaction,
+Lost jobs), `MEANING` hits are ordered by `meaningSimilarity`, the meaning floor is off again, a new default query
+instruction, an answer says when its hits' meaning is still owed (`meaningPendingFileCount`, `isMeaningPending`) and why
+it has no content hits (`INDEX_UNAVAILABLE`), further matches without an index query, the first query after an idle
+embedder waits for the model (› Content index › Embedder). What an operator changes:
+1. **Image:** the image of this version for every role. Hosts take the mgamadeus/ddd-clouddrive release after 2.15.0 to
+   see `meaningPendingFileCount` and `isMeaningPending`, and 2.15.0 for `isReadByOcr` null (an older client drops the
+   first two and answers `isReadByOcr` false as before).
+2. **Query instruction:** the shipped `contentIndex.embedder.queryPrefix` is now Qwen3's web search instruction
+   (`DriveContentIndexSettings::DEFAULT_QUERY_PREFIX`, › Content index › Settings). A host that copied
+   `config/app/CloudDrive/Server/settings.php` into its own config keeps the instruction of its copy (the earlier
+   default "Given a search query in any language, retrieve files whose name, description or text match it"): replace it
+   by the new default, or remove the key from the copy. No reindex either way (the instruction is on the query side
+   only); the query vector cache is keyed by the instruction, so the first queries after the switch embed again.
+3. **Meaning floor:** a host that set `contentIndex.qualityCut.meaningFloor` 0.48 (the 3.15.1 default, copied or set
+   by hand) sets it to 0 or removes it: right and wrong meaning answers overlap at that value (› Content index ›
+   Settings). A floor tuned from your own labelled pairs may stay; `meaningFloorMode` FIXED is the default.
+4. **Expect once:** the first `app:drive:maintain` runs delete undelivered `drive_index` jobs of tasks gone and
+   duplicates, at most 100,000 per run (the line `content index queue: … deleted`); `app:drive:index:compact-queue
+   --dryRun` shows the count before. The first search after five idle minutes may take up to 6 s
+   (`meaningColdAfterIdleSeconds` 0 restores the old deadline).
+5. **Optional:** passages written before 3.15.2 have no text length; `meaningFloorMode` TEXT_LENGTH knows it for them
+   only when the text ended inside its first passage (a reindex fills it; FIXED and RELATIVE need nothing).
+
 **3.15.1** (no schema change, no new env, no new setting): the maintenance sends again only lost index jobs, most urgent
 first (› Content index › Throughput under a backlog › Lost jobs), reconcile and provision leave a task a live worker
 processes, a stopped self-healing shows, and the meaning floor is on (`qualityCut.meaningFloor` 0.48; off again from
@@ -2485,7 +2510,7 @@ vectors are owed).
 | `captions.enabled`, `captions.maxCandidatesPerPage` | true, 200 | machine captions of pictures (below; tenant overlay: switch); K19's page |
 | `depthRules`, `defaultDepth` | SHARED → `facts`, `content` | per place (`spaceKind`, `audience`, `rootFolder`): `off`, `facts` (name, path, description, tags), `content` |
 | `nameWeight` / `contentWeight` | 1.5 / 1.0 | the fusion of names and content |
-| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts (from 3.15.0 the embedder or the search service not answering counts none: the task waits with a short back-off, › Throughput under a backlog; a FAILED task of an outside cause is retried by the maintenance, › Self-healing); a task whose job was lost (RUNNING, or PENDING beyond the waiting `drive_index` jobs) untouched this long gets a new job from `app:drive:maintain`, most urgent first (› Throughput under a backlog › Lost jobs) |
+| `taskMaxAttempts`, `stalePendingTaskMinutes` | 5, 30 | a task is FAILED after its attempts (from 3.15.0 the embedder or the search service not answering counts none: the task waits with a short back-off, › Throughput under a backlog; a FAILED task of an outside cause is retried by the maintenance, › Self-healing); a task whose job was lost (RUNNING, or PENDING without an undelivered `drive_index` job of its own, from 3.15.2 counted per task) untouched this long gets a new job from `app:drive:maintain`, most urgent first (› Throughput under a backlog › Lost jobs) |
 
 **Search settings** (`CloudDrive.Server.settings.search`, 3.10.0, search release 2; `docs/api.md` 4.16.1): `queryLanguages`
 (de, en; English is always read; per tenant `search.queryLanguages`) — the languages whose type and time words
@@ -2503,8 +2528,8 @@ reads its stored text whole from the object storage (50 passages of "hand" took 
 under 1 ms per document up to 500 KB, about 3 ms at 2 MB, so the reads are the cost);
 `enrichmentBudgetMilliseconds` (1500; 0 = no budget) — a search whose ranking took that long answers without further
 matches, matched sentences, `placeCounts` and `facets` (null: the screen hides them); the page's passages, further
-matches and sentences do not count against it (`DriveContentSearchPage::$enrichmentMilliseconds`). An own `DriveContentIndex` adds `findFurtherPassagesOfNodes()` (an empty set is a
-valid answer). The parameters reach a screen through mgamadeus/ddd-clouddrive 2.10.0 or later; query translation
+matches and sentences do not count against it (`DriveContentSearchPage::$enrichmentMilliseconds`). An own `DriveContentIndex` still implements `findFurtherPassagesOfNodes()` (an empty set is a valid answer; from
+3.15.2 the search no longer calls it: further matches come from the stored text). The parameters reach a screen through mgamadeus/ddd-clouddrive 2.10.0 or later; query translation
 (`translatedTerms`) runs in the host.
 
 **Platform values and secrets:** `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a tenant's
@@ -2518,7 +2543,7 @@ web pods: `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (a query-only embedder with t
 `content-sentences`); a search of `DriveSearchService::SLOW_SEARCH_MILLISECONDS` (1000) or more logs the same line as a
 warning (`[CloudDrive] search took … ms`; the header is set from the request attribute
 `DriveRequestSubscriber::ATTRIBUTE_SERVER_TIMING`). All spaces are ONE index query (a filter on the space ids, never one query
-per space) with ONE query vector per request (cached per tenant, profile and query for 600 s); the words and the
+per space) with ONE query vector per request (cached per tenant, profile, query instruction and query for 600 s); the words and the
 meaning ranking are sent at once. With `placeCounts` or `facets` the page run ranks 400 candidates once and the counts
 and facets reuse it (before: one more run of 400 for each; `DriveContentSearchRun::$candidateLimit`,
 `DriveSearchService::isRunComplete()`). The places are counted widest first: a folder search cuts its space's count
@@ -2767,6 +2792,7 @@ locks every larger upload until step 3.
 | `app:drive:queue:discard-failed --id <id>… \| --all [--deleteUnverified] [--dryRun]` | discards failed drive jobs: their uuid into the replay ledger, then the row deleted; a row whose identity cannot be authenticated is kept (exit 1) unless `--deleteUnverified` (Job queue › Failed jobs; replaces `messenger:failed:remove`) |
 | `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status [--format=json]`, `app:drive:index:drop --confirm` | the content index of a tenant: its collection, a task for every file, the tasks and the search service, the collection of a retired tenant (Content index) |
 | `app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds=600]` | the named files or folders indexed again ahead of every waiting task; `--now` runs their tasks (and the files below a folder, and their vectors) in the command (Content index › Throughput under a backlog). Multi-tenant: `--tenant=<id>` |
+| `app:drive:index:compact-queue [--dryRun] [--limit=100000] [--format=json]` | the `drive_index` queue compacted by hand (3.15.2; every `app:drive:maintain` does it too): undelivered jobs of tasks gone, RUNNING or FAILED deleted, one kept per PENDING task; `--dryRun` counts only (Content index › Throughput under a backlog › Queue compaction) |
 | `app:drive:store-probe` | checks the bucket for the guarantees the service needs (below: Store probe); exit 1 when one is missing |
 | `app:drive:control-store:apply [--dryRun]`, `app:drive:tenants:probe`, `app:drive:tenants:fingerprint <id>`, `app:drive:tenants:breaker-reset <id>`, `app:drive:tenants:queue-unpause <id> <queue>` | multi-tenant platform commands (Tenants › Commands, Breaker and prober, Job queue); every tenant command takes `--tenant=<id>` or `--all-tenants [--parallel=<n>]` there |
 | `app:drive:spaces:create` | create a space by hand (SYSTEM) |

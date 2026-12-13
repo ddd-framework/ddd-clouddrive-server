@@ -997,8 +997,8 @@ from the other meaning candidates (the best less than `qualityCut.meaningUncerta
 best) above the fifth best, or below `qualityCut.meaningUncertainBestScoreFloor`, 0 = off; for a question of at least
 `DriveContentSearchService::QUESTION_MIN_WORDS` (5) words, more of them function words than content words,
 `DriveContentSearchService::isQuestionQuery()`, the fifth
-best among the candidates found by meaning only: a scan holding one of its words is no noise reading; its `MEANING`
-hits are ordered by `meaningSimilarity`; from 3.15.0): all of them go below the
+best among the candidates found by meaning only: a scan holding one of its words is no noise reading; from 3.15.0;
+the `MEANING` hits of every search are ordered by `meaningSimilarity` from 3.15.2, before only a question's): all of them go below the
 cut, `belowCutCount` names them ("nothing certain found, N weak hits"). Beside a file found by its words (name, text,
 caption, translation, description) a `MEANING` hit stays above the cut only with at least
 `qualityCut.meaningBesideWordsMinShare` (0.9) of the best similarity of those files; when none of them has a

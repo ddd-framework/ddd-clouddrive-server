@@ -53,7 +53,7 @@ class DriveSearchFieldRetestSixTest extends TestCase
     /**
      * "Brot backen in der Nacht" found 8 pictures of the body (tummy, back, neck) and a text by meaning, not uncertain;
      * like "e-bike leasing" it must answer uncertain or nothing. Their similarities stand apart enough for the spread
-     * guard: the meaning floor (`qualityCut.meaningFloor`, 0.48 by default from 3.15.1, tuned from the answer's
+     * guard: the meaning floor (`qualityCut.meaningFloor`, off by default from 3.15.2, 0.48 in 3.15.1 only; tuned from the answer's
      * `meaningSimilarity`) is the rule for it.
      */
     public function testBreadBakingAtNightIsUncertainOnceTheMeaningFloorIsSet(): void
