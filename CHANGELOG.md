@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.15.4 (2026-12-14)
+## Unreleased
 
 ### The meaning cut calibrated on recorded field answers
 
@@ -24,7 +24,7 @@ Host notes: a host that copied `config/app/CloudDrive/Server/settings.php` keeps
 remove the keys). An answer with `isMeaningUncertain` true and one item is a guess: show "not certain: perhaps this".
 Another embedder than the shipped one needs its own replay before taking these values.
 
-## Unreleased
+## 3.15.4 (2026-12-14)
 
 ### A file indexed again keeps its meaning
 
