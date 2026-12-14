@@ -2479,7 +2479,14 @@ searchable at all, in the queue's order: a backlog of old files held every new u
 - **No vector twice** (`reuseVectors`): the facts keep their vector while their text is the same (a reconcile or a
   caption-less change costs no embedder call); a passage takes the vector stored next to its blob (also after a change
   of `chunk.maxPerFile`), of the file's previous version (only the changed passages of a new version are embedded),
-  or of the same passage earlier in the file.
+  or of the same passage earlier in the file. From 3.15.4 also the vector the passage has in the index now (by the
+  point's `denseInputSha256`, the profile and the embedded text; `DriveIndexPointPayload::$denseInputSha256`) and,
+  after the text was derived again, the vector of the same passage in the blob's object: a file indexed again (a
+  reindex, the self-healing sweep, a text derived again) keeps its meaning while its task runs instead of being
+  found only by its words until its CONTENT task comes. Passages written before 3.15.4 carry no hash: a file indexed
+  again whose vectors object is missing or older than its text embeds its passages once more (passages × about
+  0.5–1 s of embedder CPU, › Throughput under a backlog). Nothing queues files for the missing hash (no sweep,
+  reconcile or upgrade step looks for it); the load comes only with files that run again anyway.
 - **A cap per file** (`chunk.maxDensePerFile`, 64): the first 64 passages (about 70,000 characters) get a meaning
   vector, the rest of a long file is found by its words only (marked `isDenseSkipped`, never counted as missing by
   `fill-missing-vectors`). A file costs the embedder at most about 65 vectors, 1–2 minutes on 4 cores. 0 = every

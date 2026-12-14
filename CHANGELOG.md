@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### A file indexed again keeps its meaning
+
+- **fix(index): a file indexed again keeps the vectors of its unchanged passages while its task runs**: a NODE task
+  (reindex, self-healing sweep, a text derived again) wrote the passages by their words and left the vectors to the
+  file's CONTENT task whenever the vectors object next to the blob was missing or made from an earlier text; until
+  then the file was found only by a word, without similarity (field: "dürfen Schrebergärtner Geflügel halten" showed
+  the right file as a WORDS hit with similarity null while 140 files of the space were owed). The passages keep the
+  vector the index holds for the same embedded text (`denseInputSha256` on every CONTENT point from now on), and a
+  text derived again keeps the vectors of its unchanged passages from the blob's object.
+
+Host notes: nothing to change. Passages written before 3.15.4 carry no hash: when such a file is indexed again AND
+its vectors object is missing or older than its text, its passages are embedded once more (one-off embedder load:
+passages × about 0.5–1 s of the embedder's CPU, 52–56 passages a minute per embedder pod of 4 cores). Nothing
+queues files for the missing hash: no sweep, reconcile or upgrade step looks for it, so the load comes only with
+the files that run again anyway (a change, a reindex you start, the self-healing sweep's owed files), spread over
+their normal queue. With the object present (the default with write access) nothing is embedded again.
+
 ## 3.15.3 (2026-12-14)
 
 ### Skipped tenant entries in the log, `app:drive:tenants:check`

@@ -8,6 +8,7 @@ use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentIndexSettings;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTaskModel;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentIndexService;
 use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
 use DDD\Domain\CloudDrive\Services\Server\DriveIndexTasksService;
@@ -208,6 +209,35 @@ class ContentIndexPriorityTest extends ServerApiTestCase
         $this->assertSame(Command::SUCCESS, (new CommandTester(new DriveIndexReindex()))->execute(['--nodes' => [(string)$other]]));
         $this->assertSame(1, $this->countTasksOfPriority(DriveIndexTask::PRIORITY_OPERATOR));
         $this->assertSame(Command::FAILURE, (new CommandTester(new DriveIndexReindex()))->execute([]));
+    }
+
+    /**
+     * A file indexed again keeps the vectors of its unchanged passages while its task runs (3.15.4): the NODE task
+     * reads them from the index (`denseInputSha256`) when the object next to the blob is missing. Field: a reindex
+     * wrote the passages by their words and the file was found only by a word, without similarity.
+     */
+    public function testAFileIndexedAgainKeepsTheVectorsOfItsUnchangedPassages(): void
+    {
+        $space = $this->createSpace('kept-vectors', ['kept-vectors']);
+        $claims = static::writerClaims('account:1', ['kept-vectors']);
+        $driveNodeId = (int)$this->uploadFile((int)$space['id'], 'kept.md', static::buildPassagesText(3, 'kept', []), $claims, [], 'kept')['driveNode']['id'];
+        $this->runQueues();
+        $this->assertSame(4, $this->countPointsWithDenseVector($this->scrollPointsOfNode($driveNodeId)));
+        $embeddedTextCount = $this->countEmbeddedTexts();
+        // the vectors object next to the blob is gone (a credential without write, a text derived again)
+        /** @var DriveBlobsService $driveBlobsService */
+        $driveBlobsService = DDDService::instance()->getService(DriveBlobsService::class);
+        $connection = EntityManagerFactory::getInstance()->getConnection();
+        $storageKey = (string)$connection->fetchOne('SELECT b."storageKey" FROM "DriveBlobs" b JOIN "DriveFileVersions" v ON v."driveBlobId" = b."id" WHERE v."driveNodeId" = ? ORDER BY v."versionNumber" DESC LIMIT 1', [$driveNodeId]);
+        $driveBlobsService->getObjectStorage()->deleteObject(DriveContentIndexService::buildEmbeddingsStorageKey($storageKey, DriveContentIndexSettings::fromConfig()->getEmbeddingProfileKey()));
+
+        $this->assertSame(Command::SUCCESS, (new CommandTester(new DriveIndexReindex()))->execute(['--nodes' => [(string)$driveNodeId]]));
+        $this->runNextIndexJob();
+        $points = $this->scrollPointsOfNode($driveNodeId);
+        $this->assertCount(4, $points);
+        $this->assertSame(4, $this->countPointsWithDenseVector($points), 'the NODE task kept every vector');
+        $this->assertSame($embeddedTextCount, $this->countEmbeddedTexts(), 'nothing embedded again');
+        $this->assertSame(0, $this->countTasksOfScope(DriveIndexTask::SCOPE_CONTENT), 'no vector owed');
     }
 
     /**
