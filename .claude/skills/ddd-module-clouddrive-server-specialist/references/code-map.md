@@ -393,6 +393,14 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
   `DriveContentSearchService::MEANING_SPREAD_RANK`), settings `DriveContentIndexSettings::$meaningUncertainMinSpread`
   (`DriveContentIndexSettings::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD`), `DriveContentIndexSettings::$meaningUncertainBestScoreFloor`
   (`DriveContentIndexSettings::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR`); `DriveContentSearchPage::$isMeaningUncertain`.
+- **Meaning cut calibrated, the guess (3.15.5):** `DriveContentSearchService::markUncertainMeaningHitsBelowCut()` puts every
+  hit below the cut on a weak spread below `DriveContentIndexSettings::$meaningUncertainKeepMinSimilarity`, then lifts the
+  closest `MEANING` hits (by `meaningSimilarity`) back above it: `DriveContentIndexSettings::$meaningUncertainGuessHits`
+  (`DriveContentIndexSettings::DEFAULT_MEANING_UNCERTAIN_GUESS_HITS`, 1; 0 = none). Bars
+  `DriveContentIndexSettings::DEFAULT_MEANING_MIN_SCORE` (0.37) and `DriveContentIndexSettings::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD`
+  (0.15), replayed by `tests/Unit/ContentIndex/DriveMeaningCutReplayEvaluationTest.php` over
+  `tests/Unit/ContentIndex/Fixtures/meaning-cut-replay.json` (recorded answers, neutral file names): a change of the cut
+  or another embedder is checked there first.
 - **Field retest (whole words, cuts):** a translated term holds as whole words: `DriveContentSearchService::findTermHeldAsWords()`
   (names, description, tags), one index query per term, a term of several words needs all of them
   (`DriveContentIndex::findTermCountsOfNodes()`); terms equal to the query compared by
@@ -465,7 +473,7 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
   `DriveContentSearchService::MEANING_RELATIVE_REFERENCE_RANK_CLASSES` only, then
   `DriveContentSearchService::markMeaningCutBySimilarity()` (no `MEANING` hit above the cut less similar than one
   below); `MEANING` hits of code by similarity in `DriveContentSearchService::sortRankedCandidates()`; the weak-spread
-  guard empties only below `DriveContentIndexSettings::$meaningUncertainKeepMinSimilarity`
+  guard empties (from 3.15.5: down to the guess) only below `DriveContentIndexSettings::$meaningUncertainKeepMinSimilarity`
   (`DriveContentIndexSettings::DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY`); the answer's owed index work
   `DriveIndexTasksService::countPendingFilesOfSpaces()` → `DriveIndexPendingFileCounts` (`$pendingFileCount`,
   `$wordsPendingFileCount`); day bounds `DriveNodeListQuery::$timeZone`, `DriveNodeListQuery::buildStoredStartOfDay()`,

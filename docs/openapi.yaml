@@ -7383,7 +7383,7 @@ components:
           description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         isMeaningUncertain:
           type: boolean
-          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise; below qualityCut.meaningUncertainKeepMinSimilarity (0.48, from 3.15.3) all lie below the cut (belowCutCount), at or above it the hits keep the normal cut and this is a signal only: not the same as no hits, read the items (docs/api.md 4.16.1)'
+          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise; below qualityCut.meaningUncertainKeepMinSimilarity (0.48, from 3.15.3) all lie below the cut (belowCutCount) except, from 3.15.5, the closest MEANING hit kept as a guess (qualityCut.meaningUncertainGuessHits, 1; true with one item means not certain: perhaps this, never a match), at or above it the hits keep the normal cut and this is a signal only: not the same as no hits, read the items (docs/api.md 4.16.1)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'
@@ -7487,7 +7487,7 @@ components:
           description: 'With placeCounts=true: {elements: [{kind, driveSpaceId, folderNodeId, count, isAtLeast}]} for FOLDER, SPACE, ALL_SPACES; null past search.enrichmentBudgetMilliseconds (1500) of ranking'
         isMeaningUncertain:
           type: boolean
-          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise; below qualityCut.meaningUncertainKeepMinSimilarity (0.48, from 3.15.3) all lie below the cut (belowCutCount), at or above it the hits keep the normal cut and this is a signal only: not the same as no hits, read the items (docs/api.md 4.16.1)'
+          description: 'Only meaning hits (or SOME_WORDS hits beside them) that do not stand apart from the noise; below qualityCut.meaningUncertainKeepMinSimilarity (0.48, from 3.15.3) all lie below the cut (belowCutCount) except, from 3.15.5, the closest MEANING hit kept as a guess (qualityCut.meaningUncertainGuessHits, 1; true with one item means not certain: perhaps this, never a match), at or above it the hits keep the normal cut and this is a signal only: not the same as no hits, read the items (docs/api.md 4.16.1)'
         unreadableFileCount:
           type: [integer, 'null']
           description: 'Files of the searched scope whose content the index cannot read: pictures without description, tags or machine caption, PDFs without text that OCR did not read; null when unknown'

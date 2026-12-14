@@ -20,8 +20,9 @@
   every query) was checked against the set: it recovers none of the four misses (each is lost by its own similarity
   or its absence, not by a file ranked above it) and the foreign queries already pass, so it is not built.
 
-Host notes: a host that copied `config/app/CloudDrive/Server/settings.php` keeps its values (take the new ones or
-remove the keys). An answer with `isMeaningUncertain` true and one item is a guess: show "not certain: perhaps this".
+Host notes: a host that copied `config/app/CloudDrive/Server/settings.php` keeps its old values: it must take the three
+keys (`qualityCut.meaningMinScore` 0.37, `meaningUncertainMinSpread` 0.15, `meaningUncertainGuessHits` 1) or remove
+them (a copy without the new key gets the guess by default, but keeps 0.32 / 0.1). An answer with `isMeaningUncertain` true and one item is a guess: show "not certain: perhaps this".
 Another embedder than the shipped one needs its own replay before taking these values.
 
 ## 3.15.4 (2026-12-14)
