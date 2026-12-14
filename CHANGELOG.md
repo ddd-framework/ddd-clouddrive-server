@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.15.7 (2026-12-14)
 
 ### The maintenance provisions a missing collection of the content index
 
