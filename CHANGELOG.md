@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.15.5 (2026-12-14)
 
 ### The meaning cut calibrated on recorded field answers
 
