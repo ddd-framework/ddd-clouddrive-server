@@ -52,7 +52,7 @@ class DriveContentSearchReleaseTwoRankingTest extends TestCase
     public function testOnlyMeaningHitsCloseTogetherGoBelowTheCut(): void
     {
         $settings = DriveContentIndexSettings::fromArray([]);
-        $this->assertSame(0.1, $settings->meaningUncertainMinSpread);
+        $this->assertSame(0.15, $settings->meaningUncertainMinSpread);
         $this->assertSame(0.0, $settings->meaningUncertainBestScoreFloor);
         $uniform = DriveContentSearchCandidates::fromCandidates([
             $this->buildCandidate(1, DriveContentSearchHit::RANK_CLASS_MEANING, 0.46),
@@ -60,9 +60,8 @@ class DriveContentSearchReleaseTwoRankingTest extends TestCase
             $this->buildCandidate(3, DriveContentSearchHit::RANK_CLASS_MEANING, 0.45),
         ]);
         $this->assertTrue(DriveContentSearchService::markUncertainMeaningHitsBelowCut($uniform, $settings));
-        foreach ($uniform->getElements() as $candidate) {
-            $this->assertTrue($candidate->hit->isBelowCut);
-        }
+        // from 3.15.5 the closest one stays as a guess (`meaningUncertainGuessHits` 1), the rest goes below the cut
+        $this->assertSame([false, true, true], array_map(static fn ($candidate): bool => $candidate->hit->isBelowCut, array_values($uniform->getElements())));
         // one match standing apart from the noise below the cut stays
         $standsApart = DriveContentSearchCandidates::fromCandidates([
             $this->buildCandidate(1, DriveContentSearchHit::RANK_CLASS_MEANING, 0.62),

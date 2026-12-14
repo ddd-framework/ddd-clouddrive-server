@@ -53,7 +53,9 @@ class DriveContentSearchRankingTest extends TestCase
 
     public function testTheQualityCutKeepsMeaningNearTheBestAndWordsNearTheBestCoverage(): void
     {
-        $settings = DriveContentIndexSettings::fromArray([]);
+        $this->assertSame(0.37, DriveContentIndexSettings::fromArray([])->meaningMinScore, 'from 3.15.5 (the replay calibration)');
+        // the rule with the earlier minimum: the similarities below are shaped for it
+        $settings = DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningMinScore' => 0.32]]);
         $candidates = DriveContentSearchCandidates::fromCandidates([
             $this->buildCandidate(1, DriveContentSearchHit::RANK_CLASS_MEANING, 0.36, 0.0),
             $this->buildCandidate(2, DriveContentSearchHit::RANK_CLASS_MEANING, 0.33, 0.0),

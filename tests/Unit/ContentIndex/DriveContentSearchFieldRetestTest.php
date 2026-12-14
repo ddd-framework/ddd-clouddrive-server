@@ -184,7 +184,7 @@ class DriveContentSearchFieldRetestTest extends TestCase
         }
         $driveContentSearchCandidates = DriveContentSearchCandidates::fromCandidates($candidates);
         $this->assertTrue(DriveContentSearchService::markUncertainMeaningHitsBelowCut($driveContentSearchCandidates, $settings));
-        $this->assertSame([], $this->findNodeIdsAboveCut($driveContentSearchCandidates));
+        $this->assertSame([1], $this->findNodeIdsAboveCut($driveContentSearchCandidates), 'the closest logo as a guess (3.15.5), the some-words hit below');
         // some-words hits alone (no meaning hit above the cut) are left as the quality cut decided
         $someWordsOnly = DriveContentSearchCandidates::fromCandidates([
             $this->buildCandidate(50, DriveContentSearchHit::RANK_CLASS_SOME_WORDS, null),

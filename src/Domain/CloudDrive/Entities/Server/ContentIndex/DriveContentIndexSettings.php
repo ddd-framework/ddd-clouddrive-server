@@ -105,17 +105,23 @@ class DriveContentIndexSettings extends ValueObject
     /** The engine's similarity floor of the dense candidates (lower: the quality cut decides relative to the best) */
     public const float DEFAULT_DENSE_SCORE_THRESHOLD = 0.25;
 
-    /** Quality cut: a hit found by meaning only needs at least this similarity */
-    public const float DEFAULT_MEANING_MIN_SCORE = 0.32;
+    /**
+     * Quality cut: a hit found by meaning only needs at least this similarity (0.37 from 3.15.5, 0.32 before: the
+     * replay of a field set, `tests/Unit/ContentIndex/Fixtures/meaning-cut-replay.json`, showed foreign queries at
+     * 0.32–0.36 above the cut; right files start at 0.40 there, one at 0.368 is lost)
+     */
+    public const float DEFAULT_MEANING_MIN_SCORE = 0.37;
 
     /** Quality cut: a hit found by meaning only is at most this far below the best meaning hit of the search */
     public const float DEFAULT_MEANING_RELATIVE_MARGIN = 0.05;
 
     /**
      * `qualityCut.meaningUncertainMinSpread`: a search with only meaning hits keeps them above the cut only when the
-     * best similarity stands at least this share above the fifth best (0 = the guard is off)
+     * best similarity stands at least this share above the fifth best (0 = the guard is off); 0.15 from 3.15.5 (0.1
+     * before: a foreign query at 0.47 with a spread of 0.13 showed two hits as certain; the replay is the same from
+     * 0.13 to 0.2)
      */
-    public const float DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD = 0.1;
+    public const float DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD = 0.15;
 
     /** `qualityCut.meaningUncertainBestScoreFloor`: ... and the best similarity reaches this (0 = no floor) */
     public const float DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR = 0.0;
@@ -128,6 +134,13 @@ class DriveContentIndexSettings extends ValueObject
      * stays empty, and so does the field's noise at 0.46 beside 32 candidates as close. Calibrated for Qwen3-Embedding-0.6B with its query instruction
      */
     public const float DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY = 0.48;
+
+    /**
+     * `qualityCut.meaningUncertainGuessHits` (3.15.5): below `meaningUncertainKeepMinSimilarity` a weak spread keeps
+     * this many of the closest MEANING hits above the cut as a guess (`isMeaningUncertain` true) instead of none; a
+     * hidden right file costs more than a shown guess marked as one (0 = none, as up to 3.15.4)
+     */
+    public const int DEFAULT_MEANING_UNCERTAIN_GUESS_HITS = 1;
 
     /**
      * `qualityCut.meaningBesideWordsMinShare`: beside a file found by words, a meaning hit stays above the cut only with
@@ -289,6 +302,9 @@ class DriveContentIndexSettings extends ValueObject
 
     /** @var float `qualityCut.meaningUncertainKeepMinSimilarity` ({@see DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY}) */
     public float $meaningUncertainKeepMinSimilarity = self::DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY;
+
+    /** @var int `qualityCut.meaningUncertainGuessHits` ({@see DEFAULT_MEANING_UNCERTAIN_GUESS_HITS}) */
+    public int $meaningUncertainGuessHits = self::DEFAULT_MEANING_UNCERTAIN_GUESS_HITS;
 
     /** @var float `qualityCut.meaningBesideWordsMinShare` */
     public float $meaningBesideWordsMinShare = self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE;
@@ -468,6 +484,7 @@ class DriveContentIndexSettings extends ValueObject
         $settings->meaningUncertainMinSpread = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainMinSpread'] ?? self::DEFAULT_MEANING_UNCERTAIN_MIN_SPREAD)));
         $settings->meaningUncertainBestScoreFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainBestScoreFloor'] ?? self::DEFAULT_MEANING_UNCERTAIN_BEST_SCORE_FLOOR)));
         $settings->meaningUncertainKeepMinSimilarity = max(0.0, min(1.0, (float)($qualityCutConfig['meaningUncertainKeepMinSimilarity'] ?? self::DEFAULT_MEANING_UNCERTAIN_KEEP_MIN_SIMILARITY)));
+        $settings->meaningUncertainGuessHits = max(0, (int)($qualityCutConfig['meaningUncertainGuessHits'] ?? self::DEFAULT_MEANING_UNCERTAIN_GUESS_HITS));
         $settings->meaningBesideWordsMinShare = max(0.0, min(1.0, (float)($qualityCutConfig['meaningBesideWordsMinShare'] ?? self::DEFAULT_MEANING_BESIDE_WORDS_MIN_SHARE)));
         $settings->meaningFloor = max(0.0, min(1.0, (float)($qualityCutConfig['meaningFloor'] ?? self::DEFAULT_MEANING_FLOOR)));
         $settings->translationUnderstoodMinSimilarity = max(0.0, min(1.0, (float)($qualityCutConfig['translationUnderstoodMinSimilarity'] ?? self::DEFAULT_TRANSLATION_UNDERSTOOD_MIN_SIMILARITY)));

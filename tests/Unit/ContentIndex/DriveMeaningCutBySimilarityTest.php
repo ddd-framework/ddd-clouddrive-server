@@ -57,15 +57,17 @@ class DriveMeaningCutBySimilarityTest extends TestCase
         $this->assertTrue($driveContentSearchRun->isMeaningUncertain, 'still said');
         $this->assertFalse($driveContentSearchRun->candidates->getElements()[0]->hit->isBelowCut, 'the best stays above the cut');
         $this->assertSame(20, $driveContentSearchRun->countHitsAboveCut(), 'the normal relative cut: all within 0.05 of the best');
-        // "geänderter Fahrplan am Dorfbahnhof": best 0.4023, below the bar: nothing certain, empty
+        // "geänderter Fahrplan am Dorfbahnhof": best 0.4023, below the bar: uncertain, the closest file as a guess (3.15.5;
+        // it is the right one)
         $timetable = [0.4023, 0.3935, 0.3934, 0.3881, 0.3876, 0.3872, 0.3859, 0.3854, 0.3799, 0.3794, 0.3791, 0.3777];
         $driveContentSearchRun = static::buildMeaningRun($timetable);
         DriveContentSearchService::markQualityCutOfRun($driveContentSearchRun, DriveContentIndexSettings::fromArray([]));
         $this->assertTrue($driveContentSearchRun->isMeaningUncertain);
-        $this->assertSame(0, $driveContentSearchRun->countHitsAboveCut());
+        $this->assertSame(1, $driveContentSearchRun->countHitsAboveCut());
+        $this->assertFalse($driveContentSearchRun->candidates->getElements()[0]->hit->isBelowCut);
         // 0 restores the spread alone
         $driveContentSearchRun = static::buildMeaningRun($question);
-        DriveContentSearchService::markQualityCutOfRun($driveContentSearchRun, DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningUncertainKeepMinSimilarity' => 0.0]]));
+        DriveContentSearchService::markQualityCutOfRun($driveContentSearchRun, DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningUncertainKeepMinSimilarity' => 0.0, 'meaningUncertainGuessHits' => 0]]));
         $this->assertSame(0, $driveContentSearchRun->countHitsAboveCut());
     }
 

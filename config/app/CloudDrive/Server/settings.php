@@ -288,18 +288,21 @@ return [
         // holding some of the query's words needs minWordCoverage of them and at most maxWordCoverageGap below the best
         'qualityCut' => [
             'enabled' => true,
-            'meaningMinScore' => 0.32,
+            'meaningMinScore' => 0.37,
             'meaningRelativeMargin' => 0.05,
             // the weak-separation guard: when a search finds only meaning hits, they stay above the cut only when the
             // best similarity stands at least meaningUncertainMinSpread (a share of the best) above the fifth best
             // meaning candidate (below the cut too) and reaches meaningUncertainBestScoreFloor; else every one goes below
             // the cut and the answer says isMeaningUncertain. 0 switches a check off; the floor is off by default (the
             // embedder's similarity scale differs: raise it for yours, above meaningMinScore)
-            'meaningUncertainMinSpread' => 0.1,
+            'meaningUncertainMinSpread' => 0.15,
             'meaningUncertainBestScoreFloor' => 0.0,
             // a weak spread empties the answer only below this best similarity; at or above it the hits keep the
             // normal cut and isMeaningUncertain is a signal only (3.15.3; 0 = the spread always empties)
             'meaningUncertainKeepMinSimilarity' => 0.48,
+            // below that bar a weak spread keeps this many of the closest meaning hits as a guess (isMeaningUncertain
+            // true) instead of none (3.15.5; 0 = none): a hidden right file costs more than a guess marked as one
+            'meaningUncertainGuessHits' => 1,
             // beside a file found by its words (name, text, caption, translation, description), a meaning hit stays above
             // the cut only with at least this share of that file's similarity; when no word hit has a similarity, only
             // when the meaning hits stand apart (meaningUncertainMinSpread). 0 = off

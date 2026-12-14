@@ -315,6 +315,8 @@ class ContentSearchTest extends ServerApiTestCase
     {
         // the fake embedder puts "auge" where "eye" is (as a multilingual model does); no prefix words in the vector
         Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.queryPrefix', '');
+        // the fake embedder's scale (0.34 for this pair), not the shipped model's: the minimum before 3.15.5
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.qualityCut.meaningMinScore', 0.32);
         $space = $this->createSpace('pictures', ['pictures']);
         $claims = static::writerClaims('account:1', ['pictures']);
         $folder = static::json($this->callApi('POST', '/api/drive/spaces/' . $space['id'] . '/folders', ['name' => 'Bilder'], $claims, 'folder-bilder'));

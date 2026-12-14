@@ -1036,8 +1036,18 @@ class DriveContentSearchService extends Service
         if ($driveContentIndexSettings->meaningUncertainKeepMinSimilarity > 0.0 && max($meaningScores) >= $driveContentIndexSettings->meaningUncertainKeepMinSimilarity) {
             return true;
         }
+        // the closest MEANING hits above the cut stay as a guess (3.15.5), every other hit goes below it
+        $guessHits = [];
         foreach ($driveContentSearchCandidates->getElements() as $driveContentSearchCandidate) {
-            $driveContentSearchCandidate->hit->isBelowCut = true;
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            if (!$driveContentSearchHit->isBelowCut && $driveContentSearchHit->rankClass === DriveContentSearchHit::RANK_CLASS_MEANING) {
+                $guessHits[] = $driveContentSearchHit;
+            }
+            $driveContentSearchHit->isBelowCut = true;
+        }
+        usort($guessHits, static fn (DriveContentSearchHit $first, DriveContentSearchHit $second): int => (float)($second->meaningSimilarity ?? 0.0) <=> (float)($first->meaningSimilarity ?? 0.0));
+        foreach (array_slice($guessHits, 0, $driveContentIndexSettings->meaningUncertainGuessHits) as $driveContentSearchHit) {
+            $driveContentSearchHit->isBelowCut = false;
         }
         return true;
     }

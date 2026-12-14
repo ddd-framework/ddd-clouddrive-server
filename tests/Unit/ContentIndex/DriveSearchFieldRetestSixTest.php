@@ -60,7 +60,10 @@ class DriveSearchFieldRetestSixTest extends TestCase
     {
         // shaped like the field: one hit somewhat above a flat rest, none sharing a word
         $rows = [[0.47, false], [0.42, false], [0.41, false], [0.41, false], [0.40, false], [0.40, false], [0.39, false], [0.39, false]];
-        $this->assertFalse(DriveContentSearchService::markUncertainMeaningHitsBelowCut($this->buildMeaningCandidates($rows), DriveContentIndexSettings::fromArray([])), 'the spread alone keeps them (the field answer)');
+        // from 3.15.5 (spread 0.15) the spread makes it uncertain, the closest picture stays as a guess
+        $spreadOnly = $this->buildMeaningCandidates($rows);
+        $this->assertTrue(DriveContentSearchService::markUncertainMeaningHitsBelowCut($spreadOnly, DriveContentIndexSettings::fromArray([])), 'uncertain by the spread');
+        $this->assertSame(1, count(array_filter($spreadOnly->getElements(), static fn (DriveContentSearchCandidate $driveContentSearchCandidate): bool => !$driveContentSearchCandidate->hit->isBelowCut)), 'one guess');
         $floored = $this->buildMeaningCandidates($rows);
         $settings = DriveContentIndexSettings::fromArray(['qualityCut' => ['meaningFloor' => 0.5]]);
         $isBelowFloor = DriveContentSearchService::markMeaningHitsBelowSimilarityFloorsBelowCut($floored, $settings, ['brot', 'backen', 'nacht']);

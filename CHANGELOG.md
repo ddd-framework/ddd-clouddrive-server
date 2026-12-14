@@ -2,6 +2,30 @@
 
 ## 3.15.4 (2026-12-14)
 
+### The meaning cut calibrated on recorded field answers
+
+- **fix(search): right files no longer hidden, foreign queries show at most one marked guess**: replayed over 40
+  recorded answers (20 with a right file, 10 related, 10 foreign; `tests/Unit/ContentIndex/Fixtures/meaning-cut-replay.json`,
+  `DriveMeaningCutReplayEvaluationTest`), the cut showed the right file on rank 1 for 14 of 20 and more than one hit, as
+  certain, for 4 foreign queries. Now 16 of 20 and none:
+  - `qualityCut.meaningMinScore` 0.37 (0.32): foreign queries reached 0.32–0.36 above the cut;
+  - `qualityCut.meaningUncertainMinSpread` 0.15 (0.1): a foreign query at 0.47 with a spread of 0.13 showed two hits
+    as certain;
+  - `qualityCut.meaningUncertainGuessHits` (new, 1): below `meaningUncertainKeepMinSimilarity` a weak spread keeps the
+    closest meaning hit as a guess (`isMeaningUncertain` true) instead of hiding everything: a right file at 0.45 or
+    0.40 among close files is shown, a foreign one is shown as a guess.
+  The metrics hold from 0.37 to 0.38 and a spread of 0.13 to 0.2. Not reachable by any cut: two paraphrases whose file
+  never says their words (the embedder's limit), one right file at 0.368 (below foreign ones at 0.363 plus margin),
+  and one recorded as a word hit only (the index fault fixed in 3.15.4). A per-file "hub" correction (files close to
+  every query) was checked against the set: it recovers none of the four misses (each is lost by its own similarity
+  or its absence, not by a file ranked above it) and the foreign queries already pass, so it is not built.
+
+Host notes: a host that copied `config/app/CloudDrive/Server/settings.php` keeps its values (take the new ones or
+remove the keys). An answer with `isMeaningUncertain` true and one item is a guess: show "not certain: perhaps this".
+Another embedder than the shipped one needs its own replay before taking these values.
+
+## Unreleased
+
 ### A file indexed again keeps its meaning
 
 - **fix(index): a file indexed again keeps the vectors of its unchanged passages while its task runs**: a NODE task
