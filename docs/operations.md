@@ -79,6 +79,14 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.15.4** (no schema change, `app:drive:schema:apply` is a no-op; no new env or setting): a file indexed again (a
+reindex, the self-healing sweep, a text derived again) keeps the vectors of its unchanged passages while its task runs,
+instead of being found only by its words until its `CONTENT` task comes (› Content index › No vector twice). What an
+operator changes: the image of this version for every role, nothing else. Every `CONTENT` point written from now on
+carries `denseInputSha256`; older points are not looked for: a file runs again only when it would anyway, and only one
+whose vectors object is missing (no write access to derived objects) or older than 3.10.0 embeds its passages once
+more, as up to 3.15.3.
+
 **3.15.3** (no schema change, `app:drive:schema:apply` is a no-op; no new env; no re-embedding; floor
 mgamadeus/ddd-clouddrive 2.17.0): the meaning cut follows similarity, a wider scope no longer hides what a space shows,
 "zahn" offers no "zahl" beside its translation hits, an answer counts the owed index work of the searched places, day
@@ -2346,7 +2354,8 @@ for a batch of 16 passages and later 41–44 s for a batch of 8 (about 5 s per p
   end of `drive_index` (`DriveIndexTasksService::requeueTask()`), and the other files and tenants get their turns
   between the slices (with `freshFirst` the task waits behind the waiting tasks of its priority and every task of a
   higher one; without it, behind every job in the queue). With `factsFirst` (default) the file is searchable by name and words after its first job and its
-  vectors are owed by a task of scope `CONTENT` (below: Throughput under a backlog); with `factsFirst: false` the index
+  vectors are owed by a task of scope `CONTENT` (below: Throughput under a backlog; from 3.15.4 a file indexed again
+  keeps the vectors of its unchanged passages in that first job, › No vector twice); with `factsFirst: false` the index
   is written only when every passage has its vector (no half file is searchable), as up to 3.9.x. `0` indexes a file
   in one job, as before 3.5.1; under a credential that may not write derived objects a file is also indexed in one
   job.
@@ -2421,8 +2430,11 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   sent for; the jobs in the queue still cover every waiting task. A retried task keeps its back-off. Tenants keep
   their shares of the consumers as before (`DriveTenantQueueSelector`): the priority orders the tasks within a tenant.
 - **Facts first** (`factsFirst`): a file's task writes its facts (with their vector; from 3.15.0 without it while the
-  document embedder refuses, the vector then owed to the `CONTENT` task) and every passage by its words in one job: the file is found by name and words within seconds of its text. Its passage vectors follow in a task of
-  scope `CONTENT` 15 below the file's task, at most `maxPassagesPerTaskRun` and `maxSecondsPerTaskRun` per job, the
+  document embedder refuses, the vector then owed to the `CONTENT` task) and every passage by its words in one job: the file is found by name and words within seconds of its text. That job makes no passage vector; from 3.15.4 it
+  writes a passage with the vector it already has (in the index for the same text, or stored next to the blob, › No
+  vector twice), so a file indexed again (a reindex, the self-healing sweep, a text derived again) keeps its meaning;
+  up to 3.15.3 such a file was found only by its words until its `CONTENT` task came. The passage vectors still
+  missing follow in a task of scope `CONTENT` 15 below the file's task, at most `maxPassagesPerTaskRun` and `maxSecondsPerTaskRun` per job, the
   points written again after each. A backlog of 5,800 files becomes searchable by words in the time of 5,800 facts
   (about 0.1–0.3 s of the embedder each), before any passage vector.
 - **Words during an embedder outage**: the facts' vector never holds up the words. When the document embedder refuses
@@ -2484,8 +2496,9 @@ searchable at all, in the queue's order: a backlog of old files held every new u
   after the text was derived again, the vector of the same passage in the blob's object: a file indexed again (a
   reindex, the self-healing sweep, a text derived again) keeps its meaning while its task runs instead of being
   found only by its words until its CONTENT task comes. Passages written before 3.15.4 carry no hash: a file indexed
-  again whose vectors object is missing or older than its text embeds its passages once more (passages × about
-  0.5–1 s of embedder CPU, › Throughput under a backlog). Nothing queues files for the missing hash (no sweep,
+  again whose vectors object is missing (a credential that may not write derived objects) or was made from an earlier
+  text before 3.10.0 (no `inputSha1`) embeds its passages once more in its `CONTENT` task, as up to 3.15.3 (passages ×
+  about 0.5–1 s of embedder CPU, › Throughput under a backlog), and carries the hash from then on. Nothing queues files for the missing hash (no sweep,
   reconcile or upgrade step looks for it); the load comes only with files that run again anyway.
 - **A cap per file** (`chunk.maxDensePerFile`, 64): the first 64 passages (about 70,000 characters) get a meaning
   vector, the rest of a long file is found by its words only (marked `isDenseSkipped`, never counted as missing by
@@ -2544,10 +2557,10 @@ vectors are owed).
 | `embedder.queryTimeoutSeconds` | 6 | one attempt of a query vector (3 up to 3.5.0); bounded by `meaningDeadlineMilliseconds` |
 | `maxPassagesPerTaskRun` | 64 | passages one `drive_index` job embeds for one file; the rest in later jobs, queued again behind the tasks of its priority (`freshFirst`) or the queue; 0 = whole file |
 | `maxSecondsPerTaskRun` | 60 | seconds one job spends embedding (checked between batches); the rest in later jobs; 0 = no limit |
-| `factsFirst` | true | a file's task writes facts and passages by their words at once, its vectors follow in a task of scope `CONTENT`; false = as up to 3.9.x |
+| `factsFirst` | true | a file's task writes facts and passages by their words at once (from 3.15.4 with the vectors they already have, `reuseVectors`), the missing vectors follow in a task of scope `CONTENT`; false = as up to 3.9.x |
 | `freshFirst` | true | a job runs the most urgent waiting task (operator 40, change 20, their vectors 5, backfill 0, its vectors −15); needs the priority column, else the queue's order |
 | `freshHours` | 24 | a text or caption of a file changed within these hours counts as a change |
-| `reuseVectors` | true | facts keep their vector while their text is the same; passages take the vectors of the blob, the previous version or an identical passage |
+| `reuseVectors` | true | facts keep their vector while their text is the same; passages take the vectors of the blob (from 3.15.4 also of its object made from an earlier text, passage by passage), the previous version, an identical passage, or (3.15.4) the vector the index holds for the same text (`denseInputSha256`) |
 | `chunk.maxDensePerFile` | 64 | passages of a file that get a meaning vector; the rest by words only (`isDenseSkipped`); 0 = every passage |
 | `meaningDeadlineMilliseconds` | 1500 (4000 up to 3.7.x) | the meaning part of a search; past it: words and names, `meaningSkipped`; the names never wait for it |
 | `factsMeaningScoreFloor` | 0 (0.5 up to 3.7.x) | an extra floor for a file found only by the meaning of its facts; 0.5 dropped every one-word cross-language hit (Qwen3-Embedding-0.6B gives "auge" against a picture described as "eye" about 0.33) |

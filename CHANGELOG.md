@@ -12,12 +12,15 @@
   vector the index holds for the same embedded text (`denseInputSha256` on every CONTENT point from now on), and a
   text derived again keeps the vectors of its unchanged passages from the blob's object.
 
-Host notes: nothing to change. Passages written before 3.15.4 carry no hash: when such a file is indexed again AND
-its vectors object is missing or older than its text, its passages are embedded once more (one-off embedder load:
-passages × about 0.5–1 s of the embedder's CPU, 52–56 passages a minute per embedder pod of 4 cores). Nothing
-queues files for the missing hash: no sweep, reconcile or upgrade step looks for it, so the load comes only with
-the files that run again anyway (a change, a reindex you start, the self-healing sweep's owed files), spread over
-their normal queue. With the object present (the default with write access) nothing is embedded again.
+Host notes: nothing to change (no schema change, no new env or setting; `reuseVectors` false switches the new reuse
+off with the rest). Passages written before 3.15.4 carry no hash: when such a file is indexed again AND its vectors
+object next to the blob is missing (a credential that may not write derived objects) or was made from an earlier
+text by a release before 3.10.0 (no `inputSha1`), its passages are embedded once more by its CONTENT task, as up to
+3.15.3, and its points carry the hash from then on. Cost: nothing on top of 3.15.3; that one-off load is passages ×
+about 0.5–1 s of the embedder's CPU (52–56 passages a minute per embedder pod of 4 cores). Nothing queues files for
+the missing hash: no sweep, reconcile or upgrade step looks for it, so the load comes only with the files that run
+again anyway (a change, a reindex you start, the self-healing sweep's owed files), spread over their normal queue.
+With the object present (the default with write access) nothing is embedded again.
 
 ## 3.15.3 (2026-12-14)
 

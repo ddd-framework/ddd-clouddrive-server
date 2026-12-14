@@ -474,6 +474,15 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
   `DriveIndexHealing::$sweepOwedTextCount`, `DriveIndexHealing::$stateStoreProblem` (state read back after the write),
   `DriveIndexHealingService::SWEEP_STOP_TEXT_BUDGET`, `DriveIndexHealingService::SWEEP_STOP_BATCH_NOT_AFTER_CURSOR`;
   `reindex --now` past a back-off: `DriveIndexTasksService::findPendingTaskIds()` with `$isBackOffOfNamedNodesIgnored`.
+- **A file indexed again keeps its meaning (3.15.4):** `indexFileSlice()` hands the index to protected
+  `addContentPointsWithinBudget()` (`reuseVectors` and dense allowed), which reads the vectors of the file's passages as
+  indexed now through `DriveIndexPointReader::findPointsWithDenseVector()` (protected
+  `DriveContentIndexService::findIndexedVectorsOfPassages()`, keyed by `DriveIndexPointPayload::$denseInputSha256`;
+  points without the hash, an engine that is no `DriveIndexPointReader` or a failure: nothing reused);
+  `collectChunkVectors()` takes them for the missing passages, and with no vector of the blob's object for the current
+  text the object's vectors by `inputSha1` (`findStoredVectorsByInputHashOfBlob()` on the same blob); every `CONTENT`
+  point with a vector gets `denseInputSha256` = `DriveContentIndexService::buildDenseInputSha256()` of the document
+  prefix and the passage. A NODE task (`maxPassagesToEmbed` 0) still embeds nothing; it only keeps what exists.
 - **The run:** `DriveContentSearchRun` (candidates, fused and cut once, paged and counted from it;
   `DriveContentSearchPage::$run`), the answer `DriveSearchOutcome`; settings of the `search` block through
   `DriveContentSearchService::readSearchSetting()`.
