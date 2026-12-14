@@ -2663,7 +2663,12 @@ matches and sentences do not count against it (`DriveContentSearchPage::$enrichm
 
 **Platform values and secrets:** `PLATFORM_CLOUDDRIVE_QDRANT_URL`, `PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` (or a tenant's
 own `contentIndexToken` file in its secret directory), `PLATFORM_CLOUDDRIVE_EMBEDDER_URL`,
-`PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY` (when it wants one). Web pods and the two consumers need them. Optional on the
+`PLATFORM_CLOUDDRIVE_EMBEDDER_API_KEY` (when it wants one). Web pods and the two consumers need them; the maintenance
+loop needs the search service's URL and key too (it reads points from 3.14.0). From 3.15.7 it also creates a missing
+collection with that key: a key that may read and write points but not create collections (a key scoped to the
+collection, a read-write key without the management right) leaves the collection missing, and every run logs a warning
+and tries again. With such a key run `app:drive:index:provision` once with a key that may create collections (then
+`app:drive:index:reconcile`); the maintenance needs nothing more after that. Optional on the
 web pods: `PLATFORM_CLOUDDRIVE_EMBEDDER_QUERY_URL` (a query-only embedder with the same model and settings; above).
 
 **Search latency.** Every search answers its stages as `Server-Timing` (`understand`, `spaces`, `run`,
@@ -2825,6 +2830,8 @@ nothing to report wrote no sweep line at all.
 
 Nothing runs while the content index is off, without the task table, under a READ_ONLY credential, or while the search
 service does not answer (the line `content index healing: stopped: …`; no retry is spent on a known outage). From
+3.15.7 a collection that is only missing is no stop: step 0 provisions it; the stop remains when that creation is
+refused (the line `the missing collection was not provisioned (…)` comes first). From
 3.14.0 the maintenance itself talks to the search service: the maintenance loop needs network egress to it (Qdrant,
 HTTP port 6333 by default) like the `drive_index` consumers; a NetworkPolicy without it stops the healing in every run
 with `content index healing: stopped: the search service does not answer or the collection is not provisioned`

@@ -25,7 +25,10 @@
   `DriveQdrantContentIndex`): it tells a missing collection apart from one that does not answer. An engine of your own
   without it is never provisioned by the maintenance.
 
-Host notes: nothing to change; the image only. The commands stay for an immediate start.
+Host notes: nothing to change; the image only. The commands stay for an immediate start. The maintenance loop creates
+the collection with the Qdrant key it already has (`PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` or the tenant's
+`contentIndexToken`): a key that may not create collections leaves it missing with a warning each run; run
+`app:drive:index:provision` once with a key that may (docs/operations.md › Content index › Platform values and secrets).
 
 ## 3.15.6 (2026-12-14)
 
