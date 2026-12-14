@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.15.4 (2026-12-14)
 
 ### A file indexed again keeps its meaning
 
