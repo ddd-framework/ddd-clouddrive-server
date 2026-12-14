@@ -137,7 +137,7 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
             ? $this->startGroupsQuery(['indices' => $driveIndexQuery->sparseVector->indices, 'values' => $driveIndexQuery->sparseVector->values], self::SPARSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, null)
             : null;
         $denseResponse = $driveIndexQuery->denseVector !== null
-            ? $this->startGroupsQuery(array_values($driveIndexQuery->denseVector), self::DENSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, $driveIndexQuery->denseScoreThreshold)
+            ? $this->startGroupsQuery(array_values($driveIndexQuery->denseVector), self::DENSE_VECTOR_NAME, $filter, $driveIndexQuery->candidateLimit, $driveIndexQuery->denseScoreThreshold, static::buildDenseSearchParams($driveIndexQuery))
             : null;
         $sparseRanking = $sparseResponse !== null ? static::readGroupsRanking($this->readResponse($sparseResponse, 'POST', 'points/query/groups')) : [];
         $denseRanking = $denseResponse !== null ? static::readGroupsRanking($this->readResponse($denseResponse, 'POST', 'points/query/groups')) : [];
@@ -170,6 +170,10 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
         ];
         if (!$hasWords) {
             $body['score_threshold'] = $driveIndexQuery->denseScoreThreshold;
+            $denseSearchParams = static::buildDenseSearchParams($driveIndexQuery);
+            if ($denseSearchParams !== []) {
+                $body['params'] = $denseSearchParams;
+            }
         }
         $answer = $this->request('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/query/groups', $body);
         foreach (is_array($answer['result']['groups'] ?? null) ? $answer['result']['groups'] : [] as $group) {
@@ -437,15 +441,42 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
      *
      * @param array<int|string, mixed> $queryVector
      * @param array<string, mixed> $filter
+     * @param array<string, mixed> $searchParams the engine's search parameters ({@see buildDenseSearchParams()}; wire shape)
      * @throws DriveContentIndexUnavailableException
      */
-    protected function startGroupsQuery(array $queryVector, string $vectorName, array $filter, int $limit, ?float $scoreThreshold): ResponseInterface
+    protected function startGroupsQuery(array $queryVector, string $vectorName, array $filter, int $limit, ?float $scoreThreshold, array $searchParams = []): ResponseInterface
     {
         $body = ['query' => $queryVector, 'using' => $vectorName, 'filter' => $filter, 'group_by' => 'driveNodeId', 'group_size' => 1, 'limit' => max(1, $limit), 'with_payload' => true];
         if ($scoreThreshold !== null) {
             $body['score_threshold'] = $scoreThreshold;
         }
+        if ($searchParams !== []) {
+            $body['params'] = $searchParams;
+        }
         return $this->startRequest('POST', '/collections/' . rawurlencode($this->collectionName) . '/points/query/groups', $body);
+    }
+
+    /**
+     * The engine's search parameters of a meaning query (3.15.6): the graph breadth `hnsw_ef`, and the candidates taken
+     * by the int8 copy `oversampling` times over and ranked again by the full vectors (`rescore`); or `exact`. Empty
+     * with neither set: the engine's defaults, as up to 3.15.5 (they ranked by the int8 copy only and lost the best
+     * passage of a query far from every file)
+     *
+     * @return array<string, mixed> the `params` of the engine's request (wire shape, method-local)
+     */
+    public static function buildDenseSearchParams(DriveIndexQuery $driveIndexQuery): array
+    {
+        if ($driveIndexQuery->isDenseExact) {
+            return ['exact' => true];
+        }
+        $searchParams = [];
+        if ($driveIndexQuery->denseHnswEf > 0) {
+            $searchParams['hnsw_ef'] = $driveIndexQuery->denseHnswEf;
+        }
+        if ($driveIndexQuery->denseOversampling > 0.0) {
+            $searchParams['quantization'] = ['rescore' => true, 'oversampling' => $driveIndexQuery->denseOversampling];
+        }
+        return $searchParams;
     }
 
     /**

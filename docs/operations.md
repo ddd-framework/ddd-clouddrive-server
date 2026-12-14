@@ -79,6 +79,16 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.15.6** (no schema change, no new env, no re-embedding): the meaning candidates are found as an exact search finds
+them. Up to 3.15.5 the search service ranked them by its int8 copy of the vectors only: a query whose best passage is
+about 0.3–0.45 could lose that passage to its neighbours, and which one it lost changed while the index was written (a
+file found by meaning in one run and not in the next, all its passages with their vectors). From 3.15.6 the meaning query
+asks for `hnsw_ef` 512 and oversampling 3 with rescoring by the full vectors (› Content index › Settings,
+`denseSearch`). What an operator changes: the image of this version, nothing else; the search service needs no change
+(Qdrant 1.10 or later). Cost: measured on 60k passages over all spaces, p95 6.6 ms instead of 4.3 ms (an exact search
+12 ms). The calibration of 3.15.5 was made on answers of the earlier search: the next field replay on 3.15.6 confirms
+it.
+
 **3.15.5** (no schema change, no new env, no re-embedding): the meaning cut calibrated on a replay of field answers
 (`tests/Unit/ContentIndex/DriveMeaningCutReplayEvaluationTest.php`): the right file on rank 1 above the cut for 16 of
 20 queries (14 before), a foreign query shows at most one hit, marked `isMeaningUncertain` (4 of 10 showed more). What
@@ -2422,6 +2432,23 @@ times slower):
 | `num_thread` 4 / 8 / 2 at a CPU limit of 4 | 56 / 20 / 30 passages a minute: more threads than the CPU limit is 2.6 times slower |
 | `OLLAMA_NUM_PARALLEL` 2 with two index consumers | 56 a minute (no gain), each batch twice as long; it only lets a query in between |
 
+**Getting a space fully vectorised first.** Passages without a meaning vector (`pointsWithoutVector` of
+`app:drive:index:status`; after an embedder outage, a backlog, or vectors dropped before 3.15.4) are found by their
+words only until their file's `CONTENT` task runs. Nothing needs an operator: the self-healing queues 15 ×
+`heal.vectorsRatePerMinute` of their files per maintenance run at backfill priority (0), in the order of the search
+service (no order by space), each file's `NODE` task writes its words and owes its passages to a `CONTENT` task
+(backfill: −15), and those run oldest first, at most `maxPassagesPerTaskRun` passages per run before the task goes back
+to the end. The rate is the embedder's: count about 50 passages per minute per 4-CPU embedder pod (› Embedder), so 33k
+passages take about 11 hours. A space that must be complete first (a demo, a check before a release, a tenant's main
+space): `app:drive:index:reindex --nodes=<the space's root folder id>` without `--now`: every file below gets an
+operator task (40) and its `CONTENT` task 25, ahead of every backfill and every change; `drive_index` runs them. A file
+whose points carry their vectors keeps them (3.15.4), so only the owed passages cost the embedder. Watch
+`contentIndexPendingFileCount` of a search in the space (`docs/api.md` 4.16.1) go to 0. A count that stays still while
+the tenant's tasks are RUNNING is the queue's order, not a fault: check the tasks of the space with
+`SELECT "scope", "priority", "state", "attempts", count(*), min("updated") FROM "DriveIndexTasks" WHERE "driveSpaceId" = <id> GROUP BY 1, 2, 3, 4`
+(an `updated` in the future with attempts is a back-off of a transient failure). For more throughput raise
+`shares.drive_index` first (next paragraph). `--now` runs the tasks in the command's process instead, for a few files.
+
 **More index throughput: the tenant's share first.** A tenant runs at most its `shares.drive_index` burst of index jobs
 at once; a tenant without an entry gets burst 1 (`DriveTenantShares::DEFAULT_BURST`): ONE `drive_index` job per
 tenant, whatever runs beside it. A second embedder pod and more consumers then bring that tenant nothing (seen in the
@@ -2578,6 +2605,7 @@ vectors are owed).
 | `meaningDeadlineMilliseconds` | 1500 (4000 up to 3.7.x) | the meaning part of a search; past it: words and names, `meaningSkipped`; the names never wait for it |
 | `factsMeaningScoreFloor` | 0 (0.5 up to 3.7.x) | an extra floor for a file found only by the meaning of its facts; 0.5 dropped every one-word cross-language hit (Qwen3-Embedding-0.6B gives "auge" against a picture described as "eye" about 0.33) |
 | `denseScoreThreshold` | 0.25 (0.35 up to 3.7.x) | the engine's floor of meaning candidates; the quality cut decides which are hits |
+| `denseSearch.hnswEf` / `denseSearch.oversampling` / `denseSearch.exact` | 512 / 3.0 / false (3.15.6) | how the meaning candidates are searched (`DriveContentIndexSettings::$denseSearchHnswEf`, `DriveContentIndexSettings::$denseSearchOversampling`, `DriveContentIndexSettings::$isDenseSearchExact`; defaults `DriveContentIndexSettings::DEFAULT_DENSE_SEARCH_HNSW_EF`, `DriveContentIndexSettings::DEFAULT_DENSE_SEARCH_OVERSAMPLING`; on the query `DriveIndexQuery::$denseHnswEf`, `DriveIndexQuery::$denseOversampling`, `DriveIndexQuery::$isDenseExact`, sent as the engine's `params` by `DriveQdrantContentIndex::buildDenseSearchParams()`): the breadth of the graph search and how many times the candidates are taken by the int8 copy of the vectors and ranked again by the full ones (rescore). 0 = the engine's default, as up to 3.15.5: it ranked by the int8 copy only and lost the best passage of a query far from every file (top-1 as an exact search 100/120 on 60k passages; 120/120 with 512 / 3, p95 6.6 ms). `exact: true` compares every candidate with the full vectors (p95 12 ms there, more with vectors on disk): for a check, not for production |
 | `qualityCut.enabled` | true | weak hits are left out and counted (`belowCutCount`); `includeBelowCut=true` answers them marked |
 | `qualityCut.meaningMinScore` / `meaningRelativeMargin` | 0.37 (0.32 up to 3.15.4) / 0.05 | a meaning-only hit needs this similarity and at most this much below the search's best meaning similarity (of the `MEANING` hits and the hits holding every word; from 3.15.3 not of `SOME_WORDS`, translation or description hits, `DriveContentSearchService::MEANING_RELATIVE_REFERENCE_RANK_CLASSES`); then the `MEANING` hits above the cut are the closest ones (`DriveContentSearchService::markMeaningCutBySimilarity()`: no `MEANING` hit above the cut is less similar than one below it) |
 | `qualityCut.minWordCoverage` / `maxWordCoverageGap` | 0.5 / 0.25 | a hit holding some of the query's content words needs this share and at most this much below the best share |

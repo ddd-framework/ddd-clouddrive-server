@@ -39,6 +39,15 @@ class DriveIndexQuery extends ValueObject
 
     public float $denseScoreThreshold = 0.0;
 
+    /** @var int The breadth of the engine's graph search for the meaning candidates (0 = the engine's default; 3.15.6) */
+    public int $denseHnswEf = 0;
+
+    /** @var float Candidates taken by the int8 copy, ranked again by the full vectors (0 = the engine's default) */
+    public float $denseOversampling = 0.0;
+
+    /** @var bool Every candidate compared with the full vectors (no graph) */
+    public bool $isDenseExact = false;
+
     /** @var int Candidates per vector kind (chunks, not files) */
     public int $candidateLimit = 100;
 

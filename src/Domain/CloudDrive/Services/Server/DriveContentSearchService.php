@@ -276,6 +276,9 @@ class DriveContentSearchService extends Service
             $phaseMilliseconds['embed'] = static::findElapsedMilliseconds($phaseStartedAt);
             $driveIndexQuery->denseVector = $driveQueryEmbedding->vector;
             $driveIndexQuery->denseScoreThreshold = $driveContentIndexSettings->denseScoreThreshold;
+            $driveIndexQuery->denseHnswEf = $driveContentIndexSettings->denseSearchHnswEf;
+            $driveIndexQuery->denseOversampling = $driveContentIndexSettings->denseSearchOversampling;
+            $driveIndexQuery->isDenseExact = $driveContentIndexSettings->isDenseSearchExact;
             $driveIndexQuery->candidateLimit = $candidateLimit;
             $driveIndexQuery->limit = $candidateLimit;
             $phaseStartedAt = hrtime(true);

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Meaning candidates as an exact search finds them
+
+- **fix(search): the best passage of a weak query is no longer lost**: the search service ranked the meaning candidates
+  by its int8 copy of the vectors only (no oversampling). A query whose best passage is about 0.3–0.45 could lose it to
+  its neighbours, and which one it lost changed while the index was written: in a field replay the same query found the
+  right file at 0.396 in one run and not 30 minutes later, while all the file's passages had their vectors
+  (`isMeaningPending` false). The meaning query now asks for `hnsw_ef` 512 and oversampling 3 with rescoring by the
+  full vectors (new settings `denseSearch.hnswEf`, `denseSearch.oversampling`, `denseSearch.exact`;
+  `DriveQdrantContentIndex::buildDenseSearchParams()`). Measured on 60k passages, a search over all spaces: top-1 as
+  an exact search 120/120 (100/120 before), top-10 recall 0.995 (0.867), p95 6.6 ms (4.3 ms; exact 12 ms); one space:
+  120/120 (106/120).
+- **docs(operations): getting a space fully vectorised first**: how passages without a vector drain (rate, order,
+  priorities), the reindex of a space's root folder to put it first, and the query telling a queue from a back-off.
+
+The calibration of 3.15.5 (`qualityCut`) was made on answers of the earlier search; its fixture stays as recorded. The
+next field replay on 3.15.6 serves as its confirmation.
+
+Host notes: nothing to change; a host that copied `config/app/CloudDrive/Server/settings.php` gets the defaults (the
+copy has no `denseSearch` key). The search service needs no change.
+
 ## 3.15.5 (2026-12-14)
 
 ### The meaning cut calibrated on recorded field answers

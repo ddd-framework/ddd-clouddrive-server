@@ -282,6 +282,12 @@ return [
         // the engine's floor of the dense candidates (cosine similarity); the quality cut below decides which of them
         // are hits
         'denseScoreThreshold' => 0.25,
+        // the meaning candidates as an exact search finds them (3.15.6): hnswEf the breadth of the engine's graph search,
+        // oversampling how many times the candidates are taken by the int8 copy of the vectors and ranked again by the
+        // full ones (0 = the engine's default for either: it ranked by the int8 copy only and lost the best passage of
+        // a query far from every file). exact: true compares every candidate with the full vectors (slower; for checks).
+        // Measured on 60k passages, a search over all spaces: top-1 as exact 120/120, p95 6.6 ms (exact 12 ms)
+        'denseSearch' => ['hnswEf' => 512, 'oversampling' => 3.0, 'exact' => false],
         // the quality cut of a content search: weak hits are left out (counted in belowCutCount, answered with
         // includeBelowCut=true). Name hits and hits holding all words (or the phrase) always pass. A hit found by
         // meaning only needs meaningMinScore and at most meaningRelativeMargin below the search's best meaning hit; a hit

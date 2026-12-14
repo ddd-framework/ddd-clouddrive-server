@@ -106,6 +106,20 @@ class DriveContentIndexSettings extends ValueObject
     public const float DEFAULT_DENSE_SCORE_THRESHOLD = 0.25;
 
     /**
+     * `denseSearch.hnswEf` (3.15.6): the breadth of the engine's graph search for the meaning candidates (0 = the
+     * engine's default). With {@see DEFAULT_DENSE_SEARCH_OVERSAMPLING} the closest passages are found as an exact search
+     * finds them: up to 3.15.5 the engine ranked by its int8 copy of the vectors only, and a query whose best passage
+     * is about 0.3–0.45 lost that passage to near neighbours (a file found one run, missed the next)
+     */
+    public const int DEFAULT_DENSE_SEARCH_HNSW_EF = 512;
+
+    /**
+     * `denseSearch.oversampling` (3.15.6): this many times the candidates are taken by the int8 copy and ranked again
+     * by the full vectors (rescore); 0 = the engine's default (no oversampling)
+     */
+    public const float DEFAULT_DENSE_SEARCH_OVERSAMPLING = 3.0;
+
+    /**
      * Quality cut: a hit found by meaning only needs at least this similarity (0.37 from 3.15.5, 0.32 before: the
      * replay of a field set, `tests/Unit/ContentIndex/Fixtures/meaning-cut-replay.json`, showed foreign queries at
      * 0.32–0.36 above the cut; right files start at 0.40 there, one at 0.368 is lost)
@@ -391,6 +405,15 @@ class DriveContentIndexSettings extends ValueObject
 
     public float $denseScoreThreshold = self::DEFAULT_DENSE_SCORE_THRESHOLD;
 
+    /** @var int `denseSearch.hnswEf` ({@see DEFAULT_DENSE_SEARCH_HNSW_EF}) */
+    public int $denseSearchHnswEf = self::DEFAULT_DENSE_SEARCH_HNSW_EF;
+
+    /** @var float `denseSearch.oversampling` ({@see DEFAULT_DENSE_SEARCH_OVERSAMPLING}) */
+    public float $denseSearchOversampling = self::DEFAULT_DENSE_SEARCH_OVERSAMPLING;
+
+    /** @var bool `denseSearch.exact`: every candidate compared with the full vectors (no graph; slower, for checks) */
+    public bool $isDenseSearchExact = false;
+
     public int $chunkCharacters = 1200;
 
     public int $chunkOverlapPercent = 15;
@@ -477,6 +500,10 @@ class DriveContentIndexSettings extends ValueObject
         $settings->isVectorReuseEnabled = ($contentIndexConfig['reuseVectors'] ?? true) !== false;
         $settings->freshHours = max(0, (int)($contentIndexConfig['freshHours'] ?? self::DEFAULT_FRESH_HOURS));
         $settings->denseScoreThreshold = (float)($contentIndexConfig['denseScoreThreshold'] ?? self::DEFAULT_DENSE_SCORE_THRESHOLD);
+        $denseSearchConfig = is_array($contentIndexConfig['denseSearch'] ?? null) ? $contentIndexConfig['denseSearch'] : [];
+        $settings->denseSearchHnswEf = max(0, (int)($denseSearchConfig['hnswEf'] ?? self::DEFAULT_DENSE_SEARCH_HNSW_EF));
+        $settings->denseSearchOversampling = max(0.0, (float)($denseSearchConfig['oversampling'] ?? self::DEFAULT_DENSE_SEARCH_OVERSAMPLING));
+        $settings->isDenseSearchExact = ($denseSearchConfig['exact'] ?? false) === true;
         $qualityCutConfig = is_array($contentIndexConfig['qualityCut'] ?? null) ? $contentIndexConfig['qualityCut'] : [];
         $settings->isQualityCutEnabled = ($qualityCutConfig['enabled'] ?? true) !== false;
         $settings->meaningMinScore = (float)($qualityCutConfig['meaningMinScore'] ?? self::DEFAULT_MEANING_MIN_SCORE);
