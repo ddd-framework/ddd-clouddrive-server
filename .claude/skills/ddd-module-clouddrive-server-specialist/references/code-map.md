@@ -316,8 +316,15 @@ words across languages to one concept (`DriveFakeTextEmbedder::CONCEPT_WORDS`) t
 
 Search wiring: the name search (S0) runs on `DriveFoldedName` (DQL `DriveDqlFunctions::FUNCTION_FOLDED_NAME`, the
 expression of the trigram index) through `DriveNodesService::applyFoldedNameContains()`; the content search takes the
-server's `DriveSearchRequest` (`origins`, `belowFolderNodeId` from `inFolderId`,
-`DriveNodesService::findFolderSubtreeIdsOfSpaceId()`), C3 returns the hits' nodes in the items' order
+server's `DriveSearchRequest` (`origins`, `DriveSearchRequest::$createdFrom`, `DriveSearchRequest::$createdTo`,
+`DriveSearchRequest::$uploadedByPrincipalKey`, `DriveSearchRequest::$createdByMe`, `DriveSearchRequest::hasServerFilters()`;
+their answer names `DriveSearchRequest::SERVER_FILTERS`: `DriveSearchRequest::FILTER_ORIGIN`,
+`DriveSearchRequest::FILTER_CREATED_FROM`, `DriveSearchRequest::FILTER_CREATED_TO`,
+`DriveSearchRequest::FILTER_UPLOADED_BY`, `DriveSearchRequest::FILTER_CREATED_BY_ME`;
+`belowFolderNodeId` from `inFolderId`, `DriveNodesService::findFolderSubtreeIdsOfSpaceId()`; C3 fills it from its list
+query in `DriveNodesController::buildSpaceContentSearchRequest()`, C4 in `DriveListCrossSpaceSearchGetRequestDto`) and
+accepts its candidates by `DriveSearchService::buildListQuery()`, so name and content hits are filtered alike
+(`DriveSearchService::findSupportedSearchFilters()` names them), C3 returns the hits' nodes in the items' order
 (`DriveNodesController::findNodesOfItemsInItemOrder()`), the answer's flags reach only a client that has them
 (`DriveSearchService::setPropertyWhenKnown()`), and lost index jobs are sent again by
 `DriveMaintenanceService::dispatchStaleIndexTasks()`.

@@ -641,6 +641,32 @@ paths:
         schema:
           type: string
         description: Only files of these node origins, one or a comma list (UPLOAD, AGENT, COPY, IMPORT, MIGRATED; unknown answers 400); folders are then left out
+      - name: createdFrom
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+        description: Created on or after this day (Y-m-d, a whole day in timeZone; another form answers 400); by name and by content (docs/api.md 4.8)
+      - name: createdTo
+        in: query
+        required: false
+        schema:
+          type: string
+          format: date
+        description: Created on or before this day (Y-m-d, a whole day in timeZone; another form answers 400)
+      - name: uploadedBy
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Only nodes created by this principal key
+      - name: createdByMe
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: true = only nodes created by the caller (the principal of the call context); with uploadedBy both must match
       - name: query
         in: query
         required: false

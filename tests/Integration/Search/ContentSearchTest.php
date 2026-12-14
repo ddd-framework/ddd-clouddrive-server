@@ -116,6 +116,38 @@ class ContentSearchTest extends ServerApiTestCase
         $this->assertSame([], static::elements($byName['items']), 'without inContent only names are searched');
     }
 
+    public function testTheContentSearchAppliesTheCreationWindowTheCreatorAndTheOriginOnBothRoutes(): void
+    {
+        $space = $this->createSpace('content-filters', ['content-filters']);
+        $firstClaims = static::writerClaims('account:1', ['content-filters']);
+        $secondClaims = static::writerClaims('account:2', ['content-filters']);
+        $olderNodeId = (int)$this->uploadFile((int)$space['id'], 'first.md', 'The greenhouse irrigation valve leaks every morning.', $firstClaims, [], 'cfirst')['driveNode']['id'];
+        $this->uploadFile((int)$space['id'], 'second.md', 'Greenhouse irrigation valve replaced by the agent today.', $secondClaims, ['fileWrite' => ['origin' => 'AGENT']], 'csecond');
+        $this->runIndexJobs();
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement('UPDATE "DriveNodes" SET "created" = NOW() - INTERVAL \'40 days\' WHERE "id" = ?', [$olderNodeId]);
+        $tenDaysAgo = gmdate('Y-m-d', time() - 10 * 86400);
+        $namesOf = function (string $path) use ($secondClaims): array {
+            $answer = static::json($this->callApi('GET', $path, null, $secondClaims));
+            $this->assertNotContains('inContent', $answer['unsupportedFilters'], json_encode($answer));
+            foreach (['createdFrom', 'createdTo', 'uploadedBy', 'createdByMe', 'origin'] as $filterName) {
+                $this->assertContains($filterName, $answer['supportedSearchFilters']);
+            }
+            $names = array_map(static fn (array $item): string => (string)$item['name'], static::elements($answer['items']));
+            sort($names);
+            return $names;
+        };
+        $query = 'inContent=true&query=' . rawurlencode('greenhouse irrigation valve');
+        foreach (['/api/drive/spaces/' . $space['id'] . '/search?' . $query, '/api/drive/search?spaceIds=' . $space['id'] . '&' . $query] as $route) {
+            $this->assertSame(['first.md', 'second.md'], $namesOf($route), $route);
+            $this->assertSame(['second.md'], $namesOf($route . '&createdFrom=' . $tenDaysAgo), $route);
+            $this->assertSame(['first.md'], $namesOf($route . '&createdTo=' . $tenDaysAgo), $route);
+            $this->assertSame(['first.md'], $namesOf($route . '&uploadedBy=account:1'), $route);
+            $this->assertSame(['second.md'], $namesOf($route . '&createdByMe=true'), $route);
+            $this->assertSame(['second.md'], $namesOf($route . '&origin=AGENT'), $route);
+            $this->assertSame([], $namesOf($route . '&origin=AGENT&uploadedBy=account:1'), $route);
+        }
+    }
+
     public function testATrashedFileLeavesTheIndex(): void
     {
         $space = $this->createSpace('trashing', ['trashing']);

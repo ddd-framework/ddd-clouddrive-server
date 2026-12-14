@@ -172,17 +172,36 @@ class DriveNodesController extends DriveServiceController
         return $driveNodeListQuery;
     }
 
+    /**
+     * The request of a space's content search (C3 with `inContent=true`): the search request narrowed to the folder of
+     * `inFolderId`, with the list filters of the space search's list query, so the content path filters as the name
+     * path does: the change window (also `updatedFrom` / `updatedTo` / `modifiedFrom` / `modifiedTo`), the creation
+     * window, the creator (`uploadedBy`, `createdByMe`) and the origins
+     */
+    public static function buildSpaceContentSearchRequest(DriveListSearchGetRequestDto $requestDto, DriveSearchRequest $driveSearchRequest, DriveNodeListQuery $driveNodeListQuery): ServerDriveSearchRequest
+    {
+        $spaceDriveSearchRequest = ServerDriveSearchRequest::fromClientRequest($driveSearchRequest);
+        $spaceDriveSearchRequest->belowFolderNodeId = $requestDto->inFolderId;
+        $spaceDriveSearchRequest->changedSince = $driveNodeListQuery->modifiedFrom;
+        $spaceDriveSearchRequest->changedUntil = $driveNodeListQuery->modifiedTo;
+        $spaceDriveSearchRequest->createdFrom = $driveNodeListQuery->createdFrom;
+        $spaceDriveSearchRequest->createdTo = $driveNodeListQuery->createdTo;
+        $spaceDriveSearchRequest->uploadedByPrincipalKey = $driveNodeListQuery->uploadedByPrincipalKey;
+        $spaceDriveSearchRequest->createdByMe = (bool)$requestDto->createdByMe;
+        $spaceDriveSearchRequest->origins = $driveNodeListQuery->origins;
+        return $spaceDriveSearchRequest;
+    }
+
     /** One answer of a space search (C3) for a search request whose filters were recognised already */
     protected static function buildSpaceSearchAnswer(DriveListSearchGetRequestDto $requestDto, DriveSearchRequest $driveSearchRequest, DriveSpace $driveSpace, bool $includeSystem, DriveNodesService $driveNodesService, DriveSearchService $driveSearchService): DriveNodesGetResponseDto
     {
         $query = $driveSearchRequest->query;
         $driveNodeListQuery = static::buildSpaceSearchListQuery($requestDto, $driveSearchRequest, $includeSystem);
-        $supportedSearchFilters = array_values(array_unique([...DriveNodeListQuery::SEARCH_FILTERS, ...DriveSearchRequest::OWN_SPACE_FILTERS]));
+        $supportedSearchFilters = array_values(array_unique([...DriveNodeListQuery::SEARCH_FILTERS, ...DriveSearchRequest::OWN_SPACE_FILTERS, ...ServerDriveSearchRequest::SERVER_FILTERS]));
         if ($driveSearchRequest->inContent === true && trim($query) !== '' && DriveContentIndexSettings::fromConfig()->isActive()) {
             // the content search of this one space: the search over spaces, narrowed to it (same fusion and checks)
             // and to the folder's subtree when `inFolderId` names one
-            $spaceDriveSearchRequest = ServerDriveSearchRequest::fromClientRequest($driveSearchRequest);
-            $spaceDriveSearchRequest->belowFolderNodeId = $requestDto->inFolderId;
+            $spaceDriveSearchRequest = static::buildSpaceContentSearchRequest($requestDto, $driveSearchRequest, $driveNodeListQuery);
             $driveSearchResult = $driveSearchService->searchReadableSpaces($spaceDriveSearchRequest, [(int)$driveSpace->id], $includeSystem, $driveSpace);
             if (!in_array(DriveSearchRequest::FILTER_IN_CONTENT, $driveSearchResult->unsupportedFilters, true)) {
                 $responseDto = new DriveNodesGetResponseDto();

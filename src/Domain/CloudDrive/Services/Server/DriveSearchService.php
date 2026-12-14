@@ -308,7 +308,7 @@ class DriveSearchService extends Service
     protected function runSearch(DriveSearchRequest $driveSearchRequest, DriveSpaces $readableSpaces, DriveSpaces $searchedSpaces, array $includeSystemOfSpaceIds, int $offset, int $limit, ?int $candidateLimit = null, ?DriveQueryEmbedding $sharedQueryEmbedding = null): DriveSearchOutcome
     {
         $driveSearchResult = new DriveSearchResult();
-        $driveSearchResult->supportedSearchFilters = DriveSearchRequest::OWN_SPACE_FILTERS;
+        $driveSearchResult->supportedSearchFilters = static::findSupportedSearchFilters();
         $driveSearchResult->unsupportedFilters = $this->findUnsupportedFilters($driveSearchRequest);
         $driveSearchResult->isCut = $readableSpaces->count() > static::MAX_SPACES;
         if ($searchedSpaces->count() === 0 || $driveSearchRequest->asksOnlyProviderKinds()) {
@@ -841,7 +841,24 @@ class DriveSearchService extends Service
         return $driveSearchRequest->inContent === true ? [DriveSearchRequest::FILTER_IN_CONTENT] : [];
     }
 
-    /** The list query of a request: the whole space, the words of the name, kinds, change window, size range, origins */
+    /**
+     * What every search of our spaces applies (name and content path alike): the client's filters of our own spaces
+     * ({@see DriveSearchRequest::OWN_SPACE_FILTERS}) and the server's ({@see ServerDriveSearchRequest::SERVER_FILTERS}:
+     * origin, creation window, creator)
+     *
+     * @return string[]
+     */
+    public static function findSupportedSearchFilters(): array
+    {
+        return array_values(array_unique([...DriveSearchRequest::OWN_SPACE_FILTERS, ...ServerDriveSearchRequest::SERVER_FILTERS]));
+    }
+
+    /**
+     * The list query of a request: the whole space, the words of the name, kinds, change window, size range; of a
+     * server request also origins, the creation window and the creator (`uploadedBy`, `createdByMe` = the principal of
+     * the call's context, as the lists take it). The content search accepts its candidates by this query
+     * ({@see DriveContentSearchService::findAcceptedNodesById()}), so its hits are filtered like the names.
+     */
     public function buildListQuery(DriveSearchRequest $driveSearchRequest): DriveNodeListQuery
     {
         $driveNodeListQuery = new DriveNodeListQuery();
@@ -863,6 +880,12 @@ class DriveSearchService extends Service
         if ($driveSearchRequest instanceof ServerDriveSearchRequest) {
             $driveNodeListQuery->origins = $driveSearchRequest->origins;
             $driveNodeListQuery->belowFolderNodeId = $driveSearchRequest->belowFolderNodeId;
+            $driveNodeListQuery->createdFrom = $driveSearchRequest->createdFrom;
+            $driveNodeListQuery->createdTo = $driveSearchRequest->createdTo;
+            $driveNodeListQuery->uploadedByPrincipalKey = $driveSearchRequest->uploadedByPrincipalKey;
+            if ($driveSearchRequest->createdByMe) {
+                $driveNodeListQuery->createdByPrincipalKey = DriveCallContextService::instance()->getClaims()->principalKey ?? '';
+            }
         }
         return $driveNodeListQuery;
     }

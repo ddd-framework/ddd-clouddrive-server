@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### The created range, the uploader and the origin in every search path
+
+- **fix(search): the content search of one space no longer drops filters**: C3 with `inContent=true` (where the tenant
+  has the content index) handed only the search request's own filters to the content search; `createdFrom`,
+  `createdTo`, `uploadedBy`, `createdByMe`, `origin` and the change window of `updatedFrom` / `updatedTo` were ignored
+  there, although the name search applied them and `supportedSearchFilters` named the creation window. The content
+  search now takes them from the space search's list query (`DriveNodesController::buildSpaceContentSearchRequest()`)
+  and accepts its candidates by them, so a content hit is filtered exactly as a name hit.
+- **feat(search): C4 takes `createdFrom`, `createdTo`, `uploadedBy` and `createdByMe`**: declared on the service's own
+  `DriveListCrossSpaceSearchGetRequestDto` (no client release needed), parsed as on C1 (a day `Y-m-d`, whole days in
+  `timeZone`; another form answers 400; `createdByMe` = the principal of the call context), applied by name and by
+  content. The server's `DriveSearchRequest` carries `createdFrom`, `createdTo`, `uploadedByPrincipalKey` and
+  `createdByMe` (`DriveSearchRequest::SERVER_FILTERS`, `hasServerFilters()`); `DriveSearchService::buildListQuery()`
+  copies them into the list query as it does `origins`.
+- **fix(search): the answer names what it applies**: C3 and C4 name `createdFrom`, `createdTo`, `uploadedBy`,
+  `createdByMe` and `origin` in `supportedSearchFilters` (`DriveSearchService::findSupportedSearchFilters()`), on the
+  name and the content path. Each of them alone makes a search without words.
+
+Host notes: nothing to change; a client that sends these parameters on C4 gets them applied from this release on.
+
 ## 3.15.7 (2026-12-14)
 
 ### The maintenance provisions a missing collection of the content index

@@ -277,8 +277,8 @@ not "unknown or not readable": the file is listed and readable, its content cann
 |---|---|---|---|---|---|
 | C1 | `GET /spaces/{driveSpaceId}/children` | U/S, R | `DriveListChildrenGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400 bad date, order or family; `createdByMe` reads the context's principal; `recursive` lists every matching node below `folderNodeId` (its subtree, the folder itself not listed; as C18 and C19), without `folderNodeId` the whole space; the list filters and orders of 4.8; system nodes: `includeSystem` true or false as asked, not given only for a caller with MANAGE (also C2, C18, C19, E5) |
 | C2 | `GET /spaces/{driveSpaceId}/folders` | U/S, R | `DriveFoldersGetRequestDto` → `DriveFoldersGetResponseDto` | – | 404; ≤ 5000 + `isTruncated` |
-| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveListSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400; the filters and orders of 4.8 (`kinds` replaces `families` when both are sent; the kind `TEXT` takes the families TEXT and CODE, every file read as text); `includeSystem` as C1 (4.13); `inContent` (4.16) |
-| C4 | `GET /search` | U/S | `DriveListCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`); `includeSystem` per space: true every space, false none, not given the spaces the caller manages (4.13); `origin` as on C1 (files only); `inContent` (4.16); the type filter as `families` (`family` adds one; from 3.15.0 and a client that declares `DriveSearchRequest::$families`, applied with `kinds` like on C3) or `kinds`: `families` is the name of the docs and the screens, an unknown family answers 400 naming it |
+| C3 | `GET /spaces/{driveSpaceId}/search` | U/S, R | `DriveListSearchGetRequestDto` → `DriveNodesGetResponseDto` | – | 404; 400; the filters and orders of 4.8 (`kinds` replaces `families` when both are sent; the kind `TEXT` takes the families TEXT and CODE, every file read as text); `includeSystem` as C1 (4.13); `inContent` (4.16): from 3.16.0 the content search applies the creation window (`createdFrom`, `createdTo`), the creator (`uploadedBy`, `createdByMe`), `origin` and the change window of `updatedFrom` / `updatedTo` too (before, it ignored them although `supportedSearchFilters` named the creation window); the answer names `createdFrom`, `createdTo`, `uploadedBy`, `createdByMe`, `origin` in `supportedSearchFilters` |
+| C4 | `GET /search` | U/S | `DriveListCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`); `includeSystem` per space: true every space, false none, not given the spaces the caller manages (4.13); `origin` as on C1 (files only); from 3.16.0 `createdFrom`, `createdTo` (days `Y-m-d`, whole days in `timeZone`; another form: 400), `uploadedBy` (a principal key) and `createdByMe` as on C1 (4.8), declared by the service's own request DTO (no client release needed), applied by name and by content and named in `supportedSearchFilters`; `inContent` (4.16); the type filter as `families` (`family` adds one; from 3.15.0 and a client that declares `DriveSearchRequest::$families`, applied with `kinds` like on C3) or `kinds`: `families` is the name of the docs and the screens, an unknown family answers 400 naming it |
 | C5 | `GET /spaces/{driveSpaceId}/trash` | U/S, R | `DriveTrashGetRequestDto` → `DriveNodesGetResponseDto` | – | 404 |
 | C6 | `GET /spaces/{driveSpaceId}/resolve` | U/S, R | `DriveLocationResolveRequestDto` → `DriveLocationResolveResponseDto` | – | 404 `DriveLocationNotFoundException` (`missingSegment`, `path`, `deepestFolder`); a mount path is resolved to a space by the client first; `adminLink` filled by the client |
 | C7 | `GET /nodes/{driveNodeId}` | U/S, R | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | – | 404; `copyOrigin` is the version snapshot, the client completes it |
@@ -681,6 +681,10 @@ ones skipped).
 
 ### 4.8 List filters and orders (C1, C3)
 
+C4 takes `createdFrom`, `createdTo`, `uploadedBy`, `createdByMe` and `origin` too (from 3.16.0). Every search path —
+C3 and C4, by name and with `inContent=true` — applies them (`DriveSearchRequest::SERVER_FILTERS` of the server,
+`DriveSearchService::findSupportedSearchFilters()`).
+
 | Parameter | Meaning |
 |---|---|
 | `orderBy` | `name` (natural: `Datei 2` before `Datei 10`, case and accents ignored, ICU collation `drive_natural`), `created`, `updated` (changed, never changed = created), `size`, `kind` (the family in the order of `families` below, then the extension, then the name), `extension` (then the name), `status` (scan status of the shown version: clean, uploading, pending, failed, blocked by policy, infected, purging; then the name), `uploader` (the client's order of `uploaderOrder`, names; unlisted keys by key, none last; then the name). Folders always first; every order ends with the id. Unknown: 400 |
@@ -933,6 +937,11 @@ Where the tenant has the content index (docs/operations.md › Content index), `
 the files' text too: the names (as without it), the words of the text and, with an embedder, its meaning, fused by
 reciprocal rank (names weigh 1.5, content 1.0). Every hit is accepted by PostgreSQL before it is shown: the caller's
 spaces, trash, system folders (4.13), the request's filters, and for a passage the file's current version and text.
+The request's filters are those of the name search: kinds and families, the change window, sizes, and from 3.16.0
+also the creation window (`createdFrom`, `createdTo`), the creator (`uploadedBy`, `createdByMe`) and `origin`, on C3
+and C4 alike (`DriveSearchService::buildListQuery()`; C3 hands its list filters to the content search through
+`DriveNodesController::buildSpaceContentSearchRequest()`). The facets of a type or time filtered search count without
+the type and the change window, never without these.
 On C3, `inFolderId` keeps the content search below that folder, and the answer carries the hits' `driveNodes` in the
 order of the items (as every C3 answer).
 

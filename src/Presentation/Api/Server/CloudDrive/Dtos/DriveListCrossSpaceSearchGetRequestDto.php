@@ -11,7 +11,10 @@ use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveCrossSpaceSearchGetRequestDt
 use DDD\Presentation\Api\Server\CloudDrive\DriveNodesController;
 use DDD\Presentation\Base\OpenApi\Attributes\Parameter;
 
-/** C4: the client's request with `includeSystem` ({@see DriveIncludeSystemDtoTrait}) and `origin` */
+/**
+ * C4: the client's request with `includeSystem` ({@see DriveIncludeSystemDtoTrait}) and the list filters of C1 the
+ * search applies in every path: `origin`, `createdFrom`, `createdTo`, `uploadedBy`, `createdByMe`
+ */
 class DriveListCrossSpaceSearchGetRequestDto extends DriveCrossSpaceSearchGetRequestDto
 {
     use DriveIncludeSystemDtoTrait;
@@ -22,6 +25,22 @@ class DriveListCrossSpaceSearchGetRequestDto extends DriveCrossSpaceSearchGetReq
      */
     #[Parameter(in: Parameter::QUERY, required: false)]
     public ?string $origin = null;
+
+    /** @var string|null Created on or after this day (`Y-m-d`, a whole day in `timeZone`; another form answers 400) */
+    #[Parameter(in: Parameter::QUERY, required: false)]
+    public ?string $createdFrom = null;
+
+    /** @var string|null Created on or before this day (`Y-m-d`, a whole day in `timeZone`; another form answers 400) */
+    #[Parameter(in: Parameter::QUERY, required: false)]
+    public ?string $createdTo = null;
+
+    /** @var string|null Only nodes created by this principal (a principal key; an unknown one finds nothing) */
+    #[Parameter(in: Parameter::QUERY, required: false)]
+    public ?string $uploadedBy = null;
+
+    /** @var bool|null true: only nodes created by the caller (the principal of the call's context) */
+    #[Parameter(in: Parameter::QUERY, required: false)]
+    public ?bool $createdByMe = null;
 
     /**
      * @throws BadRequestException
@@ -34,6 +53,10 @@ class DriveListCrossSpaceSearchGetRequestDto extends DriveCrossSpaceSearchGetReq
         if ($unknownOrigins !== []) {
             throw new BadRequestException(sprintf('Unknown origin "%s"; one of %s.', $unknownOrigins[0], implode(', ', DriveNodeListQuery::ORIGINS)));
         }
+        $driveSearchRequest->createdFrom = DriveNodesController::parseDriveListDate($this->createdFrom, DriveSearchRequest::FILTER_CREATED_FROM);
+        $driveSearchRequest->createdTo = DriveNodesController::parseDriveListDate($this->createdTo, DriveSearchRequest::FILTER_CREATED_TO);
+        $driveSearchRequest->uploadedByPrincipalKey = $this->uploadedBy !== null && trim($this->uploadedBy) !== '' ? trim($this->uploadedBy) : null;
+        $driveSearchRequest->createdByMe = (bool)$this->createdByMe;
         return $driveSearchRequest;
     }
 }
