@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.15.6 (2026-12-14)
 
 ### Meaning candidates as an exact search finds them
 

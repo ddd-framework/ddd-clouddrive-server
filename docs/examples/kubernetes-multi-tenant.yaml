@@ -247,7 +247,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: php
-          image: &image ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.5@sha256:<digest>
+          image: &image ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.6@sha256:<digest>
           args: [php-fpm]
           lifecycle: {preStop: {exec: {command: [sleep, "10"]}}}
           env: &env
@@ -351,7 +351,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: consumer
-          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.5@sha256:<digest>
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.6@sha256:<digest>
           command: [php, app/bin/console, app:drive:queue:supervise, drive_ingest, --limit=50, --timeLimit=3600, --memoryLimit=512M, --sleep=0.2, --no-debug]
           workingDir: /srv/clouddrive
           # env, envFrom and volumeMounts: as the web pod's php container
@@ -385,7 +385,7 @@ spec:
       #   containers[].securityContext: {..., procMount: Unmasked, appArmorProfile: {type: Localhost, localhostProfile: <name>}}
       containers:
         - name: consumer
-          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.5@sha256:<digest>
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.6@sha256:<digest>
           command: [php, app/bin/console, app:drive:queue:supervise, drive_render, --limit=20, --timeLimit=3600, --memoryLimit=1024M, --scratchRoot=/tmp/drive-render, --no-debug]
           workingDir: /srv/clouddrive
           # env, envFrom and volumeMounts: as the web pod's php container
@@ -415,7 +415,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: loop
-          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.5@sha256:<digest>
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.6@sha256:<digest>
           command: [bash, -c, 'while true; do php app/bin/console app:drive:maintain --all-tenants --no-debug; sleep 900; done']
           workingDir: /srv/clouddrive
           # env, envFrom and volumeMounts: as the web pod's php container
@@ -439,7 +439,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 33, runAsGroup: 33, fsGroup: 33, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: prober
-          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.5@sha256:<digest>
+          image: ghcr.io/ddd-framework/ddd-clouddrive-server:3.15.6@sha256:<digest>
           command: [php, app/bin/console, app:drive:tenants:probe, --no-debug]
           workingDir: /srv/clouddrive
           # env, envFrom and volumeMounts: as the web pod's php container
