@@ -17,9 +17,10 @@ use Throwable;
 /**
  * Work that may only run once the database change it follows is committed: deleting objects from the store (a store
  * delete is no part of a transaction, and a rolled back purge must find its objects). Registered work runs at once
- * when no transaction is open; inside one it waits until the request's outermost commit
- * ({@see \DDD\Presentation\Api\Server\CloudDrive\Security\DriveRequestSubscriber}) and is dropped with a rollback. A
- * nested `commit()` only releases a savepoint, so it never runs the work.
+ * when no transaction is open; inside one it waits until the outermost commit and is dropped with a rollback: the
+ * request's ({@see \DDD\Presentation\Api\Server\CloudDrive\Security\DriveRequestSubscriber}), or outside a request
+ * (a queue consumer, a command) the transaction {@see DriveTransactionsService::runInTransaction()} opened. A nested
+ * `commit()` only releases a savepoint, so it never runs the work.
  */
 class DriveAfterCommitService extends Service implements WorkerStateResetterInterface, ResetInterface
 {
@@ -66,6 +67,32 @@ class DriveAfterCommitService extends Service implements WorkerStateResetterInte
     public function hasPending(): bool
     {
         return $this->pendingWork !== [];
+    }
+
+    /** How much work waits for the commit */
+    public function countPending(): int
+    {
+        return count($this->pendingWork);
+    }
+
+    /**
+     * Drops the work registered after the first `$pendingWorkCountBefore` pieces (a transaction that began with that
+     * many waiting rolled back); the work of before stays.
+     */
+    public function discardPendingRegisteredAfter(int $pendingWorkCountBefore): void
+    {
+        $this->pendingWork = array_slice($this->pendingWork, 0, max(0, $pendingWorkCountBefore));
+    }
+
+    /**
+     * What waits for the commit, for a log line or an error: each piece named by {@see DriveAfterCommitWork::describe()}
+     * (e.g. `DriveBlobsService::purgeBlob`), in the order of registration.
+     *
+     * @return string[]
+     */
+    public function describePending(): array
+    {
+        return array_map(static fn (DriveAfterCommitWork $driveAfterCommitWork): string => $driveAfterCommitWork->describe(), $this->pendingWork);
     }
 
     public function resetWorkerStateForNewJob(): void

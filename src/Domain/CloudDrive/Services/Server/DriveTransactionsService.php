@@ -52,7 +52,9 @@ class DriveTransactionsService extends Service
      * Runs the work in a transaction of its own. Inside an open transaction (the request's, opened by the drive's
      * request subscriber) it sets a savepoint instead: a work that throws is rolled back to that savepoint only, the
      * outer transaction stays usable and can still be committed (DBAL's nested `beginTransaction()` without
-     * savepoints would mark the whole transaction rollback-only, and its commit would fail).
+     * savepoints would mark the whole transaction rollback-only, and its commit would fail). A transaction of its own
+     * runs the work queued for after the commit ({@see DriveAfterCommitService}) right after its commit and drops the
+     * work queued inside it at its rollback.
      *
      * @template T
      * @param callable(mixed ...): T $work
@@ -65,17 +67,36 @@ class DriveTransactionsService extends Service
         if ($connection->isTransactionActive()) {
             return $this->runInSavepoint($connection, $work, ...$arguments);
         }
+        $driveAfterCommitService = $this->getDriveAfterCommitService();
+        $pendingWorkCountBefore = $driveAfterCommitService->countPending();
         $connection->beginTransaction();
         try {
             $result = $work(...$arguments);
             // lease fencing: a queue job whose lease was taken over commits nothing (a no-op outside a job)
             DriveQueueConsumerService::assertLeaseOfCurrentJobIsLive('the commit of a drive transaction');
             $connection->commit();
-            return $result;
         } catch (Throwable $throwable) {
             $connection->rollBack();
+            // rolled back: the work it queued for after its commit goes with it
+            $driveAfterCommitService->discardPendingRegisteredAfter($pendingWorkCountBefore);
             throw $throwable;
         }
+        $this->runPendingWorkAfterOutermostCommit($connection);
+        return $result;
+    }
+
+    /**
+     * Runs the work queued for after a commit once the outermost transaction committed: outside a request (a queue
+     * consumer, a command) no other code runs it, and work left waiting would end the consumer before its ack
+     * ({@see \DDD\Domain\CloudDrive\Services\Server\Messenger\DriveQueueWorkerSubscriber::findLeaveRefusal()}). Nothing
+     * while a transaction is still open (a commit someone else began around it).
+     */
+    protected function runPendingWorkAfterOutermostCommit(Connection $connection): void
+    {
+        if ($connection->isTransactionActive()) {
+            return;
+        }
+        $this->getDriveAfterCommitService()->runPending();
     }
 
     /**

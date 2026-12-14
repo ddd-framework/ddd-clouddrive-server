@@ -22,6 +22,26 @@
 
 Host notes: nothing to change; a client that sends these parameters on C4 gets them applied from this release on.
 
+### Ingest consumers acknowledge their jobs again in multi-tenant mode
+
+- **fix(queue): work queued for after a commit runs at the commit outside a request**: in multi-tenant mode an ingest
+  consumer stored, previewed and indexed a file and then ended before the ack (exit 70, `CONSUMER_ENDED`, "the handler
+  left work queued for after a commit that never happened"); the lease closed ABANDONED and the job came back after
+  `redeliver_timeout`, every hour. The release recorded its change in a transaction of its own, the change wrote a new
+  content index task and dispatched its job, and the transport queued that job's work hint for after the commit
+  (since 3.0.0). Only the request subscriber ran such work; in a consumer or a command nothing did. Now the transaction
+  that `DriveTransactionsService::runInTransaction()` opens runs the queued work right after its commit
+  (`runPendingWorkAfterOutermostCommit()`) and drops the work queued inside it at its rollback
+  (`DriveAfterCommitService::discardPendingRegisteredAfter()`, `DriveAfterCommitService::countPending()`); a nested call (a savepoint) leaves
+  the work to the outermost commit, as before. Affected since 3.5.0 (index tasks written in the change's transaction),
+  when the release found no waiting index task of the file (the first file of a tenant, or a task that had run
+  already). Single-tenant installations queue no work hint and were not affected by this path.
+- **fix(queue): the refusal names the waiting work**: the consumer's leave check (kept) adds the class and method of
+  each piece, or a closure's class, file and line (`DriveAfterCommitService::describePending()`,
+  `DriveAfterCommitWork::describe()`), so the next occurrence names the code that left it.
+
+Host notes: update the image; nothing else changes. Jobs already back in the queue run once more and are acknowledged.
+
 ## 3.15.7 (2026-12-14)
 
 ### The maintenance provisions a missing collection of the content index

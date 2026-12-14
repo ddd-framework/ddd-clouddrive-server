@@ -165,7 +165,7 @@ class DriveQueueWorkerSubscriber implements EventSubscriberInterface
         /** @var DriveAfterCommitService $driveAfterCommitService */
         $driveAfterCommitService = DDDService::instance()->getService(DriveAfterCommitService::class);
         if ($driveAfterCommitService->hasPending()) {
-            return 'the handler left work queued for after a commit that never happened';
+            return 'the handler left work queued for after a commit that never happened (' . implode(', ', $driveAfterCommitService->describePending()) . ')';
         }
         return null;
     }

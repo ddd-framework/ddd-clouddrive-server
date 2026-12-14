@@ -366,6 +366,8 @@ class QueueSupervisorTest extends ServerApiTestCase
             $recordingDriveQueueWorkerSubscriber = new RecordingDriveQueueWorkerSubscriber();
             $recordingDriveQueueWorkerSubscriber->onMessageFailedCheckLeave(new WorkerMessageFailedEvent($this->createReceivedEnvelope(), self::QUEUE_NAME, new RuntimeException('x')));
             $this->assertSame(70, $recordingDriveQueueWorkerSubscriber->recordedExitCode);
+            // the refusal names the waiting work: the next occurrence says which code queued it
+            $this->assertStringContainsString('QueueSupervisorTest::{closure} (QueueSupervisorTest.php:', (string)$recordingDriveQueueWorkerSubscriber->findLeaveRefusal(null));
         } finally {
             $driveAfterCommitService->discardPending();
         }
