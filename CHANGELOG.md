@@ -40,7 +40,9 @@ Host notes: nothing to change; a client that sends these parameters on C4 gets t
   each piece, or a closure's class, file and line (`DriveAfterCommitService::describePending()`,
   `DriveAfterCommitWork::describe()`), so the next occurrence names the code that left it.
 
-Host notes: update the image; nothing else changes. Jobs already back in the queue run once more and are acknowledged.
+Host notes: multi-tenant hosts that saw ingest jobs come back every hour (exit 70, `CONSUMER_ENDED`, leases
+ABANDONED) are fixed by this release; update the image, nothing else changes. Jobs already back in the queue run once
+more and are acknowledged. Single-tenant hosts were not affected.
 
 ## 3.15.7 (2026-12-14)
 

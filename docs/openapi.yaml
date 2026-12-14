@@ -534,6 +534,7 @@ paths:
         required: false
         schema:
           type: boolean
+        description: 'Search the files'' text too where the tenant has the content index (docs/api.md 4.16); every hit passes the same filters as a name hit, from 3.16.0 also createdFrom, createdTo, uploadedBy, createdByMe and origin'
       - name: includeBelowCut
         in: query
         required: false
@@ -716,6 +717,7 @@ paths:
         required: false
         schema:
           type: boolean
+        description: 'Search the files'' text too where the tenant has the content index (docs/api.md 4.16); every hit passes the same filters as a name hit, from 3.16.0 also createdFrom, createdTo, uploadedBy, createdByMe and origin'
       - name: includeBelowCut
         in: query
         required: false
@@ -7365,6 +7367,7 @@ components:
           type: array
           items:
             type: string
+          description: 'The search filters this answer applied, on the name and the content path; from 3.16.0 among them createdFrom, createdTo, uploadedBy, createdByMe and origin when sent'
         nextContinuation:
           type:
           - string
@@ -7473,6 +7476,7 @@ components:
           type: array
           items:
             type: string
+          description: 'The search filters this answer applied, on the name and the content path; from 3.16.0 among them createdFrom, createdTo, uploadedBy, createdByMe and origin when sent'
         unsupportedFilters:
           type: array
           items:

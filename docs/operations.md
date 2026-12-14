@@ -79,18 +79,20 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
-**3.15.8** (no schema change, no new env, no new setting): image only. In multi-tenant mode an ingest consumer could
+**3.16.0** (no schema change, no new env, no new setting): image only. In multi-tenant mode an ingest consumer could
 end before its ack (exit 70, cause `CONSUMER_ENDED`, issues log "The drive consumer ends before the ack: the handler
 left work queued for after a commit that never happened") after it had stored, previewed and indexed the file; the
 lease closed ABANDONED and the row came back after `redeliver_timeout` (one hour), once or every hour. The release's
 change wrote a new content index task (a first file, or one whose earlier task had run) and dispatched its job inside
 the change's transaction; the job's work hint waits for the commit, and outside a request nothing ran it after that
-commit. From 3.15.8 the transaction that `DriveTransactionsService::runInTransaction()` opens runs that work at its
+commit. From 3.16.0 the transaction that `DriveTransactionsService::runInTransaction()` opens runs that work at its
 commit and drops it at its rollback, in consumers and commands as in requests. The leave check stays; its message now
 names the waiting work (`DriveAfterCommitWork::describe()`, e.g. `DriveDoctrineTransport::{closure}
 (DriveDoctrineTransport.php:660)`). Single-tenant installations queue no such hint and were not affected by this path.
 What an operator changes: the image of this version, nothing else; rows already back in the queue are handled once more
-and acknowledged.
+and acknowledged. The same image brings the search filters of the minor: C4 takes `createdFrom`, `createdTo`,
+`uploadedBy` and `createdByMe`, and the content search (`inContent=true`) of C3 and C4 applies them and `origin` as the
+name search does (docs/api.md 4.8, 4.16); no client release, no re-indexing.
 
 **3.15.7** (no schema change, no new env, no new setting, no re-embedding): a tenant whose content index is switched on
 while its collection is missing gets it from the next `app:drive:maintain` (› Content index › Rollout): the maintenance
@@ -1663,7 +1665,7 @@ fetched again and refused as `REPLAYED`.
 work for after a commit that never came, or whose fail-closed worker reset failed ends its consumer before the ack
 (exit 70, lease ABANDONED, error in the issues log): the row is fetched again by a clean process. The message names
 the work left waiting (`DriveAfterCommitService::describePending()`: the class and method, or a closure's class, file
-and line); from 3.15.8 a transaction opened by `DriveTransactionsService::runInTransaction()` runs that work at its own
+and line); from 3.16.0 a transaction opened by `DriveTransactionsService::runInTransaction()` runs that work at its own
 commit, so a refusal for it points at code that committed around the service. A drive message that
 reaches a worker without the drive transport's receipt, or with one without a lease, ends the consumer too
 (`messenger:failed:retry` among them).

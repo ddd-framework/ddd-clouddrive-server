@@ -26,7 +26,7 @@ use Symfony\Component\Messenger\Envelope;
 /**
  * Work queued for after a commit outside a request (a queue consumer, a command): the outermost transaction that
  * {@see DriveTransactionsService::runInTransaction()} opens runs it at its commit and drops it at its rollback. Before
- * 3.15.8 nothing ran it: an ingest consumer whose release recorded a change that dispatched a new index job (the
+ * 3.16.0 nothing ran it: an ingest consumer whose release recorded a change that dispatched a new index job (the
  * job's work hint waits for the commit in multi-tenant mode) ended before the ack, and the job came back every hour.
  */
 class TenantAfterCommitWorkTest extends MultiTenantApiTestCase
