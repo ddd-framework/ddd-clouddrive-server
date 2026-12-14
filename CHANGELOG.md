@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.16.0 (2026-12-14)
 
 ### The created range, the uploader and the origin in every search path
 
