@@ -190,7 +190,9 @@ class ContentIndexHealingTest extends ServerApiTestCase
     public function testAStoppedHealingIsKeptAndShown(): void
     {
         static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, 'http://127.0.0.1:9');
-        $this->assertSame(DriveIndexHealingService::SKIPPED_ENGINE_UNAVAILABLE, $this->runHealing()->skippedReason);
+        $driveIndexHealing = $this->runHealing();
+        $this->assertSame(DriveIndexHealingService::SKIPPED_ENGINE_UNAVAILABLE, $driveIndexHealing->skippedReason);
+        $this->assertNull($driveIndexHealing->collectionProvisioning, 'no provisioning attempt while the search service does not answer');
         $this->runHealing();
         $healingState = $this->getHealingService()->findHealingState();
         $this->assertSame(DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE, $healingState->lastStoppedReason);
@@ -199,6 +201,7 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $this->assertSame(DriveIndexHealingService::STOP_REASON_ENGINE_UNAVAILABLE, $status['healLastStoppedReason']);
         $this->assertSame(2, $status['healStoppedRuns']);
         $this->assertNotNull($status['healLastStoppedAt']);
+        $this->assertStringContainsString('does not answer', (string)$status['collectionHint']);
 
         static::setEnvironmentValue(DriveContentIndexSettings::QDRANT_URL_ENV_NAME, (string)getenv(ContentSearchTest::QDRANT_URL_TEST_ENV_NAME));
         $this->assertNull($this->runHealing()->skippedReason);
@@ -206,6 +209,49 @@ class ContentIndexHealingTest extends ServerApiTestCase
         $this->assertNull($healingState->lastStoppedReason);
         $this->assertSame(0, $healingState->stoppedRunCount);
         $this->assertNotNull($healingState->lastStoppedAt, 'the time of the last stop stays');
+    }
+
+    /**
+     * The content index switched on without `app:drive:index:provision`: the collection is missing while the search
+     * service answers; `app:drive:index:status` says the maintenance provisions it, the next `app:drive:maintain` does
+     * (every file queued, filled by the jobs), the run after leaves it alone; a collection of another size than the
+     * settings is never recreated, only said
+     */
+    public function testAMissingCollectionIsProvisionedByTheMaintenance(): void
+    {
+        $space = $this->createSpace('heal-provision', ['heal-provision']);
+        $claims = static::writerClaims('account:1', ['heal-provision']);
+        $driveNodeId = (int)$this->uploadFile((int)$space['id'], 'guide.md', ContentIndexPriorityTest::buildPassagesText(3, 'guide', []), $claims, [], 'provision')['driveNode']['id'];
+        $this->getContentIndexService()->createContentIndex()->dropCollection();
+        $this->deleteQueuedJobs();
+        EntityManagerFactory::getInstance()->getConnection()->executeStatement('DELETE FROM "' . DBDriveIndexTaskModel::getTableName() . '"');
+
+        $status = $this->runStatusCommand();
+        $this->assertFalse($status['collectionAvailable']);
+        $this->assertNull($status['collectionDimensions']);
+        $this->assertStringContainsString('the next app:drive:maintain provisions it', (string)$status['collectionHint']);
+        $this->assertStringContainsString('app:drive:index:provision, then app:drive:index:reconcile', (string)$status['collectionHint']);
+
+        $resultLines = implode("\n", $this->runMaintenance());
+        $this->assertStringContainsString('the missing collection provisioned, 1 files queued', $resultLines);
+        $this->assertStringNotContainsString('stopped', $resultLines);
+        $status = $this->runStatusCommand();
+        $this->assertTrue($status['collectionAvailable']);
+        $this->assertSame(64, $status['collectionDimensions']);
+        $this->assertNull($status['collectionHint']);
+        $this->assertSame(1, $this->countTasks());
+        $this->runQueues();
+        $this->assertSame(1 + 3, $this->countPointsWithDenseVector($driveNodeId), 'filled by the queued task');
+        $this->assertStringNotContainsString('provisioned', implode("\n", $this->runMaintenance()), 'the next run leaves it alone');
+
+        // another size in the settings: the collection stays with its points, the run and the status say so
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.dimensions', 32);
+        $driveIndexHealing = $this->runHealing();
+        $this->assertNull($driveIndexHealing->collectionProvisioning);
+        $this->assertStringContainsString('vectors of 64 dimensions, contentIndex.embedder.dimensions is 32', (string)$driveIndexHealing->collectionDimensionsProblem);
+        $this->assertStringContainsString('vectors of 64 dimensions', (string)$this->runStatusCommand()['collectionHint']);
+        $this->assertSame(1 + 3, $this->countPointsWithDenseVector($driveNodeId), 'never recreated');
+        Config::overrideSettingForTest('CloudDrive.Server.settings.contentIndex.embedder.dimensions', 64);
     }
 
     /** A search service that drops during every run builds the stop streak (it reached the alert of > 2) */

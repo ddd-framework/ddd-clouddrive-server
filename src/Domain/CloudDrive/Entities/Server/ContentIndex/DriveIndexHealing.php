@@ -19,6 +19,21 @@ class DriveIndexHealing extends ValueObject
     /** @var string|null Why nothing ran (the index off, no task table, no write allowed, the search service down) */
     public ?string $skippedReason = null;
 
+    /**
+     * @var string|null What the run did about a missing collection: {@see \DDD\Domain\CloudDrive\Services\Server\DriveIndexHealingService::COLLECTION_PROVISIONED},
+     *     `COLLECTION_PROVISION_DUE` (dry run) or `COLLECTION_PROVISION_FAILED`; null when the collection existed or the engine did not answer
+     */
+    public ?string $collectionProvisioning = null;
+
+    /** @var int Files the run queued after it provisioned the missing collection (as `app:drive:index:reconcile`) */
+    public int $collectionProvisionQueuedFileCount = 0;
+
+    /** @var string|null Why the missing collection could not be provisioned (the engine's answer) */
+    public ?string $collectionProvisionProblem = null;
+
+    /** @var string|null An existing collection whose dense vectors have another size than the settings (never recreated by the maintenance) */
+    public ?string $collectionDimensionsProblem = null;
+
     public ?DriveIndexFailedTaskRetries $failedTaskRetries = null;
 
     /** @var string|null Why the points without a meaning vector were not looked at (no document embedder, rate 0) */

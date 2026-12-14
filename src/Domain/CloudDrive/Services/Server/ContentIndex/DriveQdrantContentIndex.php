@@ -24,7 +24,7 @@ use Throwable;
  * another tenant is dropped. The URL is a platform value, the key a secret of the platform or the tenant.
  */
 #[Exclude]
-class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReader, DriveMeaningBacklogReader
+class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReader, DriveMeaningBacklogReader, DriveCollectionInspector
 {
     public const string DENSE_VECTOR_NAME = 'dense';
 
@@ -57,6 +57,16 @@ class DriveQdrantContentIndex implements DriveContentIndex, DriveIndexPointReade
         } catch (DriveContentIndexUnavailableException) {
             return false;
         }
+    }
+
+    public function findCollectionDenseDimensions(): ?int
+    {
+        $answer = $this->request('GET', '/collections/' . rawurlencode($this->collectionName), null, true);
+        if ($answer === null) {
+            return null;
+        }
+        $vectors = $answer['result']['config']['params']['vectors'] ?? [];
+        return is_array($vectors) && isset($vectors[self::DENSE_VECTOR_NAME]['size']) ? (int)$vectors[self::DENSE_VECTOR_NAME]['size'] : 0;
     }
 
     public function provisionCollection(int $dimensions): void

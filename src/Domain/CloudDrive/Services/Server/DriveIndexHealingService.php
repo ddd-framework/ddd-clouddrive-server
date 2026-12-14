@@ -21,11 +21,13 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\ContentIndex\DBDriveIndexTaskModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpaceModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
+use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveCollectionInspector;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndex;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveContentIndexUnavailableException;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveIndexPointReader;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
@@ -44,6 +46,11 @@ use Throwable;
  *    {@see DriveDocumentTextService::isBackfillCandidate()} for `EXTRACTION_FAILED`) is derived again after
  *    `heal.retryPauseHours`, until it failed `heal.maxRetries` + 1 times — then it is final (a damaged file keeps its
  *    reason). At most `heal.textRequestsPerRun` text derivations per run (`drive_derive` has no priority).
+ *
+ * Before the steps, a tenant whose collection is missing while the search service answers gets it provisioned and every
+ * file queued, as `app:drive:index:provision` and `app:drive:index:reconcile` do ({@see provisionMissingCollection()});
+ * an existing collection is never dropped or created again, also one whose dense vectors have another size than the
+ * settings (said in the run's lines and in `app:drive:index:status`).
  *
  * A file that has a task row (work owed, or FAILED and left to step 1) is left alone by steps 2 and 3. Where the sweep
  * stands, when it ran and what step 2 counted is kept in the tenant's store ({@see STATE_STORAGE_KEY}) and shown by
@@ -75,6 +82,15 @@ class DriveIndexHealingService extends Service
      * NetworkPolicy without the search service) or it is down
      */
     public const string STOP_REASON_ENGINE_UNAVAILABLE = 'ENGINE_UNAVAILABLE';
+
+    /** The maintenance created the tenant's missing collection and queued every file ({@see DriveIndexHealing::$collectionProvisioning}) */
+    public const string COLLECTION_PROVISIONED = 'PROVISIONED';
+
+    /** A dry run found the tenant's collection missing while the search service answers: a real run provisions it */
+    public const string COLLECTION_PROVISION_DUE = 'PROVISION_DUE';
+
+    /** Creating the missing collection failed (a key without the right to create collections, an error of the engine); the next run tries again */
+    public const string COLLECTION_PROVISION_FAILED = 'PROVISION_FAILED';
 
     public const string SKIPPED_NO_DOCUMENT_EMBEDDER = 'no document embedder (none configured, or it leaves the cluster)';
 
@@ -113,7 +129,7 @@ class DriveIndexHealingService extends Service
             return $driveIndexHealing;
         }
         $driveContentIndex = $this->getDriveContentIndexService()->createContentIndex($driveContentIndexSettings);
-        if (!$driveContentIndex->isAvailable()) {
+        if (!$driveContentIndex->isAvailable() && !$this->provisionMissingCollection($driveIndexHealing, $driveContentIndex, $isDryRun)) {
             // no retry is spent and no file looked at while the search service is known to be down; the stop is kept so
             // that runs on end of it show (status, metrics)
             $driveIndexHealing->skippedReason = self::SKIPPED_ENGINE_UNAVAILABLE;
@@ -124,6 +140,7 @@ class DriveIndexHealingService extends Service
             }
             return $driveIndexHealing;
         }
+        $this->checkCollectionDimensions($driveIndexHealing, $driveContentIndex, $driveContentIndexSettings);
         $driveHealSettings = DriveHealSettings::fromConfig();
         $driveIndexHealingState = $this->findHealingState();
         DDDService::instance()->deactivateEntityRightsRestrictions();
@@ -153,6 +170,99 @@ class DriveIndexHealingService extends Service
             $driveIndexHealing->stateStoreProblem = $this->storeHealingState($driveIndexHealingState);
         }
         return $driveIndexHealing;
+    }
+
+    /**
+     * Provisions the tenant's collection when the search service answers that it does not exist (the content index was
+     * switched on, nobody ran `app:drive:index:provision`): the idempotent path of that command
+     * ({@see DriveContentIndexService::provisionTenant()}: the collection, its payload indexes, the waiting tasks
+     * dispatched), then a task for every file as `app:drive:index:reconcile` writes them
+     * ({@see DriveContentIndexService::reconcile()}); one INFO line names the tenant and the files queued. True when the
+     * collection exists now.
+     *
+     * Nothing is attempted when the engine does not tell a missing collection from one that does not answer (no
+     * {@see DriveCollectionInspector}, e.g. no search service configured in this pod) or does not answer: the run stops
+     * with `ENGINE_UNAVAILABLE` as before. A failed creation is logged as a warning and tried again by the next run; a
+     * dry run only notes {@see COLLECTION_PROVISION_DUE}. An existing collection is never dropped or created again.
+     */
+    public function provisionMissingCollection(DriveIndexHealing $driveIndexHealing, DriveContentIndex $driveContentIndex, bool $isDryRun): bool
+    {
+        if (!$driveContentIndex instanceof DriveCollectionInspector) {
+            return false;
+        }
+        try {
+            $collectionDenseDimensions = $driveContentIndex->findCollectionDenseDimensions();
+        } catch (DriveContentIndexUnavailableException) {
+            // the search service does not answer: no attempt, the run stops as before
+            return false;
+        }
+        if ($collectionDenseDimensions !== null) {
+            // it answers now (the first check met a short outage): nothing to create
+            return true;
+        }
+        if ($isDryRun) {
+            $driveIndexHealing->collectionProvisioning = self::COLLECTION_PROVISION_DUE;
+            return false;
+        }
+        $tenantId = $driveContentIndex->getTenantId();
+        try {
+            $this->getDriveContentIndexService()->provisionTenant();
+        } catch (DriveContentIndexUnavailableException $exception) {
+            $driveIndexHealing->collectionProvisioning = self::COLLECTION_PROVISION_FAILED;
+            $driveIndexHealing->collectionProvisionProblem = substr($exception->getMessage(), 0, 300);
+            $this->getLogger()->warning(sprintf(
+                '[CloudDrive] tenant %s: the missing collection of the content index was not provisioned by the maintenance (%s); the next run tries again, app:drive:index:provision does it at once',
+                $tenantId,
+                $driveIndexHealing->collectionProvisionProblem
+            ));
+            return false;
+        }
+        $driveIndexHealing->collectionProvisioning = self::COLLECTION_PROVISIONED;
+        $driveIndexHealing->collectionProvisionQueuedFileCount = $this->getDriveContentIndexService()->reconcile();
+        $this->getLogger()->info(sprintf(
+            '[CloudDrive] tenant %s: the collection of the content index was missing; the maintenance provisioned it and queued %d files (as app:drive:index:provision and app:drive:index:reconcile)',
+            $tenantId,
+            $driveIndexHealing->collectionProvisionQueuedFileCount
+        ));
+        return true;
+    }
+
+    /**
+     * Notes a collection whose dense vectors have another size than `contentIndex.embedder.dimensions`
+     * ({@see DriveIndexHealing::$collectionDimensionsProblem}, a warning in the log): its writes fail until an operator
+     * rebuilds it; the maintenance never drops or creates an existing collection again. Nothing when the engine cannot
+     * say or does not answer.
+     */
+    public function checkCollectionDimensions(DriveIndexHealing $driveIndexHealing, DriveContentIndex $driveContentIndex, DriveContentIndexSettings $driveContentIndexSettings): void
+    {
+        if (!$driveContentIndex instanceof DriveCollectionInspector) {
+            return;
+        }
+        try {
+            $collectionDenseDimensions = $driveContentIndex->findCollectionDenseDimensions();
+        } catch (DriveContentIndexUnavailableException) {
+            return;
+        }
+        $driveIndexHealing->collectionDimensionsProblem = static::buildCollectionDimensionsProblem($collectionDenseDimensions, $driveContentIndexSettings->dimensions);
+        if ($driveIndexHealing->collectionDimensionsProblem !== null) {
+            $this->getLogger()->warning(sprintf('[CloudDrive] tenant %s: %s', $driveContentIndex->getTenantId(), $driveIndexHealing->collectionDimensionsProblem));
+        }
+    }
+
+    /**
+     * What is wrong with a collection whose dense vectors have `$collectionDenseDimensions` while the settings want
+     * `$settingsDimensions`; null when they agree or the collection is missing (null)
+     */
+    public static function buildCollectionDimensionsProblem(?int $collectionDenseDimensions, int $settingsDimensions): ?string
+    {
+        if ($collectionDenseDimensions === null || $collectionDenseDimensions === $settingsDimensions) {
+            return null;
+        }
+        return sprintf(
+            'the collection of the content index holds vectors of %d dimensions, contentIndex.embedder.dimensions is %d: its writes fail; the maintenance never recreates an existing collection (app:drive:index:drop --confirm, then app:drive:index:provision and app:drive:index:reconcile rebuild it)',
+            $collectionDenseDimensions,
+            $settingsDimensions
+        );
     }
 
     /**
@@ -443,6 +553,12 @@ class DriveIndexHealingService extends Service
         );
         DDDService::instance()->getLogger()->warning('[CloudDrive] content index self-healing: ' . $stateStoreProblem);
         return $stateStoreProblem;
+    }
+
+    /** The log of the provisioning and dimension lines (a test records them) */
+    protected function getLogger(): LoggerInterface
+    {
+        return DDDService::instance()->getLogger();
     }
 
     protected function getDriveContentIndexService(): DriveContentIndexService

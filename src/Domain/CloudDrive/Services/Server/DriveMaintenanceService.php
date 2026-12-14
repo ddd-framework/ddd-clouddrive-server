@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Domain\CloudDrive\Services\Server;
 
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHealing;
 use DDD\Domain\CloudDrive\Entities\Server\Queue\DriveQueueSettings;
 use DDD\Domain\CloudDrive\Entities\Changes\DriveChangeEventPayload;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
@@ -224,8 +225,29 @@ class DriveMaintenanceService extends Service
         if ($driveIndexHealing->skippedReason === DriveIndexHealingService::SKIPPED_INDEX_OFF) {
             return [];
         }
+        return static::buildHealingResultLines($driveIndexHealing, $isDryRun);
+    }
+
+    /**
+     * The lines of one run of the self-healing (`content index healing: …`): a missing collection provisioned (or due,
+     * or failed), a collection of another size, retries, vectors, the sweep, a stop
+     *
+     * @return string[]
+     */
+    public static function buildHealingResultLines(DriveIndexHealing $driveIndexHealing, bool $isDryRun): array
+    {
         $prefix = $isDryRun ? 'content index healing (dry run, would): ' : 'content index healing: ';
         $resultLines = [];
+        if ($driveIndexHealing->collectionProvisioning === DriveIndexHealingService::COLLECTION_PROVISIONED) {
+            $resultLines[] = $prefix . sprintf('the missing collection provisioned, %d files queued', $driveIndexHealing->collectionProvisionQueuedFileCount);
+        } elseif ($driveIndexHealing->collectionProvisioning === DriveIndexHealingService::COLLECTION_PROVISION_DUE) {
+            $resultLines[] = $prefix . 'provision the missing collection and queue every file';
+        } elseif ($driveIndexHealing->collectionProvisioning === DriveIndexHealingService::COLLECTION_PROVISION_FAILED) {
+            $resultLines[] = $prefix . 'the missing collection was not provisioned (' . $driveIndexHealing->collectionProvisionProblem . '); the next run tries again';
+        }
+        if ($driveIndexHealing->collectionDimensionsProblem !== null) {
+            $resultLines[] = $prefix . $driveIndexHealing->collectionDimensionsProblem;
+        }
         $failedTaskRetries = $driveIndexHealing->getFailedTaskRetries();
         if ($failedTaskRetries->hasWork()) {
             $resultLines[] = $prefix . sprintf('%d FAILED tasks of an outage put back, %d final after their retries (RETRIES_EXHAUSTED)', $failedTaskRetries->retriedTaskCount, $failedTaskRetries->finalTaskCount);

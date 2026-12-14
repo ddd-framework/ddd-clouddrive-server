@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### The maintenance provisions a missing collection of the content index
+
+- **fix(index): a switched-on content index no longer waits for an operator**: with `contentIndex.enabled` and the
+  engine `qdrant`, nothing created the tenant's collection. `app:drive:index:status` showed `collectionAvailable`
+  false and every `app:drive:maintain` stopped its healing with `ENGINE_UNAVAILABLE` until an operator ran
+  `app:drive:index:provision` and `app:drive:index:reconcile`. Now, when the search service answers that the
+  collection is missing, the maintenance provisions it through the same idempotent path as the command
+  (`DriveContentIndexService::provisionTenant()`) and queues every file as the reconcile does
+  (`DriveIndexHealingService::provisionMissingCollection()`). It runs per tenant inside the tenant's scope, logs one INFO
+  line naming the tenant and says `content index healing: the missing collection provisioned, <n> files queued`. If the
+  search service does not answer, nothing is attempted and the run stops with `ENGINE_UNAVAILABLE` as before. A refused
+  creation (a key that may not create collections) is logged as a warning and retried at the next run. A dry run only
+  says what a real run would do. An existing collection is never dropped or created again. If its dense vectors have a
+  different size from `contentIndex.embedder.dimensions`, the run and the status report it
+  (`DriveIndexHealingService::checkCollectionDimensions()`).
+- **feat(index): `app:drive:index:status` says what to do about the collection**: new fields `collectionDimensions` and
+  `collectionHint`. The hint covers four cases: the search service is not configured in this pod, it does not answer,
+  the collection is missing (the next maintenance provisions it; `app:drive:index:provision`, then
+  `app:drive:index:reconcile` start at once), or its vectors have a different size.
+- New optional engine interface `DriveCollectionInspector` (`findCollectionDenseDimensions()`, implemented by
+  `DriveQdrantContentIndex`): it tells a missing collection apart from one that does not answer. An engine of your own
+  without it is never provisioned by the maintenance.
+
+Host notes: nothing to change; the image only. The commands stay for an immediate start.
+
 ## 3.15.6 (2026-12-14)
 
 ### Meaning candidates as an exact search finds them

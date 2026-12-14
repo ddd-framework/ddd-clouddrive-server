@@ -79,6 +79,16 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.15.7** (no schema change, no new env, no new setting, no re-embedding): a tenant whose content index is switched on
+while its collection is missing gets it from the next `app:drive:maintain` (› Content index › Rollout): the maintenance
+provisions it the way `app:drive:index:provision` does and queues every file as `app:drive:index:reconcile` does, with
+one INFO line naming the tenant. Up to 3.15.6 the healing stopped with `ENGINE_UNAVAILABLE` until an operator ran both
+commands. `app:drive:index:status` adds `collectionDimensions` and `collectionHint` (what to do while
+`collectionAvailable` is false, or the collection's vectors have another size than `contentIndex.embedder.dimensions`).
+What an operator changes: the image of this version, nothing else. The maintenance pod creates the collection with the
+key it already has (`PLATFORM_CLOUDDRIVE_QDRANT_API_KEY` or the tenant's `contentIndexToken`); a key that may not create
+collections makes the run log a warning and try again next run: run `app:drive:index:provision` with a key that may.
+
 **3.15.6** (no schema change, no new env, no re-embedding): the meaning candidates are found as an exact search finds
 them. Up to 3.15.5 the search service ranked them by its int8 copy of the vectors only: a query whose best passage is
 about 0.3–0.45 could lose that passage to its neighbours, and which one it lost changed while the index was written (a
@@ -331,8 +341,9 @@ side-by-side writes into one folder without a deadlock 500. What an operator cha
    when it wants one).
 7. **Settings** `contentIndex` (› Content index › Settings): `enabled: true`, `engine: qdrant`,
    `embedder.adapter: openAiCompatible`; per tenant in the tenant file. Previews need no setting (`derivatives`, on).
-8. **Fill the index:** `app:drive:index:provision`, then `app:drive:index:reconcile`; `app:drive:index:status` shows
-   the backlog.
+8. **Fill the index:** from 3.15.7 the next `app:drive:maintain` provisions the missing collection and queues every
+   file; for an immediate start `app:drive:index:provision`, then `app:drive:index:reconcile`; `app:drive:index:status`
+   shows the backlog.
 9. **clamd per largest accepted file** (› Malware scan › Large files, the table there): the clamd size settings
    `maxFileSize`, `maxScanSize`, `streamMaxLength` of the drive ship unset and, unset, now follow the largest file the
    drive accepts (default 250 MB) instead of clamd's own defaults. Raise clamd.conf, its memory and temp emptyDir and
@@ -2739,8 +2750,11 @@ when it answers (a hit PostgreSQL does not accept any more is never shown meanwh
 3. Consumers `drive_derive` and `drive_index` (one each; multi-tenant: `platform.consumers` in the tenant file).
 4. The env of the URLs and keys; the settings `contentIndex.enabled: true`, `engine: qdrant`,
    `embedder.adapter: openAiCompatible`.
-5. `app:drive:index:provision` (the collection; idempotent), then `app:drive:index:reconcile` (a task for every file;
-   `--spaceId` for one space). `app:drive:index:status` shows the tasks and whether the collection answers.
+5. The collection and a task for every file: from 3.15.7 the next `app:drive:maintain` does both by itself (below,
+   › Self-healing, step 0). For an immediate start: `app:drive:index:provision` (the collection; idempotent), then
+   `app:drive:index:reconcile` (a task for every file; `--spaceId` for one space). `app:drive:index:status` shows the
+   tasks, whether the collection answers (`collectionAvailable`, `collectionDimensions`) and, while it does not, what to
+   do (`collectionHint`).
 
 **Without the search service, the embedder or the table** the drive works as before: uploads and changes never wait
 for the index; the search answers by name and names `inContent` unsupported (search service missing) or answers by
@@ -2751,6 +2765,20 @@ at once.
 
 **Self-healing.** After an outage of the embedder or the search service nothing needs an operator: every
 `app:drive:maintain` run (`DriveIndexHealingService::runHealing()`, after the stale tasks) does, per tenant:
+0. **A missing collection** (from 3.15.7; the content index is on, the search service answers that the tenant's
+   collection does not exist): provisioned as `app:drive:index:provision` does
+   (`DriveIndexHealingService::provisionMissingCollection()`, through `DriveContentIndexService::provisionTenant()`),
+   then a task for every file as `app:drive:index:reconcile` writes them; the run says
+   `content index healing: the missing collection provisioned, <n> files queued` and logs one INFO line naming the
+   tenant. A search service that does not answer gets no attempt (the run stops with `ENGINE_UNAVAILABLE` as before);
+   a refused creation (a key without the right to create collections) is logged as a warning and tried again by the
+   next run; a dry run says `provision the missing collection and queue every file`. An existing collection is never
+   dropped or created again: one whose dense vectors have another size than `contentIndex.embedder.dimensions` is only
+   said (`DriveIndexHealing::$collectionDimensionsProblem`, a warning, `collectionHint` in `app:drive:index:status`);
+   rebuilding it is the operator's `app:drive:index:drop --confirm`, then `provision` and `reconcile`. The engine tells
+   a missing collection from one that does not answer through `DriveCollectionInspector`
+   (`findCollectionDenseDimensions()`, implemented by `DriveQdrantContentIndex`); an engine of your own without it is
+   never provisioned by the maintenance.
 1. **FAILED tasks of a cause outside the file** (last error `EMBEDDER_UNAVAILABLE`, `ENGINE_UNAVAILABLE`,
    `NOT_PROVISIONED`, `NOT_CONFIGURED`; also a timeout, which answers as the first two) go back to PENDING once they
    failed longer than `heal.retryPauseHours` ago: attempts 0, at backfill priority (a person's change goes first),
@@ -2857,7 +2885,8 @@ indexes it with the file's facts. On by default; switch it off per tenant with `
 in the tenant file (no release). The service never sends a picture anywhere: the host decides whether and which
 vision provider it uses (ddd-clouddrive: `CloudDrive.settings.captions`).
 
-**Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]`, `app:drive:index:status
+**Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]` (from 3.15.7 the maintenance runs
+both for a missing collection; the commands start at once), `app:drive:index:status
 [--format=json]`, `app:drive:index:reindex --nodes=<id>[,…] [--now] [--maxSeconds]` (chosen files or folders ahead of
 every waiting task, or at once in the command), `app:drive:index:drop --confirm` (a retired tenant, or one whose content search is switched off for
 good: the collection and the stored text and vectors; runs for a disabled tenant entry too).
