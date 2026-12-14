@@ -12,7 +12,9 @@
   full vectors (new settings `denseSearch.hnswEf`, `denseSearch.oversampling`, `denseSearch.exact`;
   `DriveQdrantContentIndex::buildDenseSearchParams()`). Measured on 60k passages, a search over all spaces: top-1 as
   an exact search 120/120 (100/120 before), top-10 recall 0.995 (0.867), p95 6.6 ms (4.3 ms; exact 12 ms); one space:
-  120/120 (106/120).
+  120/120 (106/120). A small space was no exception: a collection or segment the engine searches in full (below its
+  indexing threshold, no graph) compared with the int8 copy just as well, so a full scan was no exact search either;
+  only the rescore (or `denseSearch.exact`) compares with the full vectors.
 - **docs(operations): getting a space fully vectorised first**: how passages without a vector drain (rate, order,
   priorities), the reindex of a space's root folder to put it first, and the query telling a queue from a back-off.
 

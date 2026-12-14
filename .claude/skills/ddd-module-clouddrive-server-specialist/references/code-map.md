@@ -401,6 +401,14 @@ the backfill's `DriveDocumentTextService::BACKFILL_REASON_NO_TEXT_LAYER`, `Drive
   (0.15), replayed by `tests/Unit/ContentIndex/DriveMeaningCutReplayEvaluationTest.php` over
   `tests/Unit/ContentIndex/Fixtures/meaning-cut-replay.json` (recorded answers, neutral file names): a change of the cut
   or another embedder is checked there first.
+- **Meaning candidates as an exact search finds them (3.15.6):** settings `DriveContentIndexSettings::$denseSearchHnswEf`
+  (`DriveContentIndexSettings::DEFAULT_DENSE_SEARCH_HNSW_EF`, 512), `DriveContentIndexSettings::$denseSearchOversampling`
+  (`DriveContentIndexSettings::DEFAULT_DENSE_SEARCH_OVERSAMPLING`, 3.0), `DriveContentIndexSettings::$isDenseSearchExact`
+  (false), copied by `DriveContentSearchService` onto `DriveIndexQuery::$denseHnswEf`, `DriveIndexQuery::$denseOversampling`,
+  `DriveIndexQuery::$isDenseExact`; `DriveQdrantContentIndex::buildDenseSearchParams()` turns them into the `params` of
+  the dense request only (`hnsw_ef`, `quantization.rescore` + `oversampling`, or `exact`; 0 = the engine's default, as
+  up to 3.15.5, which ranked by the int8 copy only, a small fully scanned collection too). Test
+  `tests/Unit/ContentIndex/DriveDenseSearchParamsTest.php`.
 - **Field retest (whole words, cuts):** a translated term holds as whole words: `DriveContentSearchService::findTermHeldAsWords()`
   (names, description, tags), one index query per term, a term of several words needs all of them
   (`DriveContentIndex::findTermCountsOfNodes()`); terms equal to the query compared by
