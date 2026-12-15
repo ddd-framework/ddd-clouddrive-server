@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.17.1 (2026-12-15)
 
 - **fix: the AI description reaches the node read.** 3.17.0 sets `aiDescription` only when the client package's
   `DriveNodeGetResponseDto` declares it, and the image still carried ddd-clouddrive 2.17.0, so the field never came.
