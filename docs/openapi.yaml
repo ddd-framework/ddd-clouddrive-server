@@ -7598,11 +7598,42 @@ components:
           oneOf:
           - $ref: '#/components/schemas/DriveFileCopyOrigin'
           - type: 'null'
+        aiDescription:
+          description: 'The machine caption of the picture the file shows now (4.17, from 3.17.0): absent or null for a folder, a file that is no picture, a picture without caption, captions off; never on list answers'
+          oneOf:
+          - $ref: '#/components/schemas/DriveNodeAiDescription'
+          - type: 'null'
         isConflict:
           type:
           - boolean
           - 'null'
         conflictReason:
+          type:
+          - string
+          - 'null'
+    DriveNodeAiDescription:
+      type: object
+      description: 'What a vision model saw in a picture (its machine caption): foreign text, cleaned and capped by the service, shown as plain text only'
+      required:
+      - text
+      - isAiGenerated
+      properties:
+        text:
+          type: string
+          maxLength: 1000
+        generatedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        model:
+          type:
+          - string
+          - 'null'
+        isAiGenerated:
+          type: boolean
+          const: true
+        languageCode:
           type:
           - string
           - 'null'

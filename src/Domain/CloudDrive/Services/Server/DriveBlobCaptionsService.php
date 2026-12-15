@@ -7,6 +7,7 @@ namespace DDD\Domain\CloudDrive\Services\Server;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexTask;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Entities\Nodes\DriveNode;
 use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaption;
 use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveBlobCaptions;
 use DDD\Domain\CloudDrive\Entities\Server\Captions\DriveCaptionCandidate;
@@ -194,6 +195,31 @@ class DriveBlobCaptionsService extends Service
     public function findCaptionOfBlob(int $driveBlobId): ?DriveBlobCaption
     {
         return $this->findCaptionsOfBlobIds([$driveBlobId])->findCaptionOfBlob($driveBlobId);
+    }
+
+    /**
+     * The caption of the picture a file shows now: its current version's released blob, when that is a picture with a
+     * caption that has text. Null for a folder, a file without current version, another type, a picture without
+     * caption, while captions are off or without the derivatives table (reads stored rows only: code before schema).
+     * The caller has read the node under its rights; the caption adds no right of its own.
+     */
+    public function findCaptionOfNode(DriveNode $driveNode): ?DriveBlobCaption
+    {
+        if (!$driveNode->isFile() || $driveNode->currentVersionId === null) {
+            return null;
+        }
+        $row = EntityManagerFactory::getInstance()->getConnection()->fetchAssociative(
+            'SELECT "blob"."id" AS "driveBlobId", "blob"."contentType"
+             FROM "' . DBDriveFileVersionModel::getTableName() . '" "version"
+             JOIN "' . DBDriveBlobModel::getTableName() . '" "blob" ON "blob"."id" = "version"."driveBlobId"
+             WHERE "version"."id" = ? AND "version"."driveNodeId" = ? AND "blob"."state" = ?',
+            [(int)$driveNode->currentVersionId, (int)$driveNode->id, DriveBlob::STATE_RELEASED]
+        );
+        if (!is_array($row) || !DriveBlobDerivativesService::isPictureSourceContentType($row['contentType'] !== null ? (string)$row['contentType'] : null)) {
+            return null;
+        }
+        $driveBlobCaption = $this->findCaptionOfBlob((int)$row['driveBlobId']);
+        return $driveBlobCaption !== null && $driveBlobCaption->text !== '' ? $driveBlobCaption : null;
     }
 
     protected function getDriveBlobDerivativesService(): DriveBlobDerivativesService

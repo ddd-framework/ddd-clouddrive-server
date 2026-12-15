@@ -12,6 +12,7 @@ use DDD\Domain\CloudDrive\Entities\Server\WorkingCopies\DriveStagedUpload;
 use DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveStagedUploads;
 use DDD\Domain\CloudDrive\Entities\WorkingCopies\DriveWorkingCopy;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Spaces\DBDriveSpace;
+use DDD\Domain\CloudDrive\Services\Server\DriveBlobCaptionsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveBlobsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveCopyOriginsService;
 use DDD\Domain\CloudDrive\Services\Server\DriveNodesService;
@@ -29,6 +30,7 @@ use DDD\Presentation\Api\Admin\CloudDrive\Dtos\DriveUploadReservationResponseDto
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveBlobGetResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveStagedUploadsResponseDto;
 use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveWorkingCopyGetResponseDto;
+use Throwable;
 
 /**
  * The answers of the service built from ids: used by the controllers and by the replay of an operation key (docs/api.md
@@ -36,6 +38,9 @@ use DDD\Presentation\Api\Server\CloudDrive\Dtos\DriveWorkingCopyGetResponseDto;
  */
 class DriveServerResponses
 {
+    /** @var string The wire shape of a picture's AI description (ddd-clouddrive 2.22.0; absent before) */
+    public const string AI_DESCRIPTION_CLASS = 'DDD\\Domain\\CloudDrive\\Entities\\Nodes\\DriveNodeAiDescription';
+
     public static function buildNodeResponse(DriveNode $driveNode): DriveNodeGetResponseDto
     {
         $driveNodesService = static::service(DriveNodesService::class);
@@ -45,6 +50,7 @@ class DriveServerResponses
         $responseDto->ancestors = $driveNodesService->findAncestors($driveNode);
         $responseDto->driveFileVersions = $driveNode->isFile() ? static::service(DriveVersionsService::class)->findVersionsOfNode($driveNode, 50) : null;
         $responseDto->copyOrigin = static::service(DriveCopyOriginsService::class)->findCopyOriginOfNode($driveNode);
+        static::applyAiDescription($responseDto, $driveNode);
         $driveSpace = static::service(DriveSpacesService::class)->findSpaceWithRight((int)$driveNode->driveSpaceId, DBDriveSpace::RIGHT_READ);
         if ($driveSpace !== null) {
             $driveNodes = new DriveNodes();
@@ -52,6 +58,34 @@ class DriveServerResponses
             $responseDto->item = $driveNodesService->buildListItems($driveNodes, $driveSpace)->first();
         }
         return $responseDto;
+    }
+
+    /**
+     * The picture's machine caption as `aiDescription` of a single-node answer (list answers never carry it): only with
+     * a client release whose `DriveNodeGetResponseDto` declares the field (ddd-clouddrive 2.22.0), only for a file whose
+     * current version is a captioned picture. A failing read leaves the field out, never the answer.
+     */
+    public static function applyAiDescription(DriveNodeGetResponseDto $responseDto, DriveNode $driveNode): void
+    {
+        if (!property_exists($responseDto, 'aiDescription') || !class_exists(self::AI_DESCRIPTION_CLASS)) {
+            return;
+        }
+        try {
+            $driveBlobCaption = static::service(DriveBlobCaptionsService::class)->findCaptionOfNode($driveNode);
+        } catch (Throwable) {
+            return;
+        }
+        if ($driveBlobCaption === null) {
+            return;
+        }
+        $aiDescriptionClass = self::AI_DESCRIPTION_CLASS;
+        $aiDescription = new $aiDescriptionClass();
+        $aiDescription->text = $driveBlobCaption->text;
+        $aiDescription->generatedAt = $driveBlobCaption->generatedAt;
+        $aiDescription->model = $driveBlobCaption->model;
+        $aiDescription->isAiGenerated = true;
+        $aiDescription->languageCode = $driveBlobCaption->languageCode;
+        $responseDto->aiDescription = $aiDescription;
     }
 
     /**

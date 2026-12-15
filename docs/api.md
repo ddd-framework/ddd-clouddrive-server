@@ -281,7 +281,7 @@ not "unknown or not readable": the file is listed and readable, its content cann
 | C4 | `GET /search` | U/S | `DriveListCrossSpaceSearchGetRequestDto` → `DriveCrossSpaceSearchGetResponseDto` | – | 400; ≤ 500 spaces (`isCut`); `includeSystem` per space: true every space, false none, not given the spaces the caller manages (4.13); `origin` as on C1 (files only); from 3.16.0 `createdFrom`, `createdTo` (days `Y-m-d`, whole days in `timeZone`; another form: 400), `uploadedBy` (a principal key) and `createdByMe` as on C1 (4.8), declared by the service's own request DTO (no client release needed), applied by name and by content and named in `supportedSearchFilters`; `inContent` (4.16); the type filter as `families` (`family` adds one; from 3.15.0 and a client that declares `DriveSearchRequest::$families`, applied with `kinds` like on C3) or `kinds`: `families` is the name of the docs and the screens, an unknown family answers 400 naming it |
 | C5 | `GET /spaces/{driveSpaceId}/trash` | U/S, R | `DriveTrashGetRequestDto` → `DriveNodesGetResponseDto` | – | 404 |
 | C6 | `GET /spaces/{driveSpaceId}/resolve` | U/S, R | `DriveLocationResolveRequestDto` → `DriveLocationResolveResponseDto` | – | 404 `DriveLocationNotFoundException` (`missingSegment`, `path`, `deepestFolder`); a mount path is resolved to a space by the client first; `adminLink` filled by the client |
-| C7 | `GET /nodes/{driveNodeId}` | U/S, R | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | – | 404; `copyOrigin` is the version snapshot, the client completes it |
+| C7 | `GET /nodes/{driveNodeId}` | U/S, R | `DriveNodeGetRequestDto` → `DriveNodeGetResponseDto` | – | 404; `copyOrigin` is the version snapshot, the client completes it; `aiDescription` the picture's machine caption (4.17, from 3.17.0) |
 | C8 | `POST /spaces/{driveSpaceId}/folders` | U/S, W | `DriveFolderCreateRequestDto` → `DriveNodeGetResponseDto` | yes | 404 parent; 400 name taken/invalid, `NAME_UNSAFE_CHARACTERS` (4.14); 403; 409 `FOLDER_TRASHED` / `NODE_LOCKED_BY_TRANSFER` (parent) |
 | C9 | `POST /spaces/{driveSpaceId}/folderPaths` | U/S, W | `DriveFolderPathRequestDto` → `DriveNodeGetResponseDto` | yes | find or create a folder path; 400 depth > 64; 409 `NODE_LOCKED_BY_TRANSFER` when a folder to create into is held |
 | C10 | `POST /nodes/{driveNodeId}/move` | U/S, W | `DriveNodeMoveRequestDto` → `DriveNodeGetResponseDto` | yes | 404; 400 (`NAME_UNSAFE_CHARACTERS` for a changed name, 4.14); 409 `FOLDER_TRASHED` (target folder in the trash), `NODE_LOCKED_BY_TRANSFER` (node or target folder held) |
@@ -1067,3 +1067,20 @@ tags. On by default; a tenant switches captions off with `contentIndex.captions.
 then lists nothing (`captionsOffReason`), K20 answers 409 `CAPTIONS_OFF`, and files indexed again leave their caption
 out (the rows stay and count again when captions are switched back on). Without previews or their table there is no
 tile and so no caption.
+
+**The caption on the node read (from 3.17.0).** Every single-node answer (C7 and the other answers shaped like
+`DriveNodeGetResponseDto`) carries the caption of the picture the file shows now as `aiDescription`:
+
+```json
+"aiDescription": {"text": "A red bicycle leans against a garden fence.", "generatedAt": "2026-12-14 09:30:00",
+                  "model": "OPENAI.GPT6_LUNA", "isAiGenerated": true, "languageCode": "en"}
+```
+
+`text` is the cleaned caption, `generatedAt` when the host made it, `model` and `languageCode` as kept (null when
+unknown), `isAiGenerated` always true: a reader marks it as generated and shows it as plain text, never as HTML or
+markdown. It is the caption of the current version's released blob, so a new version without caption answers none.
+The field is absent (or null) for a folder, a file that is no picture, a picture without caption, while captions are
+off for the tenant, and without the derivatives table (it reads the stored caption row only, no schema change); a
+failing read leaves the field out, never the answer. List answers (C1, C3, C4, …) never carry it (no extra read per
+row). The node is read under the caller's rights first: a reader without them gets 404 and no caption. The field needs
+a client release that declares it (ddd-clouddrive 2.22.0); an older client drops it.

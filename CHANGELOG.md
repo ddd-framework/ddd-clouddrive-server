@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **feat(nodes): the node read answers the picture's AI description.** C7 and every other single-node answer
+  (`DriveNodeGetResponseDto`) carry `aiDescription` `{text, generatedAt, model, isAiGenerated: true, languageCode}`: the
+  machine caption (K20, `docs/api.md` 4.17) of the released blob of the file's current version, read from the stored
+  caption row (`DriveBlobCaptionsService::findCaptionOfNode()`, `DriveServerResponses::applyAiDescription()`). Absent
+  for a folder, a file that is no picture, a picture without caption, while captions are off, and without the
+  derivatives table (no schema change, code before schema); a failing read leaves the field out, never the answer. List
+  answers never carry it. The node is read under the caller's rights first (404 without them, so no caption). The field
+  is set only with a client whose `DriveNodeGetResponseDto` declares it (`mgamadeus/ddd-clouddrive` 2.22.0); an older
+  client keeps answering without it. `docs/api.md` (C7, 4.17) and `docs/openapi.yaml` (`DriveNodeAiDescription`)
+  describe it. Host notes: no configuration; move the client to 2.22.0 and admin-ui to 0.25.0 to see it in the drawer.
+
 ## 3.16.0 (2026-12-14)
 
 ### The created range, the uploader and the origin in every search path
