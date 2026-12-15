@@ -5198,7 +5198,7 @@ components:
           description: 'The first lines of a released text, code, CSV or Markdown file as plain text (at most 8 lines, 600 characters; controls written as <U+XXXX>); foreign text, shown as text, never as markup (api.md 4.15)'
         passage:
           type: [string, 'null']
-          description: 'Content search (inContent): the text around the hit, foreign text; null for a name hit and, from 3.15.0, for hits past the first search.passageHitsPerPage (20) of a page (with page and line)'
+          description: 'Content search (inContent): the text around the hit, foreign text; null for a name hit and, from 3.15.0, for hits past the first search.passageHitsPerPage (20) of a page (with page and line); from 3.16.1 also for a hit whose text was not read in time or whose passage lies past the bytes read (passageOmittedReason names why)'
         page:
           type: [integer, 'null']
           description: 'Content search: the 1-based page of the passage in a document with pages'

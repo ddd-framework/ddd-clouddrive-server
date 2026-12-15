@@ -327,7 +327,8 @@ the cut trimmed by at most `DriveDocumentText::MAX_CUT_TRIM_BYTES`; `DriveDocume
 `DriveSearchService::MIN_DEADLINE_MILLISECONDS` .. `DriveSearchService::MAX_DEADLINE_MILLISECONDS`) is set around the
 search by `DriveContentSearchService::enableSearchDeadline()` / `DriveContentSearchService::restoreSearchDeadline()`;
 `DriveContentSearchService::isSearchDeadlineSpent()` also answers true once PHP has seen the caller go
-(`DriveDocumentTextService::isCallerGone()`, best effort). `DriveSearchService::buildContentSearchResult()`
+(`DriveDocumentTextService::isCallerGone()`: `connection_aborted()` outside the CLI, best effort: PHP-FPM sees a closed
+connection only after a write). `DriveSearchService::buildContentSearchResult()`
 sets the client's answer fields (rank class, score, highlights built by the client package's word-range helper, only when the installed client declares them) and
 `DriveSearchService::buildSearchScope()` the answer's scope. Points without dense vectors:
 `DriveContentIndex::countPointsWithoutDenseVector()`, `DriveContentIndex::findSpaceIdsOfNodesWithoutDenseVector()`,

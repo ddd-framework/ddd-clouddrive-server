@@ -22,8 +22,10 @@
   `DriveSearchService::findDeadlineMillisecondsOfRequest()`). The passages stage also stops when PHP has seen the caller
   go (best effort: PHP-FPM sees a closed connection only after a write).
 
-Host notes: nothing to change. mgamadeus/ddd-clouddrive 2.21.1 sends the deadline from the agent's search and names
-the passages that did not come in time.
+Host notes: the image of this version, no schema step, no new env. A host copy of
+`config/app/CloudDrive/Server/settings.php` takes the two new `search` keys or relies on their defaults (1000 ms,
+512 KiB). mgamadeus/ddd-clouddrive 2.21.1 sends the deadline from the agent's search and names the passages that did
+not come in time.
 
 ## 3.16.0 (2026-12-14)
 

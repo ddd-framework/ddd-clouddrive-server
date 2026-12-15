@@ -90,8 +90,10 @@ are cancelled, their hits come without a passage (`passageOmittedReason` `BUDGET
 dropped. A caller may send `deadlineMilliseconds` (C3, C4): the passages end 300 ms before it, and past it the spelling
 run, further matches, matched sentences, place counts and facets are left out (docs/api.md 4.16). What an operator
 changes: the image of this version. Optional: `search.passagesBudgetMilliseconds` (lower it where the bucket is slow,
-0 = no passages), `search.passageTextMaxBytes` (at least 64 KiB). Hosts take mgamadeus/ddd-clouddrive 2.21.1 to send
-the deadline from the agent's search and to show what is missing.
+0 = no passages), `search.passageTextMaxBytes` (at least 64 KiB; › Content index › Search settings). A host that keeps
+its own copy of `config/app/CloudDrive/Server/settings.php` (it replaces the package's file) adds the two keys to its
+`search` block or relies on the defaults (1000 ms, 512 KiB), which apply when a key is missing. Hosts take
+mgamadeus/ddd-clouddrive 2.21.1 to send the deadline from the agent's search and to show what is missing.
 
 **3.16.0** (no schema change, no new env, no new setting): image only. In multi-tenant mode an ingest consumer could
 end before its ack (exit 70, cause `CONSUMER_ENDED`, issues log "The drive consumer ends before the ack: the handler
@@ -2684,9 +2686,17 @@ none; the searched words as one accent-folded pattern, `DriveContentSearchServic
 `DriveContentSearchService::findPatternWordRanges()`, at most `DriveContentSearchService::MAX_FURTHER_MATCH_PLACES`
 places read, other pages first and never across a page border, `DriveDocumentText::findPageOfOffset()`,
 `DriveDocumentText::findPageStartOffset()`, `DriveDocumentText::findPageEndOffset()`); `passageHitsPerPage` (20, `DriveContentSearchService::DEFAULT_PASSAGE_HITS_PER_PAGE`,
-`DriveContentSearchService::findPassageHitsPerPage()`; 0 = every hit) — the hits of a page that get their passage: each
-reads its stored text whole from the object storage (50 passages of "hand" took 800 to 1130 ms; the cutting itself is
-under 1 ms per document up to 500 KB, about 3 ms at 2 MB, so the reads are the cost);
+`DriveContentSearchService::findPassageHitsPerPage()`; 0 = every hit) — the hits of a page that get their passage
+(a hit past them carries `passageOmittedReason` `PAGE_LIMIT`): each reads its stored text from the object storage (until
+3.16.1 whole: 50 passages of "hand" took 800 to 1130 ms; the cutting itself is under 1 ms per document up to 500 KB,
+about 3 ms at 2 MB, so the reads are the cost); `passagesBudgetMilliseconds` (1000, 3.16.1,
+`DriveContentSearchService::DEFAULT_PASSAGES_BUDGET_MILLISECONDS`; 0 = no passage is read) — the time a page's
+passages may spend reading their texts, all reads at once; the reads still running then are cancelled and their hits
+come without a passage (`passageOmittedReason` `BUDGET`, `skippedStages` `PASSAGES`), never dropped; a request's
+`deadlineMilliseconds` shortens it (passages end 300 ms before the deadline); lower it where the bucket is slow;
+`passageTextMaxBytes` (524288 = 512 KiB, 3.16.1, at least 65536 = 64 KiB,
+`DriveContentSearchService::DEFAULT_PASSAGE_TEXT_MAX_BYTES`) — the bytes of a hit's stored text read for its passage
+(a ranged GET); a passage past them is left out (`passageOmittedReason` `READ_CAP`);
 `enrichmentBudgetMilliseconds` (1500; 0 = no budget) — a search whose ranking took that long answers without further
 matches, matched sentences, `placeCounts` and `facets` (null: the screen hides them); the page's passages, further
 matches and sentences do not count against it (`DriveContentSearchPage::$enrichmentMilliseconds`). An own `DriveContentIndex` still implements `findFurtherPassagesOfNodes()` (an empty set is a valid answer; from
