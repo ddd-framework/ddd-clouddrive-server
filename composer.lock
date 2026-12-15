@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "221ce12d8332172b8ccc960b74f92e92",
+    "content-hash": "f143595046ab0ddd9955f10e79008ffc",
     "packages": [
         {
             "name": "async-aws/core",
@@ -3008,16 +3008,16 @@
         },
         {
             "name": "mgamadeus/ddd-clouddrive",
-            "version": "2.17.0",
+            "version": "2.22.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/ddd-framework/ddd-clouddrive.git",
-                "reference": "734253d82c5b090e2a6cec1fefc7267c317d686c"
+                "reference": "081f7558a4e918a78f97ca77dc24e93ad5c45fdd"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/734253d82c5b090e2a6cec1fefc7267c317d686c",
-                "reference": "734253d82c5b090e2a6cec1fefc7267c317d686c",
+                "url": "https://api.github.com/repos/ddd-framework/ddd-clouddrive/zipball/081f7558a4e918a78f97ca77dc24e93ad5c45fdd",
+                "reference": "081f7558a4e918a78f97ca77dc24e93ad5c45fdd",
                 "shasum": ""
             },
             "require": {
@@ -3031,13 +3031,13 @@
                 "mgamadeus/ddd-agents": "<2.19.0"
             },
             "require-dev": {
-                "mgamadeus/ddd-agents": "^2.13",
+                "mgamadeus/ddd-agents": "^2.26",
                 "phpunit/phpunit": "^9.5"
             },
             "suggest": {
                 "mgamadeus/ddd-agent-browser": "^0.7.0 — with ddd-agents: files that leave the agent's browser land in the own drive (CloudDriveBrowserFileSinkService)",
-                "mgamadeus/ddd-agents": "^2.13.0 — mounts drive spaces into the agent workspace, an own drive per agent space, the drive tools and widgets, the agent reads documents of the drive (^0.3.14: the drive in the chat canvas; ^0.5.0: the drive takes part in app:agent:check-installation; ^0.11.0: external drives of agent connections; ^0.12.0: Google Drive roots and the Agent.Files base tools over every drive; ^0.13.0: provider item ids, rename and move on connected drives; ^0.15.0: drive item ownership, copy batches, agent finder paths; ^0.17.0: the package part of the composed-node schema; ^0.21.2: an eval case keeps the mounts it names in writableMounts writable; ^0.21.6: omission notes of own connections; ^0.22.0: a space the call names is mounted through the host hook; ^0.25.0: a connection whose grant the provider revoked (GRANT_REVOKED) is locked like an expired one and asks for the reconnect; ^0.27.2: the setting AI.drives.outwardWritesNeedConsent applies to shared spaces, consent lines as text keys; ^0.28.0: the gated drive writes of one turn into one space on one owner card; ^0.28.1: a newer step for the same file replaces the open one on that card; ^0.36.0: a connected drive mounts writable by the FILES level of its place, its writes go through runOutwardStep; ^0.38.0: the screen shows a place set to READ read only and refuses a person's writes there before any work, PLACE_READ_ONLY; ^0.40.0: a file the scan blocked or quarantined is named so to the agent, not pending scan; ^0.45.0: the drive states its storage places for describeStorage; ^0.46.0: the outcomes of the drive tools and the conversation files of the workspace view; ^2.7.0: files the agent's tools make, e.g. generated images, land in the own drive through CloudDriveAgentFileSinkService; ^2.12.0: a version above the scan limit is named to the agent; ^2.13.0, the floor: findFiles shows how a content search found a file, AgentDriveFile::$matchedPassage)",
-                "mgamadeus/ddd-ai": "^4.5 — reranks the hits of a content search (^4.4: AIPassageRerankService; setting CloudDrive.settings.search.rerankContentHits); ^4.5.0: machine captions of pictures by the host's vision model (AIImageCaptionService, app:clouddrive:captions:generate)",
+                "mgamadeus/ddd-agents": "^2.13.0 — mounts drive spaces into the agent workspace, an own drive per agent space, the drive tools and widgets, the agent reads documents of the drive (^0.3.14: the drive in the chat canvas; ^0.5.0: the drive takes part in app:agent:check-installation; ^0.11.0: external drives of agent connections; ^0.12.0: Google Drive roots and the Agent.Files base tools over every drive; ^0.13.0: provider item ids, rename and move on connected drives; ^0.15.0: drive item ownership, copy batches, agent finder paths; ^0.17.0: the package part of the composed-node schema; ^0.21.2: an eval case keeps the mounts it names in writableMounts writable; ^0.21.6: omission notes of own connections; ^0.22.0: a space the call names is mounted through the host hook; ^0.25.0: a connection whose grant the provider revoked (GRANT_REVOKED) is locked like an expired one and asks for the reconnect; ^0.27.2: the setting AI.drives.outwardWritesNeedConsent applies to shared spaces, consent lines as text keys; ^0.28.0: the gated drive writes of one turn into one space on one owner card; ^0.28.1: a newer step for the same file replaces the open one on that card; ^0.36.0: a connected drive mounts writable by the FILES level of its place, its writes go through runOutwardStep; ^0.38.0: the screen shows a place set to READ read only and refuses a person's writes there before any work, PLACE_READ_ONLY; ^0.40.0: a file the scan blocked or quarantined is named so to the agent, not pending scan; ^0.45.0: the drive states its storage places for describeStorage; ^0.46.0: the outcomes of the drive tools and the conversation files of the workspace view; ^2.7.0: files the agent's tools make, e.g. generated images, land in the own drive through CloudDriveAgentFileSinkService; ^2.12.0: a version above the scan limit is named to the agent; ^2.13.0, the floor: findFiles shows how a content search found a file, AgentDriveFile::$matchedPassage; with AgentDriveMountSearchLoader: findFiles searches the drive beside the other places through Argus, sources, spaces and filters; ^2.26.0: the folder roots of one connection in one provider search, each place its own set)",
+                "mgamadeus/ddd-ai": "^4.6 — reranks the hits of a content search (^4.4: AIPassageRerankService; setting CloudDrive.settings.search.rerankContentHits); ^4.5.0: machine captions of pictures by the host's vision model (AIImageCaptionService, app:clouddrive:captions:generate); ^4.6.0: the reasoning effort of the query translation as a setting (CloudDrive.settings.search.queryTranslation.reasoningEffort)",
                 "mgamadeus/ddd-clouddrive-server": "The drive service this client calls (deployed on its own, reference kernel and image in that package)"
             },
             "type": "library",
@@ -3063,9 +3063,9 @@
             "homepage": "https://github.com/ddd-framework/ddd-clouddrive",
             "support": {
                 "issues": "https://github.com/ddd-framework/ddd-clouddrive/issues",
-                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.17.0"
+                "source": "https://github.com/ddd-framework/ddd-clouddrive/tree/v2.22.1"
             },
-            "time": "2026-12-13T22:56:08+00:00"
+            "time": "2026-12-15T14:19:20+00:00"
         },
         {
             "name": "mockery/mockery",

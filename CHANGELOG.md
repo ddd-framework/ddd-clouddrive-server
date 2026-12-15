@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **fix: the AI description reaches the node read.** 3.17.0 sets `aiDescription` only when the client package's
+  `DriveNodeGetResponseDto` declares it, and the image still carried ddd-clouddrive 2.17.0, so the field never came.
+  The client floor is now `^2.22.1` and the image carries it. Captions written before 3.17.0 are read as they are (no
+  backfill). Host notes: image only; pin ddd-clouddrive 2.22.1 or later on the host.
+
 ## 3.17.0 (2026-12-15)
 
 - **feat(nodes): the node read answers the picture's AI description.** C7 and every other single-node answer
