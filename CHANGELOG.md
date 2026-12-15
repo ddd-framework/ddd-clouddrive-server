@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.17.0 (2026-12-15)
 
 - **feat(nodes): the node read answers the picture's AI description.** C7 and every other single-node answer
   (`DriveNodeGetResponseDto`) carry `aiDescription` `{text, generatedAt, model, isAiGenerated: true, languageCode}`: the
