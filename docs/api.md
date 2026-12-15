@@ -1096,4 +1096,7 @@ The field is absent (or null) for a folder, a file that is no picture, a picture
 off for the tenant, and without the derivatives table (it reads the stored caption row only, no schema change); a
 failing read leaves the field out, never the answer. List answers (C1, C3, C4, …) never carry it (no extra read per
 row). The node is read under the caller's rights first: a reader without them gets 404 and no caption. The field needs
-a client release that declares it (ddd-clouddrive 2.22.0); an older client drops it.
+a client release that declares it (ddd-clouddrive 2.22.0) in the service image AND on the host: the service sets it only
+where its installed `DriveNodeGetResponseDto` declares it, so the 3.17.0 image (client 2.17.0) never sent it; from
+3.17.1 the image installs 2.22.1, and a host on an older client drops it. Captions made before 3.17.0 are read as they
+are (same stored row, no backfill).

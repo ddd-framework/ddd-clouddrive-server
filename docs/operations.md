@@ -79,14 +79,30 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.17.1** (no schema change, no new env, no new setting; floor mgamadeus/ddd-clouddrive 2.22.1): image only. The
+`aiDescription` of 3.17.0 never reached a host: the service builds the node answer into the client classes it installs
+and sets the field only where the installed `DriveNodeGetResponseDto` declares it, and the 3.17.0 image still installed
+ddd-clouddrive 2.17.0, whose DTO lacks it. What an operator changes:
+1. **Image:** the image of this version for every role. It installs mgamadeus/ddd-clouddrive 2.22.1 or later, so the
+   single-node read (C7) answers `aiDescription`. Nothing else on the service: no apply, no command, no re-captioning.
+2. **Host:** pin mgamadeus/ddd-clouddrive 2.22.1 or later on the host as well; its client hydrates the field
+   (`DriveNodeDetails::$aiDescription`), and the file drawer shows it with @mgamadeus/ddd-admin-ui 0.25.0. A host on an
+   older client still gets an answer, without the field.
+3. **Captions made before 3.17.0** are read as they are: the caption run (K20) of every version since 3.9.0 writes the
+   same row (a CAPTION derivative of the blob, its JSON in `placeholder`), and C7 reads that row of the current
+   version's released blob (`DriveBlobCaptionsService::findCaptionOfNode()`). No backfill. A file whose current version
+   is newer than its caption shows none until K19 / K20 caption it.
+
 **3.17.0** (no schema change, no new env, no new setting): image only. The single-node read (C7 and every answer
 shaped like `DriveNodeGetResponseDto`) answers the machine caption of the picture a file shows now as `aiDescription`
 (docs/api.md 4.17): read from the stored caption row of the current version's released blob, so it needs no schema
 step and runs before any apply; a missing derivatives table or a failing read leaves the field out, never the answer.
 List answers never carry it. What an operator changes: the image of this version. Captions must be on for the tenant
 (`contentIndex.captions.enabled`, the default) and made by the host (K19 / K20), else the field stays absent. The field
-reaches a host only with mgamadeus/ddd-clouddrive 2.22.0 (its `DriveNodeGetResponseDto` declares it; an older client
-answers without it), and the file drawer shows it with @mgamadeus/ddd-admin-ui 0.25.0.
+needs mgamadeus/ddd-clouddrive 2.22.0 or later on both sides: in the service image (its `DriveNodeGetResponseDto`
+declares it; the service sets only declared fields) and on the host. The 3.17.0 image still installed 2.17.0, so the
+field never came: take 3.17.1, which installs 2.22.1, and pin 2.22.1 or later on the host; the file drawer shows it
+with @mgamadeus/ddd-admin-ui 0.25.0.
 
 **3.16.1** (no schema change, no new env; two new settings with defaults): a content search no longer waits for the
 store. The passages of a page were cut from the stored texts of its hits, each read whole, in one parallel round that
@@ -2948,7 +2964,8 @@ through K19 / K20; the service keeps the caption per blob (a derivative row CAPT
 indexes it with the file's facts. On by default; switch it off per tenant with `contentIndex.captions.enabled: false`
 in the tenant file (no release). The service never sends a picture anywhere: the host decides whether and which
 vision provider it uses (ddd-clouddrive: `CloudDrive.settings.captions`). From 3.17.0 the single-node read (C7) answers
-the caption of the picture a file shows now as `aiDescription` (with ddd-clouddrive 2.22.0; never on lists).
+the caption of the picture a file shows now as `aiDescription` (never on lists; from the 3.17.1 image, which installs
+ddd-clouddrive 2.22.1, with 2.22.1 or later on the host too; captions made before are read as they are).
 
 **Commands:** `app:drive:index:provision`, `app:drive:index:reconcile [--spaceId …]` (from 3.15.7 the maintenance runs
 both for a missing collection; the commands start at once), `app:drive:index:status
