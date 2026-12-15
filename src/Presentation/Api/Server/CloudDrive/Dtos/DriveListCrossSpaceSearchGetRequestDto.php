@@ -13,11 +13,12 @@ use DDD\Presentation\Base\OpenApi\Attributes\Parameter;
 
 /**
  * C4: the client's request with `includeSystem` ({@see DriveIncludeSystemDtoTrait}) and the list filters of C1 the
- * search applies in every path: `origin`, `createdFrom`, `createdTo`, `uploadedBy`, `createdByMe`
+ * search applies in every path: `origin`, `createdFrom`, `createdTo`, `uploadedBy`, `createdByMe`; and the caller's
+ * deadline ({@see DriveSearchDeadlineDtoTrait})
  */
 class DriveListCrossSpaceSearchGetRequestDto extends DriveCrossSpaceSearchGetRequestDto
 {
-    use DriveIncludeSystemDtoTrait;
+    use DriveIncludeSystemDtoTrait, DriveSearchDeadlineDtoTrait;
 
     /**
      * @var string|null Only files of these node origins, one or a comma list: UPLOAD, AGENT, COPY, IMPORT, MIGRATED (an
@@ -57,6 +58,7 @@ class DriveListCrossSpaceSearchGetRequestDto extends DriveCrossSpaceSearchGetReq
         $driveSearchRequest->createdTo = DriveNodesController::parseDriveListDate($this->createdTo, DriveSearchRequest::FILTER_CREATED_TO);
         $driveSearchRequest->uploadedByPrincipalKey = $this->uploadedBy !== null && trim($this->uploadedBy) !== '' ? trim($this->uploadedBy) : null;
         $driveSearchRequest->createdByMe = (bool)$this->createdByMe;
+        $driveSearchRequest->deadlineMilliseconds = $this->deadlineMilliseconds;
         return $driveSearchRequest;
     }
 }

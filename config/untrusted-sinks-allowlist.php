@@ -43,4 +43,11 @@ return [
         'reason' => 'the embedder of the platform inside the cluster (PLATFORM_CLOUDDRIVE_EMBEDDER_URL, a platform value, '
             . 'never a URL from a request); one fixed path /v1/embeddings, the answer read as numbers only',
     ],
+    [
+        'file' => 'src/Domain/CloudDrive/Services/Server/DriveDocumentTextService.php',
+        'sink' => 'http-client',
+        'reason' => 'the search reads the service\'s own stored texts (`<storageKey>.index-text.json`) from its own bucket '
+            . 'through presigned URLs the store signs (never a URL from a request), ranged to search.passageTextMaxBytes, '
+            . 'no redirect, cancelled at the passages deadline; the bytes are decoded as the stored JSON only',
+    ],
 ];

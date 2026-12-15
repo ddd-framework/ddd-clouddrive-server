@@ -20,12 +20,16 @@ use DDD\Domain\CloudDrive\Repo\DB\Server\Nodes\DBDriveNodeModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Versions\DBDriveFileVersionModel;
 use DDD\Infrastructure\Exceptions\BadRequestException;
 use DDD\Domain\CloudDrive\MessageHandlers\DriveDeriveTextMessage;
+use DDD\Infrastructure\ObjectStorage\ObjectStorage;
 use DDD\Infrastructure\ObjectStorage\ParallelReadableObjectStorage;
 use DDD\Infrastructure\Services\DDDService;
 use DDD\Infrastructure\Services\Service;
 use DDD\Infrastructure\Untrusted\IsolatedProcess;
 use Symfony\Component\Process\Exception\ExceptionInterface as ProcessExceptionInterface;
+use Symfony\Component\HttpClient\HttpClient;
 use Symfony\Component\Process\Process;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Symfony\Contracts\HttpClient\ResponseInterface;
 use Throwable;
 
 /**
@@ -139,6 +143,203 @@ class DriveDocumentTextService extends Service
             }
         }
         return $driveBlobDocumentTexts;
+    }
+
+    /** Seconds a presigned URL of a stored text read by a search is valid (the read itself ends at its deadline) */
+    public const int TEXT_READ_URL_SECONDS = 120;
+
+    /** Stored texts a search reads at once over HTTP at most (connections to the store) */
+    public const int MAX_PARALLEL_TEXT_READS = 32;
+
+    /**
+     * The stored texts of several blobs as a search reads them for its passages: at most `$maxBytesPerText` of each
+     * (the start of its JSON, {@see DriveDocumentText::fromStoredJsonPrefix()}: a longer text is cut, the passages past
+     * the cut are not shown) and only until `$deadlineAtNanoseconds` (`hrtime(true)`). A store that gives HTTP URLs
+     * (s3) is read with every request in flight at once and the reads still running at the deadline are cancelled; any
+     * other store (filesystem) one text after another while time is left. A blob whose read did not end in time is
+     * named in {@see DriveBlobDocumentTexts::$notReadInTimeBlobIds}; a blob without a (readable) stored text is absent.
+     * Never throws: a failing store answers no text.
+     *
+     * Before 3.16.1 the search read every whole text with {@see findTextsOfBlobs()} and waited for the slowest object:
+     * on a slow or throttled store (retries with backoff) a page of large web downloads took up to 28 s.
+     *
+     * @param DriveBlob[] $driveBlobs best first: a store read one after another reads them in this order
+     */
+    public function findTextsOfBlobsWithinDeadline(array $driveBlobs, int $deadlineAtNanoseconds, int $maxBytesPerText): DriveBlobDocumentTexts
+    {
+        $driveBlobDocumentTexts = new DriveBlobDocumentTexts();
+        $blobIdsByTextKey = [];
+        foreach ($driveBlobs as $driveBlob) {
+            if ($driveBlob instanceof DriveBlob && (string)$driveBlob->storageKey !== '') {
+                $blobIdsByTextKey[static::buildTextStorageKey((string)$driveBlob->storageKey)] = (int)$driveBlob->id;
+            }
+        }
+        if ($blobIdsByTextKey === []) {
+            return $driveBlobDocumentTexts;
+        }
+        try {
+            $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+        } catch (Throwable) {
+            return $driveBlobDocumentTexts;
+        }
+        $storedBytesByKey = $this->readTextObjectsWithinDeadline($objectStorage, array_map('strval', array_keys($blobIdsByTextKey)), $deadlineAtNanoseconds, max(1, $maxBytesPerText));
+        foreach ($blobIdsByTextKey as $textKey => $driveBlobId) {
+            if (!array_key_exists((string)$textKey, $storedBytesByKey)) {
+                $driveBlobDocumentTexts->notReadInTimeBlobIds[] = $driveBlobId;
+                continue;
+            }
+            $storedBytes = $storedBytesByKey[(string)$textKey];
+            $driveDocumentText = is_string($storedBytes) && $storedBytes !== '' ? DriveDocumentText::fromStoredJsonPrefix($storedBytes) : null;
+            if ($driveDocumentText !== null) {
+                $driveBlobDocumentTexts->add(DriveBlobDocumentText::create($driveBlobId, $driveDocumentText));
+            }
+        }
+        return $driveBlobDocumentTexts;
+    }
+
+    /**
+     * The first `$maxBytes` of each object by key (null: missing or unreadable); a key whose read did not end before
+     * the deadline is absent
+     *
+     * @param string[] $textKeys
+     * @return array<string, string|null> method-local map
+     */
+    protected function readTextObjectsWithinDeadline(ObjectStorage $objectStorage, array $textKeys, int $deadlineAtNanoseconds, int $maxBytes): array
+    {
+        $urlsByKey = [];
+        try {
+            foreach ($textKeys as $textKey) {
+                $temporaryUrl = $objectStorage->createTemporaryUrl($textKey, self::TEXT_READ_URL_SECONDS);
+                if (preg_match('#^https?://#i', $temporaryUrl) !== 1) {
+                    $urlsByKey = [];
+                    break;
+                }
+                $urlsByKey[$textKey] = $temporaryUrl;
+            }
+        } catch (Throwable) {
+            $urlsByKey = [];
+        }
+        if ($urlsByKey !== []) {
+            return $this->readTextObjectsByUrlsWithinDeadline($urlsByKey, $deadlineAtNanoseconds, $maxBytes);
+        }
+        $storedBytesByKey = [];
+        foreach ($textKeys as $textKey) {
+            if (hrtime(true) >= $deadlineAtNanoseconds || static::isCallerGone()) {
+                break;
+            }
+            try {
+                $storedBytesByKey[$textKey] = $objectStorage->getObjectContentRange($textKey, 0, $maxBytes);
+            } catch (Throwable) {
+                $storedBytesByKey[$textKey] = null;
+            }
+        }
+        return $storedBytesByKey;
+    }
+
+    /**
+     * Ranged GETs (`Range: bytes=0-<max-1>`) of presigned URLs, all in flight at once; the answers are read until the
+     * deadline, then every read still running is cancelled (absent from the answer). A store that ignores the range is
+     * cut at `$maxBytes` here and its read ended.
+     *
+     * @param array<string, string> $urlsByKey
+     * @return array<string, string|null> method-local map
+     */
+    protected function readTextObjectsByUrlsWithinDeadline(array $urlsByKey, int $deadlineAtNanoseconds, int $maxBytes): array
+    {
+        $httpClient = $this->createTextReadHttpClient(count($urlsByKey));
+        $responses = [];
+        $bodiesByKey = [];
+        $storedBytesByKey = [];
+        foreach ($urlsByKey as $textKey => $temporaryUrl) {
+            try {
+                $responses[] = $httpClient->request('GET', $temporaryUrl, [
+                    'headers' => ['Range' => 'bytes=0-' . ($maxBytes - 1)],
+                    'max_redirects' => 0,
+                    'user_data' => (string)$textKey,
+                ]);
+            } catch (Throwable) {
+                $storedBytesByKey[(string)$textKey] = null;
+            }
+        }
+        $pendingResponses = $responses;
+        while ($pendingResponses !== [] && hrtime(true) < $deadlineAtNanoseconds && !static::isCallerGone()) {
+            $remainingSeconds = max(0.01, ($deadlineAtNanoseconds - hrtime(true)) / 1e9);
+            try {
+                foreach ($httpClient->stream($pendingResponses, min($remainingSeconds, 0.25)) as $response => $chunk) {
+                    $textKey = (string)$response->getInfo('user_data');
+                    try {
+                        if ($chunk->isTimeout()) {
+                            // this read is idle for a moment: the others read on; the deadline is looked at below
+                            if (hrtime(true) >= $deadlineAtNanoseconds || static::isCallerGone()) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if ($chunk->isFirst() && !in_array($response->getStatusCode(), [200, 206], true)) {
+                            $storedBytesByKey[$textKey] = null;
+                            $response->cancel();
+                            $pendingResponses = static::withoutResponse($pendingResponses, $response);
+                            continue;
+                        }
+                        $bodiesByKey[$textKey] = ($bodiesByKey[$textKey] ?? '') . $chunk->getContent();
+                        if ($chunk->isLast() || strlen($bodiesByKey[$textKey]) >= $maxBytes) {
+                            $storedBytesByKey[$textKey] = substr($bodiesByKey[$textKey], 0, $maxBytes);
+                            unset($bodiesByKey[$textKey]);
+                            if (!$chunk->isLast()) {
+                                $response->cancel();
+                            }
+                            $pendingResponses = static::withoutResponse($pendingResponses, $response);
+                        }
+                    } catch (Throwable) {
+                        $storedBytesByKey[$textKey] = null;
+                        $response->cancel();
+                        $pendingResponses = static::withoutResponse($pendingResponses, $response);
+                    }
+                    if (hrtime(true) >= $deadlineAtNanoseconds) {
+                        break;
+                    }
+                }
+            } catch (Throwable) {
+                break;
+            }
+        }
+        // the deadline: what still runs is cancelled and stays absent (not read in time)
+        foreach ($pendingResponses as $response) {
+            $response->cancel();
+        }
+        return $storedBytesByKey;
+    }
+
+    /**
+     * @param ResponseInterface[] $responses
+     * @return ResponseInterface[]
+     */
+    protected static function withoutResponse(array $responses, ResponseInterface $doneResponse): array
+    {
+        return array_values(array_filter($responses, static fn (ResponseInterface $response): bool => $response !== $doneResponse));
+    }
+
+    /** The HTTP client of the stored-text reads: one connection per read (up to {@see MAX_PARALLEL_TEXT_READS}) */
+    protected function createTextReadHttpClient(int $readCount): HttpClientInterface
+    {
+        $defaultOptions = [];
+        try {
+            $httpVersion = $this->getDriveBlobsService()->getObjectStorageSettings()->httpVersion;
+            if ($httpVersion !== null) {
+                $defaultOptions['http_version'] = $httpVersion;
+            }
+        } catch (Throwable) {
+        }
+        return HttpClient::create($defaultOptions, max(1, min(self::MAX_PARALLEL_TEXT_READS, $readCount)));
+    }
+
+    /**
+     * Whether the caller of this web request is gone (best effort: PHP-FPM learns of a closed connection only when it
+     * writes, so this is true only after output failed); false on the CLI
+     */
+    public static function isCallerGone(): bool
+    {
+        return PHP_SAPI !== 'cli' && connection_aborted() === 1;
     }
 
     /** Asks for a blob's text on `drive_derive` (the job writes the index tasks of its files when it is done) */

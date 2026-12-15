@@ -189,6 +189,7 @@ class DriveNodesController extends DriveServiceController
         $spaceDriveSearchRequest->uploadedByPrincipalKey = $driveNodeListQuery->uploadedByPrincipalKey;
         $spaceDriveSearchRequest->createdByMe = (bool)$requestDto->createdByMe;
         $spaceDriveSearchRequest->origins = $driveNodeListQuery->origins;
+        $spaceDriveSearchRequest->deadlineMilliseconds = $requestDto->deadlineMilliseconds;
         return $spaceDriveSearchRequest;
     }
 

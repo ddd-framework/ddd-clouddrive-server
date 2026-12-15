@@ -85,6 +85,12 @@ class DriveDocumentText extends ValueObject
     /** @var int|null When the extraction failed (Unix seconds); null when it did not, or stored before the time was kept */
     public ?int $failedAt = null;
 
+    /**
+     * @var bool Only the start of the stored text was read (a search reads at most `search.passageTextMaxBytes` of
+     *     it, {@see fromStoredJsonPrefix()}): the pages hold the text's first characters, the rest is unknown. Never stored.
+     */
+    public bool $isCutByReadCap = false;
+
     public static function forPages(array $pageTexts): static
     {
         $driveDocumentText = new static();
@@ -312,6 +318,89 @@ class DriveDocumentText extends ValueObject
         $driveDocumentText->failedExtractionCount = max(0, (int)($decoded['failedExtractionCount'] ?? 0));
         $driveDocumentText->failedAt = isset($decoded['failedAt']) && is_numeric($decoded['failedAt']) ? (int)$decoded['failedAt'] : null;
         return $driveDocumentText;
+    }
+
+    /** The longest part of the stored text before `pageTexts` whose fields are read from a cut read (`state` to `textSha256`) */
+    public const int MAX_STORED_JSON_HEAD_BYTES = 4096;
+
+    /** Bytes trimmed from the end of a cut read at most until its pages decode (an escape, a character cut in two) */
+    public const int MAX_CUT_TRIM_BYTES = 16;
+
+    /**
+     * The stored text from the first bytes of its JSON ({@see toStoredJson()}), as a search reads it
+     * (`search.passageTextMaxBytes`): the whole JSON decodes as {@see fromStoredJson()}; a cut one keeps `state`,
+     * `reason`, `generatorVersion` and `textSha256` and the pages up to the cut (the last one shortened), marked
+     * {@see $isCutByReadCap} (a cut after the pages keeps every page, without the OCR fields that follow them). Null when the bytes are no stored text of this kind.
+     */
+    public static function fromStoredJsonPrefix(string $jsonPrefix): ?static
+    {
+        $driveDocumentText = static::fromStoredJson($jsonPrefix);
+        if ($driveDocumentText !== null) {
+            return $driveDocumentText;
+        }
+        $pageTextsPosition = strpos($jsonPrefix, '"pageTexts":[');
+        if ($pageTextsPosition === false || $pageTextsPosition > self::MAX_STORED_JSON_HEAD_BYTES) {
+            return null;
+        }
+        $headFields = json_decode(substr($jsonPrefix, 0, $pageTextsPosition) . '"pageTexts":[]}', true);
+        if (!is_array($headFields) || !isset($headFields['state'])) {
+            return null;
+        }
+        $pagesPart = substr($jsonPrefix, $pageTextsPosition + strlen('"pageTexts":['));
+        $pageTexts = null;
+        // the cut lies after the pages (in the fields that follow them, {@see toStoredJson()}): every page is whole
+        // (inside a page's string every quote is escaped, so an unescaped `"],"` only ends the list)
+        $pagesEndPosition = strpos($pagesPart, '"],"');
+        $isEveryPageRead = false;
+        if ($pagesEndPosition !== false) {
+            $decodedPages = json_decode('[' . substr($pagesPart, 0, $pagesEndPosition + 1) . ']', true);
+            if (is_array($decodedPages)) {
+                $pageTexts = $decodedPages;
+                $isEveryPageRead = true;
+            }
+        }
+        // the cut lies inside a page's string (or between two): close it, trimming what the cut left unfinished
+        for ($trimBytes = 0; $pageTexts === null && $trimBytes <= self::MAX_CUT_TRIM_BYTES && $trimBytes <= strlen($pagesPart); $trimBytes++) {
+            $candidate = substr($pagesPart, 0, strlen($pagesPart) - $trimBytes);
+            foreach (['"]', ']'] as $closing) {
+                $decodedPages = json_decode('[' . $candidate . $closing, true);
+                if (is_array($decodedPages) && array_filter($decodedPages, 'is_string') === $decodedPages) {
+                    $pageTexts = $decodedPages;
+                    // a cut right after the comma of a next page opened an empty page: it is no page of the text
+                    if (count($pageTexts) > 1 && str_ends_with($candidate, ',"')) {
+                        array_pop($pageTexts);
+                    }
+                    break 2;
+                }
+            }
+        }
+        if ($pageTexts === null) {
+            return null;
+        }
+        $driveDocumentText = new static();
+        $driveDocumentText->state = (string)$headFields['state'];
+        $driveDocumentText->reason = isset($headFields['reason']) ? (string)$headFields['reason'] : null;
+        $driveDocumentText->generatorVersion = (int)($headFields['generatorVersion'] ?? 0);
+        $driveDocumentText->textSha256 = (string)($headFields['textSha256'] ?? '');
+        $driveDocumentText->pageTexts = array_values(array_map('strval', $pageTexts));
+        $driveDocumentText->isCutByReadCap = !$isEveryPageRead;
+        return $driveDocumentText;
+    }
+
+    /** @var int|null The characters of the joined text (a cut text: those read), counted once */
+    protected ?int $joinedTextCharacters = null;
+
+    /**
+     * Whether the text read holds the place (`$textStart`, `$textLength` characters of the joined text): always for a
+     * whole text, for a cut one ({@see $isCutByReadCap}) when the place ends before the cut
+     */
+    public function holdsTextRange(int $textStart, int $textLength): bool
+    {
+        if (!$this->isCutByReadCap) {
+            return true;
+        }
+        $this->joinedTextCharacters ??= mb_strlen($this->getJoinedText());
+        return $textStart + max(0, $textLength) <= $this->joinedTextCharacters;
     }
 
     public function uniqueKey(): string

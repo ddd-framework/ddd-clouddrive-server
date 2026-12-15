@@ -63,6 +63,14 @@ class DriveSearchService extends Service
 
     public const string SKIPPED_STAGE_FACETS = 'FACETS';
 
+    /** Some hits of the page come without their passage: the passages' time or the request's deadline was spent (`passageOmittedReason` BUDGET) */
+    public const string SKIPPED_STAGE_PASSAGES = 'PASSAGES';
+
+    /** The smallest and largest `deadlineMilliseconds` a request may give (a value outside is clamped) */
+    public const int MIN_DEADLINE_MILLISECONDS = 500;
+
+    public const int MAX_DEADLINE_MILLISECONDS = 120000;
+
     /** The content search did not answer: the answer is by name only ({@see DriveQueryEmbedding::SKIPPED_REASON_INDEX_UNAVAILABLE}) */
     public const string SKIPPED_STAGE_CONTENT = 'CONTENT';
 
@@ -93,6 +101,38 @@ class DriveSearchService extends Service
     public function searchReadableSpaces(DriveSearchRequest $driveSearchRequest, array $onlySpaceIds = [], ?bool $includeSystem = null, ?DriveSpace $scopeSpace = null): DriveSearchResult
     {
         $startedAt = hrtime(true);
+        $deadlineMilliseconds = static::findDeadlineMillisecondsOfRequest($driveSearchRequest);
+        $driveContentSearchService = $this->getDriveContentSearchService();
+        $searchDeadlineBefore = $driveContentSearchService->enableSearchDeadline($deadlineMilliseconds !== null ? $startedAt + $deadlineMilliseconds * 1_000_000 : null);
+        try {
+            return $this->searchReadableSpacesWithinDeadline($driveSearchRequest, $onlySpaceIds, $includeSystem, $scopeSpace, $startedAt);
+        } finally {
+            $driveContentSearchService->restoreSearchDeadline($searchDeadlineBefore);
+        }
+    }
+
+    /**
+     * The request's `deadlineMilliseconds` (a server request, 3.16.1), clamped to {@see MIN_DEADLINE_MILLISECONDS} ..
+     * {@see MAX_DEADLINE_MILLISECONDS}; null when it gives none
+     */
+    public static function findDeadlineMillisecondsOfRequest(DriveSearchRequest $driveSearchRequest): ?int
+    {
+        $deadlineMilliseconds = property_exists($driveSearchRequest, 'deadlineMilliseconds') ? $driveSearchRequest->deadlineMilliseconds : null;
+        if (!is_int($deadlineMilliseconds) || $deadlineMilliseconds <= 0) {
+            return null;
+        }
+        return max(static::MIN_DEADLINE_MILLISECONDS, min(static::MAX_DEADLINE_MILLISECONDS, $deadlineMilliseconds));
+    }
+
+    /**
+     * {@see searchReadableSpaces()} under the deadline it set: the ranking runs in full; the passages are read while
+     * time is left, a second run for a spelling correction, the place counts and the facets only before the deadline
+     *
+     * @param int[] $onlySpaceIds
+     * @throws BadRequestException
+     */
+    protected function searchReadableSpacesWithinDeadline(DriveSearchRequest $driveSearchRequest, array $onlySpaceIds, ?bool $includeSystem, ?DriveSpace $scopeSpace, int|float $startedAt): DriveSearchResult
+    {
         $stageMilliseconds = [];
         $driveSearchRequest->requireValidSizes();
         $recognizedFilters = $this->applyQueryUnderstanding($driveSearchRequest);
@@ -126,7 +166,7 @@ class DriveSearchService extends Service
         static::setPropertyWhenKnown($driveSearchResult, 'recognizedFilters', $recognizedFilters);
         $searchedRequest = $driveSearchRequest;
         // nothing found literally (no hit, or only meaning, some-words or description hits): a spelling suggestion
-        if ($offset === 0 && !$driveSearchOutcome->hasLiteralHits() && $searchedSpaces->count() > 0) {
+        if ($offset === 0 && !$driveSearchOutcome->hasLiteralHits() && $searchedSpaces->count() > 0 && !$this->getDriveContentSearchService()->isSearchDeadlineSpent()) {
             $correctedQuery = $spellingOfTranslations ?? $this->findSpellingCorrection($driveSearchRequest, static::findSpaceIds($searchedSpaces));
             // the correction replaces the query only when the query and its translations found no file by a word, or
             // when the translations themselves name it (the model spelt the query right); else (a real word found by
@@ -181,7 +221,8 @@ class DriveSearchService extends Service
         $contentSearchPage = $driveSearchOutcome->contentSearchPage;
         // past the enrichment budget the answer comes without place counts and facets (null: the screen hides them); the
         // page's passages, further matches and sentences do not count against it (only adds, never the counts' cost)
-        $isWithinBudget = !DriveContentSearchService::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt) - ($contentSearchPage?->enrichmentMilliseconds ?? 0));
+        $isWithinBudget = !DriveContentSearchService::isEnrichmentBudgetSpent(static::findElapsedMilliseconds($startedAt) - ($contentSearchPage?->enrichmentMilliseconds ?? 0))
+            && !$this->getDriveContentSearchService()->isSearchDeadlineSpent();
         if ((bool)($searchedRequest->placeCounts ?? false) && $isWithinBudget) {
             $stageStartedAt = hrtime(true);
             static::setPropertyWhenKnown($driveSearchResult, 'placeCounts', $this->countSearchPlaces($searchedRequest, $driveNodeListQuery, $scopeSpace, $scopeSpace !== null ? $driveNodeListQuery->belowFolderNodeId : null, $includeSystem, $onlySpaceIds, $contentSearchPage?->run, $searchedSpaces, $includeSystemOfSpaceIds));
@@ -702,6 +743,10 @@ class DriveSearchService extends Service
             }
             $passage = $driveContentSearchHit->passage ?? static::buildDescriptionMatchLine($driveContentSearchHit, $driveNodeListItem, $driveContentSearchPage->queryTokens);
             static::setPropertyWhenKnown($driveNodeListItem, 'passage', $passage);
+            // declared by the server's list item (`Server\Nodes\DriveNodeListItem`) until the server requires a client that carries it
+            if (property_exists($driveNodeListItem, 'passageOmittedReason')) {
+                $driveNodeListItem->passageOmittedReason = $passage === null ? $driveContentSearchHit->passageOmittedReason : null;
+            }
             static::setPropertyWhenKnown($driveNodeListItem, 'page', $driveContentSearchHit->page);
             static::setPropertyWhenKnown($driveNodeListItem, 'pageKind', $driveContentSearchHit->pageKind);
             static::setPropertyWhenKnown($driveNodeListItem, 'line', $driveContentSearchHit->line);

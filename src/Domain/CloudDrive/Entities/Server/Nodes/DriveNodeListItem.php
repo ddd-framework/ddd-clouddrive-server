@@ -13,6 +13,13 @@ use DDD\Domain\CloudDrive\Entities\Nodes\DriveNodeListItem as ClientDriveNodeLis
  */
 class DriveNodeListItem extends ClientDriveNodeListItem
 {
+    /**
+     * @var string|null A content search hit found in a passage of its text that comes without it, and why
+     *     (`DriveContentSearchHit::PASSAGE_OMITTED_REASONS`: BUDGET, READ_CAP, PAGE_LIMIT); null otherwise. The hit is
+     *     never dropped for it. Declared here until the server requires a client that carries it
+     */
+    public ?string $passageOmittedReason = null;
+
     /** @var string|null Who created the node (principal key); the client resolves the name */
     public ?string $createdByPrincipalKey = null;
 
