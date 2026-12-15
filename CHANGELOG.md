@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.16.1 (2026-12-15)
 
 ### A content search no longer waits for the store
 
