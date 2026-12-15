@@ -43,7 +43,7 @@
             "text": "A search needs words or a filter.",
             "hint": "Type at least one word to search for, or choose a filter such as a type, a size or a date.",
             "origins": [
-                "DriveSearchService::searchReadableSpaces"
+                "DriveSearchService::searchReadableSpacesWithinDeadline"
             ]
         },
         {

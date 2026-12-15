@@ -79,6 +79,20 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.16.1** (no schema change, no new env; two new settings with defaults): a content search no longer waits for the
+store. The passages of a page were cut from the stored texts of its hits, each read whole, in one parallel round that
+waited for the slowest object; on a slow or throttled bucket (async-aws retries with backoff) a page of large web
+downloads (HTML and JSON of 50 to 350 KB) spent 24 to 28 s in `content-passages`, held its FPM child and slot that long
+(also after the caller had given up: PHP-FPM learns of a closed connection only when it writes) and queued the tenant's
+other searches behind it. From 3.16.1 each text is read up to `search.passageTextMaxBytes` (512 KiB, a ranged GET of a
+presigned URL), all reads at once, and only for `search.passagesBudgetMilliseconds` (1000); the reads still running then
+are cancelled, their hits come without a passage (`passageOmittedReason` `BUDGET`, `skippedStages` `PASSAGES`), never
+dropped. A caller may send `deadlineMilliseconds` (C3, C4): the passages end 300 ms before it, and past it the spelling
+run, further matches, matched sentences, place counts and facets are left out (docs/api.md 4.16). What an operator
+changes: the image of this version. Optional: `search.passagesBudgetMilliseconds` (lower it where the bucket is slow,
+0 = no passages), `search.passageTextMaxBytes` (at least 64 KiB). Hosts take mgamadeus/ddd-clouddrive 2.21.1 to send
+the deadline from the agent's search and to show what is missing.
+
 **3.16.0** (no schema change, no new env, no new setting): image only. In multi-tenant mode an ingest consumer could
 end before its ack (exit 70, cause `CONSUMER_ENDED`, issues log "The drive consumer ends before the ack: the handler
 left work queued for after a commit that never happened") after it had stored, previewed and indexed the file; the
@@ -2703,10 +2717,16 @@ from the run of every space when that run saw every candidate (`DriveContentSear
 `DriveContentSearchService::markQualityCutOfRun()`, `DriveSearchService::isSameIdSet()`; a question's run keeps `DriveContentSearchRun::$isQuestion` for that cut), one run less (a folder
 search spent up to 970 ms on two counting runs); a space search still runs one for every space. Past `search.enrichmentBudgetMilliseconds`
 (`DriveContentSearchService::DEFAULT_ENRICHMENT_BUDGET_MILLISECONDS`, `DriveContentSearchService::isEnrichmentBudgetSpent()`)
-the enrichments are left out; the ranking and the quality cut always run. The answer names what it left out
+the enrichments are left out; the ranking and the quality cut always run. The passages read their stored texts within
+`search.passagesBudgetMilliseconds` and up to `search.passageTextMaxBytes` each (3.16.1,
+`DriveContentSearchService::findPassagesBudgetMilliseconds()`, `DriveContentSearchService::findPassageTextMaxBytes()`,
+`DriveDocumentTextService::findTextsOfBlobsWithinDeadline()`): `content-passages` stays below the budget whatever the
+store does; hits whose text came too late carry `passageOmittedReason` `BUDGET`. A request's `deadlineMilliseconds`
+shortens the budget and skips the enrichments past it (`DriveContentSearchService::enableSearchDeadline()`,
+`DriveContentSearchService::isSearchDeadlineSpent()`, `DriveSearchService::findDeadlineMillisecondsOfRequest()`). The answer names what it left out
 (`skippedStages`: `DriveSearchService::SKIPPED_STAGE_MEANING`, `DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES`,
 `DriveSearchService::SKIPPED_STAGE_MEANING_SENTENCES`, `DriveSearchService::SKIPPED_STAGE_PLACE_COUNTS`,
-`DriveSearchService::SKIPPED_STAGE_FACETS`; the page's own in `DriveContentSearchPage::$skippedStages`) and carries the
+`DriveSearchService::SKIPPED_STAGE_FACETS`, `DriveSearchService::SKIPPED_STAGE_PASSAGES`; the page's own in `DriveContentSearchPage::$skippedStages`) and carries the
 `Server-Timing` value as `searchTimings` (for a host route that does not pass the header on). A search without words (filters only) lists every match, newest
 change first (files, then folders), without ranking, translation, correction or meaning, and answers `orderedBy`
 `MODIFIED` (`DriveSearchService::ORDERED_BY_MODIFIED`). Facets of a type or time filtered search count from the page

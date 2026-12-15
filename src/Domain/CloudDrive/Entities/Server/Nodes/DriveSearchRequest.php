@@ -53,6 +53,12 @@ class DriveSearchRequest extends ClientDriveSearchRequest
     /** @var bool Only nodes created by the caller: the principal of the call's context */
     public bool $createdByMe = false;
 
+    /**
+     * @var int|null Milliseconds the caller still waits for the answer (`deadlineMilliseconds`, 3.16.1): passages,
+     *     the spelling run, counts and facets only while time is left; null = no deadline
+     */
+    public ?int $deadlineMilliseconds = null;
+
     /** The server's request with every value of the client's */
     public static function fromClientRequest(ClientDriveSearchRequest $clientDriveSearchRequest): static
     {

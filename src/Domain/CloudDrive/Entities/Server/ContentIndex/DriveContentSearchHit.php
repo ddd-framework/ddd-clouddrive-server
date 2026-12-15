@@ -62,6 +62,17 @@ class DriveContentSearchHit extends ValueObject
         self::RANK_CLASS_TRANSLATED_WORDS,
     ];
 
+    /** The passage was left out: the page's time for passages (`search.passagesBudgetMilliseconds`, the request's `deadlineMilliseconds`) was spent before its text was read */
+    public const string PASSAGE_OMITTED_REASON_BUDGET = 'BUDGET';
+
+    /** The passage was left out: it lies past the part of a long text a search reads (`search.passageTextMaxBytes`) */
+    public const string PASSAGE_OMITTED_REASON_READ_CAP = 'READ_CAP';
+
+    /** The passage was left out: the hit is past the hits of a page that get one (`search.passageHitsPerPage`) */
+    public const string PASSAGE_OMITTED_REASON_PAGE_LIMIT = 'PAGE_LIMIT';
+
+    public const array PASSAGE_OMITTED_REASONS = [self::PASSAGE_OMITTED_REASON_BUDGET, self::PASSAGE_OMITTED_REASON_READ_CAP, self::PASSAGE_OMITTED_REASON_PAGE_LIMIT];
+
     public const string PAGE_KIND_PAGE = 'PAGE';
 
     public const string PAGE_KIND_SLIDE = 'SLIDE';
@@ -75,6 +86,12 @@ class DriveContentSearchHit extends ValueObject
     public string $matchedBy = self::MATCHED_BY_NAME;
 
     public ?string $passage = null;
+
+    /**
+     * @var string|null Why a hit found in a passage of its text comes without that passage ({@see PASSAGE_OMITTED_REASONS});
+     *     null when it has its passage or was not found in a passage. The hit itself is never dropped for it.
+     */
+    public ?string $passageOmittedReason = null;
 
     public ?int $page = null;
 

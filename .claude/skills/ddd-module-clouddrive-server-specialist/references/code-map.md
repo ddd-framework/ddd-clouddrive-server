@@ -307,7 +307,27 @@ boundaries (`DriveDocumentText::PASSAGE_WORD_REACH_CHARACTERS`) with page kind (
 `DriveContentSearchHit::PAGE_KIND_SHEET`) and line (`DriveDocumentText::findLineOfOffset()`, `DriveContentSearchHit::$line`),
 and logs a slow search (`DriveContentSearchService::SLOW_SEARCH_MILLISECONDS`, `DriveContentSearchService::logPhaseTimings()`,
 `DriveContentSearchService::findElapsedMilliseconds()`,
-`DriveContentSearchPage::$phaseTimings`, `DriveContentSearchPage::$queryTokens`). `DriveSearchService::buildContentSearchResult()`
+`DriveContentSearchPage::$phaseTimings`, `DriveContentSearchPage::$queryTokens`). From 3.16.1 the passages are bounded:
+`DriveDocumentTextService::findTextsOfBlobsWithinDeadline()` reads each stored text up to
+`DriveContentSearchService::findPassageTextMaxBytes()` (`search.passageTextMaxBytes`, default
+`DriveContentSearchService::DEFAULT_PASSAGE_TEXT_MAX_BYTES`) by ranged GETs of presigned URLs (valid
+`DriveDocumentTextService::TEXT_READ_URL_SECONDS`, at most `DriveDocumentTextService::MAX_PARALLEL_TEXT_READS`
+connections, all in flight at once; a store without HTTP URLs one text after another) until the passages' deadline
+(`DriveContentSearchService::findPassagesBudgetMilliseconds()`, default
+`DriveContentSearchService::DEFAULT_PASSAGES_BUDGET_MILLISECONDS`); a read still running then is cancelled and its blob
+listed in `DriveBlobDocumentTexts::$notReadInTimeBlobIds` (`DriveBlobDocumentTexts::isTextOfBlobNotReadInTime()`). A cut
+read decodes by `DriveDocumentText::fromStoredJsonPrefix()` (head fields within `DriveDocumentText::MAX_STORED_JSON_HEAD_BYTES`,
+the cut trimmed by at most `DriveDocumentText::MAX_CUT_TRIM_BYTES`; `DriveDocumentText::$isCutByReadCap`,
+`DriveDocumentText::holdsTextRange()`). A hit without its passage carries `DriveContentSearchHit::$passageOmittedReason`
+(`DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET`, `DriveContentSearchHit::PASSAGE_OMITTED_REASON_READ_CAP`,
+`DriveContentSearchHit::PASSAGE_OMITTED_REASON_PAGE_LIMIT`; `DriveContentSearchService::markPassagesOmitted()`,
+`DriveContentSearchService::findBlobsOfPassageHits()`), answered on the server's list item
+(`DriveNodeListItem::$passageOmittedReason` of `Server\Nodes`). A request's `deadlineMilliseconds`
+(`DriveSearchDeadlineDtoTrait` on C3 and C4, the server's `DriveSearchRequest::$deadlineMilliseconds`, clamped to
+`DriveSearchService::MIN_DEADLINE_MILLISECONDS` .. `DriveSearchService::MAX_DEADLINE_MILLISECONDS`) is set around the
+search by `DriveContentSearchService::enableSearchDeadline()` / `DriveContentSearchService::restoreSearchDeadline()`;
+`DriveContentSearchService::isSearchDeadlineSpent()` also answers true once PHP has seen the caller go
+(`DriveDocumentTextService::isCallerGone()`, best effort). `DriveSearchService::buildContentSearchResult()`
 sets the client's answer fields (rank class, score, highlights built by the client package's word-range helper, only when the installed client declares them) and
 `DriveSearchService::buildSearchScope()` the answer's scope. Points without dense vectors:
 `DriveContentIndex::countPointsWithoutDenseVector()`, `DriveContentIndex::findSpaceIdsOfNodesWithoutDenseVector()`,

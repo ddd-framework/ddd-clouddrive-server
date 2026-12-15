@@ -421,9 +421,17 @@ return [
         'meaningMatchDeadlineMilliseconds' => 300,
         // further passages of a content hit in the same file (`furtherMatches`; one index query per page); 0 = off
         'furtherMatchesPerHit' => 3,
-        // the hits of a page that get their passage (each reads its stored text whole); the others come without
-        // `passage`, `page`, `line`; 0 = every hit
+        // the hits of a page that get their passage (each reads its stored text, up to `passageTextMaxBytes`); the
+        // others come without `passage`, `page`, `line` (`passageOmittedReason` PAGE_LIMIT); 0 = every hit
         'passageHitsPerPage' => 20,
+        // milliseconds a page's passages may spend reading their stored texts (all read at once on an s3 store, the
+        // reads still running at the end are cancelled); a hit whose text came too late goes out without its passage
+        // (`passageOmittedReason` BUDGET, `skippedStages` PASSAGES), never dropped. A request's `deadlineMilliseconds`
+        // shortens it. 0 = no passage is read
+        'passagesBudgetMilliseconds' => 1000,
+        // bytes of a hit's stored text read for its passage (at least 64 KiB): a passage past them is left out
+        // (`passageOmittedReason` READ_CAP)
+        'passageTextMaxBytes' => 524288,
         // a search whose own ranking took this many milliseconds skips what only adds to its page: further matches,
         // the matched sentence, the places' counts and the facets (null in the answer: the screen hides them); 0 = no
         // budget. The passages of the page do not count against it

@@ -541,6 +541,12 @@ paths:
         description: 'Content search: answer the hits below the quality cut too, marked isBelowCut, after the others (docs/api.md 4.16)'
         schema:
           type: boolean
+      - name: deadlineMilliseconds
+        in: query
+        required: false
+        description: 'From 3.16.1: milliseconds the caller still waits for the answer (clamped to 500..120000). The ranking runs in full; passages are read until shortly before it (a hit without its passage carries passageOmittedReason BUDGET, never dropped); past it the spelling run, further matches, matched sentences, place counts and facets are left out (skippedStages) (docs/api.md 4.16)'
+        schema:
+          type: integer
       - name: recognizeFilters
         in: query
         required: false
@@ -724,6 +730,12 @@ paths:
         description: 'Content search: answer the hits below the quality cut too, marked isBelowCut, after the others (docs/api.md 4.16)'
         schema:
           type: boolean
+      - name: deadlineMilliseconds
+        in: query
+        required: false
+        description: 'From 3.16.1: milliseconds the caller still waits for the answer (clamped to 500..120000). The ranking runs in full; passages are read until shortly before it (a hit without its passage carries passageOmittedReason BUDGET, never dropped); past it the spelling run, further matches, matched sentences, place counts and facets are left out (skippedStages) (docs/api.md 4.16)'
+        schema:
+          type: integer
       - name: recognizeFilters
         in: query
         required: false
@@ -5215,6 +5227,10 @@ components:
         line:
           type: [integer, 'null']
           description: 'Content search: the 1-based line where the passage starts in a text without pages'
+        passageOmittedReason:
+          type: [string, 'null']
+          enum: [BUDGET, READ_CAP, PAGE_LIMIT, null]
+          description: 'Content search (3.16.1): a hit found in a passage of its text that comes without it, and why: BUDGET (its text was not read within search.passagesBudgetMilliseconds or the request''s deadlineMilliseconds), READ_CAP (the passage lies past search.passageTextMaxBytes of a long text), PAGE_LIMIT (past search.passageHitsPerPage); null otherwise. The hit is never dropped for it'
         isBelowCut:
           type: boolean
           description: 'Content search: the hit is below the quality cut (only with includeBelowCut=true)'
@@ -7423,8 +7439,8 @@ components:
           type: array
           items:
             type: string
-            enum: [CONTENT, MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
-          description: 'From the client release that declares it: what the answer left out (CONTENT, from 3.15.2: the content index failed or passed its time, the answer is by name, with MEANING and meaningSkippedReason INDEX_UNAVAILABLE; MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+            enum: [CONTENT, MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS, PASSAGES]
+          description: 'From the client release that declares it: what the answer left out (PASSAGES, from 3.16.1: some hits come without their passage, passageOmittedReason BUDGET; CONTENT, from 3.15.2: the content index failed or passed its time, the answer is by name, with MEANING and meaningSkippedReason INDEX_UNAVAILABLE; MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds or the request''s deadlineMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
         meaningSkipped:
           type: boolean
           description: 'From the client release that declares it: the meaning part was skipped, the answer is by words and name (or by name only for INDEX_UNAVAILABLE)'
@@ -7528,8 +7544,8 @@ components:
           type: array
           items:
             type: string
-            enum: [CONTENT, MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS]
-          description: 'From the client release that declares it: what the answer left out (CONTENT, from 3.15.2: the content index failed or passed its time, the answer is by name, with MEANING and meaningSkippedReason INDEX_UNAVAILABLE; MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
+            enum: [CONTENT, MEANING, FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS, PASSAGES]
+          description: 'From the client release that declares it: what the answer left out (PASSAGES, from 3.16.1: some hits come without their passage, passageOmittedReason BUDGET; CONTENT, from 3.15.2: the content index failed or passed its time, the answer is by name, with MEANING and meaningSkippedReason INDEX_UNAVAILABLE; MEANING: no query vector within contentIndex.meaningDeadlineMilliseconds or the embedder unavailable, see meaningSkippedReason; FURTHER_MATCHES, MEANING_SENTENCES, PLACE_COUNTS, FACETS: past search.enrichmentBudgetMilliseconds or the request''s deadlineMilliseconds). The ranking and the quality cut always run; empty for a complete answer (docs/api.md 4.16.1)'
         meaningSkipped:
           type: boolean
           description: 'From the client release that declares it: the meaning part was skipped, the answer is by words and name (or by name only for INDEX_UNAVAILABLE)'

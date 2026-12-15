@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### A content search no longer waits for the store
+
+- **fix(search): the passages stage is bounded**: a page's passages were cut from the stored texts of its hits, each
+  read whole in one parallel round that waited for the slowest object. On a slow or throttled bucket (async-aws retries
+  with backoff) a page of large web downloads spent 24 to 28 s in `content-passages`, held its FPM child that long and
+  queued the tenant's other searches behind it; the regexes and offsets over long lines cost milliseconds (54 ms for a
+  page of 100 hits in 50 to 350 KB HTML and JSON files, before and after). Now each stored text is read up to
+  `search.passageTextMaxBytes` (512 KiB; a ranged GET of a presigned URL, a cut JSON still gives its first pages,
+  `DriveDocumentText::fromStoredJsonPrefix()`), all reads at once, only within `search.passagesBudgetMilliseconds`
+  (1000); the reads still running then are cancelled (`DriveDocumentTextService::findTextsOfBlobsWithinDeadline()`).
+- **feat(search): `passageOmittedReason` on a hit** found in a passage that comes without it: `BUDGET` (its text came too
+  late), `READ_CAP` (past the bytes read), `PAGE_LIMIT` (past `search.passageHitsPerPage`); the hit is never dropped.
+  `skippedStages` names `PASSAGES` when the budget cut passages (`DriveSearchService::SKIPPED_STAGE_PASSAGES`). Declared
+  by the service's own list item, no client release needed.
+- **feat(search): `deadlineMilliseconds` on C3 and C4** (optional, clamped to 500 .. 120000): the time the caller still
+  waits. The ranking runs in full; passages are read until 300 ms before it; past it the spelling run, further matches,
+  matched sentences, place counts and facets are left out (`DriveContentSearchService::enableSearchDeadline()`,
+  `DriveSearchService::findDeadlineMillisecondsOfRequest()`). The passages stage also stops when PHP has seen the caller
+  go (best effort: PHP-FPM sees a closed connection only after a write).
+
+Host notes: nothing to change. mgamadeus/ddd-clouddrive 2.21.1 sends the deadline from the agent's search and names
+the passages that did not come in time.
+
 ## 3.16.0 (2026-12-14)
 
 ### The created range, the uploader and the origin in every search path
