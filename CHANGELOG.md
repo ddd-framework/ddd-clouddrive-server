@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.20.1 (2026-12-16)
 
 - **perf(search): the passages and the further matches' texts are read in one round, each read until its own
   deadline.** Field (3.20.0, dev, every point with windows): passages on every hit, but the answer rose from ~1.5 s to
