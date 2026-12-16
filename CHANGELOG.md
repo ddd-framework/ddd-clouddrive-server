@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.20.0 (2026-12-16)
 
 - **perf(search): a hit's passage reads only its window of the stored text.** Every page of a content search on an
   S3-compatible store came without passages (`passageOmittedReason` `BUDGET`, answer ~1.4 s) although 3.19.0 reads each
