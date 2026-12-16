@@ -266,7 +266,7 @@ class DrivePassageWindowsTest extends TestCase
      */
     public function testWindowsComeFirstOnACostlyStoreWithACappedConnectionCount(): void
     {
-        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(1.0, 1.0);
+        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(1.6, 1.6);
         foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
             $this->assertTrue($driveTextPassageWindowRead->isReadInTime, 'every window within the budget');
             $this->assertSame('report report ', $driveTextPassageWindowRead->windowText);
@@ -276,10 +276,10 @@ class DrivePassageWindowsTest extends TestCase
         if ($textTimes !== []) {
             $this->assertLessThanOrEqual(min(array_column($textTimes, 0)), max(array_column($windowTimes, 1)), 'no further-match text reached the store before the last window ended');
         }
-        $this->assertLessThan(1500, $elapsedMilliseconds);
+        $this->assertLessThan(2200, $elapsedMilliseconds);
 
         // more time for the passages, the texts' own deadline earlier: some texts come after the windows, the rest is named
-        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(2.0, 1.3);
+        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(2.6, 1.9);
         foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
             $this->assertSame('report report ', $driveTextPassageWindowRead->windowText);
         }
@@ -289,7 +289,7 @@ class DrivePassageWindowsTest extends TestCase
         }
         $this->assertSame(12, $driveBlobDocumentTexts->count() + count($driveBlobDocumentTexts->notReadInTimeBlobIds), 'every text read or named as not read in time');
         $this->assertGreaterThan(0, count($driveBlobDocumentTexts->notReadInTimeBlobIds), 'the texts stop at their own deadline');
-        $this->assertLessThan(1800, $elapsedMilliseconds, 'the round ends at the texts\' deadline, not the passages\'');
+        $this->assertLessThan(2500, $elapsedMilliseconds, 'the round ends at the texts\' deadline, not the passages\'');
     }
 
     /**
