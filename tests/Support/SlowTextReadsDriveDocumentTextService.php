@@ -10,7 +10,7 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
 /**
  * A store whose every stored-text read takes `$readDelayMicroseconds` (a slow or throttled bucket, the field's 28 s
- * passages): each read waits, then reads one text (or one passage window) as the service does
+ * passages): each read waits, then reads one text (or one passage window) as the service does, one after another
  */
 #[Exclude]
 class SlowTextReadsDriveDocumentTextService extends DriveDocumentTextService
@@ -42,18 +42,20 @@ class SlowTextReadsDriveDocumentTextService extends DriveDocumentTextService
         return $storedBytesByKey;
     }
 
-    protected function readTextObjectRangesWithinDeadline(ObjectStorage $objectStorage, array $textKeysByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, int $deadlineAtNanoseconds): array
+    protected function readTextObjectRangesWithinDeadlines(ObjectStorage $objectStorage, array $textKeysByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, array $deadlinesByReadId): array
     {
         $storedBytesByReadId = [];
         foreach ($textKeysByReadId as $readId => $textKey) {
-            if (hrtime(true) >= $deadlineAtNanoseconds) {
-                break;
+            if (hrtime(true) >= (int)$deadlinesByReadId[$readId]) {
+                continue;
             }
             usleep($this->readDelayMicroseconds);
             $this->readCount++;
-            $this->windowReadCount++;
-            foreach (parent::readTextObjectRangesWithinDeadline($objectStorage, [$readId => $textKey], $byteStartsByReadId, $byteLengthsByReadId, PHP_INT_MAX) as $doneReadId => $storedBytes) {
-                if (hrtime(true) <= $deadlineAtNanoseconds) {
+            if (str_starts_with((string)$readId, self::WINDOW_READ_ID_PREFIX)) {
+                $this->windowReadCount++;
+            }
+            foreach (parent::readTextObjectRangesWithinDeadlines($objectStorage, [$readId => $textKey], $byteStartsByReadId, $byteLengthsByReadId, [$readId => PHP_INT_MAX]) as $doneReadId => $storedBytes) {
+                if (hrtime(true) <= (int)$deadlinesByReadId[$readId]) {
                     $storedBytesByReadId[$doneReadId] = $storedBytes;
                 }
             }

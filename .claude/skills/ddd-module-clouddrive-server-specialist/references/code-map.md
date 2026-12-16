@@ -342,7 +342,7 @@ the passage as from the whole text (`DriveDocumentText::findPassageInWindow()`,
 `DriveContentSearchService::addPassageFromWindowRead()`); points without a window read the text's start as above. The
 further matches of window hits read their texts within `search.furtherMatchesBudgetMilliseconds`
 (`DriveContentSearchService::findFurtherMatchesBudgetMilliseconds()`,
-`DriveContentSearchService::DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS`, `DriveContentSearchRun::$isFurtherMatchTextNotReadInTime`). A request's `deadlineMilliseconds`
+`DriveContentSearchService::DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS`, `DriveContentSearchRun::$isFurtherMatchTextNotReadInTime`); from 3.20.1 in the passages' round (`DriveContentSearchService::findBlobsForFurtherMatchesOfPage()`, `DriveDocumentTextService::readPassagesOfPageWithinDeadlines()` with read ids `DriveDocumentTextService::WINDOW_READ_ID_PREFIX` / `DriveDocumentTextService::TEXT_READ_ID_PREFIX`, each read until its own deadline: `DriveDocumentTextService::readTextObjectRangesWithinDeadlines()`, `DriveDocumentTextService::readUrlByteRangesWithinDeadlines()`). A request's `deadlineMilliseconds`
 (`DriveSearchDeadlineDtoTrait` on C3 and C4, the server's `DriveSearchRequest::$deadlineMilliseconds`, clamped to
 `DriveSearchService::MIN_DEADLINE_MILLISECONDS` .. `DriveSearchService::MAX_DEADLINE_MILLISECONDS`) is set around the
 search by `DriveContentSearchService::enableSearchDeadline()` / `DriveContentSearchService::restoreSearchDeadline()`;

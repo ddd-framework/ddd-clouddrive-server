@@ -544,7 +544,12 @@ class DriveContentSearchService extends Service
             $driveIndexHit = $driveContentSearchCandidate->indexHit;
             $driveBlob = $driveContentSearchRun->currentBlobsByNodeId[$driveContentSearchHit->driveNodeId] ?? null;
             if ($driveContentSearchHit->passagePointId === null || $driveIndexHit === null || !$driveIndexHit->isSparseMatch || $driveBlob === null
-                || $driveBlobDocumentTexts->findTextOfBlob((int)$driveBlob->id) !== null || $driveBlobDocumentTexts->isTextOfBlobNotReadInTime((int)$driveBlob->id)) {
+                || $driveBlobDocumentTexts->findTextOfBlob((int)$driveBlob->id) !== null) {
+                continue;
+            }
+            if ($driveBlobDocumentTexts->isTextOfBlobNotReadInTime((int)$driveBlob->id)) {
+                // read in the passages' round and not in time: no second try
+                $driveContentSearchRun->isFurtherMatchTextNotReadInTime = true;
                 continue;
             }
             $blobsToRead[(int)$driveBlob->id] = $driveBlob;
@@ -1888,13 +1893,17 @@ class DriveContentSearchService extends Service
                 $wholeTextBlobsByNodeId[$driveNodeId] = $driveBlob;
             }
         }
-        $driveDocumentTextService = $this->getDriveDocumentTextService();
-        if ($driveTextPassageWindowReads->count() > 0) {
-            $driveDocumentTextService->readPassageWindowsWithinDeadline($driveTextPassageWindowReads, $passagesDeadlineAtNanoseconds);
-        }
-        $driveBlobDocumentTexts = $wholeTextBlobsByNodeId !== []
-            ? $driveDocumentTextService->findTextsOfBlobsWithinDeadline(array_values($wholeTextBlobsByNodeId), $passagesDeadlineAtNanoseconds, static::findPassageTextMaxBytes())
-            : new DriveBlobDocumentTexts();
+        // the texts the further matches will cut from, read in the same round (3.20.1): they add nothing past their own
+        // budget, and the round ends with the slowest window when they are faster
+        $furtherMatchTextBlobs = $this->findBlobsForFurtherMatchesOfPage($pageCandidates, $blobsByNodeId, $wholeTextBlobsByNodeId);
+        $driveBlobDocumentTexts = $this->getDriveDocumentTextService()->readPassagesOfPageWithinDeadlines(
+            $driveTextPassageWindowReads,
+            array_values($wholeTextBlobsByNodeId),
+            $furtherMatchTextBlobs,
+            $passagesDeadlineAtNanoseconds,
+            hrtime(true) + static::findFurtherMatchesBudgetMilliseconds() * 1_000_000,
+            static::findPassageTextMaxBytes()
+        );
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
             $driveIndexHit = $driveContentSearchCandidate->indexHit;
@@ -1927,6 +1936,32 @@ class DriveContentSearchService extends Service
             $driveContentSearchHit->isReadByOcr = $driveDocumentText->isPageReadByOcr($driveIndexHit->payload->page);
         }
         return $driveBlobDocumentTexts;
+    }
+
+    /**
+     * The blobs of the page's word hits that read their passage from a window and whose further matches need the
+     * stored text (`search.furtherMatchesPerHit` and `search.furtherMatchesBudgetMilliseconds` on, the request's
+     * deadline not spent): read in the passages' round ({@see addPassagesOfPage()})
+     *
+     * @param array<int, DriveBlob> $blobsByNodeId
+     * @param array<int, DriveBlob> $wholeTextBlobsByNodeId the blobs whose text the passages read anyway
+     * @return DriveBlob[]
+     */
+    protected function findBlobsForFurtherMatchesOfPage(DriveContentSearchCandidates $pageCandidates, array $blobsByNodeId, array $wholeTextBlobsByNodeId): array
+    {
+        if ((int)(static::readSearchSetting('furtherMatchesPerHit') ?? 3) < 1 || static::findFurtherMatchesBudgetMilliseconds() < 1 || $this->isSearchDeadlineSpent()) {
+            return [];
+        }
+        $furtherMatchTextBlobs = [];
+        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveNodeId = $driveContentSearchCandidate->hit->driveNodeId;
+            $driveBlob = $blobsByNodeId[$driveNodeId] ?? null;
+            if ($driveBlob === null || isset($wholeTextBlobsByNodeId[$driveNodeId]) || !$driveContentSearchCandidate->indexHit->isSparseMatch) {
+                continue;
+            }
+            $furtherMatchTextBlobs[(int)$driveBlob->id] = $driveBlob;
+        }
+        return array_values($furtherMatchTextBlobs);
     }
 
     /**

@@ -88,6 +88,9 @@ class ContentSearchPassagesBudgetTest extends ServerApiTestCase
         }
         $withPassage = array_filter($items, static fn (array $item): bool => ($item['passage'] ?? null) !== null);
         $this->assertNotEmpty($withPassage);
+        // the answer names PASSAGES only when an item it shows came without its passage for the time (3.20.1)
+        $budgetItems = array_filter($items, static fn (array $item): bool => ($item['passageOmittedReason'] ?? null) === DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET);
+        $this->assertSame($budgetItems !== [], in_array(DriveSearchService::SKIPPED_STAGE_PASSAGES, (array)($answer['skippedStages'] ?? []), true), json_encode($answer['skippedStages'] ?? null));
         foreach ($withPassage as $item) {
             $this->assertLessThan(DriveContentSearchService::PASSAGE_CHARACTERS + 100, mb_strlen((string)$item['passage']));
         }

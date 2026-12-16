@@ -79,6 +79,12 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.20.1** (no schema change, no new env, no new setting): image only. The passages' windows and the stored texts
+the further matches cut from are read in ONE round side by side, each read until its own deadline
+(`DriveDocumentTextService::readPassagesOfPageWithinDeadlines()`): 3.20.0 read the further matches' texts in a second
+round after the passages and a page took up to `search.furtherMatchesBudgetMilliseconds` longer (field: ~2.5 s instead
+of ~1.5 s). `skippedStages` names `PASSAGES` only for an item shown without its passage for the time.
+
 **3.20.0** (no schema change, no new env; new setting `search.furtherMatchesBudgetMilliseconds`, default 300): image
 only. The index writes on every passage point where its passage lies in the stored text object (bytes of the JSON:
 `passageWindowByteStart`, `passageWindowByteLength`, `passageWindowTextStart`, `passageWindowSha256`, `passageLine`,
@@ -2755,7 +2761,8 @@ places read, other pages first and never across a page border, `DriveDocumentTex
 `DriveDocumentText::findPageStartOffset()`, `DriveDocumentText::findPageEndOffset()`);
 `furtherMatchesBudgetMilliseconds` (300, 3.20.0, `DriveContentSearchService::DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS`;
 0 = only from the texts the passages read) — the time the further matches may spend reading the stored texts of hits
-whose passage came from its window (up to `passageTextMaxBytes` each, all at once); a text not read in time costs its
+whose passage came from its window (up to `passageTextMaxBytes` each, all at once; from 3.20.1 in the passages' round,
+side by side with the windows, so it never adds to them); a text not read in time costs its
 hit the further matches only (`skippedStages` `FURTHER_MATCHES`); `passageHitsPerPage` (20, `DriveContentSearchService::DEFAULT_PASSAGE_HITS_PER_PAGE`,
 `DriveContentSearchService::findPassageHitsPerPage()`; 0 = every hit) — the hits of a page that get their passage
 (a hit past them carries `passageOmittedReason` `PAGE_LIMIT`): from 3.20.0 each reads its passage's window (about 1 to
@@ -2816,7 +2823,11 @@ bytes of the stored text (`DriveDocumentTextService::readPassageWindowsWithinDea
 text, `DriveDocumentText::findPassageInWindow()`); a window whose bytes changed since (the text was derived again)
 gives no passage until the file is indexed again. Their further matches read the whole text within
 `search.furtherMatchesBudgetMilliseconds` (`DriveContentSearchService::findFurtherMatchesBudgetMilliseconds()`,
-`DriveContentSearchRun::$isFurtherMatchTextNotReadInTime`). Measured on an S3-compatible store behind an emulated 50 ms
+`DriveContentSearchRun::$isFurtherMatchTextNotReadInTime`); from 3.20.1 in the same round as the windows, side by
+side on one HTTP client, each read until its own deadline (`DriveDocumentTextService::readPassagesOfPageWithinDeadlines()`,
+`DriveContentSearchService::findBlobsForFurtherMatchesOfPage()`): `content-passages` is the slowest window or the
+further matches' budget, whichever is longer (at most the passages' budget), and `content-further` only the cutting.
+`PASSAGES` in `skippedStages` means an item shown without its passage for the time. Measured on an S3-compatible store behind an emulated 50 ms
 first byte and 1 MB/s per connection, 20 hits: 580 ms reading the texts' starts (512 KiB each), 65 ms reading the
 windows (about 750 bytes each); locally 50 ms and 7 ms. A request's `deadlineMilliseconds`
 shortens the budget and skips the enrichments past it (`DriveContentSearchService::enableSearchDeadline()`,

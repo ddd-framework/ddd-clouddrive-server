@@ -736,12 +736,16 @@ class DriveSearchService extends Service
             }
         }
         $driveNodeListItems = $this->withoutHitsOutsideSearchedSpaces($this->buildListItemsOfSpaces($orderedNodes, $searchedSpaces), $searchedSpaces);
+        $isPassageLeftOutOfShownItem = false;
         foreach ($driveNodeListItems->getElements() as $driveNodeListItem) {
             $driveContentSearchHit = $driveContentSearchPage->hits->findHitOfNode((int)$driveNodeListItem->id);
             if ($driveContentSearchHit === null) {
                 continue;
             }
             $passage = $driveContentSearchHit->passage ?? static::buildDescriptionMatchLine($driveContentSearchHit, $driveNodeListItem, $driveContentSearchPage->queryTokens);
+            if ($passage === null && $driveContentSearchHit->passageOmittedReason === DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET) {
+                $isPassageLeftOutOfShownItem = true;
+            }
             static::setPropertyWhenKnown($driveNodeListItem, 'passage', $passage);
             // declared by the server's list item (`Server\Nodes\DriveNodeListItem`) until the server requires a client that carries it
             if (property_exists($driveNodeListItem, 'passageOmittedReason')) {
@@ -775,6 +779,11 @@ class DriveSearchService extends Service
             static::setPropertyWhenKnown($driveNodeListItem, 'isMeaningPending', $driveContentSearchHit->isMeaningPending);
         }
         $driveSearchResult->items = $driveNodeListItems;
+        // the answer names PASSAGES only when an item it shows came without its passage for the time (3.20.1): a hit
+        // not shown (not readable, outside the searched spaces) or shown with its description line is no such item
+        if (!$isPassageLeftOutOfShownItem) {
+            $driveContentSearchPage->skippedStages = array_values(array_filter($driveContentSearchPage->skippedStages, static fn (string $skippedStage): bool => $skippedStage !== static::SKIPPED_STAGE_PASSAGES));
+        }
         if ($driveContentSearchPage->hasMore) {
             $driveSearchResult->nextContinuation = (string)($offset + $limit);
         }

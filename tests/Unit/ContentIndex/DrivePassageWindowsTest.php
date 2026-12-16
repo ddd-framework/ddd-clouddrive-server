@@ -11,6 +11,8 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowRead;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveTextChunker;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService;
+use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
+use DDD\Infrastructure\ObjectStorage\S3CompatibleObjectStorage;
 use DDD\Tests\CloudDriveServer\Support\GivenHttpClientDriveDocumentTextService;
 use DDD\Tests\CloudDriveServer\Support\StoredTextsTestServer;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -174,5 +176,82 @@ class DrivePassageWindowsTest extends TestCase
         $this->assertArrayHasKey('missing', $storedBytesByReadId);
         $this->assertNull($storedBytesByReadId['missing']);
         $this->assertArrayNotHasKey('slow', $storedBytesByReadId);
+    }
+
+    /**
+     * 3.20.1: twenty window reads against a store whose every read takes 100 ms (an s3 store: presigned path-style
+     * URLs) run side by side: the round takes about one read, never twenty
+     */
+    public function testTwentyWindowReadsOfAStoreRunSideBySide(): void
+    {
+        $storedTextsTestServer = new StoredTextsTestServer();
+        $storedTextsTestServer->workerCount = 24;
+        $storedTextsTestServer->start();
+        try {
+            $objectStorage = S3CompatibleObjectStorage::fromSettings(new ObjectStorageSettings(
+                name: 'texts',
+                driver: ObjectStorageSettings::DRIVER_S3,
+                endpoint: $storedTextsTestServer->baseUrl,
+                bucket: 'delayed',
+                accessKey: 'test-access-key',
+                secretKey: 'test-secret-key',
+                pathStyle: true,
+            ));
+            $service = new GivenHttpClientDriveDocumentTextService(HttpClient::create([], 32));
+            $textKeysByReadId = [];
+            for ($readNumber = 0; $readNumber < 20; $readNumber++) {
+                $textKeysByReadId['w' . $readNumber] = 'blobs/' . $readNumber . '.index-text.json';
+            }
+            $readIds = array_keys($textKeysByReadId);
+            $startedAt = hrtime(true);
+            $storedBytesByReadId = $service->readTextObjectRangesWithinDeadlinesForTest($objectStorage, $textKeysByReadId, array_fill_keys($readIds, 82), array_fill_keys($readIds, 14), array_fill_keys($readIds, hrtime(true) + 1_000_000_000));
+            $elapsedMilliseconds = (hrtime(true) - $startedAt) / 1e6;
+        } finally {
+            $storedTextsTestServer->stop();
+        }
+        $this->assertCount(20, $storedBytesByReadId, 'every window read in time');
+        foreach ($storedBytesByReadId as $storedBytes) {
+            $this->assertSame('report report ', $storedBytes);
+        }
+        fwrite(STDERR, sprintf("\n[side by side] 20 reads of 100 ms: %.0f ms\n", $elapsedMilliseconds));
+        $this->assertLessThan(600, $elapsedMilliseconds, sprintf('20 reads of 100 ms side by side took %.0f ms (one after another: 2000 ms)', $elapsedMilliseconds));
+    }
+
+    /**
+     * 3.20.1: each read of the round ends at its own deadline: the further matches' texts (a 3 s store) are cancelled at
+     * theirs while the windows are read; the round ends then, not at the passages' deadline
+     */
+    public function testEachReadEndsAtItsOwnDeadline(): void
+    {
+        $storedTextsTestServer = new StoredTextsTestServer();
+        $storedTextsTestServer->workerCount = 12;
+        $storedTextsTestServer->start();
+        try {
+            $service = new GivenHttpClientDriveDocumentTextService(HttpClient::create([], 32));
+            $urlsByReadId = [];
+            $deadlinesByReadId = [];
+            $startedAt = hrtime(true);
+            for ($readNumber = 0; $readNumber < 8; $readNumber++) {
+                $urlsByReadId['w' . $readNumber] = $storedTextsTestServer->baseUrl . '/delayed';
+                $deadlinesByReadId['w' . $readNumber] = $startedAt + 2_000_000_000;
+            }
+            foreach (['t1', 't2'] as $readId) {
+                $urlsByReadId[$readId] = $storedTextsTestServer->baseUrl . '/slow';
+                $deadlinesByReadId[$readId] = $startedAt + 300_000_000;
+            }
+            $readIds = array_keys($urlsByReadId);
+            $storedBytesByReadId = $service->readUrlByteRangesWithinDeadlinesForTest($urlsByReadId, array_fill_keys($readIds, 82), array_fill_keys($readIds, 14), $deadlinesByReadId);
+            $elapsedMilliseconds = (hrtime(true) - $startedAt) / 1e6;
+        } finally {
+            $storedTextsTestServer->stop();
+        }
+        for ($readNumber = 0; $readNumber < 8; $readNumber++) {
+            $this->assertSame('report report ', $storedBytesByReadId['w' . $readNumber] ?? null);
+        }
+        $this->assertArrayNotHasKey('t1', $storedBytesByReadId, 'a read past its own deadline is not read in time');
+        $this->assertArrayNotHasKey('t2', $storedBytesByReadId);
+        fwrite(STDERR, sprintf("\n[own deadlines] round: %.0f ms\n", $elapsedMilliseconds));
+        $this->assertGreaterThanOrEqual(280, $elapsedMilliseconds);
+        $this->assertLessThan(900, $elapsedMilliseconds, sprintf('the round ends at the texts\' deadline (300 ms), not the windows\' (2 s): %.0f ms', $elapsedMilliseconds));
     }
 }

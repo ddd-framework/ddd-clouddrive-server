@@ -64,4 +64,28 @@ class GivenHttpClientDriveDocumentTextService extends DriveDocumentTextService
     {
         return $this->readTextObjectRangesWithinDeadline($objectStorage, $textKeysByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlineAtNanoseconds);
     }
+
+    /**
+     * @param array<string, string> $textKeysByReadId
+     * @param array<string, int> $byteStartsByReadId
+     * @param array<string, int> $byteLengthsByReadId
+     * @param array<string, int> $deadlinesByReadId
+     * @return array<string, string|null>
+     */
+    public function readTextObjectRangesWithinDeadlinesForTest(ObjectStorage $objectStorage, array $textKeysByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, array $deadlinesByReadId): array
+    {
+        return $this->readTextObjectRangesWithinDeadlines($objectStorage, $textKeysByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlinesByReadId);
+    }
+
+    /**
+     * @param array<string, string> $urlsByReadId
+     * @param array<string, int> $byteStartsByReadId
+     * @param array<string, int> $byteLengthsByReadId
+     * @param array<string, int> $deadlinesByReadId
+     * @return array<string, string|null>
+     */
+    public function readUrlByteRangesWithinDeadlinesForTest(array $urlsByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, array $deadlinesByReadId): array
+    {
+        return $this->readUrlByteRangesWithinDeadlines($urlsByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlinesByReadId);
+    }
 }

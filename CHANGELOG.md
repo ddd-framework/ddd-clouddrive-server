@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **perf(search): the passages and the further matches' texts are read in one round, each read until its own
+  deadline.** Field (3.20.0, dev, every point with windows): passages on every hit, but the answer rose from ~1.5 s to
+  ~2.5–2.75 s a page. The window reads already ran side by side, but the further matches read their stored texts in a
+  second round after the passages (up to `search.furtherMatchesBudgetMilliseconds` more, on fresh connections to the
+  store), and the matched sentences then ran on the passages that now came. Now the windows and the texts (the
+  further matches', and the passages' of points without a window) go out together on one HTTP client
+  (`DriveDocumentTextService::readPassagesOfPageWithinDeadlines()`); a text read past its own deadline (further
+  matches: `search.furtherMatchesBudgetMilliseconds`) is cancelled while the windows read on, so the stage takes the
+  slowest window, at most the passages' budget, plus nothing for the further matches beyond their budget. Measured
+  (S3 store behind an emulated 120 ms first byte, 15 hits a page): 410 ms → 260 ms per answer; with 1 MB/s per
+  connection the passages stage ends at 300 ms with every passage (further matches named skipped). A non-HTTP store
+  (filesystem) reads one after another, each read skipped once its deadline passed. **The answer's `skippedStages`
+  names `PASSAGES` only when an item it shows came without its passage for the time** (before: also for a hit not
+  shown, or shown with its description line, whose item said nothing was left out). Host notes: image only.
+
 ## 3.20.0 (2026-12-16)
 
 - **perf(search): a hit's passage reads only its window of the stored text.** Every page of a content search on an
