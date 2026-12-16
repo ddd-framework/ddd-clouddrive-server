@@ -86,12 +86,21 @@ only. The index writes on every passage point where its passage lies in the stor
 (about 1 to 4 KiB, one ranged GET) instead of up to `search.passageTextMaxBytes` (512 KiB) of the text's start. A page of
 20 hits reads some tens of KiB instead of up to 10 MiB: in the field (3.19.0, an S3-compatible store) every page missed
 `search.passagesBudgetMilliseconds` (`BUDGET`) because those megabytes did not arrive within a second. **Points written
-before 3.20.0 carry no window** and are read as before (pages may mix both); a file gets its windows when it is indexed
-again (any change, a text derived again, the self-healing sweep). **Optional backfill, per tenant:**
-`app:drive:index:reconcile` (a task for every file; `--spaceId` for one space): the vectors are kept (`reuseVectors`),
-only the points are written again. The further matches of a hit with a window read its stored text within
+before 3.20.0 carry no window** and are read as before (pages may mix both; such a hit can still come without its
+passage, `BUDGET` or `READ_CAP`); a file gets its windows when it is indexed again (any change, a text derived again, a
+file the self-healing sweep heals; the sweep does not look for missing windows). **Optional backfill, per tenant:**
+`app:drive:index:reconcile` (a task for every file; `--spaceId` for one space; multi-tenant `--tenant=<id>` or
+`--all-tenants`), run once after every web pod and `drive_index` consumer runs 3.20.0 (a 3.19.0 consumer still
+writes points without windows). When: where content search passages still come out `BUDGET` (a slow or remote
+S3-compatible store); on a fast local store the old read stays within the budget and the backfill can wait for the
+files' own changes. Cost: the tasks run at backfill priority (changes go first) on `drive_index`; each reads the file's
+stored text and writes its points again, no embedder call for a passage whose vector exists (the vectors stored next
+to the blob, `reuseVectors`); `app:drive:index:status` shows the queue. The further matches of a hit with a window read its stored text within
 `search.furtherMatchesBudgetMilliseconds`; a text not read in time costs the hit its further matches only
-(`skippedStages` `FURTHER_MATCHES`). Back to 3.19.0: the window fields are ignored.
+(`skippedStages` `FURTHER_MATCHES`). **Back to 3.19.0:** the image only; 3.19.0 reads the payload fields it knows by
+name and ignores the window fields (`DriveIndexPointPayload::fromEnginePayload()`), so points written by 3.20.0 search
+as before (the text's start); its own index writes drop the windows again, harmless for a later 3.20.0. A host copy of
+the settings file that carries `furtherMatchesBudgetMilliseconds` needs no change (3.19.0 ignores the key).
 
 **3.19.0** (no schema change, no new env; new setting `search.passageReadHttpVersion`, default `"1.1"`): image only. The
 search reads the stored texts of a page's passages each on a connection of its own over HTTP/1.1 instead of one
