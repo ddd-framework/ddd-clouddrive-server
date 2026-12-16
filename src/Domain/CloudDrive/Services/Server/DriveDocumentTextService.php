@@ -575,7 +575,7 @@ class DriveDocumentTextService extends Service
     /** @var HttpClientInterface|null The HTTP client of the stored-text reads, kept for {@see $textReadHttpClientKey} (3.20.2) */
     protected ?HttpClientInterface $textReadHttpClient = null;
 
-    /** @var string|null The store (tenant, endpoint, bucket, HTTP version) {@see $textReadHttpClient} was made for */
+    /** @var string|null The store (tenant, generation, endpoint, bucket, HTTP version) {@see $textReadHttpClient} is for */
     protected ?string $textReadHttpClientKey = null;
 
     /**

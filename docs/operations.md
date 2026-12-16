@@ -83,10 +83,13 @@ of 0.5.1.
 passages on an S3-compatible store (`content-passages` ~1.35 s, 0 of 20): the windows are read first and alone, the
 further matches' texts only after them (at most 5 a page, within `search.furtherMatchesBudgetMilliseconds`), and every
 read of a search runs on ONE HTTP client per store, so the further matches reuse the windows' connections. A read past
-its deadline is cancelled, the reads that ended are kept.
+its deadline is cancelled, the reads that ended are kept. Nothing is written differently: no reconcile beyond the
+optional one 3.20.0 asked for. Rollback: the 3.20.0 image (never 3.20.1, which loses every window on such a store),
+nothing to undo.
 
-**3.20.1** (no schema change, no new env, no new setting): image only. The passages' windows and the stored texts
-the further matches cut from are read in ONE round side by side, each read until its own deadline
+**3.20.1** (no schema change, no new env, no new setting; superseded by 3.20.2, do not deploy): image only. The
+passages' windows and the stored texts the further matches cut from are read in ONE round side by side, each read until
+its own deadline
 (`DriveDocumentTextService::readPassagesOfPageWithinDeadlines()`): 3.20.0 read the further matches' texts in a second
 round after the passages and a page took up to `search.furtherMatchesBudgetMilliseconds` longer (field: ~2.5 s instead
 of ~1.5 s). `skippedStages` names `PASSAGES` only for an item shown without its passage for the time. A store

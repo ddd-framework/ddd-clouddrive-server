@@ -14,7 +14,8 @@
   up to 32 connections), so the further matches and a second search of the same request reuse the windows' keep-alive
   connections instead of setting up new ones. A read past its deadline is cancelled, the reads that ended are kept.
   Measured with a store stub where every request costs 300 ms and 6 run at once, 12 windows and 12 texts: every window
-  within the 1 s budget, no text reaching the store before the last window ended. Host notes: image only.
+  within the 1 s budget, no text reaching the store before the last window ended. Host notes: image only, no
+  reconcile; rollback to the 3.20.0 image, not 3.20.1.
 
 ## 3.20.1 (2026-12-16)
 
