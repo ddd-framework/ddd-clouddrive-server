@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **fix(search): the windows are read first and alone; one HTTP client per store (3.20.1 regression).** Field (3.20.1,
+  S3-compatible store, every point with windows): `content-passages` ended at ~1.35 s with 0 of 20 passages on every
+  page. 3.20.1 sent the windows and the further matches' texts (up to 512 KiB each) in one round: on a store where each
+  new connection costs 0.3 to 0.5 s the texts doubled the connections the windows waited for, and the round's
+  deadline cancelled every window. Now round one reads the windows (and the text starts of points without a window)
+  alone; the further matches read their texts only after the passages, for the first
+  `DriveContentSearchService::FURTHER_MATCH_TEXTS_PER_PAGE` (5) word hits and within
+  `search.furtherMatchesBudgetMilliseconds`. Every stored-text read runs on ONE HTTP client per store
+  (`DriveDocumentTextService::findTextReadHttpClient()`, keyed by tenant, generation, endpoint, bucket and HTTP version;
+  up to 32 connections), so the further matches and a second search of the same request reuse the windows' keep-alive
+  connections instead of setting up new ones. A read past its deadline is cancelled, the reads that ended are kept.
+  Measured with a store stub where every request costs 300 ms and 6 run at once, 12 windows and 12 texts: every window
+  within the 1 s budget, no text reaching the store before the last window ended. Host notes: image only.
+
 ## 3.20.1 (2026-12-16)
 
 - **perf(search): the passages and the further matches' texts are read in one round, each read until its own

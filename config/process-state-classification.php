@@ -22,6 +22,8 @@ return [
     'keyedByScope' => [
         'DDD\Domain\CloudDrive\Services\Server\DriveBlobsService->$tenantObjectStorage' => 'the store client of one tenant, used only while its key (tenant, generation) is the active tenant\'s',
         'DDD\Domain\CloudDrive\Services\Server\DriveBlobsService->$tenantObjectStorageKey' => 'the tenant key of the cached store client',
+        'DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService->$textReadHttpClient' => 'the HTTP client of the search\'s stored-text reads (presigned URLs, no credential of its own), used only while its key (tenant, generation, endpoint, bucket, HTTP version) is the active store\'s',
+        'DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService->$textReadHttpClientKey' => 'the store key of the kept stored-text HTTP client',
         'DDD\Domain\CloudDrive\Services\Server\DriveOperationsService->$leaseConnectionScopeKey' => 'the scope key of the lease connection: another key closes it',
         'DDD\Domain\CloudDrive\Services\Server\DriveTenantContextService->$verifiedDatabaseIdentityTenantKeys' => 'the tenants (id@generation) whose database identity this process verified',
         'DDD\Domain\CloudDrive\Services\Server\DriveTenantBreakerService->$statesByTenantId' => 'the breaker mirror by tenant id (platform state, no tenant data), read again after MIRROR_SECONDS',

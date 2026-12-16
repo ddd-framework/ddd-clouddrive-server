@@ -422,9 +422,9 @@ return [
         // further passages of a content hit in the same file (`furtherMatches`, cut from its stored text); 0 = off
         'furtherMatchesPerHit' => 3,
         // milliseconds the further matches may spend reading the stored texts the passages did not read (a passage
-        // read from its window, 3.20.0; up to `passageTextMaxBytes` each; from 3.20.1 read in the passages' round, side
-        // by side with the windows); a text not read in time costs its hit the further matches only (`skippedStages`
-        // FURTHER_MATCHES); 0 = only from texts the passages read
+        // read from its window, 3.20.0; up to `passageTextMaxBytes` each, the first 5 such hits, read after the windows,
+        // 3.20.2); a text not read in time costs its hit the further matches only (`skippedStages` FURTHER_MATCHES);
+        // 0 = only from texts the passages read
         'furtherMatchesBudgetMilliseconds' => 300,
         // the hits of a page that get their passage (each reads its window of the stored text, a few KiB, or on an
         // index point written before 3.20.0 the text's start up to `passageTextMaxBytes`); the

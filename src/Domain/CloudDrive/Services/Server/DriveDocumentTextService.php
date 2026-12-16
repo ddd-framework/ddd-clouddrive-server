@@ -279,17 +279,16 @@ class DriveDocumentTextService extends Service
     public const string TEXT_READ_ID_PREFIX = 't';
 
     /**
-     * Everything a page's passages read, in ONE round side by side (3.20.1): the passage windows
+     * Everything a page's passages read, the passages first (3.20.2): round one reads the passage windows
      * ({@see readPassageWindowsWithinDeadline()}) and the starts of stored texts (up to `$maxBytesPerText` each) of the
-     * blobs whose passage needs the text (`$passageTextBlobs`: index points without a window) until
-     * `$passagesDeadlineAtNanoseconds`, and of the blobs whose further matches need the text (`$furtherMatchTextBlobs`)
-     * until the earlier `$furtherMatchesDeadlineAtNanoseconds`. A read past its deadline is cancelled while the others
-     * go on: the round ends when every read ended or was cancelled, so its time is the slowest window, at most the
-     * passages' deadline, and the further matches' texts add nothing beyond their own deadline. A blob whose text was
-     * not read in time is named in {@see DriveBlobDocumentTexts::$notReadInTimeBlobIds}. Never throws.
+     * blobs whose passage needs the text (`$passageTextBlobs`: index points without a window), side by side until
+     * `$passagesDeadlineAtNanoseconds`; only then, and only while time is left before the earlier of both deadlines,
+     * round two reads the texts the further matches need (`$furtherMatchTextBlobs`), on the same HTTP client (the
+     * connections of round one kept alive). A read past its deadline is cancelled, the reads that ended are kept. A blob
+     * whose text was not read in time is named in {@see DriveBlobDocumentTexts::$notReadInTimeBlobIds}. Never throws.
      *
-     * 3.20.0 read the windows first and the further matches' texts after the passages, one round each: the further
-     * matches added up to `search.furtherMatchesBudgetMilliseconds` and a fresh connection to the store per text.
+     * 3.20.1 read both in one round: on a store where every new connection costs 0.3 to 0.5 s the further matches'
+     * texts (up to 512 KiB each) doubled the connections the windows waited for, and no window came within the budget.
      *
      * @param DriveBlob[] $passageTextBlobs
      * @param DriveBlob[] $furtherMatchTextBlobs
@@ -313,11 +312,15 @@ class DriveDocumentTextService extends Service
             $deadlinesByReadId[$readId] = $passagesDeadlineAtNanoseconds;
         }
         $textBlobIdsByReadId = [];
-        foreach ([[$passageTextBlobs, $passagesDeadlineAtNanoseconds], [$furtherMatchTextBlobs, min($passagesDeadlineAtNanoseconds, $furtherMatchesDeadlineAtNanoseconds)]] as [$driveBlobs, $deadlineAtNanoseconds]) {
+        $furtherMatchReadIds = [];
+        foreach ([[$passageTextBlobs, $passagesDeadlineAtNanoseconds, false], [$furtherMatchTextBlobs, min($passagesDeadlineAtNanoseconds, $furtherMatchesDeadlineAtNanoseconds), true]] as [$driveBlobs, $deadlineAtNanoseconds, $isForFurtherMatches]) {
             foreach ($driveBlobs as $driveBlob) {
-                $readId = self::TEXT_READ_ID_PREFIX . (int)$driveBlob->id;
-                if (!$driveBlob instanceof DriveBlob || (string)$driveBlob->storageKey === '' || isset($textBlobIdsByReadId[$readId])) {
+                if (!$driveBlob instanceof DriveBlob || (string)$driveBlob->storageKey === '' || isset($textBlobIdsByReadId[self::TEXT_READ_ID_PREFIX . (int)$driveBlob->id])) {
                     continue;
+                }
+                $readId = self::TEXT_READ_ID_PREFIX . (int)$driveBlob->id;
+                if ($isForFurtherMatches) {
+                    $furtherMatchReadIds[$readId] = true;
                 }
                 $textBlobIdsByReadId[$readId] = (int)$driveBlob->id;
                 $textKeysByReadId[$readId] = static::buildTextStorageKey((string)$driveBlob->storageKey);
@@ -330,11 +333,28 @@ class DriveDocumentTextService extends Service
             return $driveBlobDocumentTexts;
         }
         try {
-            $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+            $objectStorage = $this->findStoredTextObjectStorage();
         } catch (Throwable) {
             return $driveBlobDocumentTexts;
         }
-        $storedBytesByReadId = $this->readTextObjectRangesWithinDeadlines($objectStorage, $textKeysByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlinesByReadId);
+        // round one: what the passages need; round two, after it and only within the time left: the further matches' texts
+        $passageReadIds = array_values(array_filter(array_map('strval', array_keys($textKeysByReadId)), static fn (string $readId): bool => !isset($furtherMatchReadIds[$readId])));
+        $storedBytesByReadId = $passageReadIds === [] ? [] : $this->readTextObjectRangesWithinDeadlines(
+            $objectStorage,
+            array_intersect_key($textKeysByReadId, array_flip($passageReadIds)),
+            $byteStartsByReadId,
+            $byteLengthsByReadId,
+            array_intersect_key($deadlinesByReadId, array_flip($passageReadIds))
+        );
+        if ($furtherMatchReadIds !== [] && hrtime(true) < min($passagesDeadlineAtNanoseconds, $furtherMatchesDeadlineAtNanoseconds)) {
+            $storedBytesByReadId += $this->readTextObjectRangesWithinDeadlines(
+                $objectStorage,
+                array_intersect_key($textKeysByReadId, $furtherMatchReadIds),
+                $byteStartsByReadId,
+                $byteLengthsByReadId,
+                array_intersect_key($deadlinesByReadId, $furtherMatchReadIds)
+            );
+        }
         foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
             $readId = self::WINDOW_READ_ID_PREFIX . $driveTextPassageWindowRead->driveNodeId;
             if (!isset($textKeysByReadId[$readId]) || !array_key_exists($readId, $storedBytesByReadId)) {
@@ -447,7 +467,7 @@ class DriveDocumentTextService extends Service
      */
     protected function readUrlByteRangesWithinDeadlines(array $urlsByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, array $deadlinesByReadId): array
     {
-        $httpClient = $this->createTextReadHttpClient(count($urlsByReadId));
+        $httpClient = $this->findTextReadHttpClient();
         $responses = [];
         $bodiesByReadId = [];
         $storedBytesByReadId = [];
@@ -545,6 +565,55 @@ class DriveDocumentTextService extends Service
 
     /** `settings.search.passageReadHttpVersion` that keeps the store's own `httpVersion` for the stored-text reads */
     public const string PASSAGE_READ_HTTP_VERSION_OF_STORE = 'store';
+
+    /** The store of the stored texts (the drive's store; a test gives its own) */
+    protected function findStoredTextObjectStorage(): ObjectStorage
+    {
+        return $this->getDriveBlobsService()->getObjectStorage();
+    }
+
+    /** @var HttpClientInterface|null The HTTP client of the stored-text reads, kept for {@see $textReadHttpClientKey} (3.20.2) */
+    protected ?HttpClientInterface $textReadHttpClient = null;
+
+    /** @var string|null The store (tenant, endpoint, bucket, HTTP version) {@see $textReadHttpClient} was made for */
+    protected ?string $textReadHttpClientKey = null;
+
+    /**
+     * The HTTP client of the stored-text reads, ONE per store for as long as this process serves it (3.20.2): its
+     * keep-alive connections carry the windows of a page, then its further matches' texts, then the next search of the
+     * same request (a PHP-FPM worker ends them with the request). Another tenant, generation, endpoint, bucket or HTTP
+     * version gets a client of its own ({@see buildTextReadHttpClientKey()}); the URLs are presigned, so a connection
+     * carries no credential of its own. Before 3.20.2 every read round made a new client and every read a new
+     * connection (TLS included).
+     */
+    protected function findTextReadHttpClient(): HttpClientInterface
+    {
+        $textReadHttpClientKey = $this->buildTextReadHttpClientKey();
+        if ($this->textReadHttpClient === null || $this->textReadHttpClientKey !== $textReadHttpClientKey) {
+            $this->textReadHttpClient = $this->createTextReadHttpClient(self::MAX_PARALLEL_TEXT_READS);
+            $this->textReadHttpClientKey = $textReadHttpClientKey;
+        }
+        return $this->textReadHttpClient;
+    }
+
+    /** The key of the store the stored texts are read from now: the active tenant (id and generation), endpoint, bucket, HTTP version */
+    protected function buildTextReadHttpClientKey(): string
+    {
+        $keyParts = [];
+        try {
+            $driveTenantContextService = DriveTenantContextService::instance();
+            if ($driveTenantContextService->isMultiTenantMode()) {
+                $driveTenant = $driveTenantContextService->requireActiveTenant();
+                $keyParts[] = $driveTenant->id . '@' . $driveTenant->generation;
+            }
+            $objectStorageSettings = $this->getDriveBlobsService()->getObjectStorageSettings();
+            array_push($keyParts, (string)$objectStorageSettings->endpoint, (string)$objectStorageSettings->bucket, (string)$objectStorageSettings->httpVersion);
+        } catch (Throwable) {
+            $keyParts[] = 'unknown';
+        }
+        $keyParts[] = (string)json_encode(DriveContentSearchService::readSearchSetting('passageReadHttpVersion'));
+        return hash('sha256', implode("\n", $keyParts));
+    }
 
     /**
      * The HTTP client of the stored-text reads: one connection per read (up to {@see MAX_PARALLEL_TEXT_READS}), in the

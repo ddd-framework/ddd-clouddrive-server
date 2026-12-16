@@ -985,8 +985,9 @@ GET; `DriveIndexPointPayload::hasPassageWindow()`, `DriveDocumentTextService::re
 instead of up to 512 KiB of the text's start: a page reads kilobytes, not megabytes, and `READ_CAP` no longer occurs for
 it. Points written before 3.20.0 read as above until the file is indexed again. The further matches of such a hit read
 its stored text within `search.furtherMatchesBudgetMilliseconds` (300); a text not read in time costs the hit its
-further matches only (`skippedStages` `FURTHER_MATCHES`). From 3.20.1 those texts are read in the same round as the
-windows, side by side, and `skippedStages` names `PASSAGES` only when an item shown came without its passage for the time.
+further matches only (`skippedStages` `FURTHER_MATCHES`). From 3.20.2 those texts are read after the windows (never
+beside them), for the first 5 such hits of a page; from 3.20.1 `skippedStages` names `PASSAGES` only when an item shown
+came without its passage for the time.
 
 Request: `deadlineMilliseconds` (C3, C4, 3.16.1, optional; clamped to 500 .. 120000) is the time the caller still waits
 for the answer. The ranking and the quality cut run in full; passages are read until 300 ms before it

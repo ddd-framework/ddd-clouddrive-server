@@ -16,13 +16,26 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 #[Exclude]
 class GivenHttpClientDriveDocumentTextService extends DriveDocumentTextService
 {
-    public function __construct(protected HttpClientInterface $textReadHttpClient)
+    /** @var ObjectStorage|null The store of the stored texts in place of the drive's ({@see findStoredTextObjectStorage()}) */
+    public ?ObjectStorage $storedTextObjectStorage = null;
+
+    public function __construct(protected HttpClientInterface $givenTextReadHttpClient)
     {
     }
 
     protected function createTextReadHttpClient(int $readCount): HttpClientInterface
     {
-        return $this->textReadHttpClient;
+        return $this->givenTextReadHttpClient;
+    }
+
+    protected function findStoredTextObjectStorage(): ObjectStorage
+    {
+        return $this->storedTextObjectStorage ?? parent::findStoredTextObjectStorage();
+    }
+
+    protected function buildTextReadHttpClientKey(): string
+    {
+        return 'given';
     }
 
     /**

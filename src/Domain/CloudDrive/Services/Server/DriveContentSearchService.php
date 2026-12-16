@@ -518,7 +518,7 @@ class DriveContentSearchService extends Service
 
     /**
      * The time the further matches get to read the stored texts the passages did not read (a hit whose passage came
-     * from its window, 3.20.0; from 3.20.1 in the passages' round, {@see findBlobsForFurtherMatchesOfPage()}):
+     * from its window, 3.20.0; after the passages, never beside them, 3.20.2: {@see addTextsForFurtherMatchesOfPage()}):
      * `settings.search.furtherMatchesBudgetMilliseconds` (default
      * {@see DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS}; 0 = further matches only from texts the passages read)
      */
@@ -527,12 +527,14 @@ class DriveContentSearchService extends Service
         return max(0, (int)(static::readSearchSetting('furtherMatchesBudgetMilliseconds') ?? self::DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS));
     }
 
+    /** Stored texts the further matches of a page read at most (its first word hits with a window passage, 3.20.2) */
+    public const int FURTHER_MATCH_TEXTS_PER_PAGE = 5;
+
     /**
-     * The stored texts the page's word hits need for their further matches: the ones the passages' round read (from
-     * 3.20.1 also the further matches' own, {@see findBlobsForFurtherMatchesOfPage()}) and the others, which that round
-     * did not cover (e.g. the passages' time was already spent), read now (up to `search.passageTextMaxBytes` each)
-     * within `search.furtherMatchesBudgetMilliseconds` and the request's deadline. A text the round did not read in time
-     * gets no second try. A text not read in time costs its hit the further matches only
+     * The stored texts the page's word hits need for their further matches: the ones the passages read (points without a
+     * window) and the others read now, after the passages (3.20.2; up to `search.passageTextMaxBytes` each, for the first
+     * {@see FURTHER_MATCH_TEXTS_PER_PAGE} such hits) within `search.furtherMatchesBudgetMilliseconds` and the request's
+     * deadline, on the connections the windows opened. A text not read in time costs its hit the further matches only
      * ({@see DriveContentSearchRun::$isFurtherMatchTextNotReadInTime}).
      */
     protected function addTextsForFurtherMatchesOfPage(DriveContentSearchCandidates $pageCandidates, DriveContentSearchRun $driveContentSearchRun, DriveBlobDocumentTexts $driveBlobDocumentTexts): DriveBlobDocumentTexts
@@ -554,6 +556,9 @@ class DriveContentSearchService extends Service
                 // read in the passages' round and not in time: no second try
                 $driveContentSearchRun->isFurtherMatchTextNotReadInTime = true;
                 continue;
+            }
+            if (count($blobsToRead) >= self::FURTHER_MATCH_TEXTS_PER_PAGE) {
+                break;
             }
             $blobsToRead[(int)$driveBlob->id] = $driveBlob;
         }
@@ -1896,15 +1901,14 @@ class DriveContentSearchService extends Service
                 $wholeTextBlobsByNodeId[$driveNodeId] = $driveBlob;
             }
         }
-        // the texts the further matches will cut from, read in the same round (3.20.1): they add nothing past their own
-        // budget, and the round ends with the slowest window when they are faster
-        $furtherMatchTextBlobs = $this->findBlobsForFurtherMatchesOfPage($pageCandidates, $blobsByNodeId, $wholeTextBlobsByNodeId);
+        // the passages only (3.20.2): the further matches read their texts after them, in their own time
+        // (addTextsForFurtherMatchesOfPage()), never beside the windows
         $driveBlobDocumentTexts = $this->getDriveDocumentTextService()->readPassagesOfPageWithinDeadlines(
             $driveTextPassageWindowReads,
             array_values($wholeTextBlobsByNodeId),
-            $furtherMatchTextBlobs,
+            [],
             $passagesDeadlineAtNanoseconds,
-            hrtime(true) + static::findFurtherMatchesBudgetMilliseconds() * 1_000_000,
+            $passagesDeadlineAtNanoseconds,
             static::findPassageTextMaxBytes()
         );
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
@@ -1939,32 +1943,6 @@ class DriveContentSearchService extends Service
             $driveContentSearchHit->isReadByOcr = $driveDocumentText->isPageReadByOcr($driveIndexHit->payload->page);
         }
         return $driveBlobDocumentTexts;
-    }
-
-    /**
-     * The blobs of the page's word hits that read their passage from a window and whose further matches need the
-     * stored text (`search.furtherMatchesPerHit` and `search.furtherMatchesBudgetMilliseconds` on, the request's
-     * deadline not spent): read in the passages' round ({@see addPassagesOfPage()})
-     *
-     * @param array<int, DriveBlob> $blobsByNodeId
-     * @param array<int, DriveBlob> $wholeTextBlobsByNodeId the blobs whose text the passages read anyway
-     * @return DriveBlob[]
-     */
-    protected function findBlobsForFurtherMatchesOfPage(DriveContentSearchCandidates $pageCandidates, array $blobsByNodeId, array $wholeTextBlobsByNodeId): array
-    {
-        if ((int)(static::readSearchSetting('furtherMatchesPerHit') ?? 3) < 1 || static::findFurtherMatchesBudgetMilliseconds() < 1 || $this->isSearchDeadlineSpent()) {
-            return [];
-        }
-        $furtherMatchTextBlobs = [];
-        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
-            $driveNodeId = $driveContentSearchCandidate->hit->driveNodeId;
-            $driveBlob = $blobsByNodeId[$driveNodeId] ?? null;
-            if ($driveBlob === null || isset($wholeTextBlobsByNodeId[$driveNodeId]) || !$driveContentSearchCandidate->indexHit->isSparseMatch) {
-                continue;
-            }
-            $furtherMatchTextBlobs[(int)$driveBlob->id] = $driveBlob;
-        }
-        return array_values($furtherMatchTextBlobs);
     }
 
     /**

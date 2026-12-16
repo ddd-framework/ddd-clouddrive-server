@@ -8,12 +8,16 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexHit;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveIndexPointPayload;
+use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindow;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowRead;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowReads;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveTextChunker;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
 use DDD\Infrastructure\ObjectStorage\S3CompatibleObjectStorage;
 use DDD\Tests\CloudDriveServer\Support\GivenHttpClientDriveDocumentTextService;
+use DDD\Tests\CloudDriveServer\Support\KeyedStoreDriveDocumentTextService;
 use DDD\Tests\CloudDriveServer\Support\StoredTextsTestServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -253,5 +257,145 @@ class DrivePassageWindowsTest extends TestCase
         fwrite(STDERR, sprintf("\n[own deadlines] round: %.0f ms\n", $elapsedMilliseconds));
         $this->assertGreaterThanOrEqual(280, $elapsedMilliseconds);
         $this->assertLessThan(900, $elapsedMilliseconds, sprintf('the round ends at the texts\' deadline (300 ms), not the windows\' (2 s): %.0f ms', $elapsedMilliseconds));
+    }
+
+    /**
+     * 3.20.2, the field's 3.20.1 regression modelled: every request costs 300 ms and at most 6 run at once (the
+     * client's connection cap and the store's). Twelve windows and twelve further-match texts: the windows go first and
+     * all come within the 1 s budget; the texts start only after the last window ended and only in the time left
+     */
+    public function testWindowsComeFirstOnACostlyStoreWithACappedConnectionCount(): void
+    {
+        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(1.0, 1.0);
+        foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
+            $this->assertTrue($driveTextPassageWindowRead->isReadInTime, 'every window within the budget');
+            $this->assertSame('report report ', $driveTextPassageWindowRead->windowText);
+        }
+        $this->assertCount(12, $windowTimes);
+        $this->assertSame(12, $driveBlobDocumentTexts->count() + count($driveBlobDocumentTexts->notReadInTimeBlobIds), 'every text read or named as not read in time');
+        if ($textTimes !== []) {
+            $this->assertLessThanOrEqual(min(array_column($textTimes, 0)), max(array_column($windowTimes, 1)), 'no further-match text reached the store before the last window ended');
+        }
+        $this->assertLessThan(1500, $elapsedMilliseconds);
+
+        // more time for the passages, the texts' own deadline earlier: some texts come after the windows, the rest is named
+        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(2.0, 1.3);
+        foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
+            $this->assertSame('report report ', $driveTextPassageWindowRead->windowText);
+        }
+        $this->assertNotEmpty($textTimes);
+        $this->assertLessThanOrEqual(min(array_column($textTimes, 0)), max(array_column($windowTimes, 1)), 'no further-match text reached the store before the last window ended');
+        $this->assertGreaterThan(0, $driveBlobDocumentTexts->count(), 'texts are read in the time left');
+        $this->assertGreaterThan(0, count($driveBlobDocumentTexts->notReadInTimeBlobIds), 'the texts stop at their own deadline');
+        $this->assertLessThan(1800, $elapsedMilliseconds, 'the round ends at the texts\' deadline, not the passages\'');
+    }
+
+    /**
+     * Twelve windows and twelve further-match texts of a store whose every request takes 300 ms, 6 at a time
+     *
+     * @return array{0: DriveTextPassageWindowReads, 1: \DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentTexts, 2: float, 3: float[][], 4: float[][]} test-local
+     */
+    protected function readTwelveHitsFromACostlyStore(float $passagesSeconds, float $furtherMatchesSeconds): array
+    {
+        $requestLogPath = (string)tempnam(sys_get_temp_dir(), 'stored-texts-requests-');
+        putenv('STORED_TEXTS_REQUEST_LOG=' . $requestLogPath);
+        $storedTextsTestServer = new StoredTextsTestServer();
+        $storedTextsTestServer->workerCount = 6;
+        $storedTextsTestServer->start();
+        try {
+            $service = new GivenHttpClientDriveDocumentTextService(HttpClient::create([], 6));
+            $service->storedTextObjectStorage = S3CompatibleObjectStorage::fromSettings(new ObjectStorageSettings(
+                name: 'texts',
+                driver: ObjectStorageSettings::DRIVER_S3,
+                endpoint: $storedTextsTestServer->baseUrl,
+                bucket: 'costly',
+                accessKey: 'test-access-key',
+                secretKey: 'test-secret-key',
+                pathStyle: true,
+            ));
+            $driveTextPassageWindowReads = new DriveTextPassageWindowReads();
+            $furtherMatchTextBlobs = [];
+            for ($hitNumber = 0; $hitNumber < 12; $hitNumber++) {
+                $driveTextPassageWindow = new DriveTextPassageWindow();
+                $driveTextPassageWindow->byteStart = 82;
+                $driveTextPassageWindow->byteLength = 14;
+                $driveTextPassageWindow->sha256 = DriveTextPassageWindow::buildSha256OfStoredBytes('report report ');
+                $driveTextPassageWindowRead = DriveTextPassageWindowRead::create($hitNumber + 1, $hitNumber + 1, 'window-' . $hitNumber, $driveTextPassageWindow);
+                $driveTextPassageWindowReads->add($driveTextPassageWindowRead);
+                $driveBlob = new DriveBlob();
+                $driveBlob->id = $hitNumber + 1;
+                $driveBlob->storageKey = 'text-' . $hitNumber;
+                $furtherMatchTextBlobs[] = $driveBlob;
+            }
+            $startedAt = hrtime(true);
+            $driveBlobDocumentTexts = $service->readPassagesOfPageWithinDeadlines($driveTextPassageWindowReads, [], $furtherMatchTextBlobs, $startedAt + (int)($passagesSeconds * 1e9), $startedAt + (int)($furtherMatchesSeconds * 1e9), 64 * 1024);
+            $elapsedMilliseconds = (hrtime(true) - $startedAt) / 1e6;
+        } finally {
+            $storedTextsTestServer->stop();
+            putenv('STORED_TEXTS_REQUEST_LOG');
+        }
+        $windowTimes = [];
+        $textTimes = [];
+        foreach (file($requestLogPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+            [$path, $requestStartedAt, $requestEndedAt] = explode(' ', $line);
+            if (str_contains($path, '/window-')) {
+                $windowTimes[] = [(float)$requestStartedAt, (float)$requestEndedAt];
+            } elseif (str_contains($path, '/text-')) {
+                $textTimes[] = [(float)$requestStartedAt, (float)$requestEndedAt];
+            }
+        }
+        unlink($requestLogPath);
+        fwrite(STDERR, sprintf(
+            "\n[costly store, 6 at a time, passages %.1f s, texts %.1f s] windows %d of 12, texts read %d, not in time %d, round %.0f ms\n",
+            $passagesSeconds,
+            $furtherMatchesSeconds,
+            count(array_filter($driveTextPassageWindowReads->getElements(), static fn (DriveTextPassageWindowRead $read): bool => $read->windowText !== null)),
+            $driveBlobDocumentTexts->count(),
+            count($driveBlobDocumentTexts->notReadInTimeBlobIds),
+            $elapsedMilliseconds
+        ));
+        return [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes];
+    }
+
+    /** 3.20.2: reads that ended are kept when the deadline cancels the rest of the round */
+    public function testReadsThatEndedAreKeptWhenTheDeadlineCancelsTheRest(): void
+    {
+        $storedTextsTestServer = new StoredTextsTestServer();
+        $storedTextsTestServer->workerCount = 12;
+        $storedTextsTestServer->start();
+        try {
+            $service = new GivenHttpClientDriveDocumentTextService(HttpClient::create([], 32));
+            $urlsByReadId = [];
+            for ($readNumber = 0; $readNumber < 8; $readNumber++) {
+                $urlsByReadId['w' . $readNumber] = $storedTextsTestServer->baseUrl . '/delayed';
+            }
+            $urlsByReadId['w8'] = $storedTextsTestServer->baseUrl . '/slow';
+            $urlsByReadId['w9'] = $storedTextsTestServer->baseUrl . '/slow';
+            $readIds = array_keys($urlsByReadId);
+            $startedAt = hrtime(true);
+            $storedBytesByReadId = $service->readUrlByteRangesWithinDeadlinesForTest($urlsByReadId, array_fill_keys($readIds, 82), array_fill_keys($readIds, 14), array_fill_keys($readIds, $startedAt + 600_000_000));
+            $elapsedMilliseconds = (hrtime(true) - $startedAt) / 1e6;
+        } finally {
+            $storedTextsTestServer->stop();
+        }
+        for ($readNumber = 0; $readNumber < 8; $readNumber++) {
+            $this->assertSame('report report ', $storedBytesByReadId['w' . $readNumber] ?? null, 'a read that ended stays');
+        }
+        $this->assertArrayNotHasKey('w8', $storedBytesByReadId);
+        $this->assertArrayNotHasKey('w9', $storedBytesByReadId);
+        $this->assertLessThan(1200, $elapsedMilliseconds);
+    }
+
+    /** 3.20.2: one HTTP client per store, kept between rounds; another tenant or store gets its own */
+    public function testOneHttpClientPerStoreIsKeptAndAnotherStoreGetsItsOwn(): void
+    {
+        $service = new KeyedStoreDriveDocumentTextService();
+        $firstClient = $service->findTextReadHttpClientForTest();
+        $this->assertSame($firstClient, $service->findTextReadHttpClientForTest(), 'the same store keeps its client and its connections');
+        $service->storeKey = 'tenant-b@1';
+        $otherTenantClient = $service->findTextReadHttpClientForTest();
+        $this->assertNotSame($firstClient, $otherTenantClient, 'another tenant never reads on the first tenant\'s client');
+        $service->storeKey = 'tenant-b@2';
+        $this->assertNotSame($otherTenantClient, $service->findTextReadHttpClientForTest(), 'a new generation of the tenant gets a new client');
     }
 }
