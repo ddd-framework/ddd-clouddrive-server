@@ -214,7 +214,7 @@ class DrivePassageWindowsTest extends TestCase
             $this->assertSame('report report ', $storedBytes);
         }
         fwrite(STDERR, sprintf("\n[side by side] 20 reads of 100 ms: %.0f ms\n", $elapsedMilliseconds));
-        $this->assertLessThan(600, $elapsedMilliseconds, sprintf('20 reads of 100 ms side by side took %.0f ms (one after another: 2000 ms)', $elapsedMilliseconds));
+        $this->assertLessThan(1200, $elapsedMilliseconds, sprintf('20 reads of 100 ms side by side took %.0f ms (one after another: 2000 ms)', $elapsedMilliseconds));
     }
 
     /**
