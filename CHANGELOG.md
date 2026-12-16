@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.18.0 (2026-12-16)
 
 - **feat(K11): `isScanned` false releases an EXTERNAL space's blob without the malware scan.** The host (ddd-clouddrive
   with the setting `connectedDriveViewing.skipMalwareScan`, on by default there) shows a connected drive's file of at
