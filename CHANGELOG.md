@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.19.0 (2026-12-16)
 
 - **perf(search): the stored texts of a page's passages are read each on a connection of its own.** The passages read
   up to twenty stored texts at once; over HTTP/2 (the HTTP client's choice for an https store) those reads shared one
