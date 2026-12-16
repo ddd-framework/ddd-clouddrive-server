@@ -29,7 +29,7 @@ class DriveIngestBlobHandler extends AppMessageHandler
         $driveBlobsService = $this->getDriveBlobsService();
         try {
             try {
-                $message->runWithJobClaims('ingest', $driveBlobsService->ingestCompletedBlobOfJob(...), (int)$message->driveBlobId, $message->fileName, $message->audience);
+                $message->runWithJobClaims('ingest', $driveBlobsService->ingestCompletedBlobOfJobWithScanChoice(...), (int)$message->driveBlobId, $message->fileName, $message->audience, $message->isScanned);
             } catch (Throwable $throwable) {
                 $this->logShortException($this->getLogger(), "Ingest of drive blob {$message->driveBlobId}", $throwable);
                 try {

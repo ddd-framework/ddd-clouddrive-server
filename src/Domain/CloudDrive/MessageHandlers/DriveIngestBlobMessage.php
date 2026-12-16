@@ -32,6 +32,13 @@ class DriveIngestBlobMessage extends AppMessage implements DriveQueueMessageInte
      */
     public ?string $ingestDispatchedAt = null;
 
+    /**
+     * false: K11 asked for a release without the malware scan (an EXTERNAL space's blob only). No field of the queue
+     * schema: it travels as a {@see \DDD\Domain\CloudDrive\Services\Server\Messenger\DriveIngestWithoutScanStamp}, which a
+     * consumer of an earlier release drops (it scans); true in a job of an earlier release
+     */
+    public bool $isScanned = true;
+
     public function __construct(?int $driveBlobId = null, ?string $fileName = null)
     {
         parent::__construct();

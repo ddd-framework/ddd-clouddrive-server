@@ -1376,7 +1376,8 @@ crash must not lose (`DriveQueueSerializer`, `DriveDoctrineTransport`, `DriveCon
 **Row format.** One schema per message class (`DriveQueueMessageInterface::getQueueSchema()`, flat fields of fixed
 types, `DriveQueueSchema`); the codec (`DriveQueueJsonCodec`) builds the message without its constructor from exactly
 those fields and knows a fixed list of stamps (delay, redelivery, failure transport, error details without a stack
-trace, the identity stamp, and since 3.0.0 the dispatch stamp of an ingest job, `DriveIngestDispatchStamp`). A new
+trace, the identity stamp, since 3.0.0 the dispatch stamp of an ingest job, `DriveIngestDispatchStamp`, and the stamp of a
+K11 job released without the malware scan, `DriveIngestWithoutScanStamp`). A new
 stamp, never a new field, carries what a release adds: a consumer drops a stamp it does not know unread, while a row
 whose fields differ from the schema is refused — so rows of the previous release decode on the new one and the other way
 round during a rolling deploy. No PHP unserialization anywhere in the consumer; the only one left reads 1.0.x rows in

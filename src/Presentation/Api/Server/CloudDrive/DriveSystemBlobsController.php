@@ -128,7 +128,11 @@ class DriveSystemBlobsController extends DriveServiceController
         return DriveServerResponses::buildBlobResponseOfId($requestDto->driveBlobId);
     }
 
-    /** K11: completes the upload, then scan and type policy of the space, inside the call (multi-tenant: queued) */
+    /**
+     * K11: completes the upload, then scan and type policy of the space, inside the call (multi-tenant: queued).
+     * `isScanned` false (an EXTERNAL space only): the type policy without the malware scan, released without a scan
+     * record.
+     */
     #[Post('/system/blobs/{driveBlobId}/ingest')]
     #[Summary('DriveBlob Ingest')]
     #[DriveRoute(mutating: true, systemOnly: true, operationKey: true, resultKind: DriveRoute::RESULT_BLOB)]
@@ -139,6 +143,11 @@ class DriveSystemBlobsController extends DriveServiceController
             return DriveServerResponses::buildBlobResponse($driveBlob);
         }
         $driveSpace = $driveSpacesService->requireSpaceWithRight((int)$driveBlob->driveSpaceId);
+        $isScanned = $requestDto->isScanned !== false;
+        if (!$isScanned) {
+            // a release without the scan is the host's choice for a connected drive's file only, never for a space of ours
+            static::requireExternalSpace($driveSpace);
+        }
         $driveBlob = $driveBlobsService->completeUpload($driveBlob);
         $fileName = $requestDto->fileName !== null && trim($requestDto->fileName) !== '' ? trim($requestDto->fileName) : null;
         if (DriveTenantContextService::instance()->isMultiTenantMode()) {
@@ -149,7 +158,7 @@ class DriveSystemBlobsController extends DriveServiceController
             if (!in_array($driveBlob->state, [DriveBlob::STATE_PENDING, DriveBlob::STATE_SCAN_FAILED], true)) {
                 return DriveServerResponses::buildBlobResponse($driveBlob);
             }
-            $driveBlobsService->dispatchIngestOfBlobWithoutVersion((int)$driveBlob->id, $fileName);
+            $driveBlobsService->dispatchIngestOfBlobWithoutVersionWithScanChoice((int)$driveBlob->id, $fileName, $isScanned);
             $scanWaitSeconds = min(max(0, (int)$requestDto->scanWaitSeconds), DriveBlobsService::MAX_SCAN_WAIT_SECONDS);
             if ($scanWaitSeconds === 0) {
                 return DriveServerResponses::buildBlobResponse($driveBlob);
@@ -162,7 +171,7 @@ class DriveSystemBlobsController extends DriveServiceController
             return DriveServerResponses::buildBlobResponse($waitedBlob ?? $driveBlob);
         }
         $driveTypePolicy = $driveTypePoliciesService->buildTypePolicyForSpace($driveSpace, $driveSpacesService->getCurrentAudience());
-        $ingestedBlob = $driveBlobsService->ingestBlob($driveBlob, true, $driveTypePolicy, $fileName);
+        $ingestedBlob = $driveBlobsService->ingestBlob($driveBlob, $isScanned, $driveTypePolicy, $fileName);
         // the maintenance may have swept the blob as an abandoned PENDING one while it was ingested: then the answer
         // would name a row that is gone (held FOR SHARE until the call commits, so it cannot go after this check)
         $ingestedBlobState = $driveBlobsService->lockBlobForUse((int)$ingestedBlob->id);

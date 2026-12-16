@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **feat(K11): `isScanned` false releases an EXTERNAL space's blob without the malware scan.** The host (ddd-clouddrive
+  with the setting `connectedDriveViewing.skipMalwareScan`, on by default there) shows a connected drive's file of at
+  most 100 MB without our scan, because the provider scans files up to that size. The type policy of the space still
+  applies; the blob is released without a scan record (`scanLimitBytes` null), so it is never reused for another write
+  of equal content and a copy of it into a space of ours (K15) is scanned there. Refused with 400 `NOT_EXTERNAL_SPACE`
+  for a blob of any other space; without the field (or true) K11 scans as before. Multi-tenant: the ingest job carries
+  `DriveIngestWithoutScanStamp` (`DriveBlobsService::dispatchIngestOfBlobWithoutVersionWithScanChoice()`,
+  `DriveBlobsService::ingestCompletedBlobOfJobWithScanChoice()`); a consumer of an earlier release drops the stamp and
+  scans, a job of an earlier release is scanned. Host notes: nothing to configure; rolling deploys are safe both ways.
+
 ## 3.17.1 (2026-12-15)
 
 - **fix: the AI description reaches the node read.** 3.17.0 sets `aiDescription` only when the client package's

@@ -63,6 +63,7 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
         ErrorDetailsStamp::class,
         DriveMessageIdentityStamp::class,
         DriveIngestDispatchStamp::class,
+        DriveIngestWithoutScanStamp::class,
     ];
 
     /**
@@ -112,6 +113,11 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
             }
             $envelope = $envelope->with(new DriveIngestDispatchStamp($ingestDispatchedAt));
         }
+        // a release without the scan travels as a stamp too: a consumer of an earlier release drops it and scans
+        $envelope = $envelope->withoutAll(DriveIngestWithoutScanStamp::class);
+        if ($message instanceof DriveIngestBlobMessage && $message->isScanned === false) {
+            $envelope = $envelope->with(new DriveIngestWithoutScanStamp(false));
+        }
         foreach (self::STAMP_CLASSES as $stampClass) {
             $stamp = $envelope->last($stampClass);
             if ($stamp !== null) {
@@ -157,6 +163,10 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
             if ($stamp instanceof DriveIngestDispatchStamp && property_exists($message, 'ingestDispatchedAt')) {
                 // a job of an earlier release has none: its property stays null (its completion stamps as before)
                 $message->ingestDispatchedAt = $stamp->ingestDispatchedAt;
+            }
+            if ($stamp instanceof DriveIngestWithoutScanStamp && $message instanceof DriveIngestBlobMessage) {
+                // only a job of K11 for a blob without a version is ever released without the scan
+                $message->isScanned = $stamp->isScanned;
             }
             $stamps[] = $stamp;
         }
@@ -289,6 +299,7 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
                 'exceptionMessage' => mb_substr($stamp->getExceptionMessage(), 0, self::MAX_ERROR_MESSAGE_LENGTH),
             ],
             $stamp instanceof DriveIngestDispatchStamp => ['ingestDispatchedAt' => $stamp->ingestDispatchedAt],
+            $stamp instanceof DriveIngestWithoutScanStamp => ['isScanned' => $stamp->isScanned],
             $stamp instanceof DriveMessageIdentityStamp => [
                 'uuid' => $stamp->uuid,
                 'originUuid' => $stamp->originUuid,
@@ -338,6 +349,9 @@ class DriveQueueJsonCodec implements SerializerInterface, MessageTypeAwareSerial
                 return $isString('ingestDispatchedAt', 19) && preg_match(DriveIngestDispatchStamp::DISPATCHED_AT_PATTERN, $values['ingestDispatchedAt']) === 1
                     ? new DriveIngestDispatchStamp($values['ingestDispatchedAt'])
                     : $refuse();
+            case DriveIngestWithoutScanStamp::class:
+                $expectKeys('isScanned');
+                return is_bool($values['isScanned'] ?? null) ? new DriveIngestWithoutScanStamp($values['isScanned']) : $refuse();
             case DriveMessageIdentityStamp::class:
                 $expectKeys('uuid', 'originUuid', 'sentAt', 'keyId');
                 return DriveMessageIdentityStamp::isUuid($values['uuid']) && DriveMessageIdentityStamp::isUuid($values['originUuid'])

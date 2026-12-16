@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration\Tenants;
 
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
+use DDD\Domain\CloudDrive\Services\Server\Messenger\DriveIngestWithoutScanStamp;
 use DDD\Domain\CloudDrive\Entities\Blobs\DriveBlob;
 use DDD\Domain\CloudDrive\Services\Server\DriveMaintenanceService;
 use DDD\Domain\CloudDrive\Services\Server\DriveMalwareScannersService;
@@ -57,6 +58,28 @@ class TenantScansOnlyInConsumersTest extends MultiTenantApiTestCase
         $this->assertSame(DriveBlob::STATE_PENDING, static::json($ingested)['driveBlob']['state'], 'not scanned in the request');
         $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'));
         $this->assertSame(0, $this->countQueuedRowsOfTenant('tenant-b', 'drive_ingest'));
+
+        $consumer = $this->runConsumer('drive_ingest', 1);
+        $this->assertSame(0, $consumer->getExitCode(), $consumer->getOutput() . $consumer->getErrorOutput());
+        $this->assertSame(DriveBlob::STATE_RELEASED, $this->findBlobStateOfTenant('tenant-a', (int)$reservation['driveBlobId']));
+    }
+
+    public function testTheSystemIngestOfAnExternalBlobWithoutTheScanIsAJobThatRecordsNoScan(): void
+    {
+        $external = $this->callAs('tenant-a', 'PUT', '/api/drive/system/spaces/keys/' . rawurlencode('external:drive:2'), ['spaceKind' => 'externalDrive', 'audience' => 'INTERNAL', 'title' => 'External', 'scopeKeys' => []], static::systemClaims(), 'create-ext-unscanned');
+        $externalSpaceId = (int)static::json($external)['driveSpace']['id'];
+        $reservation = static::json($this->callAs('tenant-a', 'POST', '/api/drive/system/spaces/' . $externalSpaceId . '/blobs', ['sizeBytes' => 4, 'contentType' => 'text/plain', 'fileName' => 'view.txt'], static::systemClaims(), 'k9-unscanned'))['reservation'];
+        $this->assertSame(200, $this->callBytesAs('tenant-a', 'PUT', '/drive-content/uploads/content', 'view', ['X-Drive-Token' => (string)$reservation['uploadToken']])->getStatusCode());
+
+        $ingested = $this->callAs('tenant-a', 'POST', '/api/drive/system/blobs/' . (int)$reservation['driveBlobId'] . '/ingest', ['fileName' => 'view.txt', 'isScanned' => false], static::systemClaims(), 'k11-unscanned');
+        $this->assertSame(200, $ingested->getStatusCode(), (string)$ingested->getContent());
+        $this->assertSame(DriveBlob::STATE_PENDING, static::json($ingested)['driveBlob']['state'], 'the type policy reads the bytes in a consumer too');
+        $this->assertSame(1, $this->countQueuedRowsOfTenant('tenant-a', 'drive_ingest'));
+        $queuedHeaders = (string)$this->runInTenant('tenant-a', static fn (): mixed => EntityManagerFactory::getInstance()->getConnection()->fetchOne(
+            'SELECT headers FROM ' . DriveDoctrineTransportFactory::TABLE_NAME . ' WHERE queue_name = ?',
+            ['drive_ingest']
+        ));
+        $this->assertStringContainsString(DriveIngestWithoutScanStamp::class, stripslashes($queuedHeaders), 'the job carries K11\'s isScanned as its stamp');
 
         $consumer = $this->runConsumer('drive_ingest', 1);
         $this->assertSame(0, $consumer->getExitCode(), $consumer->getOutput() . $consumer->getErrorOutput());

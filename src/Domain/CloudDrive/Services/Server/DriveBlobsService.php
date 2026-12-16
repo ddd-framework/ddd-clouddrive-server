@@ -278,13 +278,26 @@ class DriveBlobsService extends EntitiesService
      */
     public function ingestCompletedBlobOfJob(int $driveBlobId, ?string $fileName, string $audience): ?DriveBlob
     {
+        return $this->ingestCompletedBlobOfJobWithScanChoice($driveBlobId, $fileName, $audience, true);
+    }
+
+    /**
+     * {@see ingestCompletedBlobOfJob()} with K11's `isScanned`: false releases the blob after the type policy without
+     * the malware scan, and only for a blob of an EXTERNAL space (any other space's blob is scanned whatever the job
+     * says).
+     *
+     * @throws InternalErrorException
+     */
+    public function ingestCompletedBlobOfJobWithScanChoice(int $driveBlobId, ?string $fileName, string $audience, bool $isScanned): ?DriveBlob
+    {
         $driveBlob = $this->find($driveBlobId, false);
         if (!$driveBlob instanceof DriveBlob || in_array($driveBlob->state, [DriveBlob::STATE_RELEASED, DriveBlob::STATE_BLOCKED, DriveBlob::STATE_PURGING], true)) {
             return $driveBlob instanceof DriveBlob ? $driveBlob : null;
         }
         $driveSpace = $this->getDriveSpacesService()->find((int)$driveBlob->driveSpaceId, false);
         $driveTypePolicy = $driveSpace instanceof DriveSpace ? $this->getDriveTypePoliciesService()->buildTypePolicyForSpace($driveSpace, $audience) : null;
-        return $this->ingestBlob($driveBlob, true, $driveTypePolicy, $fileName);
+        $isScanned = $isScanned || !($driveSpace instanceof DriveSpace && $driveSpace->isExternal());
+        return $this->ingestBlob($driveBlob, $isScanned, $driveTypePolicy, $fileName);
     }
 
     /**
@@ -1447,6 +1460,16 @@ class DriveBlobsService extends EntitiesService
      */
     public function dispatchIngestOfBlobWithoutVersion(int $driveBlobId, ?string $fileName = null): bool
     {
+        return $this->dispatchIngestOfBlobWithoutVersionWithScanChoice($driveBlobId, $fileName, true);
+    }
+
+    /**
+     * {@see dispatchIngestOfBlobWithoutVersion()} with K11's `isScanned`: false sends the job with a
+     * {@see \DDD\Domain\CloudDrive\Services\Server\Messenger\DriveIngestWithoutScanStamp} (the job releases an
+     * EXTERNAL space's blob without the malware scan; a consumer of an earlier release drops the stamp and scans).
+     */
+    public function dispatchIngestOfBlobWithoutVersionWithScanChoice(int $driveBlobId, ?string $fileName, bool $isScanned): bool
+    {
         $repoClass = $this->getEntitySetRepoClassInstance();
         $alias = $repoClass::getBaseModelAlias();
         $queryBuilder = $repoClass::createQueryBuilder()
@@ -1462,6 +1485,7 @@ class DriveBlobsService extends EntitiesService
         }
         try {
             $driveIngestBlobMessage = new DriveIngestBlobMessage($driveBlobId, $fileName);
+            $driveIngestBlobMessage->isScanned = $isScanned;
             // the message completes only this dispatch: an older one that runs late never marks it handled
             $driveIngestBlobMessage->ingestDispatchedAt = $this->findIngestDispatchedAt($driveBlobId);
             $driveIngestBlobMessage->dispatch();
