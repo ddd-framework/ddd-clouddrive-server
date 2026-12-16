@@ -79,6 +79,14 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.19.0** (no schema change, no new env; new setting `search.passageReadHttpVersion`, default `"1.1"`): image only. The
+search reads the stored texts of a page's passages each on a connection of its own over HTTP/1.1 instead of one
+multiplexed HTTP/2 connection to the store, so a page whose hits are all content hits (typically a continued page) no
+longer misses `search.passagesBudgetMilliseconds` for that reason. A host with its own copy of
+`config/app/CloudDrive/Server/settings.php` gets the default without the key; `"store"` keeps the store's own
+`httpVersion` (the behaviour of 3.18.0). Works with every client; with ddd-clouddrive 2.24.0 (`findFiles` reads no node
+per hit) a continued page of the agent's search answers faster as a whole. Back to 3.18.0: the key is ignored.
+
 **3.18.0** (no schema change, no new env, no new setting): image only. K11 takes `isScanned` false for a blob of an
 EXTERNAL space (400 `NOT_EXTERNAL_SPACE` for any other space): the type policy of the space runs, the malware scan does
 not, and the blob is RELEASED without a scan record (`scanLimitBytes` null), so it is never reused for equal content and
@@ -723,7 +731,7 @@ files of the same paths, or a stage file `app/config/app/@stages/<APP_STAGE>/…
 | Setting | Default | Meaning |
 |---|---|---|
 | `Base.Database.scopes.DEFAULT.driver` | `pdo_pgsql` | PostgreSQL only |
-| `Common.ObjectStorage.stores.clouddrive` `driver`, `pathStyle`, `httpVersion` | `s3`, `false`, `1.1` | `httpVersion` `1.1` where the store's HTTP/2 misbehaves |
+| `Common.ObjectStorage.stores.clouddrive` `driver`, `pathStyle`, `httpVersion` | `s3`, `false`, `1.1` | `httpVersion` `1.1` where the store's HTTP/2 misbehaves (the search's stored-text reads take `search.passageReadHttpVersion` instead, from 3.19.0: `"1.1"` unless set to `"store"`) |
 | `Common.ObjectStorage.stores.clouddrive.prefix` | none | key prefix of every object, e.g. the workspace name (development: one bucket for all workspaces). Every read, write, sweep and listing stays below it (Core's store adapter; `MaintenanceAndReconcileTest::testStorePrefixConfinesObjectsAndSweeps`). Single-tenant only: a tenant's bucket takes the tenant's own `storage/prefix` (Tenants › Secrets layout) |
 | `CloudDrive.Server.settings.malwareScanner` | `clamd` | `none` releases unscanned: local tests only |
 | `CloudDrive.Server.settings.clamd` `maxFileSize`, `maxScanSize`, `streamMaxLength` | null | mirror clamd.conf; null = the largest file the drive accepts (Malware scan, below); a value set caps the scan lower |

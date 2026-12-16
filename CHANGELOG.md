@@ -8,7 +8,9 @@
   (typically a continued page) could miss `search.passagesBudgetMilliseconds` and come without passages (`BUDGET`). The reads now use
   HTTP/1.1, one connection per read (`search.passageReadHttpVersion`, default `"1.1"`; `"store"` keeps the store's own
   `httpVersion`; `DriveDocumentTextService::findTextReadHttpVersion()`). Host notes: image only; a host with its own
-  copy of `config/app/CloudDrive/Server/settings.php` gets the default without the key.
+  copy of `config/app/CloudDrive/Server/settings.php` gets the default without the key. Works with every client
+  version; together with ddd-clouddrive 2.24.0 (`findFiles` without a node read per hit) a continued page of the agent's
+  search answers with its passages and without the per-hit reads (`docs/operations.md` › Rollout / Upgrade › 3.19.0).
 
 ## 3.18.0 (2026-12-16)
 
