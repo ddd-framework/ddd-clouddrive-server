@@ -7198,6 +7198,11 @@ components:
           - number
           - 'null'
           description: Wait up to this long for the scan before answering (multi-tenant for its scan job, at most 10 s; the answer shows the state reached)
+        isScanned:
+          type:
+          - boolean
+          - 'null'
+          description: false = released after the type policy of the space without the malware scan (a connected drive's file its provider scanned); a blob of an EXTERNAL space only, else 400 NOT_EXTERNAL_SPACE. Such a release keeps no scan record (scanLimitBytes null), is never reused for equal content, and a copy of it (K15) is scanned in its target. null or true = scanned as always
     DriveBlobDeliveryRequestDto:
       type: object
       description: A delivery of a blob the host checked at the provider

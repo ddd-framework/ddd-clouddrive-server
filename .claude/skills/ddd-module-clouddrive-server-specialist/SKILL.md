@@ -145,7 +145,10 @@ Tenants is the operator's sheet, `docs/api.md` 1.8 what a host observes, [refere
   after the apply. Reference manifest: `docs/examples/kubernetes-multi-tenant.yaml`. A single-tenant deployment moved in: `legacyTokenKeysUntil` with its old token secret in the
   platform's `token-signing-keys`, queues drained first (operations › Tenants › Moving a single-tenant deployment in).
 - **Scans** only in ingest consumers (`DriveMalwareScannersService::isIngestConsumerProcess()`; K11 / D3 queue
-  `DriveIngestBlobMessage` / the ingest, answer `PENDING`); verdicts are outcome only, the scanner's words go to the
+  `DriveIngestBlobMessage` / the ingest, answer `PENDING`); K11 with `isScanned` false (an EXTERNAL space's blob only,
+  else 400 `NOT_EXTERNAL_SPACE`; a connected drive's file its provider scanned) runs the type policy without the scan and
+  releases without a scan record (never reused by SHA-256, a K15 copy is scanned in its target; the job carries
+  `DriveIngestWithoutScanStamp`, which a consumer of an earlier release drops and scans); verdicts are outcome only, the scanner's words go to the
   platform log. Office renditions and text merges run in a bubblewrap sandbox per job, or not at all: the web pods
   (their probe decides the offer) and `drive_render` need a runtime for it, under Pod Security `restricted` only
   gVisor (where `maxProcesses` counts the pod's `www-data` processes; operations › Converter isolation › Runtime).

@@ -79,6 +79,16 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**3.18.0** (no schema change, no new env, no new setting): image only. K11 takes `isScanned` false for a blob of an
+EXTERNAL space (400 `NOT_EXTERNAL_SPACE` for any other space): the type policy of the space runs, the malware scan does
+not, and the blob is RELEASED without a scan record (`scanLimitBytes` null), so it is never reused for equal content and
+a copy of it into a space of ours (K15) is scanned there. The host's client sends it for a connected drive's file its
+provider already scanned (ddd-clouddrive, setting `connectedDriveViewing.skipMalwareScan`); nothing to configure on the
+service. Multi-tenant: the ingest job carries `DriveIngestWithoutScanStamp`; a consumer of 3.17.x drops the stamp and
+scans, a job sent by 3.17.x has none and is scanned, so a rolling deploy is safe in both directions. A job that fails on
+the way (SCAN_FAILED) is taken up again by the maintenance with the scan. Back to 3.17.1: the field is ignored (scanned
+as before); blobs released without the scan stay without a scan record and are never reused.
+
 **3.17.1** (no schema change, no new env, no new setting; floor mgamadeus/ddd-clouddrive 2.22.1): image only. The
 `aiDescription` of 3.17.0 never reached a host: the service builds the node answer into the client classes it installs
 and sets the field only where the installed `DriveNodeGetResponseDto` declares it, and the 3.17.0 image still installed
@@ -873,8 +883,8 @@ with a read-only root file system (by the code; not yet run that way). nginx wri
   `DriveNodes` (nullable, no index; picture facts, `docs/api.md` 4.10), additive. Rows written before stay null; nothing
   backfills them.
 - 0.5.0: no schema change. Whether a released blob was scanned is read from `DriveBlobs.scanLimitBytes` (the limit of
-  the scanner that checked it; null = no scan recorded: released without a scan in a system folder without `scan`, or
-  a blob that proves none, e.g. of 0.4.0 in `work/`; `docs/api.md` 4.13). Only blobs with the record are reused by
+  the scanner that checked it; null = no scan recorded: released without a scan in a system folder without `scan`,
+  an EXTERNAL space's blob released by K11 with `isScanned` false (3.18.0), or a blob that proves none, e.g. of 0.4.0 in `work/`; `docs/api.md` 4.13). Only blobs with the record are reused by
   their SHA-256. A host scanner that reports no limit records nothing, so its blobs are never reused and a move out of
   a system folder scans them again: report the limit (`DriveScanResult::$scanLimitBytes`, `DriveSizeLimitedMalwareScanner`).
   The apply drops the withdrawn development column `DriveBlobs.isScanSkipped` where a 0.5.0 build before the release
