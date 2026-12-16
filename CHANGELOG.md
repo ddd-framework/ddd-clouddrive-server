@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.20.2 (2026-12-16)
 
 - **fix(search): the windows are read first and alone; one HTTP client per store (3.20.1 regression).** Field (3.20.1,
   S3-compatible store, every point with windows): `content-passages` ended at ~1.35 s with 0 of 20 passages on every
