@@ -432,6 +432,10 @@ return [
         // bytes of a hit's stored text read for its passage (at least 64 KiB): a passage past them is left out
         // (`passageOmittedReason` READ_CAP)
         'passageTextMaxBytes' => 524288,
+        // HTTP version of those reads: "1.1" each read on a connection of its own, side by side (over HTTP/2 the reads of
+        // a page share one connection to the store and wait behind each other's bytes); "store" = the store's own
+        // `httpVersion`
+        'passageReadHttpVersion' => '1.1',
         // a search whose own ranking took this many milliseconds skips what only adds to its page: further matches,
         // the matched sentence, the places' counts and the facets (null in the answer: the screen hides them); 0 = no
         // budget. The passages of the page do not count against it

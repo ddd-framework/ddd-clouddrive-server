@@ -313,7 +313,9 @@ and logs a slow search (`DriveContentSearchService::SLOW_SEARCH_MILLISECONDS`, `
 `DriveContentSearchService::findPassageTextMaxBytes()` (`search.passageTextMaxBytes`, default
 `DriveContentSearchService::DEFAULT_PASSAGE_TEXT_MAX_BYTES`) by ranged GETs of presigned URLs (valid
 `DriveDocumentTextService::TEXT_READ_URL_SECONDS`, at most `DriveDocumentTextService::MAX_PARALLEL_TEXT_READS`
-connections, all in flight at once; a store without HTTP URLs one text after another) until the passages' deadline
+connections, all in flight at once, each on its own connection over HTTP/1.1 unless `search.passageReadHttpVersion`
+says otherwise: `DriveDocumentTextService::findTextReadHttpVersion()`,
+`DriveDocumentTextService::DEFAULT_PASSAGE_READ_HTTP_VERSION`, `DriveDocumentTextService::PASSAGE_READ_HTTP_VERSION_OF_STORE`; a store without HTTP URLs one text after another) until the passages' deadline
 (`DriveContentSearchService::findPassagesBudgetMilliseconds()`, default
 `DriveContentSearchService::DEFAULT_PASSAGES_BUDGET_MILLISECONDS`); a read still running then is cancelled and its blob
 listed in `DriveBlobDocumentTexts::$notReadInTimeBlobIds` (`DriveBlobDocumentTexts::isTextOfBlobNotReadInTime()`). A cut

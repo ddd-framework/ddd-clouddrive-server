@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Unit\ContentIndex;
 
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
+use DDD\Domain\CloudDrive\Services\Server\DriveDocumentTextService;
 use DDD\Tests\CloudDriveServer\Support\GivenHttpClientDriveDocumentTextService;
 use PHPUnit\Framework\TestCase;
 use DDD\Tests\CloudDriveServer\Support\StoredTextsTestServer;
@@ -85,5 +86,15 @@ class DrivePassageTextReadsTest extends TestCase
         $this->assertArrayNotHasKey('slow', $storedBytesByKey, 'a read running at the deadline is not read in time');
         $this->assertLessThan(2000, $elapsedMilliseconds, 'the reads end at the deadline, not with the slowest object (3 s)');
         $this->assertGreaterThanOrEqual(700, $elapsedMilliseconds, 'the slow read was waited for until the deadline');
+    }
+
+    public function testTheStoredTextsAreReadEachOnAConnectionOfItsOwnUnlessTheSettingKeepsTheStoresVersion(): void
+    {
+        $this->assertSame('1.1', DriveDocumentTextService::findTextReadHttpVersion(null, null), 'default: side by side, not one multiplexed HTTP/2 connection');
+        $this->assertSame('1.1', DriveDocumentTextService::findTextReadHttpVersion(null, '2.0'), 'the default wins over the store\'s version');
+        $this->assertSame('2.0', DriveDocumentTextService::findTextReadHttpVersion('store', '2.0'));
+        $this->assertNull(DriveDocumentTextService::findTextReadHttpVersion('store', null), 'the store sets none: the client\'s choice');
+        $this->assertSame('2.0', DriveDocumentTextService::findTextReadHttpVersion('2.0', null));
+        $this->assertSame('1.1', DriveDocumentTextService::findTextReadHttpVersion('9', null), 'an unknown version is the default');
     }
 }

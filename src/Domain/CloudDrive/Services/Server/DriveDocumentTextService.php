@@ -319,18 +319,44 @@ class DriveDocumentTextService extends Service
         return array_values(array_filter($responses, static fn (ResponseInterface $response): bool => $response !== $doneResponse));
     }
 
-    /** The HTTP client of the stored-text reads: one connection per read (up to {@see MAX_PARALLEL_TEXT_READS}) */
+    /** `settings.search.passageReadHttpVersion` when not set: each stored-text read on a connection of its own */
+    public const string DEFAULT_PASSAGE_READ_HTTP_VERSION = '1.1';
+
+    /** `settings.search.passageReadHttpVersion` that keeps the store's own `httpVersion` for the stored-text reads */
+    public const string PASSAGE_READ_HTTP_VERSION_OF_STORE = 'store';
+
+    /**
+     * The HTTP client of the stored-text reads: one connection per read (up to {@see MAX_PARALLEL_TEXT_READS}), in the
+     * HTTP version of {@see findTextReadHttpVersion()}
+     */
     protected function createTextReadHttpClient(int $readCount): HttpClientInterface
     {
-        $defaultOptions = [];
+        $storeHttpVersion = null;
         try {
-            $httpVersion = $this->getDriveBlobsService()->getObjectStorageSettings()->httpVersion;
-            if ($httpVersion !== null) {
-                $defaultOptions['http_version'] = $httpVersion;
-            }
+            $storeHttpVersion = $this->getDriveBlobsService()->getObjectStorageSettings()->httpVersion;
         } catch (Throwable) {
         }
-        return HttpClient::create($defaultOptions, max(1, min(self::MAX_PARALLEL_TEXT_READS, $readCount)));
+        $httpVersion = static::findTextReadHttpVersion(DriveContentSearchService::readSearchSetting('passageReadHttpVersion'), $storeHttpVersion);
+        return HttpClient::create($httpVersion !== null ? ['http_version' => $httpVersion] : [], max(1, min(self::MAX_PARALLEL_TEXT_READS, $readCount)));
+    }
+
+    /**
+     * The HTTP version of a search's stored-text reads: `search.passageReadHttpVersion` (default
+     * {@see DEFAULT_PASSAGE_READ_HTTP_VERSION}: every read on its own connection, side by side; over HTTP/2 the reads of
+     * a page share one multiplexed connection to the store and wait behind each other's bytes), `"store"`
+     * ({@see PASSAGE_READ_HTTP_VERSION_OF_STORE}) for the store's own `httpVersion` (null: the HTTP client's choice,
+     * HTTP/2 over https)
+     */
+    public static function findTextReadHttpVersion(mixed $passageReadHttpVersion, ?string $storeHttpVersion): ?string
+    {
+        $passageReadHttpVersion = is_string($passageReadHttpVersion) || is_float($passageReadHttpVersion) || is_int($passageReadHttpVersion) ? trim((string)$passageReadHttpVersion) : '';
+        if ($passageReadHttpVersion === '') {
+            return self::DEFAULT_PASSAGE_READ_HTTP_VERSION;
+        }
+        if (strtolower($passageReadHttpVersion) === self::PASSAGE_READ_HTTP_VERSION_OF_STORE) {
+            return $storeHttpVersion;
+        }
+        return in_array($passageReadHttpVersion, ['1.0', '1.1', '2', '2.0'], true) ? $passageReadHttpVersion : self::DEFAULT_PASSAGE_READ_HTTP_VERSION;
     }
 
     /**

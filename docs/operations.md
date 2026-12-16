@@ -2733,6 +2733,11 @@ come without a passage (`passageOmittedReason` `BUDGET`, `skippedStages` `PASSAG
 `passageTextMaxBytes` (524288 = 512 KiB, 3.16.1, at least 65536 = 64 KiB,
 `DriveContentSearchService::DEFAULT_PASSAGE_TEXT_MAX_BYTES`) — the bytes of a hit's stored text read for its passage
 (a ranged GET); a passage past them is left out (`passageOmittedReason` `READ_CAP`);
+`passageReadHttpVersion` (`"1.1"`, `DriveDocumentTextService::DEFAULT_PASSAGE_READ_HTTP_VERSION`,
+`DriveDocumentTextService::findTextReadHttpVersion()`) — the HTTP version of those reads: each read on a connection of its
+own, side by side; over HTTP/2 (the HTTP client's choice for https, kept with `"store"` =
+`DriveDocumentTextService::PASSAGE_READ_HTTP_VERSION_OF_STORE`: the store's `httpVersion`) every read of a page shares
+one multiplexed connection and waits behind the others' bytes (a page of twenty long texts can miss the budget so);
 `enrichmentBudgetMilliseconds` (1500; 0 = no budget) — a search whose ranking took that long answers without further
 matches, matched sentences, `placeCounts` and `facets` (null: the screen hides them); the page's passages, further
 matches and sentences do not count against it (`DriveContentSearchPage::$enrichmentMilliseconds`). An own `DriveContentIndex` still implements `findFurtherPassagesOfNodes()` (an empty set is a valid answer; from

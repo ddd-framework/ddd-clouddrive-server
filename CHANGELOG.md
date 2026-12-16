@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **perf(search): the stored texts of a page's passages are read each on a connection of its own.** The passages read
+  up to twenty stored texts at once; over HTTP/2 (the HTTP client's choice for an https store) those reads shared one
+  multiplexed connection to the store and waited behind each other's bytes: a page whose hits are all content hits
+  (typically a continued page) could miss `search.passagesBudgetMilliseconds` and come without passages (`BUDGET`). The reads now use
+  HTTP/1.1, one connection per read (`search.passageReadHttpVersion`, default `"1.1"`; `"store"` keeps the store's own
+  `httpVersion`; `DriveDocumentTextService::findTextReadHttpVersion()`). Host notes: image only; a host with its own
+  copy of `config/app/CloudDrive/Server/settings.php` gets the default without the key.
+
 ## 3.18.0 (2026-12-16)
 
 - **feat(K11): `isScanned` false releases an EXTERNAL space's blob without the malware scan.** The host (ddd-clouddrive
