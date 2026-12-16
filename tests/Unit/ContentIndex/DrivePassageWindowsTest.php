@@ -279,7 +279,7 @@ class DrivePassageWindowsTest extends TestCase
         $this->assertLessThan(2200, $elapsedMilliseconds);
 
         // more time for the passages, the texts' own deadline earlier: some texts come after the windows, the rest is named
-        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(2.6, 1.9);
+        [$driveTextPassageWindowReads, $driveBlobDocumentTexts, $elapsedMilliseconds, $windowTimes, $textTimes] = $this->readTwelveHitsFromACostlyStore(2.6, 1.1);
         foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
             $this->assertSame('report report ', $driveTextPassageWindowRead->windowText);
         }
