@@ -297,8 +297,8 @@
             ]
         },
         {
-            "key": "The cursor is \"<txid>:<id>\" as a previous page answered it.",
-            "text": "The cursor is \"<txid>:<id>\" as a previous page answered it.",
+            "key": "The cursor is \"TXID:ID\" as a previous page answered it.",
+            "text": "The cursor is \"TXID:ID\" as a previous page answered it.",
             "hint": "Send the cursor exactly as the previous page answered it, or leave it out to start from the beginning.",
             "origins": [
                 "DriveFeedCursor::fromString"

@@ -25,7 +25,7 @@ class DriveFeedCursor extends ValueObject
             return null;
         }
         if (preg_match('/^(\d{1,20}):(\d{1,20})$/', $cursor, $cursorMatches) !== 1) {
-            throw new BadRequestException('The cursor is "<txid>:<id>" as a previous page answered it.');
+            throw new BadRequestException('The cursor is "TXID:ID" as a previous page answered it.');
         }
         $driveFeedCursor = new static();
         $driveFeedCursor->txid = $cursorMatches[1];

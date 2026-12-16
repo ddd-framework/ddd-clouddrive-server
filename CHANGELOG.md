@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **fix(J1): the message of a malformed feed cursor names its shape without angle brackets** (`The cursor is "TXID:ID" as a
+  previous page answered it.`; was `"<txid>:<id>"`): Core's `ddd-server-messages build --check` refuses `<…>` markup
+  in server messages. Same 400, same hint; a host that matched the old text matches the new one.
+
 ## 3.19.0 (2026-12-16)
 
 - **perf(search): the stored texts of a page's passages are read each on a connection of its own.** The passages read
