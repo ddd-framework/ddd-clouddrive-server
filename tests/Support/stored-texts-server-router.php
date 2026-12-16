@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// The router of StoredTextsTestServer: objects of a store over HTTP. /fast answers at once (honouring a Range), /whole
+// The router of StoredTextsTestServer: objects of a store over HTTP. /fast answers at once (honouring a Range from any byte), /whole
 // ignores the Range (200, 5000 bytes), /missing answers 404, /slow answers after 3 s.
 $path = (string)parse_url((string)($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH);
 if ($path === '/ping') {
@@ -24,10 +24,12 @@ if ($path === '/slow') {
     return true;
 }
 $body = '{"state":"READY","reason":null,"generatorVersion":1,"textSha256":"","pageTexts":["' . str_repeat('report ', 400) . '"]}';
-if (preg_match('/^bytes=0-(\d+)$/', (string)($_SERVER['HTTP_RANGE'] ?? ''), $rangeMatches) === 1 && (int)$rangeMatches[1] + 1 < strlen($body)) {
+if (preg_match('/^bytes=(\d+)-(\d+)$/', (string)($_SERVER['HTTP_RANGE'] ?? ''), $rangeMatches) === 1 && (int)$rangeMatches[1] < strlen($body)
+    && ((int)$rangeMatches[1] > 0 || (int)$rangeMatches[2] + 1 < strlen($body))) {
+    $rangeEnd = min((int)$rangeMatches[2], strlen($body) - 1);
     http_response_code(206);
-    header('Content-Range: bytes 0-' . $rangeMatches[1] . '/' . strlen($body));
-    echo substr($body, 0, (int)$rangeMatches[1] + 1);
+    header('Content-Range: bytes ' . $rangeMatches[1] . '-' . $rangeEnd . '/' . strlen($body));
+    echo substr($body, (int)$rangeMatches[1], $rangeEnd - (int)$rangeMatches[1] + 1);
     return true;
 }
 echo $body;

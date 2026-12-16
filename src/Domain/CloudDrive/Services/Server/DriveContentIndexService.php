@@ -862,6 +862,8 @@ class DriveContentIndexService extends Service
             : [];
         $owedPassageCount = 0;
         $textCharacters = mb_strlen($driveDocumentText->getJoinedText());
+        // where each passage lies in the stored text object: a search reads only those bytes (3.20.0)
+        $driveTextPassageWindows = $driveDocumentText->findPassageWindowsOfChunks($driveTextChunks, DriveContentSearchService::PASSAGE_CHARACTERS);
         foreach ($driveTextChunks->getElements() as $driveTextChunk) {
             $contentPoint = new DriveIndexPoint();
             $contentPoint->pointId = DriveIndexPoint::buildPointId($tenantId, (int)$driveNode->id, DriveIndexPointPayload::KIND_CONTENT, $driveTextChunk->chunkNumber);
@@ -873,6 +875,10 @@ class DriveContentIndexService extends Service
             $contentPoint->payload->textLength = $driveTextChunk->textLength;
             $contentPoint->payload->textSha256 = $driveDocumentText->textSha256;
             $contentPoint->payload->textCharacters = $textCharacters;
+            $driveTextPassageWindow = $driveTextPassageWindows->findWindowOfChunk($driveTextChunk->chunkNumber);
+            if ($driveTextPassageWindow !== null) {
+                $contentPoint->payload->setPassageWindow($driveTextPassageWindow, $driveDocumentText->isPageReadByOcr($driveTextChunk->page));
+            }
             $contentPoint->sparseVector = DriveSparseTextEncoder::encode($driveTextChunk->text);
             $contentPoint->denseVector = $chunkVectors[$driveTextChunk->chunkNumber] ?? null;
             if ($contentPoint->denseVector !== null) {

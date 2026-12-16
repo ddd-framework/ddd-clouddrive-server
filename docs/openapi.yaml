@@ -5230,7 +5230,7 @@ components:
         passageOmittedReason:
           type: [string, 'null']
           enum: [BUDGET, READ_CAP, PAGE_LIMIT, null]
-          description: 'Content search (3.16.1): a hit found in a passage of its text that comes without it, and why: BUDGET (its text was not read within search.passagesBudgetMilliseconds or the request''s deadlineMilliseconds), READ_CAP (the passage lies past search.passageTextMaxBytes of a long text), PAGE_LIMIT (past search.passageHitsPerPage); null otherwise. The hit is never dropped for it'
+          description: 'Content search (3.16.1): a hit found in a passage of its text that comes without it, and why: BUDGET (its text was not read within search.passagesBudgetMilliseconds or the request''s deadlineMilliseconds), READ_CAP (the passage lies past search.passageTextMaxBytes of a long text; index points written before 3.20.0 only), PAGE_LIMIT (past search.passageHitsPerPage); null otherwise. The hit is never dropped for it'
         isBelowCut:
           type: boolean
           description: 'Content search: the hit is below the quality cut (only with includeBelowCut=true)'

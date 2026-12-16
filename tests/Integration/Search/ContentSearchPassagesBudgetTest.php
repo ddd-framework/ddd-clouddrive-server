@@ -124,7 +124,8 @@ class ContentSearchPassagesBudgetTest extends ServerApiTestCase
         $this->assertSame($fastNodeIds, $slowNodeIds, 'the same hits');
         $omittedReasons = array_map(static fn (DriveContentSearchHit $hit): ?string => $hit->passageOmittedReason, $slowPage->hits->getElements());
         $this->assertGreaterThanOrEqual(8, count(array_keys($omittedReasons, DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET, true)), json_encode($omittedReasons));
-        $this->assertLessThanOrEqual(4, $slowDriveDocumentTextService->readCount, 'reading stops at the budget');
+        $this->assertLessThanOrEqual(4, $slowDriveDocumentTextService->windowReadCount, 'reading stops at the budget (a window per hit)');
+        $this->assertLessThanOrEqual(6, $slowDriveDocumentTextService->readCount, 'the further matches read within their own budget');
         $this->assertContains(DriveSearchService::SKIPPED_STAGE_PASSAGES, $slowPage->skippedStages);
         $this->assertLessThan(600 + 250 + 1500, static::findStageMilliseconds($slowPage->phaseTimings, 'passages'), $slowPage->phaseTimings);
         $this->assertLessThan(10000, $elapsedMilliseconds);
@@ -132,6 +133,76 @@ class ContentSearchPassagesBudgetTest extends ServerApiTestCase
             $this->assertNotNull($driveContentSearchHit->passage, 'the fast store gives every passage');
             $this->assertNull($driveContentSearchHit->passageOmittedReason);
         }
+    }
+
+    /**
+     * 3.20.0: every passage of a first and a continued page comes from its window (one small read per hit, no text's
+     * start), the same passage, page and line as from the whole text; an index point written before 3.20.0 (no
+     * window) still gets its passage from the text's start
+     */
+    public function testPassagesComeFromTheirWindowsOnTheFirstAndTheContinuedPage(): void
+    {
+        $space = $this->createSpace('windows', ['windows']);
+        $claims = static::writerClaims('account:1', ['windows']);
+        $this->uploadLargeTextFiles((int)$space['id'], $claims, 30);
+        $countingDriveDocumentTextService = new SlowTextReadsDriveDocumentTextService(0);
+        $countingSearchService = new SlowTextReadsDriveContentSearchService($countingDriveDocumentTextService);
+        foreach ([0, 15] as $offset) {
+            $windowReadsBefore = $countingDriveDocumentTextService->windowReadCount;
+            $driveContentSearchPage = $countingSearchService->searchContentPage('report', new DriveNodeListQuery(), [(int)$space['id']], [], $offset, 15);
+            $this->assertSame(15, $driveContentSearchPage->hits->count());
+            $this->assertNotContains(DriveSearchService::SKIPPED_STAGE_PASSAGES, $driveContentSearchPage->skippedStages);
+            foreach ($driveContentSearchPage->run->candidates->getElements() as $driveContentSearchCandidate) {
+                $driveContentSearchHit = $driveContentSearchCandidate->hit;
+                if (!$driveContentSearchPage->hits->contains($driveContentSearchHit)) {
+                    continue;
+                }
+                $this->assertNotNull($driveContentSearchHit->passage, 'page at ' . $offset . ': every hit has its passage');
+                $this->assertNull($driveContentSearchHit->passageOmittedReason);
+                // the passage and line the whole stored text gives for the same point
+                $payload = $driveContentSearchCandidate->indexHit->payload;
+                $this->assertTrue($payload->hasPassageWindow());
+                $wholeText = $this->getDocumentTextService()->findTextOfBlob($driveContentSearchPage->run->currentBlobsByNodeId[$driveContentSearchHit->driveNodeId]);
+                $this->assertSame($wholeText->findPassage((int)$payload->textStart, (int)$payload->textLength, DriveContentSearchService::PASSAGE_CHARACTERS), $driveContentSearchHit->passage);
+                $this->assertSame($wholeText->findLineOfOffset((int)$payload->textStart), $driveContentSearchHit->line);
+                $this->assertNull($driveContentSearchHit->page, 'a text of one page names its line, not its page');
+            }
+            $this->assertSame(15, $countingDriveDocumentTextService->windowReadCount - $windowReadsBefore, 'page at ' . $offset . ': one window read per hit');
+        }
+
+        // the points as written before 3.20.0: no window, the text's start is read as before
+        $this->removePassageWindowsFromIndex();
+        $olderPointsDriveDocumentTextService = new SlowTextReadsDriveDocumentTextService(0);
+        $olderPointsSearchService = new SlowTextReadsDriveContentSearchService($olderPointsDriveDocumentTextService);
+        foreach ([0, 15] as $offset) {
+            $driveContentSearchPage = $olderPointsSearchService->searchContentPage('report', new DriveNodeListQuery(), [(int)$space['id']], [], $offset, 15);
+            $this->assertSame(15, $driveContentSearchPage->hits->count());
+            foreach ($driveContentSearchPage->hits->getElements() as $driveContentSearchHit) {
+                $this->assertNotNull($driveContentSearchHit->passage);
+            }
+        }
+        $this->assertSame(0, $olderPointsDriveDocumentTextService->windowReadCount);
+        $this->assertGreaterThanOrEqual(30, $olderPointsDriveDocumentTextService->readCount, 'every hit reads its text\'s start');
+    }
+
+    /** Removes the passage windows from every point of the test's collections (points as written before 3.20.0) */
+    protected function removePassageWindowsFromIndex(): void
+    {
+        $qdrantUrl = rtrim((string)getenv(ContentSearchTest::QDRANT_URL_TEST_ENV_NAME), '/');
+        $collections = json_decode((string)file_get_contents($qdrantUrl . '/collections'), true)['result']['collections'] ?? [];
+        $removed = 0;
+        foreach ($collections as $collection) {
+            if (!str_starts_with((string)$collection['name'], $this->collectionPrefix . '_')) {
+                continue;
+            }
+            $context = stream_context_create(['http' => ['method' => 'POST', 'header' => 'Content-Type: application/json', 'content' => json_encode([
+                'keys' => ['passageWindowByteStart', 'passageWindowByteLength', 'passageWindowTextStart', 'passageWindowSha256', 'passageLine', 'isPassageReadByOcr'],
+                'filter' => ['must' => []],
+            ])]]);
+            $this->assertNotFalse(file_get_contents($qdrantUrl . '/collections/' . $collection['name'] . '/points/payload/delete?wait=true', false, $context));
+            $removed++;
+        }
+        $this->assertGreaterThan(0, $removed);
     }
 
     public function testASpentDeadlineReadsNoTextAndKeepsEveryHit(): void

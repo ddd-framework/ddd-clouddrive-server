@@ -12,6 +12,9 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentTexts;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentTextBackfill;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindow;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowRead;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowReads;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Blobs\DBDriveBlobModel;
 use DDD\Domain\CloudDrive\Repo\DB\Server\Derivatives\DBDriveBlobDerivativeModel;
@@ -98,7 +101,13 @@ class DriveDocumentTextService extends Service
         } catch (Throwable) {
             return null;
         }
-        return $storedJson !== null ? DriveDocumentText::fromStoredJson($storedJson) : null;
+        if ($storedJson === null) {
+            return null;
+        }
+        $driveDocumentText = DriveDocumentText::fromStoredJson($storedJson);
+        // the index lays out where each passage lies in these bytes (DriveDocumentText::findPassageWindowsOfChunks())
+        $driveDocumentText?->rememberStoredJson($storedJson);
+        return $driveDocumentText;
     }
 
     /**
@@ -191,7 +200,8 @@ class DriveDocumentTextService extends Service
             $storedBytes = $storedBytesByKey[(string)$textKey];
             $driveDocumentText = is_string($storedBytes) && $storedBytes !== '' ? DriveDocumentText::fromStoredJsonPrefix($storedBytes) : null;
             if ($driveDocumentText !== null) {
-                $driveBlobDocumentTexts->add(DriveBlobDocumentText::create($driveBlobId, $driveDocumentText));
+                $driveBlobDocumentText = DriveBlobDocumentText::create($driveBlobId, $driveDocumentText);
+                $driveBlobDocumentTexts->add($driveBlobDocumentText);
             }
         }
         return $driveBlobDocumentTexts;
@@ -246,19 +256,122 @@ class DriveDocumentTextService extends Service
      */
     protected function readTextObjectsByUrlsWithinDeadline(array $urlsByKey, int $deadlineAtNanoseconds, int $maxBytes): array
     {
-        $httpClient = $this->createTextReadHttpClient(count($urlsByKey));
+        $readIds = array_map('strval', array_keys($urlsByKey));
+        return $this->readUrlByteRangesWithinDeadline($urlsByKey, array_fill_keys($readIds, 0), array_fill_keys($readIds, $maxBytes), $deadlineAtNanoseconds);
+    }
+
+    /**
+     * The passage windows of a page's hits ({@see DriveTextPassageWindow}, named by their index points): each read is
+     * ONE ranged GET of the window's bytes (a few KiB) instead of the text's start (up to `search.passageTextMaxBytes`),
+     * all in flight at once on a store that gives HTTP URLs, one after another on any other; reads still running at
+     * the deadline are cancelled ({@see DriveTextPassageWindowRead::$isReadInTime} false). A window whose bytes are no
+     * longer the stored text's (written again since) gets no text. Never throws: a failing store answers no text.
+     */
+    public function readPassageWindowsWithinDeadline(DriveTextPassageWindowReads $driveTextPassageWindowReads, int $deadlineAtNanoseconds): void
+    {
+        $textKeysByReadId = [];
+        $byteStartsByReadId = [];
+        $byteLengthsByReadId = [];
+        foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
+            if ($driveTextPassageWindowRead->blobStorageKey === '' || $driveTextPassageWindowRead->passageWindow->byteLength < 1) {
+                $driveTextPassageWindowRead->isReadInTime = true;
+                continue;
+            }
+            $readId = (string)$driveTextPassageWindowRead->driveNodeId;
+            $textKeysByReadId[$readId] = static::buildTextStorageKey($driveTextPassageWindowRead->blobStorageKey);
+            $byteStartsByReadId[$readId] = $driveTextPassageWindowRead->passageWindow->byteStart;
+            $byteLengthsByReadId[$readId] = $driveTextPassageWindowRead->passageWindow->byteLength;
+        }
+        if ($textKeysByReadId === []) {
+            return;
+        }
+        try {
+            $objectStorage = $this->getDriveBlobsService()->getObjectStorage();
+        } catch (Throwable) {
+            return;
+        }
+        $storedBytesByReadId = $this->readTextObjectRangesWithinDeadline($objectStorage, $textKeysByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlineAtNanoseconds);
+        foreach ($driveTextPassageWindowReads->getElements() as $driveTextPassageWindowRead) {
+            $readId = (string)$driveTextPassageWindowRead->driveNodeId;
+            if (!isset($textKeysByReadId[$readId]) || !array_key_exists($readId, $storedBytesByReadId)) {
+                continue;
+            }
+            $driveTextPassageWindowRead->isReadInTime = true;
+            $storedBytes = $storedBytesByReadId[$readId];
+            $driveTextPassageWindowRead->windowText = is_string($storedBytes) ? $driveTextPassageWindowRead->passageWindow->findWindowTextOfStoredBytes($storedBytes) : null;
+        }
+    }
+
+    /**
+     * Byte ranges of stored text objects by read id (several reads may name one object): presigned ranged GETs all in
+     * flight at once on a store that gives HTTP URLs, else ranged reads one after another while time is left. A read
+     * id whose read did not end before the deadline is absent; null = missing or unreadable.
+     *
+     * @param array<string, string> $textKeysByReadId
+     * @param array<string, int> $byteStartsByReadId
+     * @param array<string, int> $byteLengthsByReadId
+     * @return array<string, string|null> method-local map
+     */
+    protected function readTextObjectRangesWithinDeadline(ObjectStorage $objectStorage, array $textKeysByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, int $deadlineAtNanoseconds): array
+    {
+        $urlsByReadId = [];
+        try {
+            $urlsByTextKey = [];
+            foreach ($textKeysByReadId as $readId => $textKey) {
+                $urlsByTextKey[$textKey] ??= $objectStorage->createTemporaryUrl($textKey, self::TEXT_READ_URL_SECONDS);
+                if (preg_match('#^https?://#i', $urlsByTextKey[$textKey]) !== 1) {
+                    $urlsByReadId = [];
+                    break;
+                }
+                $urlsByReadId[(string)$readId] = $urlsByTextKey[$textKey];
+            }
+        } catch (Throwable) {
+            $urlsByReadId = [];
+        }
+        if ($urlsByReadId !== []) {
+            return $this->readUrlByteRangesWithinDeadline($urlsByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlineAtNanoseconds);
+        }
+        $storedBytesByReadId = [];
+        foreach ($textKeysByReadId as $readId => $textKey) {
+            if (hrtime(true) >= $deadlineAtNanoseconds || static::isCallerGone()) {
+                break;
+            }
+            try {
+                $storedBytesByReadId[(string)$readId] = $objectStorage->getObjectContentRange($textKey, (int)($byteStartsByReadId[$readId] ?? 0), max(1, (int)($byteLengthsByReadId[$readId] ?? 1)));
+            } catch (Throwable) {
+                $storedBytesByReadId[(string)$readId] = null;
+            }
+        }
+        return $storedBytesByReadId;
+    }
+
+    /**
+     * Ranged GETs (`Range: bytes=<start>-<end>`) of presigned URLs by read id, all in flight at once; the answers are
+     * read until the deadline, then every read still running is cancelled (absent from the answer). A store that
+     * ignores the range (200) is read up to the range's end and cut here.
+     *
+     * @param array<string, string> $urlsByReadId
+     * @param array<string, int> $byteStartsByReadId
+     * @param array<string, int> $byteLengthsByReadId
+     * @return array<string, string|null> method-local map
+     */
+    protected function readUrlByteRangesWithinDeadline(array $urlsByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, int $deadlineAtNanoseconds): array
+    {
+        $httpClient = $this->createTextReadHttpClient(count($urlsByReadId));
         $responses = [];
-        $bodiesByKey = [];
-        $storedBytesByKey = [];
-        foreach ($urlsByKey as $textKey => $temporaryUrl) {
+        $bodiesByReadId = [];
+        $storedBytesByReadId = [];
+        foreach ($urlsByReadId as $readId => $temporaryUrl) {
+            $byteStart = max(0, (int)($byteStartsByReadId[$readId] ?? 0));
+            $byteLength = max(1, (int)($byteLengthsByReadId[$readId] ?? 1));
             try {
                 $responses[] = $httpClient->request('GET', $temporaryUrl, [
-                    'headers' => ['Range' => 'bytes=0-' . ($maxBytes - 1)],
+                    'headers' => ['Range' => 'bytes=' . $byteStart . '-' . ($byteStart + $byteLength - 1)],
                     'max_redirects' => 0,
-                    'user_data' => (string)$textKey,
+                    'user_data' => (string)$readId,
                 ]);
             } catch (Throwable) {
-                $storedBytesByKey[(string)$textKey] = null;
+                $storedBytesByReadId[(string)$readId] = null;
             }
         }
         $pendingResponses = $responses;
@@ -266,7 +379,7 @@ class DriveDocumentTextService extends Service
             $remainingSeconds = max(0.01, ($deadlineAtNanoseconds - hrtime(true)) / 1e9);
             try {
                 foreach ($httpClient->stream($pendingResponses, min($remainingSeconds, 0.25)) as $response => $chunk) {
-                    $textKey = (string)$response->getInfo('user_data');
+                    $readId = (string)$response->getInfo('user_data');
                     try {
                         if ($chunk->isTimeout()) {
                             // this read is idle for a moment: the others read on; the deadline is looked at below
@@ -275,23 +388,27 @@ class DriveDocumentTextService extends Service
                             }
                             continue;
                         }
-                        if ($chunk->isFirst() && !in_array($response->getStatusCode(), [200, 206], true)) {
-                            $storedBytesByKey[$textKey] = null;
+                        $statusCode = $response->getStatusCode();
+                        if ($chunk->isFirst() && !in_array($statusCode, [200, 206], true)) {
+                            $storedBytesByReadId[$readId] = null;
                             $response->cancel();
                             $pendingResponses = static::withoutResponse($pendingResponses, $response);
                             continue;
                         }
-                        $bodiesByKey[$textKey] = ($bodiesByKey[$textKey] ?? '') . $chunk->getContent();
-                        if ($chunk->isLast() || strlen($bodiesByKey[$textKey]) >= $maxBytes) {
-                            $storedBytesByKey[$textKey] = substr($bodiesByKey[$textKey], 0, $maxBytes);
-                            unset($bodiesByKey[$textKey]);
+                        // a 206 is the range itself; a 200 (the range ignored) is the whole object from its start
+                        $skipBytes = $statusCode === 200 ? max(0, (int)($byteStartsByReadId[$readId] ?? 0)) : 0;
+                        $byteLength = max(1, (int)($byteLengthsByReadId[$readId] ?? 1));
+                        $bodiesByReadId[$readId] = ($bodiesByReadId[$readId] ?? '') . $chunk->getContent();
+                        if ($chunk->isLast() || strlen($bodiesByReadId[$readId]) >= $skipBytes + $byteLength) {
+                            $storedBytesByReadId[$readId] = substr($bodiesByReadId[$readId], $skipBytes, $byteLength);
+                            unset($bodiesByReadId[$readId]);
                             if (!$chunk->isLast()) {
                                 $response->cancel();
                             }
                             $pendingResponses = static::withoutResponse($pendingResponses, $response);
                         }
                     } catch (Throwable) {
-                        $storedBytesByKey[$textKey] = null;
+                        $storedBytesByReadId[$readId] = null;
                         $response->cancel();
                         $pendingResponses = static::withoutResponse($pendingResponses, $response);
                     }
@@ -307,7 +424,7 @@ class DriveDocumentTextService extends Service
         foreach ($pendingResponses as $response) {
             $response->cancel();
         }
-        return $storedBytesByKey;
+        return $storedBytesByReadId;
     }
 
     /**

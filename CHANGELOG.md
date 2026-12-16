@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **perf(search): a hit's passage reads only its window of the stored text.** Every page of a content search on an
+  S3-compatible store came without passages (`passageOmittedReason` `BUDGET`, answer ~1.4 s) although 3.19.0 reads each
+  text on a connection of its own: a page read up to 20 × `search.passageTextMaxBytes` (512 KiB), up to 10 MiB, and those
+  bytes did not arrive within `search.passagesBudgetMilliseconds` (1000). The index now writes on every passage point
+  where its passage lies in the stored text object (`passageWindowByteStart`, `passageWindowByteLength`,
+  `passageWindowTextStart`, `passageWindowSha256`, `passageLine`, `isPassageReadByOcr`;
+  `DriveDocumentText::findPassageWindowsOfChunks()`, `DriveTextPassageWindow`), and the search reads that window with one
+  ranged GET (about 1 to 4 KiB; `DriveDocumentTextService::readPassageWindowsWithinDeadline()`): the same passage, page,
+  line and OCR mark, on the first and every continued page; a window whose bytes changed since gives no passage until
+  the file is indexed again. Measured (20 hits, S3 store with an emulated 50 ms first byte and 1 MB/s per connection):
+  580 ms for the texts' starts, 65 ms for the windows. Further matches of such hits read the text within the new setting
+  `search.furtherMatchesBudgetMilliseconds` (300); a text not read in time costs only the further matches (`skippedStages`
+  `FURTHER_MATCHES`). Host notes: image only, no schema change; points written before keep the old read until their file
+  is indexed again, optional backfill per tenant `app:drive:index:reconcile` (vectors kept) (`docs/operations.md` ›
+  Rollout / Upgrade › 3.20.0).
 - **fix(J1): the message of a malformed feed cursor names its shape without angle brackets** (`The cursor is "TXID:ID" as a
   previous page answered it.`; was `"<txid>:<id>"`): Core's `ddd-server-messages build --check` refuses `<…>` markup
   in server messages. Same 400, same hint; a host that matched the old text matches the new one.

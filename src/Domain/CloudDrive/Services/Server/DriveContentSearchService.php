@@ -22,6 +22,8 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveContentSearchRun;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveQueryEmbedding;
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveBlobDocumentTexts;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPassage;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowRead;
+use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowReads;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveSearchPassages;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveTextRange;
 use DDD\Domain\CloudDrive\Entities\Nodes\DriveTextRanges;
@@ -175,6 +177,9 @@ class DriveContentSearchService extends Service
         $phaseStartedAt = hrtime(true);
         if ($isWithinBudget) {
             $this->addFurtherMatchesOfPage($pageCandidates, $driveContentSearchRun, $driveBlobDocumentTexts);
+            if ($driveContentSearchRun->isFurtherMatchTextNotReadInTime) {
+                $driveContentSearchPage->skippedStages[] = DriveSearchService::SKIPPED_STAGE_FURTHER_MATCHES;
+            }
         }
         $furtherMilliseconds = static::findElapsedMilliseconds($phaseStartedAt);
         $phaseStartedAt = hrtime(true);
@@ -485,9 +490,10 @@ class DriveContentSearchService extends Service
     protected function addFurtherMatchesOfPage(DriveContentSearchCandidates $pageCandidates, DriveContentSearchRun $driveContentSearchRun, ?DriveBlobDocumentTexts $driveBlobDocumentTexts): void
     {
         $furtherMatchesPerHit = (int)(static::readSearchSetting('furtherMatchesPerHit') ?? 3);
-        if ($furtherMatchesPerHit < 1 || $driveBlobDocumentTexts === null || !class_exists(DriveSearchPassages::class)) {
+        if ($furtherMatchesPerHit < 1 || !class_exists(DriveSearchPassages::class)) {
             return;
         }
+        $driveBlobDocumentTexts = $this->addTextsForFurtherMatchesOfPage($pageCandidates, $driveContentSearchRun, $driveBlobDocumentTexts ?? new DriveBlobDocumentTexts());
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
             $driveIndexHit = $driveContentSearchCandidate->indexHit;
@@ -505,6 +511,63 @@ class DriveContentSearchService extends Service
             $furtherMatches = static::findFurtherMatchesInText($driveDocumentText, $searchTokens, $shownStart, $shownEnd, $furtherMatchesPerHit, (string)$driveContentSearchHit->passage, $driveIndexHit->payload->family);
             $driveContentSearchHit->furtherMatches = $furtherMatches->count() > 0 ? $furtherMatches : null;
         }
+    }
+
+    /** `settings.search.furtherMatchesBudgetMilliseconds` when not set */
+    public const int DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS = 300;
+
+    /**
+     * The time the further matches get to read the stored texts the passages did not read (a hit whose passage came
+     * from its window, 3.20.0): `settings.search.furtherMatchesBudgetMilliseconds` (default
+     * {@see DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS}; 0 = further matches only from texts the passages read)
+     */
+    public static function findFurtherMatchesBudgetMilliseconds(): int
+    {
+        return max(0, (int)(static::readSearchSetting('furtherMatchesBudgetMilliseconds') ?? self::DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS));
+    }
+
+    /**
+     * The stored texts the page's word hits need for their further matches, the ones the passages read and the others
+     * read now (up to `search.passageTextMaxBytes` each) within `search.furtherMatchesBudgetMilliseconds` and the
+     * request's deadline: a hit whose passage came from its window read no text. A text not read in time costs its hit
+     * the further matches only ({@see DriveContentSearchRun::$isFurtherMatchTextNotReadInTime}).
+     */
+    protected function addTextsForFurtherMatchesOfPage(DriveContentSearchCandidates $pageCandidates, DriveContentSearchRun $driveContentSearchRun, DriveBlobDocumentTexts $driveBlobDocumentTexts): DriveBlobDocumentTexts
+    {
+        $budgetMilliseconds = static::findFurtherMatchesBudgetMilliseconds();
+        if ($budgetMilliseconds < 1) {
+            return $driveBlobDocumentTexts;
+        }
+        $blobsToRead = [];
+        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveContentSearchHit = $driveContentSearchCandidate->hit;
+            $driveIndexHit = $driveContentSearchCandidate->indexHit;
+            $driveBlob = $driveContentSearchRun->currentBlobsByNodeId[$driveContentSearchHit->driveNodeId] ?? null;
+            if ($driveContentSearchHit->passagePointId === null || $driveIndexHit === null || !$driveIndexHit->isSparseMatch || $driveBlob === null
+                || $driveBlobDocumentTexts->findTextOfBlob((int)$driveBlob->id) !== null || $driveBlobDocumentTexts->isTextOfBlobNotReadInTime((int)$driveBlob->id)) {
+                continue;
+            }
+            $blobsToRead[(int)$driveBlob->id] = $driveBlob;
+        }
+        if ($blobsToRead === []) {
+            return $driveBlobDocumentTexts;
+        }
+        $deadlineAtNanoseconds = hrtime(true) + $budgetMilliseconds * 1_000_000;
+        if ($this->searchDeadlineAtNanoseconds !== null) {
+            $deadlineAtNanoseconds = min($deadlineAtNanoseconds, $this->searchDeadlineAtNanoseconds - self::SEARCH_DEADLINE_RESERVE_MILLISECONDS * 1_000_000);
+        }
+        if (hrtime(true) >= $deadlineAtNanoseconds) {
+            $driveContentSearchRun->isFurtherMatchTextNotReadInTime = true;
+            return $driveBlobDocumentTexts;
+        }
+        $readTexts = $this->getDriveDocumentTextService()->findTextsOfBlobsWithinDeadline(array_values($blobsToRead), $deadlineAtNanoseconds, static::findPassageTextMaxBytes());
+        foreach ($readTexts->getElements() as $driveBlobDocumentText) {
+            $driveBlobDocumentTexts->add($driveBlobDocumentText);
+        }
+        if ($readTexts->notReadInTimeBlobIds !== []) {
+            $driveContentSearchRun->isFurtherMatchTextNotReadInTime = true;
+        }
+        return $driveBlobDocumentTexts;
     }
 
     /** Places of the query's words a text may offer as further matches, at most this many read before choosing */
@@ -1783,9 +1846,17 @@ class DriveContentSearchService extends Service
     }
 
     /**
-     * The passages of a page's content hits from the stored texts, read together (one parallel round on a store that
-     * reads several objects at once, {@see DriveDocumentTextService::findTextsOfBlobs()}); a passage only when the stored
-     * text is the one the point was made from. Page, its kind (PAGE, SLIDE, SHEET) and the line where known.
+     * The passages of a page's content hits. A hit whose index point names its passage's window in the stored text
+     * (3.20.0, {@see DriveIndexPointPayload::hasPassageWindow()}) reads only those bytes (one small ranged GET each,
+     * {@see DriveDocumentTextService::readPassageWindowsWithinDeadline()}); a hit of an older point reads the start of
+     * its stored text as before ({@see DriveDocumentTextService::findTextsOfBlobsWithinDeadline()}, up to
+     * `search.passageTextMaxBytes`), a passage only when the stored text is the one the point was made from. Both
+     * within the passages' time; a hit whose read did not end in time keeps its place without a passage (BUDGET). Page,
+     * its kind (PAGE, SLIDE, SHEET) and the line where known. Answers the whole texts read (the further matches use them).
+     *
+     * Field (3.19.0, an S3-compatible store): every page of the drive's search missed the 1000 ms budget, because up to
+     * twenty reads of 512 KiB each (10 MiB a page) do not fit into a second of a dev deployment's bandwidth; a window
+     * is about 1 to 4 KiB.
      *
      * @param DriveContentSearchCandidates $pageCandidates the page's hits
      * @param array<int, DriveBlob> $currentBlobsByNodeId
@@ -1801,11 +1872,38 @@ class DriveContentSearchService extends Service
             static::markPassagesOmitted($pageCandidates, $currentBlobsByNodeId, DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET);
             return null;
         }
-        $driveBlobDocumentTexts = $this->getDriveDocumentTextService()->findTextsOfBlobsWithinDeadline(array_values($blobsByNodeId), $passagesDeadlineAtNanoseconds, static::findPassageTextMaxBytes());
+        $driveTextPassageWindowReads = new DriveTextPassageWindowReads();
+        $wholeTextBlobsByNodeId = [];
+        foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
+            $driveNodeId = $driveContentSearchCandidate->hit->driveNodeId;
+            $driveBlob = $blobsByNodeId[$driveNodeId] ?? null;
+            if ($driveBlob === null) {
+                continue;
+            }
+            $driveTextPassageWindow = $driveContentSearchCandidate->indexHit->payload->findPassageWindow();
+            if ($driveTextPassageWindow !== null && (string)$driveBlob->storageKey !== '') {
+                $driveTextPassageWindowRead = DriveTextPassageWindowRead::create($driveNodeId, (int)$driveBlob->id, (string)$driveBlob->storageKey, $driveTextPassageWindow);
+                $driveTextPassageWindowReads->add($driveTextPassageWindowRead);
+            } else {
+                $wholeTextBlobsByNodeId[$driveNodeId] = $driveBlob;
+            }
+        }
+        $driveDocumentTextService = $this->getDriveDocumentTextService();
+        if ($driveTextPassageWindowReads->count() > 0) {
+            $driveDocumentTextService->readPassageWindowsWithinDeadline($driveTextPassageWindowReads, $passagesDeadlineAtNanoseconds);
+        }
+        $driveBlobDocumentTexts = $wholeTextBlobsByNodeId !== []
+            ? $driveDocumentTextService->findTextsOfBlobsWithinDeadline(array_values($wholeTextBlobsByNodeId), $passagesDeadlineAtNanoseconds, static::findPassageTextMaxBytes())
+            : new DriveBlobDocumentTexts();
         foreach ($pageCandidates->getElements() as $driveContentSearchCandidate) {
             $driveContentSearchHit = $driveContentSearchCandidate->hit;
             $driveIndexHit = $driveContentSearchCandidate->indexHit;
-            $driveBlob = $blobsByNodeId[$driveContentSearchHit->driveNodeId] ?? null;
+            $driveTextPassageWindowRead = $driveTextPassageWindowReads->findReadOfNode($driveContentSearchHit->driveNodeId);
+            if ($driveTextPassageWindowRead !== null) {
+                static::addPassageFromWindowRead($driveContentSearchHit, $driveIndexHit, $driveTextPassageWindowRead);
+                continue;
+            }
+            $driveBlob = $wholeTextBlobsByNodeId[$driveContentSearchHit->driveNodeId] ?? null;
             if ($driveBlob !== null && $driveBlobDocumentTexts->isTextOfBlobNotReadInTime((int)$driveBlob->id)) {
                 $driveContentSearchHit->passageOmittedReason = DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET;
                 continue;
@@ -1829,6 +1927,35 @@ class DriveContentSearchService extends Service
             $driveContentSearchHit->isReadByOcr = $driveDocumentText->isPageReadByOcr($driveIndexHit->payload->page);
         }
         return $driveBlobDocumentTexts;
+    }
+
+    /**
+     * The passage of a hit from its window's read: BUDGET when the read did not end in time, none when the window's
+     * bytes are no longer the stored text's (written again since: the index catches up), else the same passage, page,
+     * line and OCR mark as from the whole text
+     */
+    public static function addPassageFromWindowRead(DriveContentSearchHit $driveContentSearchHit, DriveIndexHit $driveIndexHit, DriveTextPassageWindowRead $driveTextPassageWindowRead): void
+    {
+        if (!$driveTextPassageWindowRead->isReadInTime) {
+            $driveContentSearchHit->passageOmittedReason = DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET;
+            return;
+        }
+        if ($driveTextPassageWindowRead->windowText === null) {
+            return;
+        }
+        $payload = $driveIndexHit->payload;
+        $passage = DriveDocumentText::findPassageInWindow($driveTextPassageWindowRead->windowText, $driveTextPassageWindowRead->passageWindow->textStart, (int)$payload->textStart, (int)$payload->textLength, self::PASSAGE_CHARACTERS);
+        if ($passage === '') {
+            return;
+        }
+        $driveContentSearchHit->passage = $passage;
+        $driveContentSearchHit->passagePointId = $driveIndexHit->pointId;
+        // a text of one page carries the line of its passage, a text of several pages its page
+        $hasPages = $payload->passageLine === null;
+        $driveContentSearchHit->page = $hasPages ? $payload->page : null;
+        $driveContentSearchHit->pageKind = $driveContentSearchHit->page !== null ? static::findPageKind($payload->family) : null;
+        $driveContentSearchHit->line = $payload->passageLine;
+        $driveContentSearchHit->isReadByOcr = $payload->isPassageReadByOcr;
     }
 
     /**

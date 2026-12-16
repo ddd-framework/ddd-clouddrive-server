@@ -325,7 +325,24 @@ the cut trimmed by at most `DriveDocumentText::MAX_CUT_TRIM_BYTES`; `DriveDocume
 (`DriveContentSearchHit::PASSAGE_OMITTED_REASON_BUDGET`, `DriveContentSearchHit::PASSAGE_OMITTED_REASON_READ_CAP`,
 `DriveContentSearchHit::PASSAGE_OMITTED_REASON_PAGE_LIMIT`; `DriveContentSearchService::markPassagesOmitted()`,
 `DriveContentSearchService::findBlobsOfPassageHits()`), answered on the server's list item
-(`DriveNodeListItem::$passageOmittedReason` of `Server\Nodes`). A request's `deadlineMilliseconds`
+(`DriveNodeListItem::$passageOmittedReason` of `Server\Nodes`). **Passage windows (3.20.0):** the index lays out where
+each passage lies in the stored JSON (`DriveDocumentTextService::findTextOfBlob()` keeps the bytes,
+`DriveDocumentText::rememberStoredJson()`, `DriveDocumentText::findPassageWindowsOfChunks()` → `DriveTextPassageWindows`
+of `DriveTextPassageWindow`, `DriveTextPassageWindows::findWindowOfChunk()`; one pass per page in steps of
+`DriveDocumentText::MAX_CHARACTERS_PER_LAYOUT_STEP`, each page checked against the stored bytes encoded with `DriveDocumentText::STORED_JSON_FLAGS`) and writes it on the point
+(`DriveIndexPointPayload::setPassageWindow()`, `DriveIndexPointPayload::$passageWindowByteStart`,
+`DriveIndexPointPayload::$passageWindowByteLength`, `DriveIndexPointPayload::$passageWindowTextStart`,
+`DriveIndexPointPayload::$passageWindowSha256`, `DriveIndexPointPayload::$passageLine`,
+`DriveIndexPointPayload::$isPassageReadByOcr`). The search reads one ranged GET per such hit
+(`DriveIndexPointPayload::hasPassageWindow()`, `DriveIndexPointPayload::findPassageWindow()`,
+`DriveDocumentTextService::readPassageWindowsWithinDeadline()` over `DriveTextPassageWindowReads` of
+`DriveTextPassageWindowRead` (`DriveTextPassageWindowRead::create()`, `DriveTextPassageWindowReads::findReadOfNode()`),
+`DriveTextPassageWindow::findWindowTextOfStoredBytes()`, `DriveTextPassageWindow::buildSha256OfStoredBytes()`) and cuts
+the passage as from the whole text (`DriveDocumentText::findPassageInWindow()`,
+`DriveContentSearchService::addPassageFromWindowRead()`); points without a window read the text's start as above. The
+further matches of window hits read their texts within `search.furtherMatchesBudgetMilliseconds`
+(`DriveContentSearchService::findFurtherMatchesBudgetMilliseconds()`,
+`DriveContentSearchService::DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS`, `DriveContentSearchRun::$isFurtherMatchTextNotReadInTime`). A request's `deadlineMilliseconds`
 (`DriveSearchDeadlineDtoTrait` on C3 and C4, the server's `DriveSearchRequest::$deadlineMilliseconds`, clamped to
 `DriveSearchService::MIN_DEADLINE_MILLISECONDS` .. `DriveSearchService::MAX_DEADLINE_MILLISECONDS`) is set around the
 search by `DriveContentSearchService::enableSearchDeadline()` / `DriveContentSearchService::restoreSearchDeadline()`;

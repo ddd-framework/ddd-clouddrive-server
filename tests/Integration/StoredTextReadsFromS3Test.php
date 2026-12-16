@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DDD\Tests\CloudDriveServer\Integration;
 
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveDocumentText;
+use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveTextChunker;
+use DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService;
 use DDD\Domain\CloudDrive\Services\Server\DriveStoreProbeService;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
 use DDD\Infrastructure\ObjectStorage\S3CompatibleObjectStorage;
@@ -16,7 +18,7 @@ use Symfony\Component\HttpClient\HttpClient;
 /**
  * The passages' stored-text reads on an S3 store (SeaweedFS of tests/Integration/docker-compose.yml, profile `store`,
  * with DDD_CLOUDDRIVE_SERVER_TEST_S3=1): presigned ranged GETs, all at once; a text longer than the cap arrives cut and
- * still gives its first page; a missing object is null.
+ * still gives its first page; a missing object is null; a passage window (3.20.0) is read by its byte range alone.
  */
 class StoredTextReadsFromS3Test extends TestCase
 {
@@ -63,5 +65,33 @@ class StoredTextReadsFromS3Test extends TestCase
             $this->assertTrue(str_starts_with($driveDocumentText->getJoinedText(), $readText->getJoinedText()), $textKey);
         }
         $this->assertLessThan(5000, $elapsedMilliseconds);
+
+        // 3.20.0: the passage windows of the same texts, one ranged GET each, a few hundred bytes instead of 256 KiB
+        $textKeysByReadId = [];
+        $byteStartsByReadId = [];
+        $byteLengthsByReadId = [];
+        $expectedPassagesByReadId = [];
+        foreach ($textsByKey as $textKey => $driveDocumentText) {
+            $storedJson = $driveDocumentText->toStoredJson();
+            $readText = DriveDocumentText::fromStoredJson($storedJson);
+            $readText->rememberStoredJson($storedJson);
+            $driveTextChunks = DriveTextChunker::chunkText($readText, 1200, 15, 400);
+            $lastChunk = $driveTextChunks->getElements()[$driveTextChunks->count() - 1];
+            $driveTextPassageWindow = $readText->findPassageWindowsOfChunks($driveTextChunks, DriveContentSearchService::PASSAGE_CHARACTERS)->findWindowOfChunk($lastChunk->chunkNumber);
+            $this->assertNotNull($driveTextPassageWindow);
+            $readId = (string)count($textKeysByReadId);
+            $textKeysByReadId[$readId] = $textKey;
+            $byteStartsByReadId[$readId] = $driveTextPassageWindow->byteStart;
+            $byteLengthsByReadId[$readId] = $driveTextPassageWindow->byteLength;
+            $expectedPassagesByReadId[$readId] = [$driveTextPassageWindow, $lastChunk, $readText->findPassage($lastChunk->textStart, $lastChunk->textLength, DriveContentSearchService::PASSAGE_CHARACTERS)];
+        }
+        $startedAt = hrtime(true);
+        $windowBytesByReadId = $driveDocumentTextService->readTextObjectRangesWithinDeadlineForTest($objectStorage, $textKeysByReadId, $byteStartsByReadId, $byteLengthsByReadId, hrtime(true) + 5_000_000_000);
+        fwrite(STDERR, sprintf("[s3 passage windows] 20 windows of %d bytes in all read in %d ms\n", array_sum($byteLengthsByReadId), (hrtime(true) - $startedAt) / 1e6));
+        foreach ($expectedPassagesByReadId as $readId => [$driveTextPassageWindow, $lastChunk, $expectedPassage]) {
+            $windowText = $driveTextPassageWindow->findWindowTextOfStoredBytes((string)($windowBytesByReadId[$readId] ?? ''));
+            $this->assertIsString($windowText, (string)$readId);
+            $this->assertSame($expectedPassage, DriveDocumentText::findPassageInWindow($windowText, $driveTextPassageWindow->textStart, $lastChunk->textStart, $lastChunk->textLength, DriveContentSearchService::PASSAGE_CHARACTERS));
+        }
     }
 }

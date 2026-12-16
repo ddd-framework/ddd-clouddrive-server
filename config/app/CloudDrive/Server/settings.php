@@ -419,9 +419,14 @@ return [
         // sentences of the page's passages; `meaningMatchText`, `meaningMatchRange`); 0 = off. Past it the hits come
         // without the sentence, never an error
         'meaningMatchDeadlineMilliseconds' => 300,
-        // further passages of a content hit in the same file (`furtherMatches`; one index query per page); 0 = off
+        // further passages of a content hit in the same file (`furtherMatches`, cut from its stored text); 0 = off
         'furtherMatchesPerHit' => 3,
-        // the hits of a page that get their passage (each reads its stored text, up to `passageTextMaxBytes`); the
+        // milliseconds the further matches may spend reading the stored texts the passages did not read (a passage
+        // read from its window, 3.20.0; up to `passageTextMaxBytes` each); a text not read in time costs its hit the
+        // further matches only (`skippedStages` FURTHER_MATCHES); 0 = only from texts the passages read
+        'furtherMatchesBudgetMilliseconds' => 300,
+        // the hits of a page that get their passage (each reads its window of the stored text, a few KiB, or on an
+        // index point written before 3.20.0 the text's start up to `passageTextMaxBytes`); the
         // others come without `passage`, `page`, `line` (`passageOmittedReason` PAGE_LIMIT); 0 = every hit
         'passageHitsPerPage' => 20,
         // milliseconds a page's passages may spend reading their stored texts (all read at once on an s3 store, the
@@ -429,8 +434,8 @@ return [
         // (`passageOmittedReason` BUDGET, `skippedStages` PASSAGES), never dropped. A request's `deadlineMilliseconds`
         // shortens it. 0 = no passage is read
         'passagesBudgetMilliseconds' => 1000,
-        // bytes of a hit's stored text read for its passage (at least 64 KiB): a passage past them is left out
-        // (`passageOmittedReason` READ_CAP)
+        // bytes of a hit's stored text read for its passage where its index point names no window (written before
+        // 3.20.0) and for further matches (at least 64 KiB): a passage past them is left out (`passageOmittedReason` READ_CAP)
         'passageTextMaxBytes' => 524288,
         // HTTP version of those reads: "1.1" each read on a connection of its own, side by side (over HTTP/2 the reads of
         // a page share one connection to the store and wait behind each other's bytes); "store" = the store's own

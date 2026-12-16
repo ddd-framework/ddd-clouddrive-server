@@ -60,6 +60,12 @@ class DriveContentSearchRun extends ValueObject
      */
     public ?DriveContentSearchRun $unfilteredRun = null;
 
+    /**
+     * @var bool A text the page's further matches needed was not read within `search.furtherMatchesBudgetMilliseconds`
+     *     (its hit came without further matches; `skippedStages` FURTHER_MATCHES)
+     */
+    public bool $isFurtherMatchTextNotReadInTime = false;
+
     /** @var string `phase=milliseconds` pairs of the run */
     public string $phaseTimings = '';
 

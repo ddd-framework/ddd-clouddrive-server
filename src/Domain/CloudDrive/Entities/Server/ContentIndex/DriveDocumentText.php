@@ -288,6 +288,9 @@ class DriveDocumentText extends ValueObject
         return substr_count($textBefore, "\n", $pageSeparatorPosition !== false ? $pageSeparatorPosition + 1 : 0) + 1;
     }
 
+    /** The `json_encode()` flags of the stored JSON ({@see toStoredJson()}); a page's string is laid out with them too */
+    public const int STORED_JSON_FLAGS = JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE;
+
     public function toStoredJson(): string
     {
         return (string)json_encode([
@@ -295,7 +298,7 @@ class DriveDocumentText extends ValueObject
             'textSha256' => $this->textSha256, 'pageTexts' => $this->pageTexts,
             'ocrPageNumbers' => array_values($this->ocrPageNumbers), 'ocrState' => $this->ocrState, 'ocrLanguages' => array_values($this->ocrLanguages),
             'failedExtractionCount' => $this->failedExtractionCount, 'failedAt' => $this->failedAt,
-        ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        ], self::STORED_JSON_FLAGS);
     }
 
     public static function fromStoredJson(string $json): ?static
@@ -385,6 +388,137 @@ class DriveDocumentText extends ValueObject
         $driveDocumentText->pageTexts = array_values(array_map('strval', $pageTexts));
         $driveDocumentText->isCutByReadCap = !$isEveryPageRead;
         return $driveDocumentText;
+    }
+
+    /** @var string|null The stored JSON this text was read from ({@see rememberStoredJson()}): the layout of its passage windows */
+    protected ?string $storedJson = null;
+
+    /** Keeps the stored JSON the text was decoded from, for {@see findPassageWindowsOfChunks()} (never stored itself) */
+    public function rememberStoredJson(string $storedJson): void
+    {
+        $this->storedJson = $storedJson;
+    }
+
+    /**
+     * Where the passage of each chunk lies in the stored JSON ({@see DriveTextPassageWindow}): the window from
+     * {@see PASSAGE_WORD_REACH_CHARACTERS} before the chunk's start to the same reach after its shown part
+     * (`$maxPassageCharacters`), never beyond the chunk's page, as bytes of the stored object, so that a search reads
+     * one small ranged GET per hit ({@see findPassageInWindow()} cuts the same passage as {@see findPassage()} on the
+     * whole text). Laid out from the remembered stored JSON ({@see rememberStoredJson()}) and checked against it page by
+     * page: empty when there is none, the text was cut by a read cap, or the stored bytes are not laid out as
+     * {@see toStoredJson()} writes them (an older writer): the points then carry no window and a search reads the
+     * text's start as before. One pass over each page.
+     */
+    public function findPassageWindowsOfChunks(DriveTextChunks $driveTextChunks, int $maxPassageCharacters): DriveTextPassageWindows
+    {
+        $driveTextPassageWindows = new DriveTextPassageWindows();
+        $storedJson = $this->storedJson;
+        if ($storedJson === null || $this->isCutByReadCap || $driveTextChunks->count() === 0) {
+            return $driveTextPassageWindows;
+        }
+        $pageTextsPosition = strpos($storedJson, '"pageTexts":[');
+        if ($pageTextsPosition === false || $pageTextsPosition > self::MAX_STORED_JSON_HEAD_BYTES) {
+            return $driveTextPassageWindows;
+        }
+        // the first byte of each page's string content, every page checked against the stored bytes
+        $position = $pageTextsPosition + strlen('"pageTexts":[');
+        $pageContentStartBytes = [];
+        foreach ($this->pageTexts as $pageIndex => $pageText) {
+            if ($pageIndex > 0) {
+                if (($storedJson[$position] ?? '') !== ',') {
+                    return $driveTextPassageWindows;
+                }
+                $position++;
+            }
+            $encodedPage = json_encode($pageText, self::STORED_JSON_FLAGS);
+            if (!is_string($encodedPage) || $position + strlen($encodedPage) > strlen($storedJson)
+                || substr_compare($storedJson, $encodedPage, $position, strlen($encodedPage)) !== 0) {
+                return $driveTextPassageWindows;
+            }
+            $pageContentStartBytes[$pageIndex] = $position + 1;
+            $position += strlen($encodedPage);
+        }
+        $hasPages = count($this->pageTexts) > 1;
+        $this->countPageStartOffsets();
+        // the places (characters of the page) each page needs: window starts, chunk starts, window ends
+        $chunksByPageIndex = [];
+        foreach ($driveTextChunks->getElements() as $driveTextChunk) {
+            $chunksByPageIndex[$driveTextChunk->page - 1][] = $driveTextChunk;
+        }
+        $reach = self::PASSAGE_WORD_REACH_CHARACTERS;
+        foreach ($chunksByPageIndex as $pageIndex => $pageChunks) {
+            if (!isset($this->pageTexts[$pageIndex], $pageContentStartBytes[$pageIndex])) {
+                continue;
+            }
+            $pageText = $this->pageTexts[$pageIndex];
+            $pageStartOffset = $this->pageStartOffsets[$pageIndex];
+            $pageCharacters = mb_strlen($pageText);
+            $windowPlacesByChunkNumber = [];
+            $places = [];
+            foreach ($pageChunks as $driveTextChunk) {
+                $chunkStart = $driveTextChunk->textStart - $pageStartOffset;
+                $windowStart = max(0, $chunkStart - $reach);
+                $windowEnd = min($pageCharacters, $chunkStart + min(max(0, $driveTextChunk->textLength), $maxPassageCharacters) + $reach);
+                if ($chunkStart < 0 || $chunkStart > $pageCharacters || $windowEnd <= $windowStart) {
+                    continue;
+                }
+                $windowPlacesByChunkNumber[$driveTextChunk->chunkNumber] = [$windowStart, $chunkStart, $windowEnd];
+                array_push($places, $windowStart, $chunkStart, $windowEnd);
+            }
+            $places = array_values(array_unique($places));
+            sort($places);
+            // one pass: the escaped bytes and the line breaks before each place
+            $escapedBytesByPlace = [];
+            $lineBreaksByPlace = [];
+            $character = 0;
+            $bytePosition = 0;
+            $escapedBytes = 0;
+            $lineBreaks = 0;
+            foreach ($places as $place) {
+                while ($character < $place) {
+                    $step = min(self::MAX_CHARACTERS_PER_LAYOUT_STEP, $place - $character);
+                    if (preg_match('/\G.{1,' . $step . '}/su', $pageText, $match, 0, $bytePosition) !== 1) {
+                        return new DriveTextPassageWindows();
+                    }
+                    $segment = $match[0];
+                    $encodedSegment = json_encode($segment, self::STORED_JSON_FLAGS);
+                    if (!is_string($encodedSegment)) {
+                        return new DriveTextPassageWindows();
+                    }
+                    $escapedBytes += strlen($encodedSegment) - 2;
+                    $lineBreaks += substr_count($segment, "\n");
+                    $bytePosition += strlen($segment);
+                    $character += mb_strlen($segment);
+                }
+                $escapedBytesByPlace[$place] = $escapedBytes;
+                $lineBreaksByPlace[$place] = $lineBreaks;
+            }
+            foreach ($windowPlacesByChunkNumber as $chunkNumber => [$windowStart, $chunkStart, $windowEnd]) {
+                $driveTextPassageWindow = new DriveTextPassageWindow();
+                $driveTextPassageWindow->chunkNumber = (int)$chunkNumber;
+                $driveTextPassageWindow->byteStart = $pageContentStartBytes[$pageIndex] + $escapedBytesByPlace[$windowStart];
+                $driveTextPassageWindow->byteLength = $escapedBytesByPlace[$windowEnd] - $escapedBytesByPlace[$windowStart];
+                $driveTextPassageWindow->textStart = $pageStartOffset + $windowStart;
+                $driveTextPassageWindow->sha256 = DriveTextPassageWindow::buildSha256OfStoredBytes(substr($storedJson, $driveTextPassageWindow->byteStart, $driveTextPassageWindow->byteLength));
+                $driveTextPassageWindow->line = $hasPages ? null : $lineBreaksByPlace[$chunkStart] + 1;
+                $driveTextPassageWindows->add($driveTextPassageWindow);
+            }
+        }
+        return $driveTextPassageWindows;
+    }
+
+    /** Characters one step of the window layout takes at most (a regular expression's repeat bound) */
+    public const int MAX_CHARACTERS_PER_LAYOUT_STEP = 32768;
+
+    /**
+     * The passage of a chunk from its window's text ({@see DriveTextPassageWindow}): the same passage {@see findPassage()}
+     * cuts from the whole text (`$textStart` and `$windowTextStart` are characters of the joined text)
+     */
+    public static function findPassageInWindow(string $windowText, int $windowTextStart, int $textStart, int $textLength, int $maxCharacters = 600): string
+    {
+        $windowDocumentText = new static();
+        $windowDocumentText->pageTexts = [$windowText];
+        return $windowDocumentText->findPassage($textStart - $windowTextStart, $textLength, $maxCharacters);
     }
 
     /** @var int|null The characters of the joined text (a cut text: those read), counted once */

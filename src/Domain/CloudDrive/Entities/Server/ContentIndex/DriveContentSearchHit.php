@@ -65,7 +65,10 @@ class DriveContentSearchHit extends ValueObject
     /** The passage was left out: the page's time for passages (`search.passagesBudgetMilliseconds`, the request's `deadlineMilliseconds`) was spent before its text was read */
     public const string PASSAGE_OMITTED_REASON_BUDGET = 'BUDGET';
 
-    /** The passage was left out: it lies past the part of a long text a search reads (`search.passageTextMaxBytes`) */
+    /**
+     * The passage was left out: it lies past the part of a long text a search reads (`search.passageTextMaxBytes`); only
+     * for an index point without a passage window (written before 3.20.0)
+     */
     public const string PASSAGE_OMITTED_REASON_READ_CAP = 'READ_CAP';
 
     /** The passage was left out: the hit is past the hits of a page that get one (`search.passageHitsPerPage`) */

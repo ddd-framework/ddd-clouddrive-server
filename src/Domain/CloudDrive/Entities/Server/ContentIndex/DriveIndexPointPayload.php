@@ -82,6 +82,62 @@ class DriveIndexPointPayload extends ValueObject
     public ?int $textCharacters = null;
 
     /**
+     * @var int|null Where the passage's window starts in the stored text object (bytes of its JSON, CONTENT points
+     *     from 3.20.0, {@see DriveTextPassageWindow}): a search reads only the window's bytes; null on older points and
+     *     where the stored bytes could not be laid out (a search reads the text's start)
+     */
+    public ?int $passageWindowByteStart = null;
+
+    /** @var int|null The bytes of the passage's window ({@see $passageWindowByteStart}) */
+    public ?int $passageWindowByteLength = null;
+
+    /** @var int|null The first character of the passage's window in the joined text */
+    public ?int $passageWindowTextStart = null;
+
+    /** @var string|null {@see DriveTextPassageWindow::$sha256} of the window's bytes: a text written again since gives no passage */
+    public ?string $passageWindowSha256 = null;
+
+    /** @var int|null The 1-based line of the passage in a text of one page (with a window only); null for a text of several pages */
+    public ?int $passageLine = null;
+
+    /** @var bool|null Whether the passage's page was read by OCR (with a window only); null when not known */
+    public ?bool $isPassageReadByOcr = null;
+
+    /** Whether the point names its passage's window in the stored text ({@see $passageWindowByteStart}) */
+    public function hasPassageWindow(): bool
+    {
+        return $this->kind === self::KIND_CONTENT && $this->passageWindowByteStart !== null && $this->passageWindowByteLength !== null
+            && $this->passageWindowByteLength > 0 && $this->passageWindowTextStart !== null && $this->passageWindowSha256 !== null;
+    }
+
+    /** The passage's window as the point names it; null without one ({@see hasPassageWindow()}) */
+    public function findPassageWindow(): ?DriveTextPassageWindow
+    {
+        if (!$this->hasPassageWindow()) {
+            return null;
+        }
+        $driveTextPassageWindow = new DriveTextPassageWindow();
+        $driveTextPassageWindow->chunkNumber = $this->chunkNumber;
+        $driveTextPassageWindow->byteStart = (int)$this->passageWindowByteStart;
+        $driveTextPassageWindow->byteLength = (int)$this->passageWindowByteLength;
+        $driveTextPassageWindow->textStart = (int)$this->passageWindowTextStart;
+        $driveTextPassageWindow->sha256 = (string)$this->passageWindowSha256;
+        $driveTextPassageWindow->line = $this->passageLine;
+        return $driveTextPassageWindow;
+    }
+
+    /** Names the passage's window on the point ({@see DriveDocumentText::findPassageWindowsOfChunks()}) */
+    public function setPassageWindow(DriveTextPassageWindow $driveTextPassageWindow, ?bool $isPassageReadByOcr): void
+    {
+        $this->passageWindowByteStart = $driveTextPassageWindow->byteStart;
+        $this->passageWindowByteLength = $driveTextPassageWindow->byteLength;
+        $this->passageWindowTextStart = $driveTextPassageWindow->textStart;
+        $this->passageWindowSha256 = $driveTextPassageWindow->sha256;
+        $this->passageLine = $driveTextPassageWindow->line;
+        $this->isPassageReadByOcr = $isPassageReadByOcr;
+    }
+
+    /**
      * @return array<string, mixed> the payload as the engine stores it (wire shape of the engine, method-local)
      */
     public function toEnginePayload(): array
@@ -95,6 +151,9 @@ class DriveIndexPointPayload extends ValueObject
             'isSystem' => $this->isSystem, 'textSha256' => $this->textSha256, 'factsHash' => $this->factsHash,
             'denseInputSha256' => $this->denseInputSha256, 'isDenseSkipped' => $this->isDenseSkipped,
             'textCharacters' => $this->textCharacters,
+            'passageWindowByteStart' => $this->passageWindowByteStart, 'passageWindowByteLength' => $this->passageWindowByteLength,
+            'passageWindowTextStart' => $this->passageWindowTextStart, 'passageWindowSha256' => $this->passageWindowSha256,
+            'passageLine' => $this->passageLine, 'isPassageReadByOcr' => $this->isPassageReadByOcr,
         ];
     }
 
@@ -121,6 +180,13 @@ class DriveIndexPointPayload extends ValueObject
         $payload->denseInputSha256 = isset($enginePayload['denseInputSha256']) ? (string)$enginePayload['denseInputSha256'] : null;
         $payload->isDenseSkipped = ($enginePayload['isDenseSkipped'] ?? false) === true;
         $payload->textCharacters = isset($enginePayload['textCharacters']) ? (int)$enginePayload['textCharacters'] : null;
+        // the passage's window in the stored text (3.20.0); absent on older points: the search reads the text's start
+        $payload->passageWindowByteStart = isset($enginePayload['passageWindowByteStart']) ? (int)$enginePayload['passageWindowByteStart'] : null;
+        $payload->passageWindowByteLength = isset($enginePayload['passageWindowByteLength']) ? (int)$enginePayload['passageWindowByteLength'] : null;
+        $payload->passageWindowTextStart = isset($enginePayload['passageWindowTextStart']) ? (int)$enginePayload['passageWindowTextStart'] : null;
+        $payload->passageWindowSha256 = isset($enginePayload['passageWindowSha256']) && is_string($enginePayload['passageWindowSha256']) ? $enginePayload['passageWindowSha256'] : null;
+        $payload->passageLine = isset($enginePayload['passageLine']) ? (int)$enginePayload['passageLine'] : null;
+        $payload->isPassageReadByOcr = isset($enginePayload['isPassageReadByOcr']) ? $enginePayload['isPassageReadByOcr'] === true : null;
         return $payload;
     }
 

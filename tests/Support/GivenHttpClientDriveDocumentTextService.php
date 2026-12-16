@@ -42,4 +42,26 @@ class GivenHttpClientDriveDocumentTextService extends DriveDocumentTextService
     {
         return $this->readTextObjectsWithinDeadline($objectStorage, $textKeys, $deadlineAtNanoseconds, $maxBytes);
     }
+
+    /**
+     * @param array<string, string> $urlsByReadId
+     * @param array<string, int> $byteStartsByReadId
+     * @param array<string, int> $byteLengthsByReadId
+     * @return array<string, string|null>
+     */
+    public function readUrlByteRangesWithinDeadlineForTest(array $urlsByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, int $deadlineAtNanoseconds): array
+    {
+        return $this->readUrlByteRangesWithinDeadline($urlsByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlineAtNanoseconds);
+    }
+
+    /**
+     * @param array<string, string> $textKeysByReadId
+     * @param array<string, int> $byteStartsByReadId
+     * @param array<string, int> $byteLengthsByReadId
+     * @return array<string, string|null>
+     */
+    public function readTextObjectRangesWithinDeadlineForTest(ObjectStorage $objectStorage, array $textKeysByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, int $deadlineAtNanoseconds): array
+    {
+        return $this->readTextObjectRangesWithinDeadline($objectStorage, $textKeysByReadId, $byteStartsByReadId, $byteLengthsByReadId, $deadlineAtNanoseconds);
+    }
 }

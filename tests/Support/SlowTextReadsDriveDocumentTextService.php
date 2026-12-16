@@ -10,12 +10,15 @@ use Symfony\Component\DependencyInjection\Attribute\Exclude;
 
 /**
  * A store whose every stored-text read takes `$readDelayMicroseconds` (a slow or throttled bucket, the field's 28 s
- * passages): each read waits, then reads one text as the service does
+ * passages): each read waits, then reads one text (or one passage window) as the service does
  */
 #[Exclude]
 class SlowTextReadsDriveDocumentTextService extends DriveDocumentTextService
 {
     public int $readCount = 0;
+
+    /** @var int The passage windows read (3.20.0), counted in {@see $readCount} too */
+    public int $windowReadCount = 0;
 
     public function __construct(public int $readDelayMicroseconds)
     {
@@ -37,5 +40,24 @@ class SlowTextReadsDriveDocumentTextService extends DriveDocumentTextService
             }
         }
         return $storedBytesByKey;
+    }
+
+    protected function readTextObjectRangesWithinDeadline(ObjectStorage $objectStorage, array $textKeysByReadId, array $byteStartsByReadId, array $byteLengthsByReadId, int $deadlineAtNanoseconds): array
+    {
+        $storedBytesByReadId = [];
+        foreach ($textKeysByReadId as $readId => $textKey) {
+            if (hrtime(true) >= $deadlineAtNanoseconds) {
+                break;
+            }
+            usleep($this->readDelayMicroseconds);
+            $this->readCount++;
+            $this->windowReadCount++;
+            foreach (parent::readTextObjectRangesWithinDeadline($objectStorage, [$readId => $textKey], $byteStartsByReadId, $byteLengthsByReadId, PHP_INT_MAX) as $doneReadId => $storedBytes) {
+                if (hrtime(true) <= $deadlineAtNanoseconds) {
+                    $storedBytesByReadId[$doneReadId] = $storedBytes;
+                }
+            }
+        }
+        return $storedBytesByReadId;
     }
 }
