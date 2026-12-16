@@ -83,7 +83,11 @@ of 0.5.1.
 the further matches cut from are read in ONE round side by side, each read until its own deadline
 (`DriveDocumentTextService::readPassagesOfPageWithinDeadlines()`): 3.20.0 read the further matches' texts in a second
 round after the passages and a page took up to `search.furtherMatchesBudgetMilliseconds` longer (field: ~2.5 s instead
-of ~1.5 s). `skippedStages` names `PASSAGES` only for an item shown without its passage for the time.
+of ~1.5 s). `skippedStages` names `PASSAGES` only for an item shown without its passage for the time. A store
+without HTTP URLs (filesystem) reads one after another and skips each read whose deadline has passed. Nothing is
+written differently: no reconcile beyond the optional one 3.20.0 asked for (`app:drive:index:reconcile` for points
+written before 3.20.0). Rollback: the 3.20.0 image, nothing to undo (the further matches' texts are read after the
+passages again).
 
 **3.20.0** (no schema change, no new env; new setting `search.furtherMatchesBudgetMilliseconds`, default 300): image
 only. The index writes on every passage point where its passage lies in the stored text object (bytes of the JSON:
@@ -2826,7 +2830,10 @@ gives no passage until the file is indexed again. Their further matches read the
 `DriveContentSearchRun::$isFurtherMatchTextNotReadInTime`); from 3.20.1 in the same round as the windows, side by
 side on one HTTP client, each read until its own deadline (`DriveDocumentTextService::readPassagesOfPageWithinDeadlines()`,
 `DriveContentSearchService::findBlobsForFurtherMatchesOfPage()`): `content-passages` is the slowest window or the
-further matches' budget, whichever is longer (at most the passages' budget), and `content-further` only the cutting.
+further matches' budget, whichever is longer (at most the passages' budget), and `content-further` only the cutting
+(a text the round did not cover, e.g. of a page whose passages' time was already spent, is still read there within
+the same budget). A store without HTTP URLs (filesystem) reads one after another, each read skipped once its deadline
+passed (`DriveDocumentTextService::readTextObjectRangesWithinDeadlines()`).
 `PASSAGES` in `skippedStages` means an item shown without its passage for the time. Measured on an S3-compatible store behind an emulated 50 ms
 first byte and 1 MB/s per connection, 20 hits: 580 ms reading the texts' starts (512 KiB each), 65 ms reading the
 windows (about 750 bytes each); locally 50 ms and 7 ms. A request's `deadlineMilliseconds`

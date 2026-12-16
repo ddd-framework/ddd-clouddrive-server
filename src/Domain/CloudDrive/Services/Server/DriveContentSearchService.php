@@ -518,7 +518,8 @@ class DriveContentSearchService extends Service
 
     /**
      * The time the further matches get to read the stored texts the passages did not read (a hit whose passage came
-     * from its window, 3.20.0): `settings.search.furtherMatchesBudgetMilliseconds` (default
+     * from its window, 3.20.0; from 3.20.1 in the passages' round, {@see findBlobsForFurtherMatchesOfPage()}):
+     * `settings.search.furtherMatchesBudgetMilliseconds` (default
      * {@see DEFAULT_FURTHER_MATCHES_BUDGET_MILLISECONDS}; 0 = further matches only from texts the passages read)
      */
     public static function findFurtherMatchesBudgetMilliseconds(): int
@@ -527,10 +528,12 @@ class DriveContentSearchService extends Service
     }
 
     /**
-     * The stored texts the page's word hits need for their further matches, the ones the passages read and the others
-     * read now (up to `search.passageTextMaxBytes` each) within `search.furtherMatchesBudgetMilliseconds` and the
-     * request's deadline: a hit whose passage came from its window read no text. A text not read in time costs its hit
-     * the further matches only ({@see DriveContentSearchRun::$isFurtherMatchTextNotReadInTime}).
+     * The stored texts the page's word hits need for their further matches: the ones the passages' round read (from
+     * 3.20.1 also the further matches' own, {@see findBlobsForFurtherMatchesOfPage()}) and the others, which that round
+     * did not cover (e.g. the passages' time was already spent), read now (up to `search.passageTextMaxBytes` each)
+     * within `search.furtherMatchesBudgetMilliseconds` and the request's deadline. A text the round did not read in time
+     * gets no second try. A text not read in time costs its hit the further matches only
+     * ({@see DriveContentSearchRun::$isFurtherMatchTextNotReadInTime}).
      */
     protected function addTextsForFurtherMatchesOfPage(DriveContentSearchCandidates $pageCandidates, DriveContentSearchRun $driveContentSearchRun, DriveBlobDocumentTexts $driveBlobDocumentTexts): DriveBlobDocumentTexts
     {
