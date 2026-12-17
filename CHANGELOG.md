@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.21.0 (2026-12-17)
 
 - **feat(scan): a copy from a connected drive whose provider checks files for malware itself is no longer scanned by
   the drive (security change).** F5 takes `providerMalwareScanMaxBytes` (beside `fileWrite`, only with `origin`
