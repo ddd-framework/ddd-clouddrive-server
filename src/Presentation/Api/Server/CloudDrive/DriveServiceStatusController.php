@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveProviderMalwareScansService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\Base\Repo\DB\Doctrine\EntityManagerFactory;
 use DDD\Domain\CloudDrive\Entities\Server\Settings\DriveSpaceKindSettings;
@@ -152,6 +153,9 @@ class DriveServiceStatusController extends DriveServiceController
         $responseDto->officeRenditionMaxSourceBytes = $driveOfficeRenditionSettings->maxSourceBytes;
         // null = no scan limit known (no scanner, a scanner without one): a client warns only when it knows one
         $responseDto->maxScannableFileBytes = $driveMalwareScannersService->findMaxScannableFileBytes();
+        /** @var DriveProviderMalwareScansService $driveProviderMalwareScansService */
+        $driveProviderMalwareScansService = DDDService::instance()->getService(DriveProviderMalwareScansService::class);
+        $responseDto->providerScanVerdictMaxFileBytes = $driveProviderMalwareScansService->getMaxFileBytes();
         $responseDto->spaceKinds = new DriveSpaceKindSettingsList();
         $spaceKinds = (array)(DriveServerSettings::get('spaceKinds') ?? []);
         $defaultKind = (array)($spaceKinds['default'] ?? []);

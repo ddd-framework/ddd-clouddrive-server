@@ -19,4 +19,11 @@ class DriveFileWrite extends ClientDriveFileWrite
 
     /** @var bool The ingest of the written version is a bulk ingest (`drive_ingest_bulk`) */
     public bool $isBulk = false;
+
+    /**
+     * @var int|null F5 only: the host copied the bytes from a connected drive whose provider checks files for malware
+     *     itself, up to this many bytes (its adapter's declaration); the ingest decides whether that verdict stands for
+     *     our scan ({@see \DDD\Domain\CloudDrive\Services\Server\DriveProviderMalwareScansService})
+     */
+    public ?int $providerMalwareScanMaxBytes = null;
 }

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **feat(scan): a copy from a connected drive whose provider checks files for malware itself is no longer scanned by
+  the drive (security change).** F5 takes `providerMalwareScanMaxBytes` (beside `fileWrite`, only with `origin`
+  IMPORT and an `importProvider`, else 400 `PROVIDER_SCAN_CLAIM_INVALID`): the client sends it for a copy from a
+  provider whose adapter declares its own malware check (Google Drive: files up to 100 MB, downloaded without
+  `acknowledgeAbuse`, so a file Google flagged is never fetched). The ingest decides from what it measures itself: the
+  stored object at most the claimed limit and at most 100 MiB, no archive or encrypted container (zip, 7z, rar, tar,
+  gz, … by its first bytes, type or name); the type policy runs for every file, `work/` releases as before. Such a file
+  is released without our scan and without a scan record, with `stateReasonCode` `PROVIDER_SCANNED` and the provider
+  in `stateReason`; D5 answers `scanVerdictOrigin` (`PROVIDER` / `OWN_SCAN`) so an audit tells it apart from our scans.
+  Files over the limit, archives and every other write keep our scan. Why: the provider already refuses the files it
+  flagged, and scanning them again cost every copy a wait. The claim lives in existing columns (no schema step); the
+  maintenance's pass over releases without a scan record and a move out of `work/` leave such a blob alone, SHA-256
+  reuse still needs our own scan record. L2 announces `providerScanVerdictEnabled` / `providerScanVerdictMaxFileBytes`.
+  The malware scan is asynchronous on every path into the drive: the client no longer asks any write to wait for it.
+  Rollout: this service before the clients that claim the verdict (a client claims only when L2 announces it).
+
 ## 3.20.2 (2026-12-16)
 
 - **fix(search): the windows are read first and alone; one HTTP client per store (3.20.1 regression).** Field (3.20.1,

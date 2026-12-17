@@ -42,6 +42,8 @@ class DriveReasonCodes
     public const string TOKEN_EXPIRED = 'TOKEN_EXPIRED';
     public const string EXTERNAL_SPACE_BLOB = 'EXTERNAL_SPACE_BLOB';
     public const string NOT_EXTERNAL_SPACE = 'NOT_EXTERNAL_SPACE';
+    /** F5 `providerMalwareScanMaxBytes` without a copy's import origin (`fileWrite.origin` IMPORT and `importProvider`), or not above 0 */
+    public const string PROVIDER_SCAN_CLAIM_INVALID = 'PROVIDER_SCAN_CLAIM_INVALID';
     public const string UPLOAD_NOT_CANCELLABLE = 'UPLOAD_NOT_CANCELLABLE';
 
     /** F3, I16: the upload was completed or given up while a single PUT's bytes arrived; that content was discarded */

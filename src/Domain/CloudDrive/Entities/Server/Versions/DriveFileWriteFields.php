@@ -39,6 +39,13 @@ class DriveFileWriteFields extends ValueObject
     public ?string $importProvider = null;
 
     /**
+     * @var int|null F5's `providerMalwareScanMaxBytes` (a top-level field of the request, never read from `fileWrite`):
+     *     the provider's malware check of a copy from a connected drive, up to this many bytes; set by the F5 controller
+     *     only ({@see \DDD\Presentation\Api\Server\CloudDrive\DriveUploadsController::completeDriveUpload()})
+     */
+    public ?int $providerMalwareScanMaxBytes = null;
+
+    /**
      * Copies the fields onto a write; `$isSystemCaller` false drops `copiedFrom*`
      */
     public function applyTo(DriveFileWrite $driveFileWrite, bool $isSystemCaller): void
@@ -58,6 +65,7 @@ class DriveFileWriteFields extends ValueObject
         $driveFileWrite->importSourceReference = $this->importSourceReference;
         $driveFileWrite->importAgentConnectionId = $this->importAgentConnectionId;
         $driveFileWrite->importProvider = $this->importProvider;
+        $driveFileWrite->providerMalwareScanMaxBytes = $this->providerMalwareScanMaxBytes;
         if ($isSystemCaller) {
             $driveFileWrite->copiedFromNodeId = $this->copiedFromNodeId;
             $driveFileWrite->copiedFromVersionId = $this->copiedFromVersionId;

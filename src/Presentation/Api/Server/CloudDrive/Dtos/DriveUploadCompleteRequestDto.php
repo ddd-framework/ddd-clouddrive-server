@@ -31,4 +31,13 @@ class DriveUploadCompleteRequestDto extends ClientDriveUploadCompleteRequestDto
      */
     #[Parameter(in: Parameter::BODY, required: false)]
     public ?int $scanWaitSeconds = null;
+
+    /**
+     * @var int|null A copy from a connected drive whose provider checks files for malware itself, up to this many bytes
+     *     (the provider adapter's declaration): the ingest releases the file on the provider's verdict instead of our
+     *     scan when the stored object is at most this size (and at most 100 MiB) and no archive; else our scan runs.
+     *     Needs `fileWrite.origin` IMPORT and `fileWrite.importProvider` (400 `PROVIDER_SCAN_CLAIM_INVALID`)
+     */
+    #[Parameter(in: Parameter::BODY, required: false)]
+    public ?int $providerMalwareScanMaxBytes = null;
 }

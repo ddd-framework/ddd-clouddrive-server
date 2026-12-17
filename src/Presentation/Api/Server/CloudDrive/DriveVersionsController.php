@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Presentation\Api\Server\CloudDrive;
 
+use DDD\Domain\CloudDrive\Services\Server\DriveProviderMalwareScansService;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Domain\CloudDrive\Entities\Versions\DriveFileVersions;
 use DDD\Domain\CloudDrive\Services\Server\DriveCallContextService;
@@ -229,7 +230,8 @@ class DriveVersionsController extends DriveServiceController
             $driveFileVersionState->driveFileVersion = $driveFileVersion;
             $driveFileVersionState->driveNodeId = (int)$driveFileVersion->driveNodeId;
             $driveFileVersionState->blobState = $driveBlob?->state;
-            $driveFileVersionState->blobStateReasonCode = $driveBlob?->stateReasonCode ?? null;
+            $driveFileVersionState->blobStateReasonCode = DriveProviderMalwareScansService::findStateReasonCodeForCaller($driveBlob);
+            $driveFileVersionState->scanVerdictOrigin = DriveProviderMalwareScansService::findScanVerdictOriginOfBlob($driveBlob);
             $driveFileVersionState->blobCreatedAt = $driveBlob?->changeHistory?->createdTime ?? null;
             $responseDto->items->add($driveFileVersionState);
         }

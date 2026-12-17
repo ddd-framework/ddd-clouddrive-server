@@ -835,7 +835,7 @@ class DriveMaintenanceService extends Service
              FROM "' . $blobTableName . '" "blob"
                 JOIN "' . $versionTableName . '" "version" ON "version"."driveBlobId" = "blob"."id" AND "version"."trashedAt" IS NULL
                 JOIN "' . $nodeTableName . '" "node" ON "node"."id" = "version"."driveNodeId" AND "node"."trashedAt" IS NULL
-             WHERE "blob"."state" = :releasedState AND NOT (' . $driveBlobsService->buildRecordedScanCondition('blob') . ')
+             WHERE "blob"."state" = :releasedState AND NOT (' . $driveBlobsService->buildRecordedVerdictCondition('blob') . ')
                 AND ' . $outsideUnscannedFolderCondition . '
              GROUP BY "blob"."id", "blob"."driveSpaceId"
              ORDER BY "blob"."id" ASC
@@ -859,7 +859,7 @@ class DriveMaintenanceService extends Service
             // lost-ingest pass measures
             $changedRows = $connection->executeStatement(
                 'UPDATE "' . $blobTableName . '" "blob" SET "state" = :pendingState, "updated" = NOW()
-                 WHERE "blob"."id" = :blobId AND "blob"."state" = :releasedState AND NOT (' . $driveBlobsService->buildRecordedScanCondition('blob') . ')',
+                 WHERE "blob"."id" = :blobId AND "blob"."state" = :releasedState AND NOT (' . $driveBlobsService->buildRecordedVerdictCondition('blob') . ')',
                 ['pendingState' => DriveBlob::STATE_PENDING, 'releasedState' => DriveBlob::STATE_RELEASED, 'blobId' => $driveBlobId]
             );
             if ($changedRows !== 1) {

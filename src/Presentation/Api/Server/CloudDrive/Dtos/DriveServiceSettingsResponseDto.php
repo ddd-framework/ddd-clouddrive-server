@@ -60,4 +60,16 @@ class DriveServiceSettingsResponseDto extends RestResponseDto
     /** @var bool Scope grants take `canEmptyTrash` (emptying the trash with WRITE, without MANAGE); an older service needs MANAGE */
     #[Parameter(in: Parameter::RESPONSE, required: true)]
     public bool $emptyTrashGrantEnabled = true;
+
+    /**
+     * @var bool F5 takes `providerMalwareScanMaxBytes`: a copy from a connected drive whose provider checks files itself
+     *     is released on the provider's verdict (D5 `scanVerdictOrigin` PROVIDER). A client claims it only then; an
+     *     older service scans every copy
+     */
+    #[Parameter(in: Parameter::RESPONSE, required: true)]
+    public bool $providerScanVerdictEnabled = true;
+
+    /** @var int The largest file a provider's verdict is accepted for, whatever a client declares, in bytes */
+    #[Parameter(in: Parameter::RESPONSE, required: true)]
+    public int $providerScanVerdictMaxFileBytes = 0;
 }

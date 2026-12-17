@@ -97,6 +97,7 @@ class DriveUploadsController extends DriveServiceController
         $driveBlob = static::requireBlob($requestDto->driveBlobId, $driveBlobsService);
         $driveSpace = static::requireWritableSpaceOfBlob($driveBlob, $driveSpacesService);
         $folderNode = static::findTargetFolder($driveSpace, $requestDto->folderNodeId, $requestDto->folderPath, $driveNodesService);
+        $driveFileWriteFields = static::applyProviderMalwareScanClaim(DriveFileWriteFields::fromRequestArray($requestDto->fileWrite), $requestDto->providerMalwareScanMaxBytes);
         $driveFileWriteResult = $driveVersionsService->writeUploadedFile(
             $driveBlob,
             $folderNode,
@@ -105,7 +106,7 @@ class DriveUploadsController extends DriveServiceController
             $requestDto->expectedLatestVersionId,
             (bool)$requestDto->replaceExisting,
             (int)$requestDto->scanWaitSeconds > 0 ? false : null,
-            DriveFileWriteFields::fromRequestArray($requestDto->fileWrite),
+            $driveFileWriteFields,
             static::parseExpiry($requestDto->expiresAt)
         );
         static::waitForScanOfWrittenFile($driveFileWriteResult, (int)$driveBlob->id, $requestDto->scanWaitSeconds, $driveBlobsService);
@@ -203,6 +204,33 @@ class DriveUploadsController extends DriveServiceController
         $responseDto->driveBlobId = (int)$driveBlob->id;
         $responseDto->state = (string)$driveBlob->state;
         return $responseDto;
+    }
+
+    /**
+     * F5's `providerMalwareScanMaxBytes` onto the write fields: only for a copy's import origin (`origin` IMPORT and an
+     * `importProvider` of the form of {@see DriveFileVersion::IMPORT_NAME_PATTERN}) and a limit above 0; F7, G6 and the
+     * working copies never carry it. Answers the fields (null stays null without a claim).
+     *
+     * @throws DriveServiceBadRequestException `PROVIDER_SCAN_CLAIM_INVALID`
+     */
+    public static function applyProviderMalwareScanClaim(?DriveFileWriteFields $driveFileWriteFields, ?int $providerMalwareScanMaxBytes): ?DriveFileWriteFields
+    {
+        if ($providerMalwareScanMaxBytes === null) {
+            return $driveFileWriteFields;
+        }
+        $importProvider = $driveFileWriteFields?->importProvider;
+        if ($providerMalwareScanMaxBytes < 1
+            || $driveFileWriteFields?->origin !== DriveNode::ORIGIN_IMPORT
+            || $importProvider === null
+            || preg_match(DriveFileVersion::IMPORT_NAME_PATTERN, $importProvider) !== 1
+        ) {
+            throw DriveServiceBadRequestException::withReason(
+                DriveReasonCodes::PROVIDER_SCAN_CLAIM_INVALID,
+                'providerMalwareScanMaxBytes is a limit above 0 of a copy from a connected drive: fileWrite.origin IMPORT and fileWrite.importProvider.'
+            );
+        }
+        $driveFileWriteFields->providerMalwareScanMaxBytes = $providerMalwareScanMaxBytes;
+        return $driveFileWriteFields;
     }
 
     public static function buildUploadRequest(DriveUploadReserveRequestDto $requestDto): DriveUploadRequest

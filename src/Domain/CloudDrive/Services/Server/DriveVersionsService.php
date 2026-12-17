@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DDD\Domain\CloudDrive\Services\Server;
 
+use DDD\Domain\CloudDrive\Entities\Server\Blobs\DriveProviderMalwareScanClaim;
 use DDD\Modules\CloudDriveServer\Tenants\DriveServerSettings;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveReasonCodes;
 use DDD\Modules\CloudDriveServer\Exceptions\DriveServiceConflictException;
@@ -348,7 +349,9 @@ class DriveVersionsService extends EntitiesService
      */
     protected function requeueBlobReleasedUnscannedIfShownWhereScanned(DriveBlob $releasedBlob): void
     {
-        if ($releasedBlob->state !== DriveBlob::STATE_RELEASED || $releasedBlob->scanLimitBytes !== null) {
+        if ($releasedBlob->state !== DriveBlob::STATE_RELEASED || $releasedBlob->scanLimitBytes !== null
+            || DriveProviderMalwareScansService::findScanVerdictOriginOfBlob($releasedBlob) === DriveProviderMalwareScansService::SCAN_VERDICT_ORIGIN_PROVIDER
+        ) {
             return;
         }
         $this->getDriveNodesService()->requeueReleasedUnscannedBlobIfShownWhereContentIsScanned((int)$releasedBlob->id);
@@ -388,6 +391,14 @@ class DriveVersionsService extends EntitiesService
                 // a file of a system folder that the maintenance deletes after its expiry (`systemFolders.*.expiryDays`)
                 $driveFileWriteResult->driveNode->expiresAt = $expiresAt;
                 $driveFileWriteResult->driveNode->updatePartialIgnoringRights('expiresAt');
+            }
+            if ($driveFileWrite->providerMalwareScanMaxBytes !== null && $driveFileWrite->importProvider !== null) {
+                // F5 of a copy from a connected drive whose provider checks files itself: the claim waits on the blob,
+                // the ingest decides it from what it measures (DriveProviderMalwareScansService)
+                $this->getDriveBlobsService()->getDriveProviderMalwareScansService()->recordClaim(
+                    $driveBlob,
+                    DriveProviderMalwareScanClaim::create($driveFileWrite->importProvider, $driveFileWrite->providerMalwareScanMaxBytes)
+                );
             }
             $this->ingestVersion($driveFileWriteResult->driveFileVersion, $this->getDriveNodesService()->isContentScannedAt($folderNode), $driveFileWrite->workingCopyKey, $asyncIngest, $driveFileWrite->isBulk);
             $freshNode = $this->getDriveNodesService()->find((int)$driveFileWriteResult->driveNode->id, false);

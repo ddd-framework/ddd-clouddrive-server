@@ -1857,7 +1857,7 @@ class DriveNodesService extends EntitiesService
                 // the code a screen reads (SCAN_TOO_LARGE: locked above the scan limit, with that limit); set only where
                 // the list item of the installed ddd-clouddrive carries them (older releases do not)
                 if (property_exists($driveNodeListItem, 'latestVersionStateReasonCode')) {
-                    $driveNodeListItem->latestVersionStateReasonCode = $latestBlob->isReadableByPeople() ? null : $latestBlob->stateReasonCode;
+                    $driveNodeListItem->latestVersionStateReasonCode = $latestBlob->isReadableByPeople() ? null : DriveProviderMalwareScansService::findStateReasonCodeForCaller($latestBlob);
                 }
                 if (property_exists($driveNodeListItem, 'latestVersionScanLimitBytes')) {
                     $driveNodeListItem->latestVersionScanLimitBytes = $latestBlob->isReadableByPeople() ? null : $latestBlob->scanLimitBytes;
@@ -2415,7 +2415,7 @@ class DriveNodesService extends EntitiesService
         }
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $blobTableName = DBDriveBlobModel::getTableName();
-        $notRecordedCondition = 'NOT (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ')';
+        $notRecordedCondition = 'NOT (' . $this->getDriveBlobsService()->buildRecordedVerdictCondition('blob') . ')';
         $versionIdsByBlobId = $this->findUnrecordedBlobVersionIdsOfNodes($driveNodeIds);
         if ($onlyBlobIds !== null) {
             $versionIdsByBlobId = array_intersect_key($versionIdsByBlobId, array_flip(array_map('intval', $onlyBlobIds)));
@@ -2506,7 +2506,7 @@ class DriveNodesService extends EntitiesService
             );
         }
         $lockedRow = $connection->fetchAssociative(
-            'SELECT "blob"."state", (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ') AS "isScanRecorded"
+            'SELECT "blob"."state", (' . $this->getDriveBlobsService()->buildRecordedVerdictCondition('blob') . ') AS "isScanRecorded"
              FROM "' . DBDriveBlobModel::getTableName() . '" "blob" WHERE "blob"."id" = :blobId',
             ['blobId' => $driveBlobId]
         );
@@ -2532,7 +2532,7 @@ class DriveNodesService extends EntitiesService
     {
         $connection = EntityManagerFactory::getInstance()->getConnection();
         $blobTableName = DBDriveBlobModel::getTableName();
-        $notRecordedCondition = 'NOT (' . $this->getDriveBlobsService()->buildRecordedScanCondition('blob') . ')';
+        $notRecordedCondition = 'NOT (' . $this->getDriveBlobsService()->buildRecordedVerdictCondition('blob') . ')';
         $versionIdsByBlobId = [];
         foreach (array_chunk(array_values(array_unique($driveNodeIds)), 500) as $driveNodeIdsChunk) {
             $rows = $connection->fetchAllAssociative(

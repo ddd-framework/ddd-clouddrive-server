@@ -79,6 +79,18 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
+**Next release: the provider's verdict of copies from connected drives** (no schema change, no new env, no new
+setting; the state lives in the existing `DriveBlobs.stateReason` / `stateReasonCode`): image only. F5 takes
+`providerMalwareScanMaxBytes`: a copy from a connected drive whose provider checks files for malware itself is released
+on that verdict instead of our scan, within the claimed limit and 100 MiB and never for an archive (Malware scan ›
+Provider verdict; `docs/api.md` 4.18); L2 announces it (`providerScanVerdictEnabled`). **Roll the service out before
+the hosts' clients that claim it**: a client claims only when L2 announces the verdict, so an older service keeps
+scanning every copy and nothing is skipped either way. Within one deployment the web pods may run the new image
+before the ingest consumers: an older consumer ignores the claim on the blob and scans (the claim is lost, the copy
+is scanned as before). Rollback: the previous image; blobs released on a provider's verdict stay released (no scan
+record, `stateReasonCode` `PROVIDER_SCANNED`), and the previous image's maintenance puts them back into the scan, at
+most 200 a run (`scanReleasedBlobsWithoutScanRecord()`), as it does for any release without a scan record.
+
 **3.20.2** (no schema change, no new env, no new setting): image only. Fixes 3.20.1, where every page came without
 passages on an S3-compatible store (`content-passages` ~1.35 s, 0 of 20): the windows are read first and alone, the
 further matches' texts only after them (at most 5 a page, within `search.furtherMatchesBudgetMilliseconds`), and every
@@ -3113,6 +3125,30 @@ wait until it answers (`PONG` after the signature load); 2. deploy the service (
 3. the next `app:drive:maintain` round (every 15 minutes) puts the locked files back to the scan, or at once:
 `app:drive:scan:rescan-blocked-by-scan-limit` (multi-tenant: `--all-tenants`). Raising the spaces' limit before clamd
 locks every larger upload until step 3.
+
+## Malware scan › Provider verdict
+
+Every write into the drive answers before its scan: the ingest consumers scan after the call (`asyncIngest`, always in
+multi-tenant mode) and the file is PENDING until released; a refusal reaches the agent that wrote it and the host's
+report to the owner through the feed's `BLOCKED` event. The client sends no `scanWaitSeconds` on any path into the
+drive (browser upload, the agent's save and copy, imports, copies from connected drives, the browser sink, files of
+tools).
+
+A copy from a connected drive whose provider checks files itself (the client's provider adapter declares it: Google
+Drive, files up to 100 MB) carries F5 `providerMalwareScanMaxBytes`. The ingest accepts it when the stored object is at
+most the claimed limit and at most 100 MiB (`DriveProviderMalwareScansService::MAX_FILE_BYTES`) and its first 64 KiB,
+its type and its name are no archive or encrypted container; the type policy runs as for every file. Accepted: no
+scan of ours, no scan record, `stateReasonCode` `PROVIDER_SCANNED` (the provider in `stateReason`), D5
+`scanVerdictOrigin` `PROVIDER` — an audit tells these apart from our scans (`OWN_SCAN`). Count them:
+
+```sql
+SELECT count(*) FROM "DriveBlobs" WHERE "state" = 'RELEASED' AND "stateReasonCode" = 'PROVIDER_SCANNED';
+```
+
+Such a blob is never reused by SHA-256 for another write; the maintenance's pass over releases without a scan record
+and a move out of `work/` leave it alone; a copy of it into another space and a rescan (D3) scan it. Refused claims
+(larger, an archive) are scanned like every write. The accepted provider path downloads the object to the worker's
+scratch (no clamd stream): size the ingest consumers' scratch for files up to 100 MiB.
 
 ## Commands
 

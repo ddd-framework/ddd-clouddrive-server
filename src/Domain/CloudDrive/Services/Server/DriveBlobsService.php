@@ -404,6 +404,14 @@ class DriveBlobsService extends EntitiesService
             return $driveBlob;
         }
         $driveMalwareScannersService = $this->getDriveMalwareScannersService();
+        // a copy from a connected drive whose provider checks files itself: its verdict stands for our scan when the
+        // object's size and first bytes fit the claim (no archive); decided here from what the ingest measures
+        $acceptedProviderMalwareScanClaim = $isScanned
+            ? $this->getDriveProviderMalwareScansService()->findAcceptedClaimOfBlob($driveBlob, $storedBytes, $fileName, $this->getObjectStorage())
+            : null;
+        if ($acceptedProviderMalwareScanClaim !== null) {
+            $isScanned = false;
+        }
         if ($isScanned) {
             // above the scanner's limit the scan cannot check it: hashed from the store, never fetched
             $maxScannableBytes = $driveMalwareScannersService->findMaxScannableFileBytes();
@@ -501,6 +509,11 @@ class DriveBlobsService extends EntitiesService
             // the record of the scan ({@see buildRecordedScanCondition()}): the scanner's limit; null = released without a
             // scan (a system folder without `scan`), never reused for another write and scanned before it leaves the folder
             $driveBlob->scanLimitBytes = $isScanned ? ($driveScanResult->scanLimitBytes ?? $driveMalwareScannersService->findMaxScannableFileBytes()) : null;
+            if ($acceptedProviderMalwareScanClaim !== null && $driveBlob->state === DriveBlob::STATE_RELEASED) {
+                // the verdict's origin, for an audit beside our own scans (D5 `scanVerdictOrigin`); no scan record
+                $driveBlob->stateReasonCode = DriveProviderMalwareScansService::STATE_REASON_CODE_PROVIDER_SCANNED;
+                $driveBlob->stateReason = DriveProviderMalwareScansService::buildReleasedStateReason($acceptedProviderMalwareScanClaim);
+            }
             $driveBlob->expiresAt = null;
             // a picture people may read is measured once, here, from the local copy (never before the scan released it)
             if ($driveBlob->state === DriveBlob::STATE_RELEASED) {
@@ -1630,6 +1643,26 @@ class DriveBlobsService extends EntitiesService
             return 'TRUE';
         }
         return '"' . $blobAlias . '"."scanLimitBytes" IS NOT NULL';
+    }
+
+    /**
+     * The SQL condition of a blob whose release rests on a verdict: our scan's record ({@see buildRecordedScanCondition()})
+     * or the provider's verdict of a copy from a connected drive ({@see DriveProviderMalwareScansService::STATE_REASON_CODE_PROVIDER_SCANNED}).
+     * The passes that put unscanned releases back into the scan (a move out of `work/`, the maintenance) leave such a
+     * blob alone; the reuse by SHA-256 still needs our own record.
+     */
+    public function buildRecordedVerdictCondition(string $blobAlias): string
+    {
+        // COALESCE: a NULL code must make the condition false, never unknown (a NOT of it would skip the row)
+        return '(' . $this->buildRecordedScanCondition($blobAlias) . ' OR COALESCE("' . $blobAlias . '"."stateReasonCode", \'\') = \''
+            . DriveProviderMalwareScansService::STATE_REASON_CODE_PROVIDER_SCANNED . '\')';
+    }
+
+    public function getDriveProviderMalwareScansService(): DriveProviderMalwareScansService
+    {
+        /** @var DriveProviderMalwareScansService $driveProviderMalwareScansService */
+        $driveProviderMalwareScansService = DDDService::instance()->getService(DriveProviderMalwareScansService::class);
+        return $driveProviderMalwareScansService;
     }
 
     /** True while the setting `malwareScanner` is `none` (development only): the ingest scans nothing */

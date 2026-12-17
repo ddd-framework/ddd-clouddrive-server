@@ -19,6 +19,13 @@ class DriveFileVersionState extends ValueObject
 
     public ?string $blobStateReasonCode = null;
 
+    /**
+     * @var string|null Which verdict released the version's blob: `OWN_SCAN` (our malware scan), `PROVIDER` (the
+     *     provider's check of a copy from a connected drive, {@see \DDD\Domain\CloudDrive\Services\Server\DriveProviderMalwareScansService}),
+     *     null (not released, or released without a verdict: a folder without `scan`, an older blob without a record)
+     */
+    public ?string $scanVerdictOrigin = null;
+
     public ?DateTime $blobCreatedAt = null;
 
     public function uniqueKey(): string

@@ -531,7 +531,7 @@ class DriveWorkingCopiesService extends EntitiesService
                 continue;
             }
             $driveWorkingCopyFile->blobState = $driveBlob->state;
-            $driveWorkingCopyFile->blobStateReasonCode = $driveBlob->stateReasonCode ?? null;
+            $driveWorkingCopyFile->blobStateReasonCode = DriveProviderMalwareScansService::findStateReasonCodeForCaller($driveBlob);
             $driveWorkingCopyFile->blobCreatedAt = $driveBlob->changeHistory?->createdTime ?? null;
         }
     }

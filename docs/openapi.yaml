@@ -6523,6 +6523,16 @@ components:
           type:
           - string
           - 'null'
+        scanVerdictOrigin:
+          type:
+          - string
+          - 'null'
+          enum:
+          - OWN_SCAN
+          - PROVIDER
+          - null
+          description: Which verdict released the blob: OWN_SCAN (our malware scan), PROVIDER (the provider's check of a copy from
+            a connected drive); null = not released, or released without a verdict (a folder without scan, an older blob)
         blobCreatedAt:
           type:
           - string
@@ -6751,6 +6761,14 @@ components:
           - number
           - 'null'
           description: Wait up to this long for the scan before answering (multi-tenant for its scan job, at most 10 s; the answer shows the state reached)
+        providerMalwareScanMaxBytes:
+          type:
+          - integer
+          - 'null'
+          description: A copy from a connected drive whose provider checks files for malware itself, up to this many bytes (the
+            provider adapter's declaration). The ingest releases it on the provider's verdict (no scan of ours, D5 scanVerdictOrigin
+            PROVIDER) when the stored object is at most this size and at most 100 MiB and no archive; else our scan runs. Needs
+            fileWrite.origin IMPORT and fileWrite.importProvider (400 PROVIDER_SCAN_CLAIM_INVALID)
       required:
       - name
     DriveVersionsBulkRequestDto:
@@ -8248,6 +8266,13 @@ components:
         emptyTrashGrantEnabled:
           type: boolean
           description: Scope grants take canEmptyTrash (emptying the trash with WRITE, without MANAGE)
+        providerScanVerdictEnabled:
+          type: boolean
+          description: F5 takes providerMalwareScanMaxBytes (a copy from a connected drive released on its provider's verdict); a
+            client claims it only then
+        providerScanVerdictMaxFileBytes:
+          type: integer
+          description: The largest file a provider's verdict is accepted for, whatever a client declares, in bytes
         maxScannableFileBytes:
           type:
           - integer
