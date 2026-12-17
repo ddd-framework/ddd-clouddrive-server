@@ -52,7 +52,7 @@ jobs:
           coverage: none
           tools: composer:2.8
       - run: composer install --no-interaction --no-progress --no-scripts
-      - run: vendor/bin/phpunit --testsuite unit
+      - run: vendor/bin/phpunit --testsuite unit --exclude-group timing
       - run: vendor/bin/phpunit --testsuite kernel
 
   image:

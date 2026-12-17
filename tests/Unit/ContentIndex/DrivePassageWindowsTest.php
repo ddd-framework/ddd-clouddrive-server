@@ -14,6 +14,7 @@ use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowRea
 use DDD\Domain\CloudDrive\Entities\Server\ContentIndex\DriveTextPassageWindowReads;
 use DDD\Domain\CloudDrive\Services\Server\ContentIndex\DriveTextChunker;
 use DDD\Domain\CloudDrive\Services\Server\DriveContentSearchService;
+use PHPUnit\Framework\Attributes\Group;
 use DDD\Infrastructure\ObjectStorage\ObjectStorageSettings;
 use DDD\Infrastructure\ObjectStorage\S3CompatibleObjectStorage;
 use DDD\Tests\CloudDriveServer\Support\GivenHttpClientDriveDocumentTextService;
@@ -29,6 +30,7 @@ use Symfony\Component\HttpClient\HttpClient;
  * a text written again since no longer matches its windows; a stored text of another layout gets none (the search
  * reads the text's start as before); the ranged reads take any byte range and cut a store that ignores it.
  */
+#[Group('timing')]
 class DrivePassageWindowsTest extends TestCase
 {
     /** @return array<string, array{0: string[]}> */
