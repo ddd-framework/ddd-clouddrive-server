@@ -1,48 +1,56 @@
-# Knowledge check 3.20.2
+# Knowledge check 3.21.0
 
-Version: 3.20.2
-Since: v3.20.1
+Version: 3.21.0
+Since: v3.20.2
 
 ## Changelog entries
 
-- **fix(search): the windows are read first and alone; one HTTP client per store (3.20.1 regression).** Field (3.20.1, S3-compatible store, every point with windows): `content-passages` ended at ~1.35 s with 0 of 20 passages on every page. 3.20.1 sent the windows and the further matches' texts (up to 512 KiB each) in one round: on a store where each new connection costs 0.3 to 0.5 s the texts doubled the connections the windows waited for, and the round's deadline cancelled every window. Now round one reads the windows (and the text starts of points without a window) alone; the further matches read their texts only after the passages, for the first `DriveContentSearchService::FURTHER_MATCH_TEXTS_PER_PAGE` (5) word hits and within `search.furtherMatchesBudgetMilliseconds`. Every stored-text read runs on ONE HTTP client per store (`DriveDocumentTextService::findTextReadHttpClient()`, keyed by tenant, generation, endpoint, bucket and HTTP version; up to 32 connections), so the further matches and a second search of the same request reuse the windows' keep-alive connections instead of setting up new ones. A read past its deadline is cancelled, the reads that ended are kept. Measured with a store stub where every request costs 300 ms and 6 run at once, 12 windows and 12 texts: every window within the 1 s budget, no text reaching the store before the last window ended. Host notes: image only, no reconcile; rollback to the 3.20.0 image, not 3.20.1. — skill `ddd-module-clouddrive-server-specialist` (Troubleshooting › content search slow; content index row: 3.20.2, `DriveContentSearchService::FURTHER_MATCH_TEXTS_PER_PAGE`, `DriveDocumentTextService::findTextReadHttpClient()`), `references/code-map.md` (further matches: round one windows, round two texts, the client key), `docs/operations.md` (3.20.2 host note; Content index › Search latency: `content-passages` = windows alone, `content-further`, one HTTP client per store; settings › `furtherMatchesBudgetMilliseconds`), `docs/api.md` (C3/C4 passages: texts after the windows, first 5 hits), `config/app/CloudDrive/Server/settings.php` (comment of `furtherMatchesBudgetMilliseconds`), `config/process-state-classification.php` (the kept client and its key)
+- **feat(scan): a copy from a connected drive whose provider checks files for malware itself is no longer scanned by the drive (security change).** F5 takes `providerMalwareScanMaxBytes` (beside `fileWrite`, only with `origin` IMPORT and an `importProvider`, else 400 `PROVIDER_SCAN_CLAIM_INVALID`): the client sends it for a copy from a provider whose adapter declares its own malware check (Google Drive: files up to 100 MB, downloaded without `acknowledgeAbuse`, so a file Google flagged is never fetched). The ingest decides from what it measures itself: the stored object at most the claimed limit and at most 100 MiB, no archive or encrypted container (zip, 7z, rar, tar, gz, … by its first bytes, type or name); the type policy runs for every file, `work/` releases as before. Such a file is released without our scan and without a scan record, with `stateReasonCode` `PROVIDER_SCANNED` and the provider in `stateReason`; D5 answers `scanVerdictOrigin` (`PROVIDER` / `OWN_SCAN`) so an audit tells it apart from our scans. Files over the limit, archives and every other write keep our scan. Why: the provider already refuses the files it flagged, and scanning them again cost every copy a wait. The claim lives in existing columns (no schema step); the maintenance's pass over releases without a scan record and a move out of `work/` leave such a blob alone, SHA-256 reuse still needs our own scan record. L2 announces `providerScanVerdictEnabled` / `providerScanVerdictMaxFileBytes`. The malware scan is asynchronous on every path into the drive: the client no longer asks any write to wait for it. Rollout: this service before the clients that claim the verdict (a client claims only when L2 announces it). — skill `ddd-module-clouddrive-server-specialist` (row "Malware scan after the write, provider verdict": F5 claim, `DriveProviderMalwareScanClaim`, `DriveProviderMalwareScansService::findAcceptedClaimOfBlob()`, `DriveBlobsService::buildRecordedVerdictCondition()`, D5 `scanVerdictOrigin`, L2 fields), `references/code-map.md` (`DriveProviderMalwareScansService`, the claim VO, F5 field, `PROVIDER_SCAN_CLAIM_INVALID`), `docs/api.md` 4.18 (F5, D5, L2), `docs/openapi.yaml`, `docs/operations.md` (3.21.0 host note with rollout order and rollback; Malware scan › Provider verdict with the audit query and scratch sizing)
 
 ## New symbols
 
 | Symbol | Declared in | Knowledge |
 |---|---|---|
-| `DriveContentSearchService::FURTHER_MATCH_TEXTS_PER_PAGE` | src/Domain/CloudDrive/Services/Server/DriveContentSearchService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveBlobsService::buildRecordedVerdictCondition()` | src/Domain/CloudDrive/Services/Server/DriveBlobsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveBlobsService::getDriveProviderMalwareScansService()` | src/Domain/CloudDrive/Services/Server/DriveBlobsService.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveFileVersionState::$scanVerdictOrigin` | src/Domain/CloudDrive/Entities/Server/Versions/DriveFileVersionState.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveFileWrite::$providerMalwareScanMaxBytes` | src/Domain/CloudDrive/Entities/Server/Versions/DriveFileWrite.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveFileWriteFields::$providerMalwareScanMaxBytes` | src/Domain/CloudDrive/Entities/Server/Versions/DriveFileWriteFields.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveProviderMalwareScanClaim` | src/Domain/CloudDrive/Entities/Server/Blobs/DriveProviderMalwareScanClaim.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveProviderMalwareScansService` | src/Domain/CloudDrive/Services/Server/DriveProviderMalwareScansService.php | .claude/skills/ddd-module-clouddrive-server-specialist/SKILL.md |
+| `DriveReasonCodes::PROVIDER_SCAN_CLAIM_INVALID` | src/Modules/CloudDriveServer/Exceptions/DriveReasonCodes.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
+| `DriveServiceSettingsResponseDto::$providerScanVerdictEnabled` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveServiceSettingsResponseDto.php | left out: *ResponseDto |
+| `DriveServiceSettingsResponseDto::$providerScanVerdictMaxFileBytes` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveServiceSettingsResponseDto.php | left out: *ResponseDto |
+| `DriveUploadCompleteRequestDto::$providerMalwareScanMaxBytes` | src/Presentation/Api/Server/CloudDrive/Dtos/DriveUploadCompleteRequestDto.php | left out: *RequestDto |
+| `DriveUploadsController::applyProviderMalwareScanClaim()` | src/Presentation/Api/Server/CloudDrive/DriveUploadsController.php | .claude/skills/ddd-module-clouddrive-server-specialist/references/code-map.md |
 
 ## Knowledge pass (a fresh session, not the one that built the change)
 
-- Skills new or updated, their `description` triggers: `ddd-module-clouddrive-server-specialist` updated (content
-  index row and the "content search slow" troubleshooting row name 3.20.1's lost windows and the 3.20.2 fix);
-  `metadata.version` follows the release. Description unchanged: "weak/slow search" already routes passages missing
-  for the time; it stands at the 1,024-character limit.
-- References and READMEs updated: `references/code-map.md`, `docs/operations.md` (host note, Search latency,
-  settings), `docs/api.md`, the setting's comment in `config/app/CloudDrive/Server/settings.php`. The knowledge pass
-  added to the 3.20.2 host note and the changelog: no reconcile, rollback to the 3.20.0 image (never 3.20.1); marked
-  the 3.20.1 host note superseded (do not deploy).
-- Stale knowledge removed (renamed or removed symbols, contradictions, packages that link here): the removed
-  `DriveContentSearchService::findBlobsForFurtherMatchesOfPage()` is named nowhere outside the changelog; every
-  "passages and further-match texts in ONE round / side by side with the windows" wording (skill, code map,
-  operations Search latency and settings, api.md, settings comment, docblocks of `readPassagesOfPageWithinDeadlines()`
-  and `findFurtherMatchesBudgetMilliseconds()`) now describes 3.20.1 as history only; "a new client per round" stands
-  only as the pre-3.20.2 history in the docblock of `findTextReadHttpClient()`. The 3.20.1 host note keeps its text as
-  history, marked superseded. Docblock of `DriveDocumentTextService::$textReadHttpClientKey` now names the generation
-  like the key does. No other package links to these symbols. The test-only commit (the side-by-side window read test
-  given room on a busy CI runner) changes no behaviour and needs no knowledge.
-- ddd-standards: the kept client (`HttpClient::create()` with only `http_version` and the connection cap) carries no
-  credential, header or token of its own: every read is a presigned URL from `ObjectStorage::createTemporaryUrl()`
-  (`TEXT_READ_URL_SECONDS`); its key is a SHA-256 over tenant id and generation, endpoint, bucket and HTTP version
-  (no secret in it), so another tenant or generation never reuses it; classified in
-  `config/process-state-classification.php`. No own token or HMAC format, no new secret or env variable, no setting
-  from the environment.
+- Skills new or updated, their `description` triggers: `ddd-module-clouddrive-server-specialist` updated (new row
+  "Malware scan after the write, provider verdict"; the knowledge pass narrowed the "large files" row from "every
+  accepted file is scanned whole" to every file our scan takes). Description unchanged: it stands at 1,022 of 1,024
+  characters; the existing triggers ("scanners", "SCAN_TOO_LARGE", the drive server as a whole) route scan questions to
+  this skill, and the body row names `PROVIDER_SCANNED` / `PROVIDER_SCAN_CLAIM_INVALID`.
+- References and READMEs updated: `references/code-map.md`, `docs/api.md` (4.18), `docs/openapi.yaml`,
+  `docs/operations.md`. The knowledge pass named the version (3.21.0) in the host note that said "Next release", added
+  the paired client versions (`mgamadeus/ddd-clouddrive` 2.28.0, `mgamadeus/ddd-agents` 3.4.0) to the rollout order in
+  the host note and the changelog, and added to the changelog the host steps (image only, ingest scratch sized for
+  100 MiB), the security note (provider-checked copies up to 100 MB, no archive, skip our scan; audit by
+  `PROVIDER_SCANNED`) and the rollback.
+- Stale knowledge removed (renamed or removed symbols, contradictions, packages that link here): no symbol renamed or
+  removed. "Every accepted file is scanned whole" (skill, large-files row) no longer held and was narrowed. The server
+  still accepts `scanWaitSeconds` on F5/K11 (unchanged API; only the client stopped sending it), so `docs/api.md` K11
+  and the tests that use it stay. The client package's knowledge (copies no longer wait for the scan) is covered by
+  its own 2.28.0 pass.
+- ddd-standards: no token, signed link, HMAC format, secret or env variable is added; the claim is a field of the
+  authenticated F5 call (the caller's existing context token), kept in existing columns; the limit `MAX_FILE_BYTES` is
+  a code constant, no setting from the environment. The claim is foreign input and is not trusted: the ingest measures
+  size and archive markers itself (first 64 KiB, type, name) and runs the type policy for every file.
 - Trigger questions (1–2 per feature, a fresh session picks the right skill):
-  - "After the drive server upgrade every content search page comes without passages (`content-passages` ~1.35 s,
-    `passageOmittedReason` BUDGET) on our S3-compatible bucket — what changed and how do we roll back?" →
-    `ddd-module-clouddrive-server-specialist` (Troubleshooting › content search slow; `docs/operations.md` 3.20.2
-    host note: take 3.20.2, rollback 3.20.0).
-  - "Why do the further matches of a content hit need extra time, and how many stored texts may a page read for
-    them?" → `ddd-module-clouddrive-server-specialist` (`references/code-map.md`, `docs/operations.md` › Search
-    latency: after the windows, first 5 hits, `search.furtherMatchesBudgetMilliseconds`).
+  - "A file copied from a user's Google Drive into the drive shows RELEASED with `stateReasonCode`
+    `PROVIDER_SCANNED` and no scan record — was it ever checked for malware, and how do we count such files?" →
+    `ddd-module-clouddrive-server-specialist` (row "Malware scan after the write, provider verdict";
+    `docs/operations.md` › Malware scan › Provider verdict: the audit query, D5 `scanVerdictOrigin`).
+  - "F5 answers 400 `PROVIDER_SCAN_CLAIM_INVALID` on an upload completion — what is the client sending wrong?" →
+    `ddd-module-clouddrive-server-specialist` (`providerMalwareScanMaxBytes` only with `origin` IMPORT and an
+    `importProvider`; `docs/api.md` 4.18).

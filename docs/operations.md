@@ -79,12 +79,12 @@ worker releases, a restore to the root out of a trashed `work/` folder, and a re
 decided like an ingest themselves. The pass reads its blobs through the index `DriveBlobs (state, scanLimitBytes, id)`
 of 0.5.1.
 
-**Next release: the provider's verdict of copies from connected drives** (no schema change, no new env, no new
+**3.21.0: the provider's verdict of copies from connected drives** (no schema change, no new env, no new
 setting; the state lives in the existing `DriveBlobs.stateReason` / `stateReasonCode`): image only. F5 takes
 `providerMalwareScanMaxBytes`: a copy from a connected drive whose provider checks files for malware itself is released
 on that verdict instead of our scan, within the claimed limit and 100 MiB and never for an archive (Malware scan ›
 Provider verdict; `docs/api.md` 4.18); L2 announces it (`providerScanVerdictEnabled`). **Roll the service out before
-the hosts' clients that claim it**: a client claims only when L2 announces the verdict, so an older service keeps
+the hosts' clients that claim it** (`mgamadeus/ddd-clouddrive` 2.28.0 with `mgamadeus/ddd-agents` 3.4.0): a client claims only when L2 announces the verdict, so an older service keeps
 scanning every copy and nothing is skipped either way. Within one deployment the web pods may run the new image
 before the ingest consumers: an older consumer ignores the claim on the blob and scans (the claim is lost, the copy
 is scanned as before). Rollback: the previous image; blobs released on a provider's verdict stay released (no scan

@@ -16,7 +16,12 @@
   maintenance's pass over releases without a scan record and a move out of `work/` leave such a blob alone, SHA-256
   reuse still needs our own scan record. L2 announces `providerScanVerdictEnabled` / `providerScanVerdictMaxFileBytes`.
   The malware scan is asynchronous on every path into the drive: the client no longer asks any write to wait for it.
-  Rollout: this service before the clients that claim the verdict (a client claims only when L2 announces it).
+  Rollout: this service first, then the client `mgamadeus/ddd-clouddrive` 2.28.0 (it claims the verdict, only when L2
+  announces it) together with `mgamadeus/ddd-agents` 3.4.0. Host steps: image only (no schema step, no new env, no new
+  setting); size the ingest consumers' scratch for files up to 100 MiB (the accepted provider path downloads the
+  object there). Security note: copies from a connected drive with a provider check, up to 100 MB and no archive,
+  skip our own scan; an audit finds them by `stateReasonCode` `PROVIDER_SCANNED` (`docs/operations.md` › Malware
+  scan › Provider verdict). Rollback: the previous image scans them again from its maintenance.
 
 ## 3.20.2 (2026-12-16)
 
